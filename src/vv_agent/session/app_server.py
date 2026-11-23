@@ -1063,7 +1063,7 @@ class _KernelRunAdapter(RunAdapter):
             if record.kind == "turn_started":
                 self._ensure_turn_connection(sid, record.turn_id)
                 notifications.append((stored.seq, "turn/started", {"threadId": sid, "turnId": record.turn_id}))
-            elif record.kind == "op_parked" and record._payload["handle"]["kind"] in {"approval", "user"}:
+            elif record.kind == "op_parked" and record._payload["handle"]["kind"] == "user":
                 result = project_result(store, sid, record.turn_id, runtime=runtime, snapshot=(state, all_records, 0))
                 notifications.append(
                     (
