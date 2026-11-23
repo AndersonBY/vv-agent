@@ -93,7 +93,10 @@ def test_five_kinds_artifact_cursor_unicode_all_projections_and_recreated_pages(
         from vv_agent.workspace.artifacts import bounded_text_preview
 
         unicode_ref = summaries[7]["ref"]
-        raw = store.read(THREAD, after_seq=unicode_ref["seq"] - 1, limit=1).records[0].record.payload["result"]
+        stored = store.read(THREAD, after_seq=unicode_ref["seq"] - 1, limit=1).records[0]
+        from vv_agent.session.projection import hydrate_record_payload, hydration_for_session_store
+
+        raw = hydrate_record_payload(stored, hydration_for_session_store(store, THREAD))["result"]
         assert bodies["unicode"] == bounded_text_preview(UNICODE, artifact_path=raw["artifact"]["path"]).content.encode()
         assert bodies["unicode-resource"] == UNICODE.encode()
         assert raw["metadata"]["vv_artifact"]["source_complete"] is True
