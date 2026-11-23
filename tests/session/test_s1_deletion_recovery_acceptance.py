@@ -5,9 +5,11 @@ from __future__ import annotations
 import base64
 import shutil
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
+from threading import Barrier, Event
 from typing import Any
 
 import pytest
@@ -451,6 +453,82 @@ def test_staged_late_usage_export_and_readback_stay_fenced_at_every_boundary(
                 create_fixture_session(wrapped, "session")
             assert store._rows("SELECT session_id FROM sk_session WHERE tenant_id=%s", (TENANT,)) == []
     finally:
+        provider.close()
+
+
+@pytest.mark.postgres
+def test_create_rejects_identity_purged_before_insert(
+    store,
+    database,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The insert must recheck a tombstone committed after the admission reads."""
+    provider = LocalKeyProvider(MASTER_KEY, state_path=tmp_path / "keys-create-purge-race.sqlite3")
+    signer = Signer()
+    release_insert = Event()
+    try:
+        store.configure_input_admission(signer)
+        wrapped = wrap_fixture_store(store, provider)
+        create_fixture_session(wrapped, "session")
+        payload = store.read("session", limit=1).records[0].record.payload
+        replay_spec = SessionSpec("session", payload["principal"], payload["workspace"], attributes=payload["attributes"])
+        actor = Principal.from_dict(payload["principal"])
+        create_backend_pid = store._one("SELECT pg_backend_pid()")[0]
+
+        insert_gate = Barrier(2)
+        original_rows = store._rows
+
+        def pause_before_insert(query: str, params: tuple[Any, ...] = ()) -> list[tuple[Any, ...]]:
+            if " ".join(query.split()).startswith("INSERT INTO sk_session(") and params[:2] == (TENANT, "session"):
+                insert_gate.wait(timeout=10)
+                assert release_insert.wait(timeout=10)
+            return original_rows(query, params)
+
+        def create_replay():
+            with store.atomic() as tx:
+                return tx.create(replay_spec, consumers=("events",))
+
+        monkeypatch.setattr(store, "_rows", pause_before_insert)
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="create-before-insert") as pool:
+            create_future = pool.submit(create_replay)
+            try:
+                insert_gate.wait(timeout=10)
+                with open_store(database) as purge_store:
+                    assert purge_store._one("SELECT pg_backend_pid()")[0] != create_backend_pid
+                    purge_store.configure_input_admission(signer)
+                    purge_wrapped = wrap_fixture_store(purge_store, provider)
+                    deletion = SessionDeletionStore(
+                        purge_store,
+                        durable_content_store(purge_wrapped),
+                        signer=signer,
+                    )
+                    deletion.purge_session(TENANT, "session", actor=actor)
+                    tombstones = deletion.verify_tombstones(TENANT, "session")
+                    _assert_tombstone_signatures(signer, tombstones)
+                    purged_tombstone = tombstones[0]
+            finally:
+                release_insert.set()
+            with pytest.raises(SessionNotLive, match="identity cannot be reused"):
+                create_future.result(timeout=10)
+
+        for table in ("sk_session", "sk_record", "sk_checkpoint", "sk_session_key", "sk_content", "sk_content_link"):
+            assert store._one(
+                f"SELECT COUNT(*) FROM {table} WHERE tenant_id=%s AND session_id='session'",
+                (TENANT,),
+            ) == (0,)
+        retained = store._one(
+            "SELECT final_seq,chain_digest,signature,state FROM sk_tombstone WHERE tenant_id=%s AND session_id='session'",
+            (TENANT,),
+        )
+        assert retained == (
+            purged_tombstone.final_seq,
+            purged_tombstone.chain_digest,
+            base64.b64decode(purged_tombstone.signature),
+            TombstoneState.COMPLETE.value,
+        )
+    finally:
+        release_insert.set()
         provider.close()
 
 

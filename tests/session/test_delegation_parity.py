@@ -85,15 +85,21 @@ def open_fixture_store(database):
 
 def runtime(store, database, agent, config, llm, **kwargs):
     worker_store = getattr(store, "_root", store)
+    static_config = config
+    if static_config.model_provider is None:
+        # The low-level parity helper accepts an already-built scripted client.
+        # Give static support discovery the same explicit model metadata that
+        # the Runtime receives without changing the exercised runtime config.
+        static_config = replace(config, model_provider=FixedModelProvider(llm, RESOLVED))
     worker_store.configure_worker(
         level=_static_worker_requirement_level(
             agent,
-            config,
+            static_config,
             handler_version="1",
             extra_capabilities=(),
         ),
         handler_versions=("1",),
-        capabilities=_static_worker_supports_tree(agent, config, extra_capabilities=()),
+        capabilities=_static_worker_supports_tree(agent, static_config, extra_capabilities=()),
     )
     result = _runtime(store, database, agent, config, llm, **kwargs)
     return replace(result, heartbeat_store=lambda: open_fixture_store(database))

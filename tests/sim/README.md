@@ -258,3 +258,20 @@ sample. No steady-state or 1,000-seed throughput claim follows from this sample.
 These fixed 17-scenario measurements do not validate other source snapshots,
 final core changes or host-power-loss durability. PostgreSQL and performance
 results must identify the exact source snapshot and contract selection.
+
+## Latest working-tree evidence
+
+On 2026-11-23, the current working tree ran the SQLite smoke command with
+contract 41.0.0 revision `65358c783d9ebf3ef3895e062e8bcf72861b2658` and fixture
+manifest `ed0a1ffb0514c535437d856ee9c5d4d79abc8b5f7ad82e12de9e79278b50fabf`.
+The run used 20 workers and 1,000 seeds, covered 21 scenarios and invariants
+I1–I11, took 58.1931 seconds, and measured 1,031 seeds per minute. The source
+was dirty and the code digest was
+`d0c254cdd165f866e759457080b3827dc663a8197d0cffaf9f5b60937efaff23`.
+
+The SQLite mutation gate passed 10 tests in 5.96 seconds. The directed SQLite
+simulation and mutation selection passed 47 tests with one PostgreSQL case
+skipped. The core boundary and import gate passed 205 tests in 64.84 seconds.
+A PostgreSQL run using the local Unix socket passed 43 tests with one skipped.
+That result is diagnostic evidence only. Formal PostgreSQL acceptance still
+requires a disposable TCP/password cluster and a clean pinned source snapshot.
