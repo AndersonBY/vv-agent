@@ -207,8 +207,10 @@ def test_raw_compacted_cold_read_and_logical_reopen_preserve_transition(tmp_path
     with SimWorld(path, seed=17) as world:
         result = run_scenario(world, "context_compacted")
         assert result["scenario"] == "context_compacted"
+        ledger_signer = world.ledger_signer
 
     with SQLiteStore.standalone(str(path)) as reopened:
+        reopened.configure_input_admission(ledger_signer)
         raw_state, raw_records, _ = reopened.read_state("s")
         compacted = [row.record for row in raw_records if row.record.kind == "context_compacted"]
         assert len(compacted) == 1
@@ -229,6 +231,7 @@ def test_raw_wait_user_cold_read_defers_retained_definition_to_logical_fold(tmp_
     provider = LocalKeyProvider(b"k" * 32)
     question = "Which deployment should run?"
     with SQLiteStore.standalone(str(path)) as store:
+        store.configure_input_admission(allow_unsigned=True)
         sessions = SessionDriver(store=store, content_key_provider=provider)
         sessions.create("s", "/workspace", {"seed": {"messages": [], "shared_state": {}}})
         sessions.push("s", InboxItem("initial", "user", {"content": "go"}))
@@ -249,6 +252,7 @@ def test_raw_wait_user_cold_read_defers_retained_definition_to_logical_fold(tmp_
         assert turn_id is not None
 
     with SQLiteStore.standalone(str(path)) as reopened:
+        reopened.configure_input_admission(allow_unsigned=True)
         raw_state, raw_records, _ = reopened.read_state("s")
         retained_turn = next(row.record for row in raw_records if row.record.kind == "turn_started")
         assert declared_content_ref(retained_turn._payload["definition"]) is not None
@@ -282,6 +286,7 @@ def test_raw_operations_endpoint_and_budget_boundary_survive_sqlite_reopen(tmp_p
         return "ok"
 
     with SQLiteStore.standalone(str(path)) as store:
+        store.configure_input_admission(allow_unsigned=True)
         sessions = SessionDriver(store=store, content_key_provider=provider)
         sessions.create(
             "s",
@@ -380,6 +385,7 @@ def test_raw_operations_endpoint_and_budget_boundary_survive_sqlite_reopen(tmp_p
         assert sessions.store.release(lease)
 
     with SQLiteStore.standalone(str(path)) as reopened:
+        reopened.configure_input_admission(allow_unsigned=True)
         raw_state, raw_records, _ = reopened.read_state("s")
         raw_model_attempt = raw_state.operations["t/model/primary/1"].attempts[1]
         assert raw_model_attempt.started
@@ -395,6 +401,7 @@ def test_raw_and_cold_memory_boundary_defers_event_wire_validation_to_hydration(
     path = tmp_path / "raw-memory-boundary.sqlite"
     provider = LocalKeyProvider(b"k" * 32)
     with SQLiteStore.standalone(str(path)) as store:
+        store.configure_input_admission(allow_unsigned=True)
         sessions = SessionDriver(store=store, content_key_provider=provider)
         sessions.create(
             "s",
@@ -450,6 +457,7 @@ def test_raw_and_cold_memory_boundary_defers_event_wire_validation_to_hydration(
         assert sessions.store.release(lease)
 
     with SQLiteStore.standalone(str(path)) as reopened:
+        reopened.configure_input_admission(allow_unsigned=True)
         raw_state, _records, _ = reopened.read_state("s")
         retained = raw_state.boundaries[(turn_id, "memory_started", "raw-memory")]
         assert declared_content_ref(retained._payload["data"]["event"]) is not None
@@ -477,9 +485,39 @@ def test_model_selection_raw_pointer_hydrates_for_driver_planning(tmp_path: Path
     provider = LocalKeyProvider(b"k" * 32)
     selection = {"model": "scripted", "model_settings": {"max_tokens": 64}, "route": {}}
     with SQLiteStore.standalone(str(path)) as store:
-        sessions = SessionDriver(store=store, content_key_provider=provider)
+        store.configure_input_admission(allow_unsigned=True)
+        sessions = SessionDriver(store=store, content_key_provider=provider, worker_level=2)
+        runtime = sessions.runtime(
+            Agent("raw", "Work.", model="scripted"),
+            RunConfig(
+                model_provider=ScriptedModelProvider.new("scripted", "scripted", []),
+                workspace="/workspace",
+            ),
+        )
+        session_requirements = runtime.requirements_bound()
+        selection_requirements = runtime.model_selection_requirements(selection)
+        requirements = replace(
+            session_requirements,
+            level=2,
+            capabilities=tuple(sorted(set(session_requirements.capabilities) | set(selection_requirements.capabilities))),
+        )
+        store._rows("UPDATE sk_settings SET write_level=2 WHERE singleton=1")
+        sessions._configure_static_worker(
+            level=2,
+            capabilities=requirements.capabilities,
+            requirements=requirements,
+        )
         sessions.create("s", "/workspace", {"seed": {"messages": [], "shared_state": {}}})
-        sessions.push("s", InboxItem("select", "model_selection", {"selection": selection}))
+        sessions.push(
+            "s",
+            InboxItem(
+                "select",
+                "model_selection",
+                {"selection": selection},
+                feature_level=2,
+                requirements=selection_requirements.to_dict(),
+            ),
+        )
         runtime = sessions.runtime(
             Agent("raw", "Work.", model="scripted"),
             RunConfig(
@@ -520,10 +558,16 @@ def test_model_selection_raw_pointer_hydrates_for_driver_planning(tmp_path: Path
         assert sessions.store.release(lease)
 
     with SQLiteStore.standalone(str(path)) as reopened:
+        reopened.configure_input_admission(allow_unsigned=True)
         raw_state, _, _ = reopened.read_state("s")
         assert raw_state.model_selection is not None
 
-        sessions = SessionDriver(store=reopened, content_key_provider=provider)
+        sessions = SessionDriver(
+            store=reopened,
+            content_key_provider=provider,
+            worker_level=2,
+            capabilities=requirements.capabilities,
+        )
         runtime = sessions.runtime(
             Agent("raw", "Work.", model="scripted"),
             RunConfig(
@@ -565,6 +609,7 @@ def test_commit_rejects_nonretryable_retry_before_append(tmp_path: Path) -> None
         "model_settings": {},
     }
     with SQLiteStore.standalone(str(path)) as store:
+        store.configure_input_admission(allow_unsigned=True)
         sessions = SessionDriver(store=store, content_key_provider=provider)
         sessions.create(
             "s",
@@ -634,6 +679,7 @@ def test_commit_rejects_nonretryable_retry_before_append(tmp_path: Path) -> None
         assert sessions.store.release(lease)
 
     with SQLiteStore.standalone(str(path)) as reopened:
+        reopened.configure_input_admission(allow_unsigned=True)
         raw_state, raw_records, _ = reopened.read_state("s")
         assert raw_state.operations[oid].attempts[1].state == "completed"
         assert 2 not in raw_state.operations[oid].attempts
@@ -661,6 +707,7 @@ def test_commit_rejects_invalid_retained_wait_before_append(tmp_path: Path) -> N
     provider = LocalKeyProvider(b"k" * 32)
     request = _model_request()
     with SQLiteStore.standalone(str(path)) as store:
+        store.configure_input_admission(allow_unsigned=True)
         sessions = SessionDriver(store=store, content_key_provider=provider)
         sessions.create("s", "/workspace", {"seed": {"messages": [], "shared_state": {}}})
         sessions.push("s", InboxItem("input", "user", {"content": "go"}))
@@ -707,6 +754,7 @@ def test_commit_rejects_invalid_retained_wait_before_append(tmp_path: Path) -> N
         assert sessions.store.release(lease)
 
     with SQLiteStore.standalone(str(path)) as reopened:
+        reopened.configure_input_admission(allow_unsigned=True)
         raw_state, raw_records, _ = reopened.read_state("s")
         assert raw_state.turns[turn_id].wait is None
         assert parked.record_id not in {row.record.record_id for row in raw_records}
@@ -717,6 +765,7 @@ def test_commit_rejects_unbound_retained_provider_evidence_before_append(tmp_pat
     provider = LocalKeyProvider(b"k" * 32)
     request = _model_request()
     with SQLiteStore.standalone(str(path)) as store:
+        store.configure_input_admission(allow_unsigned=True)
         sessions = SessionDriver(store=store, content_key_provider=provider)
         sessions.create("s", "/workspace", {"seed": {"messages": [], "shared_state": {}}})
         sessions.push("s", InboxItem("input", "user", {"content": "go"}))
@@ -772,6 +821,7 @@ def test_commit_rejects_unbound_retained_provider_evidence_before_append(tmp_pat
         assert sessions.store.release(lease)
 
     with SQLiteStore.standalone(str(path)) as reopened:
+        reopened.configure_input_admission(allow_unsigned=True)
         raw_state, raw_records, _ = reopened.read_state("s")
         assert raw_state.operations[oid].attempts[1].state == "parked"
         assert completed.record_id not in {row.record.record_id for row in raw_records}
@@ -781,6 +831,7 @@ def test_commit_rejects_invalid_retained_boundary_before_append(tmp_path: Path) 
     path = tmp_path / "retained-boundary.sqlite"
     provider = LocalKeyProvider(b"k" * 32)
     with SQLiteStore.standalone(str(path)) as store:
+        store.configure_input_admission(allow_unsigned=True)
         sessions = SessionDriver(store=store, content_key_provider=provider)
         sessions.create("s", "/workspace", {"seed": {"messages": [], "shared_state": {}}})
         sessions.push("s", InboxItem("input", "user", {"content": "go"}))
@@ -813,6 +864,7 @@ def test_commit_rejects_invalid_retained_boundary_before_append(tmp_path: Path) 
         assert sessions.store.release(lease)
 
     with SQLiteStore.standalone(str(path)) as reopened:
+        reopened.configure_input_admission(allow_unsigned=True)
         raw_state, raw_records, _ = reopened.read_state("s")
         assert raw_state.boundaries == {}
         assert boundary.record_id not in {row.record.record_id for row in raw_records}
@@ -823,6 +875,7 @@ def test_commit_rejects_unbound_producer_ref_before_append(tmp_path: Path) -> No
     provider = LocalKeyProvider(b"k" * 32)
     request = _model_request()
     with SQLiteStore.standalone(str(path)) as store:
+        store.configure_input_admission(allow_unsigned=True)
         sessions = SessionDriver(store=store, content_key_provider=provider)
         sessions.create("s", "/workspace", {"seed": {"messages": [], "shared_state": {}}})
         sessions.push("s", InboxItem("input", "user", {"content": "go"}))
@@ -865,6 +918,7 @@ def test_commit_rejects_unbound_producer_ref_before_append(tmp_path: Path) -> No
         assert sessions.store.release(lease)
 
     with SQLiteStore.standalone(str(path)) as reopened:
+        reopened.configure_input_admission(allow_unsigned=True)
         raw_state, raw_records, _ = reopened.read_state("s")
         assert raw_state.operations[oid].attempts[1].state == "started"
         assert completed.record_id not in {row.record.record_id for row in raw_records}
