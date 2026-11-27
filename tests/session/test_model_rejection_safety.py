@@ -10,7 +10,7 @@ from test_model_rejection_safety import LEAKS, ambiguous
 from vv_agent.llm.errors import ModelRequestRejected
 from vv_agent.output_validation import OutputValidationResult
 from vv_agent.session.kernel import drive, read_state
-from vv_agent.session.projection import hydration_for_session_store, project_records
+from vv_agent.session.projection import hydrate_records, hydration_for_session_store, project_records
 from vv_agent.types import LLMResponse
 
 from .test_model_rejection import fail, http_error
@@ -104,12 +104,15 @@ def test_rollback_precheck_reads_all_history_without_writes(store, database, mon
         with suppress(WorkerDeath):
             drive(store, "s", runtime=runtime(database, [step, step], hook=cut))
 
+    hydration = hydration_for_session_store(store, "s")
+
     class ReadOnly:
         def list_sessions(self, **kwargs):
             return store.list_sessions(**kwargs)
 
         def read(self, session_id, **kwargs):
             page = store.read(session_id, **kwargs)
+            page = replace(page, records=hydrate_records(page.records, hydration))
             if case == "ordinary_result":
                 page = replace(
                     page,
