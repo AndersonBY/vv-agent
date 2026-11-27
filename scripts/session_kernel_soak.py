@@ -18,9 +18,11 @@ from uuid import uuid4
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tests.session.conftest import open_store
+from scripts.s1_fixture_values import fixture_child_spec
 from tests.session.test_recovery_matrix import runtime
 from tests.session.transport import PollingProvider, Transport, WorkerKilled
 from vv_agent.session.children import ChildSession
+from vv_agent.session.content_runtime import read_record_json
 from vv_agent.session.kernel import read_state
 from vv_agent.session.records import InboxItem, SessionSpec
 from vv_agent.session.reducer import fold
@@ -101,7 +103,7 @@ def run_soak(database, *, seed=42, sessions=8, assert_invariants=True):
                 if scenario == "child":
                     child_sid = f"{sid}/child"
                     rt.children["effect"] = lambda plan, child_sid=child_sid: ChildSession(
-                        SessionSpec(child_sid, "test", "/tmp"), "child input"
+                        fixture_child_spec(store, sid, child_sid), "child input"
                     )
 
                     def child_final(_request, sid=child_sid):
@@ -186,6 +188,14 @@ def run_soak(database, *, seed=42, sessions=8, assert_invariants=True):
                         park = row.record
                         if park.kind == "op_parked" and park.payload["handle"]["kind"] == "approval":
                             handle = park.payload["handle"]
+                            scope = read_record_json(
+                                transport.store,
+                                tenant_id=transport.store.tenant_id,
+                                session_id=sid,
+                                record_seq=row.seq,
+                                ref=handle["scope"],
+                                slot="approval_scope",
+                            )
                             item = InboxItem(
                                 "approval",
                                 "approval_answer",
@@ -194,7 +204,7 @@ def run_soak(database, *, seed=42, sessions=8, assert_invariants=True):
                                     "attempt": park.attempt,
                                     "request_id": handle["request_id"],
                                     "request_digest": handle["request_digest"],
-                                    "scope": handle["scope"],
+                                    "scope": scope,
                                     "decision": "approve",
                                 },
                                 park.turn_id,
@@ -232,9 +242,7 @@ def run_soak(database, *, seed=42, sessions=8, assert_invariants=True):
                     assert len({(r.operation_id, r.attempt) for r in starts}) == len(starts), sid
                     unknowns = [r for r in logical if r.kind == "op_unknown"]
                     if unknowns:
-                        assert len(unknowns) == 1 and unknowns[0].payload["observation"]["code"] == (
-                            "duplicate_model_request_and_cost"
-                        ), sid
+                        assert len(unknowns) == 1 and unknowns[0].payload["duplicate_cost_risk"], sid
                     if sid in models:
                         assert models[sid] == sum(state.operations[r.operation_id].kind == "model" for r in starts), sid
                         assert models[sid] == (1 if scenarios.get(sid) in (None, "cancel") else 2) + bool(unknowns), sid
