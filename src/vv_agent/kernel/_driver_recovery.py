@@ -674,7 +674,7 @@ def step(self: CoreDriver, *, one_turn: bool) -> Generator[object, Any, bool]:
             return False
         external_token = self.runtime.config.cancellation_token
         if external_token is not None and external_token.cancelled:
-            yield from close(self, "cancelled", "cancelled")
+            yield from close(self, "cancelled", "cancel_requested")
             return True
         if (yield Read.CANCELLED):
             yield Read.RESET_TOKEN
