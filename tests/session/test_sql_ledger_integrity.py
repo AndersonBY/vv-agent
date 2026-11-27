@@ -71,6 +71,7 @@ def extend(previous: str, seq: int, record_digest: str) -> str:
 def test_chain_vector_uses_binary_length_framing_and_sequence(tmp_path):
     with SQLiteStore.standalone(str(tmp_path / "chain.sqlite")) as store:
         store.install_schema()
+        store.configure_input_admission(allow_unsigned=True)
         create(store)
         body, digest, chain = store._one("SELECT body,digest,chain_digest FROM sk_record WHERE seq=1")
         assert sha256(body).hexdigest() == digest
