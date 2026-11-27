@@ -28,6 +28,7 @@ def history():
 
 def node(stack, path, connection, provider, *, agent=None):
     store = stack.enter_context(SQLiteStore.standalone(str(path)))
+    store.configure_input_admission(allow_unsigned=True)
     bind_development_content(store)
     server = AppServer(
         transport=ChannelTransport(connection_id=connection, outbound_capacity=10000),
