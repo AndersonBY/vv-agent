@@ -61,7 +61,7 @@ from vv_agent.kernel._sql import (
 )
 from vv_agent.kernel._sqlite import SQLiteStore as CoreSQLiteStore
 from vv_agent.kernel._state import queued_input_starts_turn
-from vv_agent.kernel._store import DEFAULT_TENANT_ID, LeaseRetryExhausted, ObjectPublicationBusy
+from vv_agent.kernel._store import DEFAULT_TENANT_ID, LeaseRetryExhausted
 from vv_agent.memory import MemoryManager
 from vv_agent.model import ModelError, resolve_model_selection, resolve_run_model
 from vv_agent.result import RunResult
