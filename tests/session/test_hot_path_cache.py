@@ -577,10 +577,10 @@ def test_recovered_completion_does_not_construct_a_second_receipt(store, databas
     completed = []
     make = core_driver.CoreDriver.record
 
-    def counted(driver, kind, payload, plan=None, *, tid=None):
+    def counted(driver, kind, payload, plan=None, *, tid=None, feature_level=1):
         if kind == "op_completed":
             completed.append(plan.operation_id if plan is not None else None)
-        return make(driver, kind, payload, plan, tid=tid)
+        return make(driver, kind, payload, plan, tid=tid, feature_level=feature_level)
 
     monkeypatch.setattr(core_driver.CoreDriver, "record", counted)
     start(store)
