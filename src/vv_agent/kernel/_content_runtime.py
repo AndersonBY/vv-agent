@@ -483,7 +483,7 @@ class _ValidatedDurableContentStore:
         links: Iterable[tuple[int, ContentRef, str]],
     ) -> None:
         validated = tuple((record_seq, ref, _slot(slot, _RECORD_SLOT_SPECS)) for record_seq, ref, slot in links)
-        self._durable.link_records(tenant_id, session_id, validated)
+        cast(Any, self._durable).link_records(tenant_id, session_id, validated)
 
     def link_input(
         self,

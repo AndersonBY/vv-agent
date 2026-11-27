@@ -17,14 +17,14 @@ from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tests.session.conftest import open_store
 from scripts.s1_fixture_values import fixture_child_spec
+from tests.session.conftest import open_store
 from tests.session.test_recovery_matrix import runtime
 from tests.session.transport import PollingProvider, Transport, WorkerKilled
 from vv_agent.session.children import ChildSession
 from vv_agent.session.content_runtime import read_record_json
 from vv_agent.session.kernel import read_state
-from vv_agent.session.records import InboxItem, SessionSpec
+from vv_agent.session.records import InboxItem
 from vv_agent.session.reducer import fold
 from vv_agent.tools.function import function_tool
 from vv_agent.types import LLMResponse, ToolCall
@@ -102,7 +102,7 @@ def run_soak(database, *, seed=42, sessions=8, assert_invariants=True):
                 expected[sid] = "cancelled" if scenario == "cancel" else "completed"
                 if scenario == "child":
                     child_sid = f"{sid}/child"
-                    rt.children["effect"] = lambda plan, child_sid=child_sid: ChildSession(
+                    rt.children["effect"] = lambda plan, sid=sid, child_sid=child_sid: ChildSession(
                         fixture_child_spec(store, sid, child_sid), "child input"
                     )
 

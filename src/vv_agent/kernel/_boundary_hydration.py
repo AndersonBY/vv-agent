@@ -8,7 +8,7 @@ import json
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from ._canonical_json import canonical_json_bytes, validate_sha256
 from ._content import (
@@ -408,7 +408,7 @@ class _ScopedContentFrameReader:
             record_seqs=record_seq_values,
             input_ids=input_id_values,
         ) as hydration:
-            yield hydration.reader
+            yield cast(_ScopedContentFrameReader, hydration.reader)
 
 
 @contextmanager
@@ -565,7 +565,8 @@ def hydrate_session_input(
 
     if hydration is None or not callable(getattr(hydration.reader, "_read_frame", None)):
         return _hydrate_session_input(item, hydration, include_actor_attributes=include_actor_attributes)
-    with hydration.reader._read_frame(input_ids=(item.input_id,)) as reader:
+    frame_reader = cast(Any, hydration.reader)
+    with frame_reader._read_frame(input_ids=(item.input_id,)) as reader:
         return _hydrate_session_input(
             item,
             replace(hydration, reader=reader),
@@ -750,7 +751,8 @@ def _hydrate_session_records_batch(
             )
             for stored in sources
         )
-    with hydration.reader._read_frame(
+    frame_reader = cast(Any, hydration.reader)
+    with frame_reader._read_frame(
         record_seqs=(stored.seq for stored in sources),
         input_ids=(
             input_id for stored in sources if include_input and (input_id := _lookup_input_owner(stored.record)) is not None

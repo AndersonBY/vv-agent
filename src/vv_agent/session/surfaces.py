@@ -354,13 +354,13 @@ def _tenant_bound_sql_store(store: SessionStore) -> SessionStore:
 @contextmanager
 def _snapshot_prefix_cache(concrete: SQLStore) -> Iterator[None]:
     previous_active = getattr(concrete, "_read_snapshot_active", False)
-    concrete._read_snapshot_active = True
-    concrete._read_snapshot_prefix = None
+    setattr(concrete, "_read_snapshot_active", True)  # noqa: B010 - SQLStore keeps this cache state dynamically.
+    setattr(concrete, "_read_snapshot_prefix", None)  # noqa: B010 - SQLStore keeps this cache state dynamically.
     try:
         yield
     finally:
-        concrete._read_snapshot_active = previous_active
-        concrete._read_snapshot_prefix = None
+        setattr(concrete, "_read_snapshot_active", previous_active)  # noqa: B010 - SQLStore keeps this cache state dynamically.
+        setattr(concrete, "_read_snapshot_prefix", None)  # noqa: B010 - SQLStore keeps this cache state dynamically.
 
 
 @contextmanager
@@ -1460,7 +1460,7 @@ class SessionDriver:
 
     @staticmethod
     def _lease_retry_policy(
-        registration: _RuntimeRegistration,
+        registration: _RuntimeRegistration | None,
         runtime: Runtime | None,
     ) -> tuple[int, float, float, Callable[[float, float], float]]:
         if runtime is not None:

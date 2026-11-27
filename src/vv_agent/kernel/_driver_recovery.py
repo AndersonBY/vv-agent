@@ -672,7 +672,8 @@ def step(self: CoreDriver, *, one_turn: bool) -> Generator[object, Any, bool]:
             return True
         if turn.suspended or turn.wait is not None:
             return False
-        external_token = self.runtime.config.cancellation_token
+        runtime = getattr(self, "runtime", None)
+        external_token = getattr(getattr(runtime, "config", None), "cancellation_token", None)
         if external_token is not None and external_token.cancelled:
             yield from close(self, "cancelled", "cancel_requested")
             return True
