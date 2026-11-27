@@ -10,7 +10,7 @@ from test_model_rejection_safety import LEAKS, ambiguous
 from vv_agent.llm.errors import ModelRequestRejected
 from vv_agent.output_validation import OutputValidationResult
 from vv_agent.session.kernel import drive, read_state
-from vv_agent.session.projection import project_records
+from vv_agent.session.projection import hydration_for_session_store, project_records
 from vv_agent.types import LLMResponse
 
 from .test_model_rejection import fail, http_error
@@ -54,7 +54,12 @@ def test_diagnostics_are_safe_in_receipts_terminal_and_events(store, database, m
     drive(store, "s", runtime=rt)
     terminal = records_of(store, "turn_ended")[-1].payload
     rows = read_state(store, "s")[1]
-    for value in ([r.record.payload for r in rows], terminal, [e.to_dict() for e in project_records(rows)]):
+    hydration = hydration_for_session_store(store, "s")
+    for value in (
+        [r.record.payload for r in rows],
+        terminal,
+        [e.to_dict() for e in project_records(rows, hydration=hydration)],
+    ):
         saved = json.dumps(value)
         assert "SYNTHETIC" not in saved and "provided: SY" not in saved
     assert terminal["reason"] == ("output_validation_failed" if repair else "model_request_rejected")
