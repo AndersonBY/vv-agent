@@ -3,6 +3,7 @@
 import subprocess
 import sys
 import textwrap
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -122,6 +123,8 @@ def test_policy_defaults_and_metadata_cleanup_preserve_live_values():
 
 @pytest.mark.parametrize("kind", ["model", "tool"])
 def test_real_compiler_and_context_call_the_shared_helpers(tmp_path, monkeypatch, kind):
+    from session.helpers import content_ref
+
     from vv_agent import Agent, RunConfig
     from vv_agent.config import ResolvedModelConfig
     from vv_agent.llm.scripted import ScriptedLLM
@@ -158,27 +161,38 @@ def test_real_compiler_and_context_call_the_shared_helpers(tmp_path, monkeypatch
         if kind == "model"
         else {"id": "call", "name": "lookup", "arguments": {"nested": {"value": 1}}}
     )
-    plan = make_record(
+    logical_payload = {
+        "op_kind": kind,
+        "purpose": "primary" if kind == "model" else None,
+        "request": request,
+        "request_digest": digest(request),
+        "context_version": "1",
+        "dependencies": [] if kind == "model" else ["turn/model/primary/2"],
+        "tool": None,
+        "idempotency_key": "key",
+        "budget_admission": {},
+        "not_before_ms": None,
+        "provider_binding": "provider",
+        "consumed_unknowns": [],
+        "policy_decision": None,
+    }
+    request_ref = content_ref("tool-policy/request")
+    wire_payload = {
+        **logical_payload,
+        "request": request_ref,
+        "request_digest": digest(request_ref),
+        "budget_admission": content_ref("tool-policy/budget"),
+    }
+    wire_plan = make_record(
         "op_planned",
         session_id="session",
         turn_id="turn",
         operation_id="turn/model/primary/2" if kind == "model" else "turn/tool/1",
         attempt=1,
-        payload={
-            "op_kind": kind,
-            "purpose": "primary" if kind == "model" else None,
-            "request": request,
-            "request_digest": digest(request),
-            "context_version": "1",
-            "dependencies": [] if kind == "model" else ["turn/model/primary/2"],
-            "tool": None,
-            "idempotency_key": "key",
-            "budget_admission": {},
-            "not_before_ms": None,
-            "provider_binding": "provider",
-            "consumed_unknowns": [],
-        },
+        payload=wire_payload,
     )
+    plan = replace(wire_plan, payload=logical_payload)
+    plan._retain(wire_plan.encode(), plan.to_dict())
 
     def no_heartbeat() -> NoReturn:
         raise AssertionError("context construction must not acquire a lease")
