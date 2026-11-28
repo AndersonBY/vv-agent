@@ -15,6 +15,7 @@ from vv_agent import (
     InteractiveAgentClient,
     InteractiveAgentDefinition,
     Message,
+    RunConfig,
     ScriptedModelProvider,
     SQLiteStore,
 )
@@ -49,6 +50,7 @@ def test_creation_seed_hydrates_and_reuses_durable_session_without_duplicates(tm
     provider = fixture_key_provider()
     store = wrap_fixture_store(SQLiteStore(str(tmp_path / "sessions.sqlite")), provider)
     store.install_schema()
+    store.configure_input_admission(allow_unsigned=True)
     first_client = client(tmp_path, [respond], store)
     first = first_client.create_session(agent=Agent("assistant", "Remember context."), session_id="thread", session=seed)
     assert [m.content for m in first.messages] == ["earlier question", "earlier answer"]
@@ -58,8 +60,16 @@ def test_creation_seed_hydrates_and_reuses_durable_session_without_duplicates(tm
     store.connection.close()
     reopened = wrap_fixture_store(SQLiteStore(str(tmp_path / "sessions.sqlite")), provider)
     reopened.install_schema()
+    reopened.configure_input_admission(allow_unsigned=True)
     second_client = client(tmp_path, [respond], reopened)
-    second = second_client.create_session(agent=Agent("assistant", "Remember context."), session_id="thread")
+    second_agent = Agent("assistant", "Remember context.")
+    second_runtime = second_client.driver.runtime(
+        second_agent,
+        RunConfig(workspace=tmp_path, model_provider=second_client.options.model_provider),
+        session_id="thread",
+    )
+    second_client.driver._register_runtime("thread", second_runtime, armed=True)
+    second = second_client.create_session(agent=second_agent, session_id="thread")
     assert second.shared_state["host"] == "seeded"
     second.prompt("second", auto_follow_up=False)
     assert [m.content for m in second.messages if m.role == "user"] == ["earlier question", "first", "second"]
@@ -92,6 +102,7 @@ def test_interactive_definition_restores_and_continues_hydrated_active_turn(tmp_
     database = str(tmp_path / "sessions.sqlite")
     raw_store = SQLiteStore(database)
     raw_store.install_schema()
+    raw_store.configure_input_admission(allow_unsigned=True)
     store = wrap_fixture_store(raw_store, key_provider)
     first_client = client(tmp_path, [], store, model_provider=provider)
     first_client.driver.create("active", str(tmp_path), {"seed": {"messages": [], "shared_state": {}}})
@@ -131,6 +142,7 @@ def test_interactive_definition_restores_and_continues_hydrated_active_turn(tmp_
 
     raw_store = SQLiteStore(database)
     raw_store.install_schema()
+    raw_store.configure_input_admission(allow_unsigned=True)
     store = wrap_fixture_store(raw_store, key_provider)
     owner = client(tmp_path, [], store, model_provider=provider)
 
