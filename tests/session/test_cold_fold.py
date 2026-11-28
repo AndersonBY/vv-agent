@@ -7,7 +7,13 @@ from hashlib import sha256
 from pathlib import Path
 
 import pytest
-from support.s1_fixture_values import append_fixture_records, clear_fixture_state_cache, read_fixture_state
+from support.s1_fixture_values import (
+    append_fixture_records,
+    clear_fixture_state_cache,
+    content_ref,
+    principal,
+    read_fixture_state,
+)
 
 from vv_agent.events import DiagnosticEvent
 from vv_agent.kernel._content_runtime import bind_content_runtime
@@ -65,7 +71,17 @@ def test_cold_snapshot_matches_030_field_by_field(store, steps):
     fixtures = Path(__file__).with_name("fixtures")
     expected = json.loads((fixtures / "fold_030_state.json").read_text())[str(steps)]
     bodies = (fixtures / "fold_030_records.jsonl").read_bytes().splitlines()[: 2 + steps * 7]
-    saved = tuple(Record(**json.loads(body)) for body in bodies)
+    values = []
+    for body in bodies:
+        value = json.loads(body)
+        if value["kind"] == "session_created":
+            value["payload"] = value["payload"] | {
+                "principal": principal("legacy"),
+                "workspace": content_ref("legacy/workspace"),
+                "attributes": content_ref("legacy/attributes"),
+            }
+        values.append(value)
+    saved = tuple(Record(**value) for value in values)
     for body, record in zip(bodies, saved, strict=True):
         object.__setattr__(record, "_digest", sha256(body).hexdigest())
         if record.kind == "turn_started":
