@@ -9,7 +9,8 @@ import socket
 import sys
 import threading
 import time
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
+from pathlib import Path
 
 import httpx2
 import pytest
@@ -146,7 +147,8 @@ def test_quota_rejection_through_real_http_kernel(
     with SQLiteStore.standalone(str(tmp_path / "quota.sqlite")) as store:
         store.install_schema()
         start(store)
-        rt = configured(store, [])
+        rt = configured(Path(store.path), [])
+        rt.heartbeat_store = lambda: nullcontext(store)
         rt.memory_manager.compact_threshold = 999999
         rt.llm = VvLlmClient([EndpointTarget("a", "synthetic-unused", loopback.url)], backend=provider)
         drive(store, "s", runtime=rt)
@@ -235,7 +237,8 @@ def test_real_vv_llm_stalled_intermediate_429_releases_resources(loopback, monke
     with SQLiteStore.standalone(str(tmp_path / "stalled.sqlite")) as store:
         store.install_schema()
         start(store)
-        rt = runtime(store, [])
+        rt = runtime(Path(store.path), [])
+        rt.heartbeat_store = lambda: nullcontext(store)
         rt.llm = VvLlmClient(
             [EndpointTarget("a", "synthetic-unused", loopback.url)],
             backend=provider,
