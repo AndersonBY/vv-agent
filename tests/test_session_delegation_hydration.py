@@ -282,6 +282,7 @@ def test_child_actor_content_ref_requires_principal_slot_and_plain_mapping_links
 def test_fork_rejects_tampered_creation_owner_links(tmp_path, slot):
     with SQLiteStore.standalone(str(tmp_path / f"fork-{slot.replace('.', '-')}.sqlite")) as store:
         store.install_schema()
+        store.configure_input_admission(allow_unsigned=True)
         host = DefaultAppServerHost(
             agent=Agent("test", "Answer."),
             run_config=RunConfig(
