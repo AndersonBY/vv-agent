@@ -1212,7 +1212,11 @@ class SQLStore:
         if not isinstance(sequence_body, bytes):
             raise LedgerIntegrityError("commit metadata is not canonical JCS")
         key = (body, sequence_body)
-        cached = self._commit_parse_cache.get(key)
+        cache = getattr(self, "_commit_parse_cache", None)
+        if cache is None:
+            cache = {}
+            self._commit_parse_cache = cache
+        cached = cache.get(key)
         if cached is not None:
             return cached
         try:
@@ -1276,9 +1280,9 @@ class SQLStore:
             consume_input_ids=tuple(consume_ids),
             consumers=tuple(consumers),
         )
-        if len(self._commit_parse_cache) >= _COMMIT_PARSE_CACHE_LIMIT:
-            self._commit_parse_cache.clear()
-        self._commit_parse_cache[key] = parsed
+        if len(cache) >= _COMMIT_PARSE_CACHE_LIMIT:
+            cache.clear()
+        cache[key] = parsed
         return parsed
 
     def _verify_commits(
