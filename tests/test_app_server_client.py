@@ -16,6 +16,7 @@ from vv_agent.app_server import (
     DefaultAppServerHost,
     ModelListRequest,
     ModelSummary,
+    RequestId,
     ThreadArchiveParams,
     ThreadListParams,
     ThreadModelSelectParams,
@@ -192,16 +193,30 @@ def test_client_exposes_turn_control_methods_and_server_errors() -> None:
     assert client.close() is True
 
 
-def test_client_answers_server_requests_and_close_clears_pending() -> None:
+def test_client_answers_server_requests_and_close_clears_pending(monkeypatch) -> None:
     client = _client()
     client.initialize(ClientInfo(name="test-client"))
     router = client._server.router
     connection_id = client._transport.connection_id
 
+    def resolve_approval(**kwargs):
+        decision = dict(kwargs["decision"])
+        decision["decision"] = decision.pop("action")
+        router.resolve_server_request(
+            connection_id,
+            RequestId(kwargs["request_id"]),
+            decision,
+            method="approval/request",
+            thread_id=kwargs["thread_id"],
+            turn_id=kwargs["turn_id"],
+        )
+
+    monkeypatch.setattr(client._server.processor._run_adapter, "resolve_approval", resolve_approval)
+
     pending = router.send_server_request(
         connection_id,
         "approval/request",
-        {"threadId": "thread_1", "turnId": "turn_1"},
+        {"threadId": "thread_1", "turnId": "turn_1", "requestId": "srv_1"},
     )
     request = client.next_message()
     client.resolve_approval(
