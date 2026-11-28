@@ -98,6 +98,7 @@ def test_reconstruct_hydrates_child_admission_nested_messages(tmp_path, monkeypa
 
     with SQLiteStore.standalone(str(tmp_path / "child.sqlite")) as raw_store:
         raw_store.install_schema()
+        raw_store.configure_input_admission(allow_unsigned=True)
         provider = fixture_key_provider()
         store = wrap_fixture_store(raw_store, provider)
         sessions = SessionDriver(
