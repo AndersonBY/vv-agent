@@ -8,11 +8,11 @@ import pytest
 
 from vv_agent.memory import MemoryManager
 from vv_agent.session.kernel import drive, read_state
-from vv_agent.session.records import InboxItem, SessionSpec, digest
+from vv_agent.session.records import InboxItem, digest
 from vv_agent.types import LLMResponse, Message
 
 from .conftest import open_store
-from .helpers import content_ref, principal
+from .helpers import content_ref, create_fixture_session, principal, push_fixture_input, wrap_fixture_store
 from .test_recovery_matrix import kill, receive, records_of, runtime
 
 SUMMARY = json.dumps({"original_user_messages": ["original request"], "current_work_state": "Continue the task"})
@@ -20,19 +20,25 @@ SUMMARY = json.dumps({"original_user_messages": ["original request"], "current_w
 pytestmark = pytest.mark.skip(reason="requires S1 content hydration in the later P2 storage phase")
 
 
-def start(store, sid="s"):
+def start(store, sid="s", *, messages=None):
     # These fixtures exercise the previously frozen policy on imported history.
-    with store.atomic() as tx:
-        tx.create(
-            SessionSpec(
-                sid,
-                principal(f"session/{sid}"),
-                content_ref(f"session/{sid}/workspace"),
-                attributes=content_ref(f"session/{sid}/attributes"),
-            ),
-            consumers=("events",),
-        )
-        tx.push(sid, InboxItem("initial", "user", {"content": content_ref("go")}, actor=principal("session/initial")))
+    fixture_store = wrap_fixture_store(store)
+    if messages is None:
+        messages = history()
+    create_fixture_session(
+        fixture_store,
+        sid,
+        consumers=("events",),
+        attributes={
+            "seed": {
+                "messages": [message.to_dict() for message in messages],
+                "shared_state": {},
+                "unseen_input_protection": False,
+                "response_rejection": True,
+            }
+        },
+    )
+    push_fixture_input(fixture_store, sid, InboxItem("initial", "user", {"content": "go"}))
 
 
 def history():

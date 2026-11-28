@@ -42,10 +42,40 @@ from vv_agent.kernel._context import project_context
 from vv_agent.kernel._message_values import Message, ToolArtifactRef
 from vv_agent.kernel._microcompaction_apply import ArchiveToolMessage, ToolMarkerInput, compaction_excerpt
 from vv_agent.kernel._driver_requests import CommitRecords, PlanModel
-from vv_agent.kernel._records import Record, InboxItem, make_record
+from vv_agent.kernel._execution_values import AgentTask
+from vv_agent.kernel._records import Record, InboxItem, make_record as _make_record, record_identity
 from vv_agent.kernel._reducer import Fold
 from vv_agent.kernel._token_count import TokenCount
-records = [Record(**value) for value in data['records']]
+
+def make_record(kind, *, session_id, turn_id, payload, operation_id=None, attempt=None, feature_level=1):
+    if kind in {'context_compacted', 'boundary_recorded'}:
+        return Record(
+            record_identity(kind, session_id, turn_id, operation_id, attempt, payload),
+            kind,
+            session_id,
+            turn_id,
+            operation_id,
+            attempt,
+            payload,
+            feature_level=feature_level,
+        )
+    return _make_record(
+        kind,
+        session_id=session_id,
+        turn_id=turn_id,
+        operation_id=operation_id,
+        attempt=attempt,
+        payload=payload,
+        feature_level=feature_level,
+    )
+records = []
+for value, wire in zip(data['business_records'], data['wire_records']):
+    record = Record(**value)
+    record._retain(canonical_json_bytes(wire), wire if record.kind == 'input_applied' else value)
+    object.__setattr__(record, '_business_payload', value['payload'])
+    if record.kind == 'turn_started':
+        object.__setattr__(record, '_task_value', AgentTask.from_dict(value['payload']['definition']['task']))
+    records.append(record)
 settings = phase.CompactionMemory(**data['settings'])
 counts = data['counts']
 def count(messages, model):
@@ -83,10 +113,10 @@ for case in data['cuts']:
             response=count(values,request.model)
         elif isinstance(request,phase.ModelRoute):
             assert request.purpose=='compaction'
-            response=target._payload['request']['model']
+            response=target._business_payload['request']['model']
         elif isinstance(request,PlanModel):
             assert request.oid==target.operation_id and request.purpose=='compaction'
-            expected=target._payload['request']
+            expected=target._business_payload['request']
             for key in ('model','messages','tools','prompt_bundle','model_settings'):
                 assert request.request[key]==expected[key],key
             for key,value in request.request['metadata'].items():
@@ -102,15 +132,15 @@ for case in data['cuts']:
         elif isinstance(request,phase.CreateRecord):
             assert request.kind==target.kind
             # Micro usage is appended by the phase after constructing its record.
-            expected={k:v for k,v in target._payload.items() if k!='micro_usage'}
+            expected={k:v for k,v in target._business_payload.items() if k!='micro_usage'}
             assert request.payload==expected
             response=make_record(request.kind,session_id='s',turn_id=target.turn_id,payload=request.payload)
             proposed=response
         elif isinstance(request,phase.MicroArtifacts):
-            assert request.record.encode()==target.encode()
+            assert request.record._payload==target._payload
         elif isinstance(request,CommitRecords):
             assert len(request.records)==1
-            assert request.records[0].encode()==target.encode()
+            assert request.records[0]._payload==target._payload
             proposed=request.records[0]
         else: raise AssertionError(type(request).__name__)
     assert proposed is not None and trace[-1]=='CommitRecords'
@@ -128,7 +158,25 @@ assert all(n in {'vv_agent','vv_agent.kernel'} or n.startswith('vv_agent.kernel.
 
 @pytest.mark.parametrize("site_flags", [[], ["-S"]], ids=["normal", "no-site"])
 def test_core_phase_replays_current_producer_cuts(produced_session, tmp_path, site_flags):
-    _, records, inputs, _, _ = produced_session
+    store, logical_records, inputs, _, _ = produced_session
+    raw_records = [row.record for row in store.read("s").records]
+    raw_by_id = {record.record_id: record for record in raw_records}
+    raw_inputs = {}
+    for row in store.read("s").records:
+        if row.record.kind != "input_applied":
+            continue
+        stored = store.read_input("s", row.record._payload["input"]["input_id"])
+        if stored is not None:
+            raw_inputs[stored.item.input_id] = stored.item
+    records = []
+    for record in logical_records:
+        if record.kind != "input_applied":
+            records.append(record)
+            continue
+        payload = record._payload | {"input": raw_inputs[record._payload["input"]["input_id"]].to_dict()}
+        updated = replace(record, payload=payload)
+        updated._retain(record.encode(), updated.to_dict())
+        records.append(updated)
     target = next(r for r in records if r.kind == "context_compacted")
     definition = next(r for r in records if r.kind == "turn_started")._payload["definition"]
     manager = MemoryManager(
@@ -175,7 +223,8 @@ def test_core_phase_replays_current_producer_cuts(produced_session, tmp_path, si
         for values in samples
     }
     data = {
-        "records": [r.to_dict() for r in records],
+        "business_records": [r.to_dict() for r in logical_records],
+        "wire_records": [raw_by_id[r.record_id].to_dict() for r in records],
         "settings": asdict(compaction._settings(manager)),
         "counts": counts,
         "cuts": cuts,
@@ -196,7 +245,8 @@ def test_core_phase_replays_current_producer_cuts(produced_session, tmp_path, si
 def test_default_phase_host_observations_run_while_core_is_suspended(monkeypatch, tmp_path):
     from dataclasses import replace
 
-    from session.test_compaction import SUMMARY, configured, start, tool_history
+    from session.helpers import fixture_content_reader, wrap_fixture_store
+    from session.test_compaction import SUMMARY, configured, history, start, tool_history
 
     from vv_agent.kernel._microcompaction_apply import compaction_excerpt
     from vv_agent.memory import manager as manager_module
@@ -231,10 +281,13 @@ def test_default_phase_host_observations_run_while_core_is_suspended(monkeypatch
     for mode in ("summary", "micro"):
         with SQLiteStore.standalone(str(tmp_path / f"{mode}.sqlite")) as store:
             store.install_schema()
-            start(store)
+            fixture_store = wrap_fixture_store(store)
+            start(fixture_store, messages=tool_history() if mode == "micro" else history())
             runtime = configured(
-                store, [LLMResponse(SUMMARY), LLMResponse("done")] if mode == "summary" else [LLMResponse("done")]
+                Path(store.path),
+                [LLMResponse(SUMMARY), LLMResponse("done")] if mode == "summary" else [LLMResponse("done")],
             )
+            runtime.content_reader = fixture_content_reader(fixture_store, "s")
             if mode == "micro":
                 runtime.config = replace(
                     runtime.config, initial_messages=tool_history(), workspace_backend=MemoryWorkspaceBackend()
@@ -244,7 +297,7 @@ def test_default_phase_host_observations_run_while_core_is_suspended(monkeypatch
                     keep_recent_messages=1,
                     microcompaction_policy=MicrocompactionPolicy(keep_recent_cycles=1),
                 )
-            drive(store, "s", runtime=runtime)
+            drive(fixture_store, "s", runtime=runtime)
             assert len([r for r in store.read("s").records if r.record.kind == "context_compacted"]) == 1
     assert any("compact_context" in chains for kind, chains in seen if kind == "count")
     assert any("finish_summary" in chains for kind, chains in seen if kind == "count")
@@ -253,6 +306,7 @@ def test_default_phase_host_observations_run_while_core_is_suspended(monkeypatch
 
 
 def _threshold_history(directory):
+    from session.helpers import fixture_content_reader, read_fixture_state, wrap_fixture_store
     from session.test_compaction import SUMMARY, configured, start
 
     from vv_agent.session.kernel import drive
@@ -261,10 +315,33 @@ def _threshold_history(directory):
 
     with SQLiteStore.standalone(str(directory / "threshold-history.sqlite")) as store:
         store.install_schema()
-        start(store)
-        runtime = configured(store, [LLMResponse(SUMMARY), LLMResponse("done")])
-        drive(store, "s", runtime=runtime)
-        return [row.record for row in store.read_state("s")[1]], runtime
+        fixture_store = wrap_fixture_store(store)
+        start(fixture_store)
+        runtime = configured(Path(store.path), [LLMResponse(SUMMARY), LLMResponse("done")])
+        runtime.content_reader = fixture_content_reader(fixture_store, "s")
+        drive(fixture_store, "s", runtime=runtime)
+        _, hydrated, _ = read_fixture_state(store, "s")
+        raw_rows = store.read("s").records
+        raw_by_id = {row.record.record_id: row.record for row in raw_rows}
+        raw_inputs = {
+            row.record._payload["input"]["input_id"]: store.read_input("s", row.record._payload["input"]["input_id"]).item
+            for row in raw_rows
+            if row.record.kind == "input_applied"
+        }
+        records = []
+        for row in hydrated:
+            record = row.record
+            if record.kind == "input_applied":
+                payload = record._payload | {"input": raw_inputs[record._payload["input"]["input_id"]].to_dict()}
+                record = replace(record, payload=payload)
+                record._retain(raw_by_id[record.record_id].encode(), record.to_dict())
+            records.append(record)
+        inputs = [
+            store.read_input("s", row.record._payload["input"]["input_id"]).item
+            for row in raw_rows
+            if row.record.kind == "input_applied"
+        ]
+        return records, runtime, inputs
 
 
 @pytest.fixture(scope="module")
@@ -292,16 +369,15 @@ def _threshold_probe(history, case, monkeypatch, property_owners):
 
     from vv_agent.kernel import _summary_compaction
     from vv_agent.session.kernel import _Driver
-    from vv_agent.session.records import InboxItem
 
-    records, runtime = history
+    records, runtime, input_items = history
     compact = next(r for r in records if r.kind == "context_compacted")
     started = next(r for r in records if r.kind == "boundary_recorded" and r._payload["stage"] == "memory_started")
     completed = next(r for r in records if r.kind == "boundary_recorded" and r._payload["stage"] == "memory_completed")
     cut = completed if case == "completion_hook_ignores_limits" else compact if case == "replacement_ignores_limits" else started
     prefix = records[: records.index(cut)]
     fold = Fold()
-    fold.extend(prefix, consumed_inputs=[InboxItem(**r._payload["input"]) for r in prefix if r.kind == "input_applied"])
+    fold.extend(prefix, consumed_inputs=input_items)
     source = project_context(fold.history, fold.state)
     definition = next(r for r in prefix if r.kind == "turn_started")._payload["definition"]
     manager = MemoryManager(**definition["memory_settings"], protected_start=None)
@@ -375,7 +451,9 @@ def _threshold_probe(history, case, monkeypatch, property_owners):
             record = compaction.replacement_record(
                 driver, manager, source, replacement, mode="summary", summary=receipt, plan=plan
             )
-            result = record.encode().decode()
+            # The core phase returns the logical record before the host
+            # materializes content references for durable storage.
+            result = json.dumps(record.to_dict())
         else:
             result = compaction.compact_context(driver)
     except Exception as exc:

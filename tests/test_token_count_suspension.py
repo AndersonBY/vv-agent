@@ -211,7 +211,12 @@ def produced_session(request, tmp_path):
         records = [row.record for row in hydrated]
         compactions = [r for r in records if r.kind == "context_compacted"]
         assert len(compactions) == 1 and compactions[0]._payload["mode"] == mode
-        inputs = [InboxItem(**r.record._payload["input"]) for r in raw_rows if r.record.kind == "input_applied"]
+        inputs = [
+            stored.item
+            for r in raw_rows
+            if r.record.kind == "input_applied"
+            and (stored := store.read_input("s", r.record._payload["input"]["input_id"])) is not None
+        ]
         raw_index = next(index for index, row in enumerate(raw_rows) if row.record.kind == "context_compacted")
         prefix = hydrate_and_fold_records(raw_rows[:raw_index], reducer.Fold, hydration_for_session_store(store, "s"))
         source = project_context(prefix.fold.history, prefix.state)
