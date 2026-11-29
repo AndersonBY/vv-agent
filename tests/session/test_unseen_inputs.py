@@ -633,7 +633,7 @@ def test_process_death_preserves_unseen_suffix(store, database, cut):
     proc.start()
     child.close()
     try:
-        receive(pipe, "barrier")
+        receive(pipe, "barrier", timeout=30)
         kill(proc, pipe, database)
 
         def answer(request):
