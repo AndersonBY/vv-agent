@@ -66,15 +66,16 @@ def pg_database(postgres_admin):
     from psycopg.conninfo import make_conninfo
 
     name = f"vv_w2a_{uuid4().hex}"
+    admin_dsn = os.environ.get("VV_AGENT_TEST_POSTGRES_DSN") or postgres_admin.info.dsn
     try:
         postgres_admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
     except psycopg.errors.InsufficientPrivilege:
         pytest.skip("PostgreSQL test role cannot create disposable databases")
-    database = PGDatabase(postgres_admin, make_conninfo(postgres_admin.info.dsn, dbname=name), name)
+    database = PGDatabase(postgres_admin, make_conninfo(admin_dsn, dbname=name), name)
     try:
         yield database
     finally:
-        with psycopg.connect(postgres_admin.info.dsn, autocommit=True, connect_timeout=3) as admin:
+        with psycopg.connect(admin_dsn, autocommit=True, connect_timeout=3) as admin:
             _wait_for_no_live_database_connections(database)
             admin.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(name)))
             for role in database.roles:
