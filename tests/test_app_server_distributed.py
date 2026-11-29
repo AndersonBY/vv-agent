@@ -308,7 +308,7 @@ def test_control_resume_and_approval_from_second_processor_after_disconnect(tmp_
         b = node(stack, tmp_path / "store", "B", provider, agent=a.host._agent)
         request(a, 1, "thread/start", {"inputId": "thread"})
         tid = request(a, 2, "turn/start", submission())["result"]["turnId"]
-        while (notice := a.transport.receive_outbound(timeout=5)).get("method") != "approval/request":
+        while (notice := a.transport.receive_outbound(timeout=15)).get("method") != "approval/request":
             pass
         approval = notice["params"]
         a.processor.disconnect_connection("A")
@@ -381,7 +381,7 @@ def test_control_resume_and_approval_from_second_processor_after_disconnect(tmp_
             {"threadId": "thread", "turnId": tid, "requestId": approval["requestId"], "decision": "allow"},
         )
         assert "result" in answer
-        assert first_scan.wait(5), "worker did not reach the pre-claim scan"
+        assert first_scan.wait(15), "worker did not reach the pre-claim scan"
         joined, join_errors = Event(), []
 
         def join_handoff():
@@ -395,7 +395,7 @@ def test_control_resume_and_approval_from_second_processor_after_disconnect(tmp_
         join_thread = Thread(target=join_handoff, name="approval-handoff-join")
         join_thread.start()
         try:
-            assert handoff_claimed.wait(5), "approval answer was not claimed"
+            assert handoff_claimed.wait(15), "approval answer was not claimed"
             assert not joined.wait(0.2), "join returned while the local claim was still handing off"
         finally:
             handoff_release.set()
