@@ -1,9 +1,9 @@
 """App Server A1 projections and admission on the real SQL backends."""
 
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import replace
-import time
 from threading import Barrier
 
 import pytest
