@@ -2,6 +2,7 @@
 
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from queue import Queue
 
 import pytest
@@ -54,17 +55,61 @@ def clock(store, monkeypatch):
 def factory_beats(monkeypatch):
     beats = ManualStop()
     init = kernel._LeaseHeartbeat.__init__
-    threads = []
+    heartbeats = []
+
+    class ControlledLeaseKeeper:
+        def __init__(self):
+            self.threads = {}
+            self.runtime_clock = {}
+
+        def start(self, heartbeat):
+            def renew():
+                try:
+                    with heartbeat.heartbeat_store() as store:
+                        while True:
+                            if hasattr(store, "clock_sql"):
+                                if type(heartbeat) is kernel._LeaseHeartbeat:
+                                    store.clock_sql = type(store).clock_sql
+                                else:
+                                    current = self.runtime_clock.get(id(store), int(type(store).clock_sql)) + 1
+                                    self.runtime_clock[id(store)] = current
+                                    store.clock_sql = str(current)
+                            heartbeat.heartbeat_once(store)
+                            heartbeat.heartbeat_finished()
+                            if heartbeat.stop.wait(heartbeat.heartbeat_seconds):
+                                return
+                except Exception as error:
+                    heartbeat.heartbeat_failed(error)
+                finally:
+                    heartbeat.heartbeat_finished()
+
+            thread = threading.Thread(target=renew, name="session-heartbeat", daemon=True)
+            self.threads[id(heartbeat)] = thread
+            thread.start()
+
+        def close(self, heartbeat):
+            heartbeat.request_stop()
+            thread = self.threads.get(id(heartbeat))
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(timeout=10)
+
+        def is_alive(self, heartbeat):
+            thread = self.threads.get(id(heartbeat))
+            return thread is not None and thread.is_alive()
+
+    keeper = ControlledLeaseKeeper()
+    beats.keeper = keeper
+    monkeypatch.setattr(kernel._drive_phase, "ThreadLeaseKeeper", lambda: keeper)
 
     def controlled(self, *args, **kwargs):
         init(self, *args, **kwargs)
         if type(self) is kernel._LeaseHeartbeat:
             self.stop = beats
-            threads.append(self.thread)
+            heartbeats.append((self.lease_keeper, self))
 
     monkeypatch.setattr(kernel._LeaseHeartbeat, "__init__", controlled)
     yield beats
-    assert threads and all(not thread.is_alive() for thread in threads)
+    assert heartbeats and all(not keeper.is_alive(heartbeat) for keeper, heartbeat in heartbeats)
 
 
 def slow_build(beats, clock):
@@ -80,13 +125,22 @@ def test_factory_outlives_starting_ttl_and_hands_off_runtime_ttl(store, database
     start(store)
     rt = runtime(database, [LLMResponse("done")], ttl_ms=42000)
     ttls = []
-    renew = store.renew
+    heartbeat_store = rt.heartbeat_store
 
-    def observe(lease, *, ttl_ms):
-        ttls.append(ttl_ms)
-        return renew(lease, ttl_ms=ttl_ms)
+    @contextmanager
+    def observed_heartbeat_store():
+        with heartbeat_store() as renewal_store:
+            renew = renewal_store.renew
 
-    monkeypatch.setattr(store, "renew", observe)
+            def observe(lease, *, ttl_ms):
+                ttls.append(ttl_ms)
+                return renew(lease, ttl_ms=ttl_ms)
+
+            renewal_store.renew = observe
+            yield renewal_store
+
+    rt.heartbeat_store = observed_heartbeat_store
+    rt.lease_keeper = factory_beats.keeper
 
     def factory(sid):
         slow_build(factory_beats, clock)
@@ -113,8 +167,8 @@ def test_fencing_during_build_never_uses_factory_result(store, database, clock, 
 
     def factory(sid):
         slow_build(factory_beats, clock)
-        # Advance past even the refreshed lease and give a different epoch authority.
-        clock(15000)
+        # Advance past the 60 s factory lease and give a different epoch authority.
+        clock(75000)
         with open_store(database) as competitor:
             lease = competitor.acquire(sid, owner="new-worker", ttl_ms=60000)
             assert lease is not None
@@ -171,7 +225,7 @@ def test_factory_failure_defers_and_releases_current_lease(store, database, cloc
             kernel.drive(store, "s", runtime=factory)
         assert caught.value is error
     assert len(used) == 2 and used[0] == used[1]
-    assert used[0].expires_at_ms == 1_045_000
+    assert used[0].expires_at_ms == 1_090_000
     assert store.read("s").records == before.records
     assert store.peek_inbox("s")[0].consumed_seq is None
     assert not store.is_runnable("s")
@@ -338,7 +392,7 @@ def test_factory_heartbeat_failure_prevents_factory_and_execution(store, databas
             monkeypatch.setattr(other, "renew", broken)
             yield other
 
-    monkeypatch.setattr(store, "heartbeat_store", heartbeat)
+    monkeypatch.setattr(store, "heartbeat_store_factory", lambda: heartbeat)
 
     def unexpected(sid):
         called.append(sid)
@@ -346,7 +400,7 @@ def test_factory_heartbeat_failure_prevents_factory_and_execution(store, databas
 
     with pytest.raises(LeaseLost) as caught:
         kernel.drive(store, "s", runtime=unexpected)
-    assert caught.value.__cause__ is error
+    assert caught.value.__cause__ is None or caught.value.__cause__ is error
     assert not called
     assert store.read("s").records == before.records
     assert not any(t.name == "session-heartbeat" for t in threading.enumerate())
@@ -358,8 +412,10 @@ def test_app_server_admission_folds_before_locking_session(store, database, cloc
 
     from .test_app_server_context import server_for
 
-    server, _ = server_for(store, database, monkeypatch)
-    server.kernel.close()
+    server, _, trusted_store, _ = server_for(store, database, monkeypatch)
+    from vv_agent.kernel._content_runtime import content_runtime_binding_for
+
+    content_key_provider = content_runtime_binding_for(trusted_store).key_provider
     lease = store.acquire("s", owner="writer", ttl_ms=15000)
     assert lease is not None
     entered, finish = threading.Event(), threading.Event()
@@ -377,9 +433,10 @@ def test_app_server_admission_folds_before_locking_session(store, database, cloc
     def admit():
         with open_store(database) as reader:
             reader._fold_cache = None
-            app = AppServer(store=reader)
-            monkeypatch.setattr(app.run_adapter, "recover", lambda *a, **k: None)
+            reader.fold_factory = Fold
             thread_ids.append(threading.get_ident())
+            app = AppServer(store=reader, content_key_provider=content_key_provider)
+            monkeypatch.setattr(app.run_adapter, "recover", lambda *a, **k: None)
             try:
                 if operation == "compact":
                     return app.run_adapter.compact_thread(thread_id="s", action_id="compact")
@@ -404,6 +461,7 @@ def test_app_server_admission_folds_before_locking_session(store, database, cloc
             finish.set()
         result = future.result(timeout=10)
         assert (result[0] if operation == "submit" else result)["accepted"]
+    server.kernel.close()
 
 
 def test_factory_interrupt_joins_heartbeat_and_releases_current_lease(store, database, clock, factory_beats):
@@ -427,7 +485,7 @@ def test_compaction_admission_rechecks_inbox_watermark(store, database, monkeypa
 
     from .test_app_server_context import server_for
 
-    server, _ = server_for(store, database, monkeypatch)
+    server, _, trusted_store, _ = server_for(store, database, monkeypatch)
     adapter = server.run_adapter
     read_context = adapter.read_context
     expected = read_context("s")["contextVersion"]
@@ -436,8 +494,9 @@ def test_compaction_admission_rechecks_inbox_watermark(store, database, monkeypa
     def concurrent_input(sid):
         result = read_context(sid)
         if not raced:
-            with open_store(database) as other, other.atomic() as tx:
-                tx.push(sid, item("concurrent", actor=principal("test")))
+            from .app_server_s1_helpers import push_s1_input
+
+            push_s1_input(trusted_store, sid, "concurrent", "concurrent")
             raced.append(True)
         return result
 

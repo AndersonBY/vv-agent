@@ -3320,7 +3320,7 @@ class SQLSessionTx:
         if len({r.record_id for r in records}) != len(records):
             raise Conflict("duplicate record_id in batch")
         s = self.store
-        s._require_live(session_id)
+        preparation_row = s._require_live(session_id)
         captured = s._head(session_id) if expected_head is not None else None
         latest_turn = next((record for record in reversed(records) if record.kind == "turn_started"), None)
         if expected_head is not None:
@@ -3336,6 +3336,16 @@ class SQLSessionTx:
                 head_seq=captured[0],
                 chain_digest=s._chain_anchor(session_id, captured[0]),
             )
+        prepared_prefix: _Prefix | None = None
+        prepared_version: tuple[int, int] | None = None
+        if expected_seq == preparation_row[0]:
+            existing_commit = s._rows(
+                "SELECT 1 FROM sk_commit WHERE tenant_id=%s AND session_id=%s AND commit_id=%s",
+                (s.tenant_id, session_id, commit_id),
+            )
+            if not existing_commit:
+                prepared_prefix = s._prefix(session_id, preparation_row, require_worker=False)
+                prepared_version = (preparation_row[0], preparation_row[2])
         if self._lease_guard is not None:
             lease = self._lease_guard()
         with s._bound_append(lease) if self._lease_guard is not None else s._transaction():
@@ -3393,7 +3403,19 @@ class SQLSessionTx:
                     self._pending_lease_fence = (session_id, lease)
                 return CommitReceipt(commit_id, stored_sequences, old[0][2], True)
             s._require_worker_accepts_row(row)
-            prefix = s._prefix(session_id, row, require_worker=False)
+            if prepared_prefix is not None:
+                if row[0] != prepared_version[0]:
+                    raise SequenceConflict("session head changed during append preparation")
+                if prepared_prefix.inbox_seq == row[1] and prepared_prefix.epoch == row[2]:
+                    prefix = prepared_prefix
+                else:
+                    # A concurrent push or lease renewal changes only the
+                    # mutable session metadata. The prepared fold remains
+                    # valid, so refresh its bounded input/epoch view without
+                    # re-running the cold reducer.
+                    prefix = s._prefix(session_id, row, require_worker=False)
+            else:
+                prefix = s._prefix(session_id, row, require_worker=False)
             reducer = prefix.reducer.fork()
             routing_before = s._require_routing_cache(session_id, row, prefix=prefix)
             s._require_worker_supports(
