@@ -128,13 +128,13 @@ def test_resume_during_active_turn_subscribes_before_later_notifications(surface
     server.processor.process_message(
         "conn_2", {"jsonrpc": "2.0", "id": 11, "method": "thread/resume", "params": {"threadId": "thread_1"}}
     )
-    resume_response = second_transport.receive_outbound(timeout=1)
+    resume_response = _receive_response(second_transport, 11)
     tid = resume_response["result"]["turns"][0]["turnId"]
     handles = len(surface.handles)
     server.processor.process_message(
         "conn_2", {"jsonrpc": "2.0", "id": 12, "method": "turn/resume", "params": {"threadId": "thread_1", "turnId": tid}}
     )
-    active_response = second_transport.receive_outbound(timeout=1)
+    active_response = _receive_response(second_transport, 12)
     assert active_response["id"] == 12 and active_response["result"]["status"] == "running"
     assert len(surface.handles) == handles
 
