@@ -11,6 +11,7 @@ from vv_agent import Agent, InteractionAnswer, InteractionReplyTarget
 from vv_agent.kernel._canonical_json import canonical_json_sha256
 from vv_agent.session.interactions import reply_content
 from vv_agent.session.kernel import drive
+from vv_agent.session.projection import hydrate_record_payload, hydration_for_session_store
 from vv_agent.session.records import InboxItem
 from vv_agent.types import LLMResponse, ToolCall
 
@@ -480,19 +481,22 @@ def test_historical_oversize_form_remains_parked_and_reports_explicit_error(stor
         first.close()
 
 
-def test_child_cancel_from_wire_driven_host_tool_rejects_its_late_answer(store):
+@pytest.mark.parametrize("hold_child_lease", [False, True])
+def test_child_cancel_from_wire_driven_host_tool_rejects_its_late_answer(store, hold_child_lease):
     from threading import Event
     from time import monotonic
 
     from vv_agent import function_tool
 
     child_ids, servers = [], []
+    child_lease = None
 
     @function_tool
     def stop_child() -> str:
         server = servers[0]
-        runtime = server.server.kernel._build_runtime_for_claim(store, THREAD)
-        runtime.child_tasks(store, THREAD).handle(child_ids[0]).cancel()
+        kernel = server.server.kernel
+        runtime = kernel._projection_runtime_view(THREAD)
+        runtime.child_tasks(kernel.store, THREAD).handle(child_ids[0]).cancel()
         return "cancel requested"
 
     child = Agent("child", "Ask.", model="child")
@@ -511,10 +515,11 @@ def test_child_cancel_from_wire_driven_host_tool_rejects_its_late_answer(store):
         return LLMResponse("parent done")
 
     server = InteractionServer(store, InteractionHost(agent=parent, model=model))
+    bound_store = server.server.kernel.store
     servers.append(server)
     try:
         server.start()
-        deadline = monotonic() + 30
+        deadline = monotonic() + 10
         while len(server.server.kernel.waits(THREAD)) < 2 and monotonic() < deadline:
             Event().wait(0.01)
         waits = server.server.kernel.waits(THREAD)
@@ -522,23 +527,36 @@ def test_child_cancel_from_wire_driven_host_tool_rejects_its_late_answer(store):
         child_ids.append(child_form["sessionId"])
         root_form = next(wait["interaction"] for sid, _, wait in waits if sid == THREAD)
         assert server.form() == root_form
+        if hold_child_lease:
+            child_lease = bound_store.acquire(child_ids[0], owner="other-worker", ttl_ms=30000)
+            assert child_lease is not None
         assert "result" in server.answer(root_form, text("yes"))
-        deadline = monotonic() + 30
+        if child_lease is not None:
+            assert not bound_store.read_state(child_ids[0])[0].turns[child_form["turnId"]].ended
+            assert any(pending.item.payload == {"action": "cancel"} for pending in bound_store.peek_inbox(child_ids[0]))
+            assert bound_store.release(child_lease)
+            child_lease = None
+            server.server.kernel._wake_session(child_ids[0])
+        deadline = monotonic() + 10
         while not store.read_state(child_ids[0])[0].turns[child_form["turnId"]].ended and monotonic() < deadline:
             Event().wait(0.01)
         state, rows, _ = store.read_state(child_ids[0])
-        failures = [
-            r.record.payload["result"]["content"]
-            for r in store.read_state(THREAD)[1]
-            if r.record.kind == "op_completed" and r.record.payload["result"].get("error_code")
+        hydration = hydration_for_session_store(bound_store, THREAD)
+        completed = [
+            hydrate_record_payload(row, hydration)["result"]
+            for row in bound_store.read_state(THREAD)[1]
+            if row.record.kind == "op_completed"
         ]
-        assert not failures, "\n".join(failures)
+        cancelled_child = next(result for result in completed if result.get("tool_call_id") == "cancel-child")
+        assert cancelled_child["status_code"] == "SUCCESS" and cancelled_child["content"] == "cancel requested"
         assert state.turns[child_form["turnId"]].ended
         assert any(r.record.kind == "turn_ended" and r.record.payload["status"] == "cancelled" for r in rows)
         calls = server.host.calls
         error(server.answer(child_form, text(), action_id="after-child-cancel"), "stale_interaction")
         assert server.host.calls == calls
     finally:
+        if child_lease is not None:
+            bound_store.release(child_lease)
         server.close()
 
 
