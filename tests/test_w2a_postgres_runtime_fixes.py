@@ -13,8 +13,8 @@ from session.helpers import content_ref, principal
 
 from vv_agent.kernel._postgres import SCHEMA_TABLES
 from vv_agent.kernel._postgres import PostgresStore as CorePostgresStore
-from vv_agent.session.records import SessionSpec
 from vv_agent.session.postgres import PostgresStore, join_transaction
+from vv_agent.session.records import SessionSpec
 from vv_agent.session.reducer import Fold as SessionFold
 
 TENANT_ID = "tenant-a"
