@@ -86,7 +86,7 @@ def test_package_aliases_preserve_all_existing_bindings(flags, order):
         from vv_agent import Message, AgentTask
 
         bindings = {name: value for name, value in vars(current).items() if not name.startswith("__")}
-        assert len(bindings) == 47
+        assert len(bindings) == 48
         assert bindings == {name: value for name, value in vars(legacy).items() if not name.startswith("__")}
         for name, value in bindings.items():
             assert getattr(legacy, name) is value, name
