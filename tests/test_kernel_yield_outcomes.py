@@ -46,7 +46,7 @@ class TestKeyProvider:
 class _CapturingReader:
     def __init__(self, reader):
         self.reader = reader
-        self.binding = reader.binding
+        self.binding = getattr(reader, "binding", ("default", "s"))
         self.links: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
 
     def read(self, tenant_id: str, session_id: str, owner: str, slot: str, ref: ContentRef) -> bytes:
@@ -144,6 +144,12 @@ class Scope(LeaseOwnership):
     generation=None
 class Token:
     def cancel(self, reason): pass
+class CheckpointSigner:
+    class Binding:
+        key_id = "captured-checkpoint-key"
+        def sign(self, message): return b"captured-checkpoint-signature"
+    def bind_key(self): return self.Binding()
+    def verify(self, key_id, message, signature): return True
 class FactsReader:
     def __init__(self, facts):
         self.binding=(facts['tenant_id'],facts['session_id'])
@@ -185,6 +191,14 @@ class TestKeyProvider:
     def destroy(self,tenant_id,key_id):
         return KeyDestroyOutcome(False,'key_unavailable',None,'destroy is outside this test')
 with SQLiteStore.standalone(sys.argv[2],clock=clock,fold_factory=factory) as store:
+    checkpoint_count = store._rows(
+        "SELECT COUNT(*) FROM sk_checkpoint WHERE tenant_id=%s AND session_id=%s",
+        (store.tenant_id, "s"),
+    )[0][0]
+    if checkpoint_count:
+        store.configure_input_admission(CheckpointSigner())
+    else:
+        store.configure_input_admission(allow_unsigned=True)
     store.configure_worker(handler_versions=(source['handler_version'],))
     binding=bind_content_runtime(store,key_provider=TestKeyProvider(),cipher=PlainCipher())
     store=wrap_session_content_store(store,binding)
