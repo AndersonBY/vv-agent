@@ -586,6 +586,8 @@ class ChildTasks:
                 ),
             )
             writer.link_input(input_id, actor_attributes, INPUT_ACTOR_ATTRIBUTES)
+        self.runtime.wake(task_id)
+        self.runtime.hook("after_input", None)
 
     def message(self, task_id: str, input_id: str, text: str) -> str:
         if self.get(task_id) is None:
