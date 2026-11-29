@@ -600,12 +600,16 @@ def test_approval_precedes_user_question_with_stable_identity(store):
 
         server.start(settle=False)
         deadline = monotonic() + 10
-        while len(server.server.kernel.waits(THREAD)) < 2 and monotonic() < deadline:
-            Event().wait(0.01)
         form = None
         while monotonic() < deadline:
             candidate = server.form()
-            if candidate is not None and candidate.get("kind") == "approval":
+            waits = server.server.kernel.waits(THREAD)
+            if (
+                candidate is not None
+                and candidate.get("kind") == "approval"
+                and len(waits) >= 2
+                and any("interaction" in wait for _, _, wait in waits)
+            ):
                 form = candidate
                 break
             Event().wait(0.01)
