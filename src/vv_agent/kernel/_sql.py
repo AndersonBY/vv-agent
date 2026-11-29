@@ -3406,14 +3406,10 @@ class SQLSessionTx:
             if prepared_prefix is not None:
                 if row[0] != prepared_version[0]:
                     raise SequenceConflict("session head changed during append preparation")
-                if prepared_prefix.inbox_seq == row[1] and prepared_prefix.epoch == row[2]:
-                    prefix = prepared_prefix
-                else:
-                    # A concurrent push or lease renewal changes only the
-                    # mutable session metadata. The prepared fold remains
-                    # valid, so refresh its bounded input/epoch view without
-                    # re-running the cold reducer.
-                    prefix = s._prefix(session_id, row, require_worker=False)
+                # Revalidate the immutable ledger and admission proofs after
+                # taking the session lock. The prepared fold is cached, so this
+                # checks concurrent tampering without repeating cold folding.
+                prefix = s._prefix(session_id, row, require_worker=False)
             else:
                 prefix = s._prefix(session_id, row, require_worker=False)
             reducer = prefix.reducer.fork()
