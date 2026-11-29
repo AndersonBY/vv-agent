@@ -46,6 +46,11 @@ def parse_logical_record(source: bytes | str, *, cache=None) -> Record:
     body = source.encode() if isinstance(source, str) else source
     value = _load(body)
     payload = value["payload"]
+    if value["kind"] == "session_created" and isinstance(payload.get("principal"), str):
+        # Contract 39 fixtures use the historical principal shorthand. Keep
+        # that fixture byte shape while adapting the reducer-only view to the
+        # current closed principal fields.
+        payload["principal"] = principal(payload["principal"])
     if cache is None:
         from vv_agent.session.records import _MessageCache
 
