@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sqlite3
+import time
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
@@ -296,6 +297,14 @@ class Server:
     def join(self):
         self.server.run_adapter.join()
 
+    def wait_terminal(self, timeout: float = 15.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.state().turns[TURN].ended:
+                return
+            time.sleep(0.05)
+        assert self.state().turns[TURN].ended, "provider fixture turn did not reach terminal state"
+
     def state(self):
         return self.server.kernel._read_state(THREAD)[0]
 
@@ -416,6 +425,7 @@ def produce():
                     server.start()
                     reply = server.rpc("turn/interrupt", {"threadId": THREAD, "expectedTurnId": TURN, "actionId": "cancel"})
                     server.join()
+                    server.wait_terminal()
                     terminal = server.terminal()
                     value["cancellation"].append(
                         {
