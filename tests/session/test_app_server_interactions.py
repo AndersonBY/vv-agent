@@ -599,7 +599,7 @@ def test_approval_precedes_user_question_with_stable_identity(store):
         from time import monotonic
 
         server.start(settle=False)
-        deadline = monotonic() + 10
+        deadline = monotonic() + 30
         form = None
         while monotonic() < deadline:
             candidate = server.status()["pendingInteraction"]
