@@ -10,7 +10,7 @@ import pytest
 from jsonschema import Draft202012Validator
 from session.app_server_s1_helpers import create_s1_session, hydrate_stored_payload
 from support.s1_fixture_values import read_fixture_state
-from test_app_server_distributed import node, request, submission
+from test_app_server_distributed import eventually, node, request, submission
 
 from vv_agent import Agent, ScriptedModelProvider
 from vv_agent.app_server.item_mapper import map_run_event
@@ -145,6 +145,7 @@ def test_manual_compaction_idle_receipt_replay_conflict_stale_and_reuse(tmp_path
             request(b, "same", "thread/context/read", {"threadId": "thread"})["result"]["contextVersion"]
             == after["contextVersion"]
         )
+        eventually(lambda: len(notices(a.kernel.store)) == 4)
         lifecycle = notices(a.kernel.store)
         # Full and one-record replay produce identical stable event IDs.
         projected = []
