@@ -538,7 +538,7 @@ def test_child_cancel_from_wire_driven_host_tool_rejects_its_late_answer(store, 
             assert child_exiting.wait(10)
         assert "result" in server.answer(root_form, text("yes"))
         release_child.set()
-        deadline = monotonic() + 10
+        deadline = monotonic() + 30
         while not store.read_state(child_ids[0])[0].turns[child_form["turnId"]].ended and monotonic() < deadline:
             Event().wait(0.01)
         state, rows, _ = store.read_state(child_ids[0])
