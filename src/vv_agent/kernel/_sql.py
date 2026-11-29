@@ -732,7 +732,7 @@ class SQLStore:
             f"AND {inbox_alias}.session_id={session_alias}.session_id "
             f"AND {inbox_alias}.consumed_seq IS NULL "
             f"AND {inbox_alias}.available_ms<={clock_alias}.ms "
-            f"AND {inbox_alias}.kind IN ('user','follow_up','model_selection') "
+            f"AND {inbox_alias}.kind IN ('user','follow_up','model_selection','control') "
             f"AND {inbox_alias}.routing_level<=%s AND {handler_sql} AND {capability_sql})"
         )
         return sql, (self.worker_level, handlers, capabilities)
