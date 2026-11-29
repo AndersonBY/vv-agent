@@ -205,7 +205,9 @@ def test_concurrent_api_nodes_share_atomic_submission_fence(store, database, tmp
         for server in nodes:
             server.run_adapter.join()
         assert sorted(r["replayed"] for r in receipts) == [False, True]
-        eventually(lambda: len(store.read_state("thread")[0].turns) == 1, timeout=10)
+        deadline = time.monotonic() + 10
+        while len(store.read_state("thread")[0].turns) != 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
         state = store.read_state("thread")[0]
         assert len(state.turns) == 1 and state.active_turn_id is None
 
