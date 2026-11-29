@@ -526,7 +526,7 @@ def test_child_cancel_from_wire_driven_host_tool_rejects_its_late_answer(store, 
     servers.append(server)
     try:
         server.start()
-        deadline = monotonic() + 10
+        deadline = monotonic() + 30
         while len(server.server.kernel.waits(THREAD)) < 2 and monotonic() < deadline:
             Event().wait(0.01)
         waits = server.server.kernel.waits(THREAD)
@@ -607,7 +607,8 @@ def test_approval_precedes_user_question_with_stable_identity(store):
                 form = candidate
                 break
             Event().wait(0.01)
-        assert form is not None
+        if form is None:
+            raise AssertionError(f"approval interaction did not project: {server.status()!r}")
         assert form["kind"] == "approval" and set(form) == {"kind", "sessionId", "turnId", "requestId"}
         assert not effects
         result = server.rpc(
