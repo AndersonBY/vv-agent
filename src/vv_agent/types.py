@@ -61,5 +61,6 @@ else:
     from vv_agent.core_types import _trim_portable_whitespace as _trim_portable_whitespace
     from vv_agent.core_types import _validate_no_tool_policy as _validate_no_tool_policy
     from vv_agent.core_types import canonical_json_bytes as canonical_json_bytes
+    from vv_agent.core_types import execution_id_for_values as execution_id_for_values
     from vv_agent.core_types import normalize_microcompaction_policy as normalize_microcompaction_policy
     from vv_agent.core_types import validate_compaction_metadata as validate_compaction_metadata

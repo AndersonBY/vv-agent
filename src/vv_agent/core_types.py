@@ -32,6 +32,7 @@ from vv_agent.kernel._execution_values import _aggregate_cache_usage as _aggrega
 from vv_agent.kernel._execution_values import _last_assistant_output as _last_assistant_output
 from vv_agent.kernel._execution_values import _trim_portable_whitespace as _trim_portable_whitespace
 from vv_agent.kernel._execution_values import _validate_no_tool_policy as _validate_no_tool_policy
+from vv_agent.kernel._execution_values import execution_id_for_values as execution_id_for_values
 from vv_agent.kernel._message_values import _MESSAGE_FIELDS as _MESSAGE_FIELDS
 from vv_agent.kernel._message_values import COMPACTION_METADATA_KEY as COMPACTION_METADATA_KEY
 from vv_agent.kernel._message_values import Message as Message
