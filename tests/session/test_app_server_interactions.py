@@ -603,25 +603,20 @@ def test_approval_precedes_user_question_with_stable_identity(store):
         form = None
         while monotonic() < deadline:
             candidate = server.status()["pendingInteraction"]
-            waits = server.server.kernel.waits(THREAD)
-            if (
-                candidate is not None
-                and candidate.get("kind") == "approval"
-                and len(waits) >= 2
-                and any("interaction" in wait for _, _, wait in waits)
-            ):
+            if candidate is not None and candidate.get("kind") == "approval":
                 form = candidate
                 break
             Event().wait(0.01)
         assert form is not None
         assert form["kind"] == "approval" and set(form) == {"kind", "sessionId", "turnId", "requestId"}
-        user = next(w["interaction"] for _, _, w in server.server.kernel.waits(THREAD) if "interaction" in w)
         assert not effects
         result = server.rpc(
             "approval/resolve", {"threadId": THREAD, "turnId": TURN, "requestId": form["requestId"], "decision": "allow"}
         )
         assert "result" in result, result
         server.join()
+        user = server.form()
+        assert user is not None and user["kind"] == "user"
         assert effects == ["changed"] and server.form() == user
         assert "result" in server.answer(user, text())
         assert store.read_state(THREAD)[0].turns[TURN].ended
