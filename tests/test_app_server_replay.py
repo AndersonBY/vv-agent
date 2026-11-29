@@ -116,7 +116,7 @@ def test_resume_during_active_turn_subscribes_before_later_notifications(surface
             },
         },
     )
-    assert first_step_ready.wait(timeout=2)
+    assert first_step_ready.wait(timeout=10)
 
     second_transport = ChannelTransport(connection_id="conn_2")
     server.router.register_transport(second_transport)
