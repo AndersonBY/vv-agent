@@ -602,7 +602,7 @@ def test_approval_precedes_user_question_with_stable_identity(store):
         deadline = monotonic() + 10
         form = None
         while monotonic() < deadline:
-            candidate = server.form()
+            candidate = server.status()["pendingInteraction"]
             waits = server.server.kernel.waits(THREAD)
             if (
                 candidate is not None
