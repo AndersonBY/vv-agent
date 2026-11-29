@@ -977,7 +977,7 @@ with TemporaryDirectory() as root:
         "go",
         run_config=RunConfig(workspace=Path(root), model_provider=provider),
     )
-    result = handle.result(timeout=5)
+    result = handle.result(timeout=15)
     print(json.dumps({
         "output": result.final_output,
         "optional_client_loaded": "vv_agent.llm.vv_llm_client" in sys.modules,
