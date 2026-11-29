@@ -474,7 +474,7 @@ def test_process_kill_reuses_paid_receipt_and_atomic_admission(store, database, 
     worker.start()
     worker_pipe.close()
     try:
-        receive(pipe, "barrier")
+        receive(pipe, "barrier", timeout=30)
         kill(worker, pipe, database)
         assert not records_of(store, "op_parked")
         drive_session(store, configured(store, database, [LLMResponse("done")], child=child))
