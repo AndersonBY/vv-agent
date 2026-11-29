@@ -3407,9 +3407,22 @@ class SQLSessionTx:
                 if row[0] != prepared_version[0]:
                     raise SequenceConflict("session head changed during append preparation")
                 # Revalidate the immutable ledger and admission proofs after
-                # taking the session lock. The prepared fold is cached, so this
-                # checks concurrent tampering without repeating cold folding.
-                prefix = s._prefix(session_id, row, require_worker=False)
+                # taking the session lock. Reuse the prepared reducer after
+                # these bounded checks instead of repeating cold folding.
+                _, chains = s._verified_records(session_id, row[0])
+                stored_inputs = s._stored_inputs(session_id, row[1])
+                s._verify_level_cache(prepared_prefix.records, stored_inputs, row[6])
+                prefix = _Prefix(
+                    tenant_id=s.tenant_id,
+                    session_id=session_id,
+                    epoch=row[2],
+                    head_digest=chains[-1],
+                    reducer=prepared_prefix.reducer,
+                    records=prepared_prefix.records,
+                    stored_inputs=stored_inputs,
+                    inbox_seq=row[1],
+                    chains=chains,
+                )
             else:
                 prefix = s._prefix(session_id, row, require_worker=False)
             reducer = prefix.reducer.fork()
