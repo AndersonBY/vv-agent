@@ -3,7 +3,7 @@
 from contextlib import nullcontext
 from pathlib import Path
 
-from session.helpers import content_ref, principal
+from session.helpers import create_fixture_session, fixture_content_reader, push_fixture_input, wrap_fixture_store
 from support.kernel_runtime import KernelRuntime
 
 from vv_agent.agent import Agent
@@ -17,7 +17,7 @@ from vv_agent.llm.scripted import ScriptedLLM
 from vv_agent.prompt import build_raw_system_prompt_bundle
 from vv_agent.run_config import RunConfig
 from vv_agent.session import _driver_inputs, _driver_planning, _recovery_phase, compaction, kernel, lifecycle, output
-from vv_agent.session.records import InboxItem, SessionSpec
+from vv_agent.session.records import InboxItem
 from vv_agent.session.sqlite import SQLiteStore
 from vv_agent.tools import build_default_registry
 from vv_agent.types import AgentStatus, AgentTask, LLMResponse
@@ -63,14 +63,11 @@ def test_recovery_bridge_composes_ledger_requests_before_the_host(monkeypatch, t
 
 
 def test_historical_facades_use_the_real_sqlite_driver_bridge(tmp_path):
-    with SQLiteStore.standalone(str(tmp_path / "phase-adapter.sqlite")) as store:
-        store.install_schema()
-        with store.atomic() as tx:
-            tx.create(
-                SessionSpec("s", principal(), content_ref("workspace"), attributes=content_ref("attributes")),
-                consumers=(),
-            )
-            tx.push("s", InboxItem("initial", "user", {"content": content_ref("go")}, actor=principal("initial")))
+    with SQLiteStore.standalone(str(tmp_path / "phase-adapter.sqlite")) as raw:
+        raw.install_schema()
+        store = wrap_fixture_store(raw)
+        create_fixture_session(store, "s", workspace=str(tmp_path), consumers=())
+        push_fixture_input(store, "s", InboxItem("initial", "user", {"content": "go"}))
 
         runtime = kernel.Runtime(
             agent=Agent("kernel", "Be precise."),
@@ -78,6 +75,7 @@ def test_historical_facades_use_the_real_sqlite_driver_bridge(tmp_path):
             resolved=ResolvedModelConfig("dummy", "dummy", "dummy", "dummy", []),
             llm=ScriptedLLM([]),
             heartbeat_store=lambda: nullcontext(store),
+            content_reader=fixture_content_reader(store, "s"),
         )
         lease = store.acquire("s", owner="phase-adapter", ttl_ms=15_000)
         assert lease is not None

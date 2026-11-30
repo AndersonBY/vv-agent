@@ -211,6 +211,7 @@ def _started_model_plan(tmp_path):
 
     store = SQLiteStore(str(tmp_path / "outcomes.sqlite"))
     store.install_schema()
+    store.configure_input_admission(allow_unsigned=True)
     sessions = SessionDriver(store=store, content_key_provider=LocalKeyProvider(b"k" * 32))
     sessions.create("s", "/workspace", {})
     sessions.push("s", InboxItem("input", "user", {"content": "produce a result"}))
