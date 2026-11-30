@@ -999,10 +999,14 @@ def test_dense_frame_uses_exact_owners_inside_and_outside_caller_transactions(
 
     monkeypatch.setattr(_content_sql, "_READ_FRAME_OWNER_BATCH", 2)
     statements = []
+    array_parameters = []
     original_fetchall = durable._backend.fetchall
 
     def track(statement, values=()):
         statements.append(statement)
+        if "content_id = ANY" in statement:
+            assert "tenant_id={p} AND session_id={p}" in statement
+            array_parameters.append(values)
         return original_fetchall(statement, values)
 
     monkeypatch.setattr(durable._backend, "fetchall", track)
@@ -1015,13 +1019,73 @@ def test_dense_frame_uses_exact_owners_inside_and_outside_caller_transactions(
     statements.clear()
     with store.atomic(), durable._read_frame(*binding, record_seqs=(1, 2, 3), input_ids=("captured",)) as frame:
         assert (frame._links, frame._content) == expected
-    assert any("content_id IN" in sql for sql in statements)
+    if store_backend == "postgres":
+        assert len(expected[1]) > _content_sql._READ_FRAME_OWNER_BATCH
+        assert array_parameters == [(*binding, sorted(expected[1]))]
+    else:
+        assert all("content_id = ANY" not in sql for sql in statements)
+        assert any("content_id IN ({p},{p})" in sql for sql in statements)
     assert not any("exact_owners" in sql for sql in statements)
+
+    statements.clear()
+    with store.atomic(), durable._read_frame(*binding, record_seqs=(50, 51, 52)) as frame:
+        assert frame._links == frame._content == {}
+    assert statements and all("FROM sk_content_link" in sql for sql in statements)
 
     statements.clear()
     with durable._read_frame(*binding, record_seqs=(1, 3, 4)) as frame:
         assert all(owner != 2 for _, owner, _ in frame._links)
     assert any("record_seq IN" in statement for statement in statements)
+
+
+@pytest.mark.postgres
+def test_caller_frame_reads_captured_content_after_concurrent_relink(
+    content_setup, database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, _wrapped, reader, _provider, _cipher = content_setup
+    append_fixture_records(
+        store,
+        SESSION,
+        (
+            fixture_record("turn_started", sid=SESSION, tid="t"),
+            fixture_record("op_planned", sid=SESSION, tid="t"),
+            fixture_record("op_planned", sid=SESSION, tid="t", oid="excluded"),
+        ),
+        commit_id="dense-frame-relink",
+    )
+    slot = "request.messages[0]"
+    old_ref = _link_values(store, {slot: "old"})[slot]
+    with store.atomic() as tx:
+        writer = SessionContentWriter.bind(tx, tenant_id=store.tenant_id, session_id=SESSION)
+        replacement = writer.put_json("new")
+        writer.link_record(4, replacement, slot)
+
+    assert isinstance(reader._store, _ValidatedDurableContentStore)
+    assert isinstance(reader._store._durable, CoreSQLContentStore)
+    durable = reader._store._durable
+    binding = (store.tenant_id, SESSION)
+    original_fetchall = durable._backend.fetchall
+
+    def relink_after_capture(statement, values=()):
+        rows = original_fetchall(statement, values)
+        if "record_seq BETWEEN" in statement:
+            with open_store(database) as other, other.atomic():
+                other._rows(
+                    "UPDATE sk_content_link SET content_id=%s WHERE tenant_id=%s AND session_id=%s AND record_seq=1 AND slot=%s",
+                    (replacement.content_id, *binding, slot),
+                )
+        return rows
+
+    monkeypatch.setattr(_content_sql, "_READ_FRAME_OWNER_BATCH", 2)
+    with monkeypatch.context() as capture:
+        capture.setattr(durable._backend, "fetchall", relink_after_capture)
+        with store.atomic(), durable._read_frame(*binding, record_seqs=(1, 2, 3)) as frame:
+            assert frame._links[("record_seq", 1, slot)] == old_ref.content_id
+            assert old_ref.content_id in frame._content and replacement.content_id not in frame._content
+
+    with durable._read_frame(*binding, record_seqs=(1, 2, 3)) as frame:
+        assert frame._links[("record_seq", 1, slot)] == replacement.content_id
+        assert replacement.content_id in frame._content and old_ref.content_id not in frame._content
 
 
 def test_record_batch_uses_two_lifecycle_snapshots_and_disposes_frame(

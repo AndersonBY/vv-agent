@@ -913,16 +913,20 @@ class CoreSQLContentStore:
                 # Caller transactions can be READ COMMITTED. Use the exact
                 # captured IDs rather than reading the owners a second time.
                 content_ids = sorted({row[3] for row in link_rows})
-                for start in range(0, len(content_ids), _READ_FRAME_OWNER_BATCH):
-                    chunk = content_ids[start : start + _READ_FRAME_OWNER_BATCH]
-                    placeholders = ",".join("{p}" for _ in chunk)
-                    content_rows.extend(
-                        self._backend.fetchall(
-                            f"SELECT {_CONTENT_COLUMNS} FROM sk_content "
-                            f"WHERE tenant_id={{p}} AND session_id={{p}} AND content_id IN ({placeholders})",
-                            (tenant_id, session_id, *chunk),
+                fetch_frame_content_rows = getattr(self._backend, "fetch_frame_content_rows", None)
+                if dense_records and not stable_snapshot and content_ids and callable(fetch_frame_content_rows):
+                    content_rows = fetch_frame_content_rows(tenant_id, session_id, content_ids)
+                else:
+                    for start in range(0, len(content_ids), _READ_FRAME_OWNER_BATCH):
+                        chunk = content_ids[start : start + _READ_FRAME_OWNER_BATCH]
+                        placeholders = ",".join("{p}" for _ in chunk)
+                        content_rows.extend(
+                            self._backend.fetchall(
+                                f"SELECT {_CONTENT_COLUMNS} FROM sk_content "
+                                f"WHERE tenant_id={{p}} AND session_id={{p}} AND content_id IN ({placeholders})",
+                                (tenant_id, session_id, *chunk),
+                            )
                         )
-                    )
 
         frame = _ContentReadFrame(
             tenant_id=tenant_id,

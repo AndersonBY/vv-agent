@@ -12,7 +12,7 @@ from threading import RLock
 from typing import TYPE_CHECKING, Any, Literal, LiteralString, cast
 
 from vv_agent.kernel._content import KeyProvider
-from vv_agent.kernel._content_sql import CoreSQLContentStore
+from vv_agent.kernel._content_sql import _CONTENT_COLUMNS, CoreSQLContentStore
 from vv_agent.kernel._content_store import ContentCipher
 from vv_agent.kernel._reducer import Fold
 from vv_agent.kernel._sql import SQLSessionTx, SQLStore, _TenantSQLStore
@@ -1166,6 +1166,13 @@ class _PostgresContentBackend:
         with self._serialized(), self.connection.cursor(row_factory=tuple_row) as cursor:
             cursor.execute(self._query(query), params)
             return [tuple(row) for row in cursor.fetchall()]
+
+    def fetch_frame_content_rows(self, tenant_id: str, session_id: str, content_ids: list[str]) -> list[tuple[Any, ...]]:
+        return self.fetchall(
+            f"SELECT {_CONTENT_COLUMNS} FROM sk_content "
+            "WHERE tenant_id={p} AND session_id={p} AND content_id = ANY({p}::text[])",
+            (tenant_id, session_id, content_ids),
+        )
 
     def run(self, query: str, params: tuple[Any, ...] = ()) -> int:
         with self._serialized(), self.connection.cursor() as cursor:
