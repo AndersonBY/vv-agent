@@ -1088,7 +1088,7 @@ class _KernelRunAdapter(RunAdapter):
                 position.child_wait_pending = True
             parked_for_user = record.kind == "turn_parked" or kind == "user"
             user_wait |= parked_for_user
-            if position.implicit_child:
+            if position.implicit_child or record.turn_id is None:
                 continue
             if record.kind == "turn_started":
                 self._ensure_turn_connection(sid, record.turn_id, store=store)
