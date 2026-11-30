@@ -11,6 +11,8 @@ from pathlib import Path
 import pytest
 
 from vv_agent.kernel._canonical_json import MAX_WIRE_INTEGER, _jcs_encode, _stdlib_compatible, canonical_json_bytes
+from vv_agent.kernel._record_codec import RecordError, validate
+from vv_agent.kernel._record_schema import APP_SERVER_ATTRIBUTES, CONTENT_REF
 from vv_agent.kernel._records import _json_bytes
 
 FIXTURES = Path(__file__).parent / "fixtures" / "parity"
@@ -144,6 +146,39 @@ def test_fast_path_rejects_all_surrogates(surrogate, location):
         canonical_json_bytes(value)
     with pytest.raises(ValueError, match="RFC 8785 I-JSON"):
         _json_bytes(value)
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"\ud800": "key"},
+        {"value": "\udfff"},
+        {"value": MAX_WIRE_INTEGER + 1},
+        {"value": -MAX_WIRE_INTEGER - 1},
+        {"value": float("nan")},
+        {"value": float("inf")},
+        {"value": float("-inf")},
+    ],
+)
+def test_schema_validation_preserves_i_json_rejections(metadata):
+    value = {"agent_key": "agent", "cwd": None, "metadata": metadata}
+    with pytest.raises(RecordError, match="RFC 8785 I-JSON"):
+        validate(value, APP_SERVER_ATTRIBUTES)
+
+
+def test_schema_validation_accepts_valid_jcs_paths_and_preserves_scalar_types():
+    metadata = {"enabled": True, "upper": MAX_WIRE_INTEGER, "lower": -MAX_WIRE_INTEGER, "zero": -0.0, "😀": 1e-7}
+    validate({"agent_key": "agent", "cwd": None, "metadata": metadata}, APP_SERVER_ATTRIBUTES)
+    ref = {
+        "content_id": "content/test",
+        "mac": "a" * 64,
+        "size": 1,
+        "key_id": "test/key",
+        "labels": {"source": [], "classification": "internal"},
+    }
+    validate(ref, CONTENT_REF)
+    with pytest.raises(RecordError, match="invalid session schema"):
+        validate(ref | {"size": True}, CONTENT_REF)
 
 
 @pytest.mark.parametrize("eligible_only", [True, False])

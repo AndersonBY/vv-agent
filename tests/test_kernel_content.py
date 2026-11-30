@@ -111,6 +111,16 @@ def test_content_ref_rejects_unknown_fields_with_the_shared_schema() -> None:
         content.ContentRef.from_dict(value)
 
 
+def test_content_ref_rejects_labels_dict_subclasses() -> None:
+    class LabelsDict(dict):
+        pass
+
+    value = deepcopy(_refs(_lifecycle())[0])
+    value["labels"] = LabelsDict(value["labels"])
+    with pytest.raises(content.InvalidContentRef, match="ContentLabels must be a closed object"):
+        content.ContentRef.from_dict(value)
+
+
 def test_content_identity_is_session_key_mac_and_labels_only() -> None:
     lifecycle = _lifecycle()
     original = content.ContentRef.from_dict(_refs(lifecycle)[0])

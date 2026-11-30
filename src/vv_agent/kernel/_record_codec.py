@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from ._canonical_json import canonical_json_bytes
+from ._canonical_json import _stdlib_compatible, canonical_json_bytes
 from ._record_schema import _CHECKS
 
 
@@ -15,7 +15,7 @@ class RecordError(ValueError):
 
 def validate(value: Any, schema: dict[str, Any], *, canonical: bool = True) -> None:
     try:
-        if canonical:
+        if canonical and not _stdlib_compatible(value):
             canonical_json_bytes(value)
         valid = _CHECKS[id(schema)](value)
     except (ValueError, TypeError) as exc:

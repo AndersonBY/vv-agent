@@ -247,12 +247,15 @@ class ContentRef:
     def from_dict(cls, value: Mapping[str, Any]) -> ContentRef:
         payload = _closed_mapping(value, {"content_id", "mac", "size", "key_id", "labels"}, InvalidContentRef, "ContentRef")
         _validate_shared(payload, CONTENT_REF, InvalidContentRef, "ContentRef")
+        labels = payload["labels"]
+        if type(labels) is not dict:
+            raise InvalidContentRef("ContentLabels must be a closed object")
         return cls(
             content_id=payload["content_id"],
             mac=payload["mac"],
             size=payload["size"],
             key_id=payload["key_id"],
-            labels=ContentLabels.from_dict(payload["labels"]),
+            labels=ContentLabels(tuple(labels["source"]), labels["classification"]),
         )
 
 
