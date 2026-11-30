@@ -3,11 +3,9 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from threading import Event, RLock
-from time import monotonic, sleep
 
 import pytest
 
-from vv_agent.kernel._sql import SQLStore
 from vv_agent.session import kernel
 from vv_agent.session.children import ChildSession, ChildTool
 from vv_agent.session.postgres import PostgresStore
@@ -41,13 +39,6 @@ def store(store):
     return wrap_fixture_store(store)
 
 
-def wait_until(predicate, *, timeout=10):
-    deadline = monotonic() + timeout
-    while not predicate():
-        assert monotonic() < deadline, "condition did not become true"
-        sleep(0.01)
-
-
 class PlannedCut(BaseException):
     pass
 
@@ -62,14 +53,12 @@ def test_content_tx_slow_encode_appends_with_renewed_lease_and_budget(store, dat
         heartbeat_seconds=0.025,
     )
     rt.heartbeat_store = store.heartbeat_store
-    entered, release = Event(), Event()
+    entered, renewed, release = Event(), Event(), Event()
     encode = Record.encode
-    renew = SQLStore.renew
+    heartbeat_confirmed = kernel._Scope.heartbeat_confirmed
     bound_append = PostgresStore._bound_append
     renewals = []
     budgets = []
-    target_dbname: str | None = None
-    target_owner: str | None = None
 
     def slow_encode(self):
         if self.kind == "turn_started" and not entered.is_set():
@@ -77,21 +66,14 @@ def test_content_tx_slow_encode_appends_with_renewed_lease_and_budget(store, dat
             assert release.wait(10), "slow encode was not released"
         return encode(self)
 
-    def observed_renew(self, lease, *, ttl_ms):
-        poll = renew(self, lease, ttl_ms=ttl_ms)
-        try:
-            dbname = self.connection.info.dbname
-        except AttributeError:
-            return poll
-        if (
-            target_dbname is not None
-            and target_owner is not None
-            and dbname == target_dbname
-            and lease.session_id == "s"
-            and lease.owner == target_owner
-        ):
+    def observed_confirmation(self, poll):
+        heartbeat_confirmed(self, poll)
+        if self.runtime is rt and entered.is_set() and not renewed.is_set():
+            if renewals and poll.lease.expires_at_ms <= renewals[-1].expires_at_ms:
+                return
             renewals.append(poll.lease)
-        return poll
+            if len(renewals) == 2:
+                renewed.set()
 
     @contextmanager
     def observed_bound(self, lease):
@@ -106,25 +88,26 @@ def test_content_tx_slow_encode_appends_with_renewed_lease_and_budget(store, dat
             yield
 
     monkeypatch.setattr(Record, "encode", slow_encode)
-    monkeypatch.setattr(SQLStore, "renew", observed_renew)
+    monkeypatch.setattr(kernel._Scope, "heartbeat_confirmed", observed_confirmation)
     monkeypatch.setattr(PostgresStore, "_bound_append", observed_bound)
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(kernel.drive, store, "s", runtime=rt)
-        assert entered.wait(10), "drive did not reach content transaction encoding"
-        with open_store(database) as observer:
-            target_dbname = observer.connection.info.dbname
-            target_owner = observer._one(
-                "SELECT lease_owner FROM sk_session WHERE tenant_id=%s AND session_id=%s",
-                (observer.tenant_id, "s"),
-            )[0]
-        assert target_owner is not None
-        wait_until(lambda: len({lease.expires_at_ms for lease in renewals}) >= 2)
-        renewed_before_append = max(renewals, key=lambda lease: lease.expires_at_ms)
-        release.set()
+        try:
+            assert entered.wait(10), "drive did not reach content transaction encoding"
+            # The append reads the confirmed scope receipt after encoding.
+            assert renewed.wait(10), "heartbeat did not publish two renewals during encoding"
+            with open_store(database) as observer:
+                target_owner = observer._one(
+                    "SELECT lease_owner FROM sk_session WHERE tenant_id=%s AND session_id=%s",
+                    (observer.tenant_id, "s"),
+                )[0]
+            assert target_owner is not None
+        finally:
+            release.set()
         assert future.result(timeout=20)
 
-    assert renewals
+    _, renewed_before_append = renewals
     assert {lease.session_id for lease in renewals} == {"s"}
     assert {lease.owner for lease in renewals} == {target_owner}
     assert len(budgets) == 1
