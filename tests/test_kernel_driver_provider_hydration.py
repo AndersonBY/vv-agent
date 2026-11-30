@@ -8,6 +8,7 @@ import pytest
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from vv_agent import Agent, RunConfig, ScriptedModelProvider
 from vv_agent.kernel._boundary_hydration import hydrate_input
 from vv_agent.kernel._content_publication import (
     declared_content_ref,
@@ -23,6 +24,7 @@ from vv_agent.kernel._driver_inputs import (
     InputSetting,
     apply_input,
 )
+from vv_agent.kernel._driver_recovery import PushProviderEvidence
 from vv_agent.kernel._provider_outcomes import (
     Accepted,
     ProviderResultInvalid,
@@ -32,9 +34,13 @@ from vv_agent.kernel._provider_outcomes import (
 from vv_agent.kernel._records import InboxItem, Record, digest, record_identity
 from vv_agent.kernel._sql import stored_input_proof
 from vv_agent.kernel._state import Attempt, ExecutionState, Operation, Turn
+from vv_agent.session._driver_scope import _Scope
+from vv_agent.session._recovery_phase import _Host
 from vv_agent.session.content_runtime import SessionContentWriter, durable_content_reader
 from vv_agent.session.content_store import LocalKeyProvider
+from vv_agent.session.kernel import _Driver
 from vv_agent.session.sqlite import SQLiteStore
+from vv_agent.session.store import Conflict
 from vv_agent.session.surfaces import SessionDriver
 
 MASTER_KEY = b"k" * 32
@@ -216,6 +222,23 @@ def _pending(session: _Session, input_id: str):
     return stored
 
 
+def _push_provider_evidence(session: _Session, item: InboxItem) -> None:
+    store = session.sessions.store
+    runtime = session.sessions.runtime(
+        Agent("provider-hydration", "Test provider evidence hydration."),
+        RunConfig(model_provider=ScriptedModelProvider.new("scripted", "scripted", [])),
+        session_id="s",
+    )
+    lease = store.acquire("s", owner="provider-hydration", ttl_ms=runtime.ttl_ms)
+    assert lease is not None
+    try:
+        worker = _Driver(store, "s", runtime, _Scope(lease, runtime, now_ms=session.store._now()))
+        receipt = _Host(worker).handle(PushProviderEvidence(item))
+        assert receipt.status == "admitted"
+    finally:
+        assert store.release(lease)
+
+
 def test_logical_and_reference_provider_handles_have_separate_validators() -> None:
     plan = _plan()
     handle = {
@@ -241,7 +264,7 @@ def test_provider_result_round_trip_authenticates_logical_and_retains_reference_
     evidence_item, _ = _provider_evidence()
     try:
         session.sessions.push("s", item)
-        session.sessions.push("s", evidence_item)
+        _push_provider_evidence(session, evidence_item)
         raw = _pending(session, item.input_id)
         raw_evidence = _pending(session, evidence_item.input_id)
 
@@ -364,7 +387,10 @@ def test_provider_evidence_authenticates_raw_and_accepts_logical_handle(tmp_path
     session = _session(tmp_path)
     item, expected_handle = _provider_evidence()
     try:
-        session.sessions.push("s", item)
+        with pytest.raises(Conflict, match="provider evidence requires trusted recovery ingress"):
+            session.sessions.push("s", item)
+        assert session.store.read_input("s", item.input_id) is None
+        _push_provider_evidence(session, item)
         raw = _pending(session, item.input_id)
         assert declared_content_ref(raw.item.payload["handle"]["job_id"]) is not None
         assert "job-secret" not in raw.item.encode().decode()

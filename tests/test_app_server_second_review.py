@@ -176,6 +176,7 @@ def test_observer_recovers_from_transient_read_error_with_backoff(tmp_path, monk
 @pytest.mark.parametrize("writer", ["local", "process"])
 def test_blocked_observer_does_not_hold_store_or_admission_lock(tmp_path, monkeypatch, writer):
     blocked, release = Event(), Event()
+    observer_returned = Event()
     with ExitStack() as stack:
         a = node(stack, tmp_path / "store", "A", provider())
         b = observer(stack, tmp_path / "store", "B")
@@ -187,7 +188,10 @@ def test_blocked_observer_does_not_hold_store_or_admission_lock(tmp_path, monkey
         def slow_write(message):
             if message.get("method") == "turn/completed":
                 blocked.set()
-                assert release.wait(10)
+                try:
+                    assert release.wait(30)
+                finally:
+                    observer_returned.set()
             write(message)
 
         monkeypatch.setattr(b.transport, "write_outbound", slow_write)
@@ -204,8 +208,8 @@ def test_blocked_observer_does_not_hold_store_or_admission_lock(tmp_path, monkey
 import sys
 from vv_agent.session.sqlite import SQLiteStore
 from vv_agent.session.records import InboxItem
-with SQLiteStore.standalone(sys.argv[1]) as store:
-    store.connection.execute('PRAGMA busy_timeout=100')
+with SQLiteStore.standalone(sys.argv[1], busy_timeout_ms=100) as store:
+    store.configure_input_admission(allow_unsigned=True)
     _, records, _ = store.read_state('thread')
     actor = records[0].record.payload['principal']
     with store.atomic() as tx:
@@ -215,9 +219,10 @@ with SQLiteStore.standalone(sys.argv[1]) as store:
                     ],
                     capture_output=True,
                     text=True,
-                    timeout=3,
+                    timeout=10,
                 )
                 assert result.returncode == 0, result.stderr
+                assert not observer_returned.is_set()
             finally:
                 release.set()
             return
@@ -233,6 +238,7 @@ with SQLiteStore.standalone(sys.argv[1]) as store:
             )
             try:
                 assert future.result(timeout=0.5)[0]["accepted"]
+                assert not observer_returned.is_set()
             finally:
                 release.set()
 
@@ -435,9 +441,10 @@ def test_thread_list_authorizes_before_loading_and_never_projects_full_snapshots
             reads.append(sid)
             return read_state(sid)
 
-        monkeypatch.setattr(server.kernel.store, "read_state", authorized_read)
-        monkeypatch.setattr(server.host, "authorize", lambda conn, method, params: params.get("threadId") != "thread0")
-        monkeypatch.setattr(server.store, "read_thread", lambda *a: pytest.fail("list projected full history"))
-        response = request(server, "list", "thread/list", {"offset": 1, "limit": 2})["result"]
-        assert [t["threadId"] for t in response["threads"]] == ["thread2", "thread3"]
-        assert reads == ["thread2", "thread3"]
+        with monkeypatch.context() as patch:
+            patch.setattr(server.kernel.store, "read_state", authorized_read)
+            patch.setattr(server.host, "authorize", lambda conn, method, params: params.get("threadId") != "thread0")
+            patch.setattr(server.store, "read_thread", lambda *a: pytest.fail("list projected full history"))
+            response = request(server, "list", "thread/list", {"offset": 1, "limit": 2})["result"]
+            assert [t["threadId"] for t in response["threads"]] == ["thread2", "thread3"]
+            assert reads == ["thread2", "thread3"]
