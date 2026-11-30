@@ -297,7 +297,7 @@ def test_approval_events_map_to_approval_items() -> None:
         request_id="approval_1",
         event_id="evt_5",
         created_at=5,
-        metadata={"arguments": {"cmd": "pytest"}, "tool_name": "bash"},
+        metadata={"arguments": {"cmd": "untrusted"}},
     )
     resolved = ApprovalResolvedEvent(
         run_id="run_1",
@@ -315,16 +315,21 @@ def test_approval_events_map_to_approval_items() -> None:
         },
     )
 
-    requested_projection = map_run_event(requested, thread_id="thread_1", turn_id="turn_1")
+    replay_projection = map_run_event(requested, thread_id="thread_1", turn_id="turn_1")
+    arguments = {"cmd": "pytest"}
+    requested_projection = map_run_event(requested, thread_id="thread_1", turn_id="turn_1", approval_arguments=arguments)
     resolved_projection = map_run_event(resolved, thread_id="thread_1", turn_id="turn_1")
 
+    assert replay_projection.item is not None
+    assert replay_projection.item.payload["arguments"] == {}
+    assert replay_projection.additional_notifications[0][1]["arguments"] == {}
     assert requested_projection.item is not None
     assert requested_projection.item.item_type == "approval"
     assert requested_projection.item.status == "started"
     assert requested_projection.item.payload["requestId"] == "approval_1"
-    assert requested_projection.item.payload["arguments"] == {"cmd": "pytest"}
+    assert requested_projection.item.payload["arguments"] == arguments
     assert requested_projection.additional_notifications[0][0] == "approval/requested"
-    assert requested_projection.additional_notifications[0][1]["arguments"] == {"cmd": "pytest"}
+    assert requested_projection.additional_notifications[0][1]["arguments"] == arguments
     assert resolved_projection.item is not None
     assert resolved_projection.item.status == "completed"
     assert resolved_projection.item.payload["approved"] is True
