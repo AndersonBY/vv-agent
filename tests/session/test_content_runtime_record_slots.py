@@ -1,5 +1,6 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -7,6 +8,7 @@ import pytest
 
 from vv_agent.kernel._content import ContentRef
 from vv_agent.kernel._records import digest
+from vv_agent.session._recovery_phase import declare_input_content, link_declared_input_content
 from vv_agent.session.content_runtime import (
     SessionContentWriter,
     durable_content_store,
@@ -90,6 +92,7 @@ PROVIDER_INPUT_CASES = (
 def _driver(tmp_path: Path, name: str) -> Iterator[tuple[SQLiteStore, SessionDriver]]:
     with SQLiteStore.standalone(str(tmp_path / f"{name}.sqlite")) as store:
         store.install_schema()
+        store.configure_input_admission(allow_unsigned=True)
         yield store, SessionDriver(store=store, content_key_provider=LocalKeyProvider(MASTER_KEY))
 
 
@@ -129,7 +132,16 @@ def test_provider_input_slots_use_real_input_owner_writer(tmp_path: Path) -> Non
     with _driver(tmp_path, "provider-input") as (store, driver):
         driver.create(SESSION, "/workspace", {})
         for input_id, kind, payload, _slots in PROVIDER_INPUT_CASES:
-            driver.push(SESSION, InboxItem(input_id, kind, payload))
+            item = InboxItem(input_id, kind, payload)
+            if kind == "provider_evidence":
+                with store.atomic() as tx:
+                    writer = SessionContentWriter.bind(tx, tenant_id="default", session_id=SESSION)
+                    actor, _ = writer.service_principal("provider-recovery")
+                    publication = declare_input_content(writer, replace(item, actor=actor))
+                    tx.push(SESSION, publication.item)
+                    link_declared_input_content(writer, publication.item)
+            else:
+                driver.push(SESSION, item)
 
         for input_id, _kind, payload, slots in PROVIDER_INPUT_CASES:
             stored = store.read_input(SESSION, input_id)
