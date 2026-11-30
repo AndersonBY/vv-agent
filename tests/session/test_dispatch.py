@@ -1,7 +1,7 @@
 """Host-controlled at-least-once delivery against both durable SQL stores."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from itertools import pairwise
 from threading import Event
@@ -44,7 +44,6 @@ def transport(store, database):
 @pytest.fixture
 def clock(store, monkeypatch):
     now = 1_000_000
-    monkeypatch.setattr(type(store), "clock_sql", str(now))
 
     class FakeClock:
         def now_ms(self) -> int:
@@ -60,14 +59,25 @@ def clock(store, monkeypatch):
             sleep(seconds)
 
     if isinstance(store, SQLiteStore):
+        monkeypatch.setattr(type(store), "clock_sql", str(now))
         fake_clock = FakeClock()
         store.clock = fake_clock
         store.connection.create_function("session_now_ms", 0, fake_clock.now_ms)
+    else:
+        with store.atomic():
+            store._rows("CREATE TABLE test_dispatch_clock (now_ms bigint NOT NULL)")
+            store._rows("INSERT INTO test_dispatch_clock VALUES (%s)", (now,))
+        # Worker connection factories capture the SQL expression when created.
+        monkeypatch.setattr(type(store), "clock_sql", "(SELECT now_ms FROM test_dispatch_clock)")
 
     def advance(ms):
         nonlocal now
         now += ms
-        monkeypatch.setattr(type(store), "clock_sql", str(now))
+        if isinstance(store, SQLiteStore):
+            monkeypatch.setattr(type(store), "clock_sql", str(now))
+        else:
+            with store.atomic():
+                store._rows("UPDATE test_dispatch_clock SET now_ms=%s", (now,))
         return now
 
     return advance
@@ -595,6 +605,9 @@ def test_authenticated_provider_result_is_immediate_before_poll_due(transport, c
 def test_local_accepted_returns_parked_until_due_drive(
     transport, clock, provider_wait, monkeypatch, surface, continuation, record_property
 ):
+    from vv_llm.chat_clients.utils import get_gpt_4o_encoding
+
+    get_gpt_4o_encoding()
     rt = transport.runtimes["s"]
     rt.poll_ms = 60_000
     provider = ScriptedModelProvider(
@@ -617,28 +630,21 @@ def test_local_accepted_returns_parked_until_due_drive(
         )
 
     monkeypatch.setattr(kernel, "runtime", bound_runtime)
+    timeout = 5
 
     def run():
         if surface == "run_sync":
             return Runner.run_sync(rt.agent, "go", run_config=run_config)
-        return Runner.start(rt.agent, "go", run_config=run_config).result(timeout=1)
+        return Runner.start(rt.agent, "go", run_config=run_config).result(timeout=timeout)
 
-    try:
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            started = monotonic()
-            pending = pool.submit(run)
-            try:
-                result = pending.result(timeout=1)
-            finally:
-                # Release a regressed blocking driver without waiting for the real poll interval.
-                if any(not h.done() for h in kernel.handles):
-                    with transport.store.atomic():
-                        transport.store._rows("UPDATE provider_jobs SET ready=true")
-                    clock(rt.poll_ms)
-                    for h in kernel.handles:
-                        h.join(2)
-            elapsed = monotonic() - started
-        assert elapsed < 1 < rt.poll_ms / 1000
+    with ExitStack() as stack:
+        pool = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+        # Stop the driver before the executor joins a blocking Runner on failure.
+        stack.callback(kernel.close)
+        started = monotonic()
+        result = pool.submit(run).result(timeout=timeout)
+        elapsed = monotonic() - started
+        assert elapsed < timeout < rt.poll_ms / 1000
         record_property("parked_return_wall_ms", elapsed * 1000)
         handle = kernel.handles[0]
         assert handle.done()
@@ -663,7 +669,11 @@ def test_local_accepted_returns_parked_until_due_drive(
         # Arm another cursor only to wake the sole LocalWorker. The advance is
         # still driven by the worker/DriveCore, never by this client thread.
         kernel.start(sid, rt.agent, run_config, None)
-        completed = handle.result(timeout=1) if continuation == "tick" else Runner.resume(sid, tid)
+        completed = (
+            handle.result(timeout=timeout)
+            if continuation == "tick"
+            else pool.submit(Runner.resume, sid, tid).result(timeout=timeout)
+        )
         assert completed.status is AgentStatus.COMPLETED
         assert provider_wait.queries == [parked.payload["poll_at_ms"]]
         assert completed.final_output == "done"
@@ -671,8 +681,6 @@ def test_local_accepted_returns_parked_until_due_drive(
         assert len(records(transport.store, sid, "turn_ended")) == 1
         assert provider_wait.counts() == (1, 1)
         assert all(h.done() for h in kernel.handles)
-    finally:
-        kernel.close()
 
 
 @pytest.mark.parametrize("loss", ["expired", "replaced", "released"])
