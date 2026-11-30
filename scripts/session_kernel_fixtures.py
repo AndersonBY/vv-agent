@@ -1586,8 +1586,6 @@ class Fixtures:
         transport = original_transport
         rejected = request(5, "turn/resume", {"threadId": "thread_1", "turnId": "thread_1/turn/turn_1", "checkpointKey": "old"})
         assert rejected["error"] == {"code": -32602, "message": "turn/resume requires exactly threadId and turnId"}
-        (rejected_wire,) = independent_bytes([transcript[-1].pop("request")])
-        transcript[-1]["rejected_request"] = facts(rejected_wire)
         request(6, "thread/unsubscribe", {"threadId": "thread_1"})
         close_runtime = self.kernel.runtime(agent, config, session_id="thread_1")
         close_runtime._requirements_bound = bootstrap
