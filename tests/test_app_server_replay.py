@@ -82,14 +82,15 @@ def test_thread_resume_replays_timeline_and_subscribes_to_live_events() -> None:
     assert methods[-1] == "turn/completed"
 
 
-def test_resume_during_active_turn_subscribes_before_later_notifications(surface) -> None:
+def test_resume_during_active_turn_subscribes_before_later_notifications(surface, request) -> None:
     first_step_ready = threading.Event()
     first_step_can_finish = threading.Event()
+    request.addfinalizer(first_step_can_finish.set)
 
     def first_step(request: LlmRequest) -> LLMResponse:
         _model, _messages = request.model, request.messages
         first_step_ready.set()
-        assert first_step_can_finish.wait(timeout=2)
+        first_step_can_finish.wait()
         return LLMResponse(content="done")
 
     server, first_transport = _server_with_steps([first_step])
@@ -139,22 +140,21 @@ def test_resume_during_active_turn_subscribes_before_later_notifications(surface
     assert len(surface.handles) == handles
 
     first_step_can_finish.set()
-    messages = []
-    while True:
-        message = second_transport.receive_outbound(timeout=10)
-        messages.append(message)
-        if message.get("method") == "turn/completed":
-            break
+    messages = _drain_until(second_transport, lambda message: message.get("method") == "turn/completed")
+    completed = cast(dict[str, object], messages[-1]["params"])
+    assert completed["turnId"] == tid
+    assert completed["status"] == "completed"
+    assert completed["finalOutput"] == "done"
 
     assert resume_response["id"] == 11
     assert resume_response["result"]["thread"]["threadId"] == "thread_1"
-    assert any(message.get("method") == "turn/completed" for message in messages)
     cast(Any, server.run_adapter).join()
     server.processor.process_message(
         "conn_2", {"jsonrpc": "2.0", "id": 13, "method": "turn/resume", "params": {"threadId": "thread_1", "turnId": tid}}
     )
-    terminal_response = second_transport.receive_outbound(timeout=1)
-    assert terminal_response["id"] == 13 and terminal_response["result"]["finalOutput"] == "done"
+    terminal_response = _receive_response(second_transport, 13)
+    assert terminal_response["result"]["status"] == "completed"
+    assert terminal_response["result"]["finalOutput"] == "done"
     assert len(surface.handles) == handles
 
 
