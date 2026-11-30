@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -61,15 +62,15 @@ def old_run(agent, config, steps):
         attributes.setdefault("seed", {})["unseen_input_protection"] = False
         return create(self, sid, workspace, attributes)
 
-    if config.initial_messages:
-        # These paired fixtures compare the previously frozen imported-history policy.
-        with patch.object(SessionDriver, "create", imported_history):
-            return Runner.run_sync(
-                agent, "go", run_config=replace(config, model_provider=FixedModelProvider(ScriptedLLM(deepcopy(steps)), RESOLVED))
-            )
-    return Runner.run_sync(
-        agent, "go", run_config=replace(config, model_provider=FixedModelProvider(ScriptedLLM(deepcopy(steps)), RESOLVED))
-    )
+    # These paired fixtures compare the previously frozen imported-history policy.
+    with patch.object(SessionDriver, "create", imported_history) if config.initial_messages else nullcontext():
+        result = Runner.run_sync(
+            agent, "go", run_config=replace(config, model_provider=FixedModelProvider(ScriptedLLM(deepcopy(steps)), RESOLVED))
+        )
+    if result._session_driver is not None:
+        result._session_driver.close()
+        result._session_driver = None
+    return result
 
 
 def new_run(store, database, agent, config, steps, *, memory=None, cut=None):

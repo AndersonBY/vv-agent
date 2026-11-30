@@ -326,6 +326,7 @@ def test_default_surfaces_resolve_exact_model_id_and_bill_actual_model(
         lambda request: resolve_model_selection(session_provider, request),
     )
     driver = None
+    surface_driver = None
     server = None
     original_create = SessionDriver.create
     original_runtime = SessionDriver.runtime
@@ -343,6 +344,8 @@ def test_default_surfaces_resolve_exact_model_id_and_bill_actual_model(
     monkeypatch.setattr(SessionDriver, "runtime", runtime)
 
     def create(self, *args, **kwargs):
+        nonlocal surface_driver
+        surface_driver = self
         self.capabilities = tuple(sorted(set(self.capabilities) | set(level_two.capabilities)))
         self.model_resolver = lambda request: resolve_model_selection(session_provider, request)
         self._configure_static_worker(
@@ -475,7 +478,12 @@ def test_default_surfaces_resolve_exact_model_id_and_bill_actual_model(
             server.run_adapter.join()
             server.kernel.close()
         elif driver is not None:
-            driver.close()
+            try:
+                # Stop the surface's worker before closing the test-owned store it borrows.
+                if surface_driver is not None and surface_driver is not driver:
+                    surface_driver.close()
+            finally:
+                driver.close()
 
 
 def test_custom_app_server_host_resolver_controls_real_selected_call_and_usage():
