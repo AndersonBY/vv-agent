@@ -45,8 +45,9 @@ parents use `spawn`. The formal performance gate uses 20 workers on the referenc
 `--workers 1` runs serially.
 
 The smoke gate uses `TMPDIR=/dev/shm` so its real SQLite files and WAL live in
-tmpfs. The coordinator keeps at most `2 * workers` futures in flight, consumes
-them in seed order and submits one replacement after each result. Set `TMPDIR`
+tmpfs. The coordinator keeps at most `2 * workers` futures in flight.
+SQLite campaigns replenish work as seeds finish and report the first failure in
+seed order. The public trace iterator yields results in seed order. Set `TMPDIR`
 only for the smoke command.
 The database is still a real file, with native WAL/FULL settings, separate
 participant connections and every oracle enabled. RAM-backed files survive
