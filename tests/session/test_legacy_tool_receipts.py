@@ -1,4 +1,4 @@
-"""Receipts produced by released 0.34.1 retain their selected archive identity."""
+"""Archived tool outputs remain verifiable through the S1 provider boundary."""
 
 import json
 from dataclasses import replace
@@ -7,16 +7,25 @@ from pathlib import Path
 import pytest
 
 from vv_agent.kernel._canonical_json import canonical_json_bytes
-from vv_agent.session.kernel import drive, read_state
-from vv_agent.session.records import InboxItem, Record, SessionSpec
-from vv_agent.session.tool_results import prepare_tool_resources, project_tool_result
-from vv_agent.types import ToolArtifactRef, ToolExecutionResult
+from vv_agent.session.kernel import drive
+from vv_agent.session.providers import Definitive
+from vv_agent.session.records import InboxItem, Record, RecordError
+from vv_agent.session.tool_results import project_tool_result, provider_result_identity
+from vv_agent.types import LLMResponse, ToolArtifactRef, ToolCall, ToolExecutionResult
 from vv_agent.workspace import LocalWorkspaceBackend
 from vv_agent.workspace.artifacts import verify_text_artifact
 
-from .test_recovery_matrix import effect_tool, runtime
+from .helpers import push_fixture_input, read_fixture_state, wrap_fixture_store
+from .test_recovery_matrix import effect_tool, runtime, start
 
 FIXTURE = Path(__file__).with_name("fixtures") / "tool_result_0341.json"
+
+
+def test_s1_rejects_the_0341_record_envelope():
+    fixture = json.loads(FIXTURE.read_text())
+    assert fixture["producer"] == "0.34.1"
+    with pytest.raises(RecordError, match="invalid session schema"):
+        Record.parse(canonical_json_bytes(fixture["records"][0]))
 
 
 @pytest.mark.parametrize(
@@ -38,42 +47,57 @@ FIXTURE = Path(__file__).with_name("fixtures") / "tool_result_0341.json"
 def test_0341_original_receipt_uses_saved_artifact_without_rewriting(store, database, tmp_path, mutation):
     fixture = json.loads(FIXTURE.read_text())
     assert fixture["producer"] == "0.34.1"
-    records = tuple(Record.parse(canonical_json_bytes(r)) for r in fixture["records"])
-    created = records[0]
-    with store.atomic() as tx:
-        tx.create(SessionSpec("s", **created.payload), consumers=("events",))
-        for record in records:
-            if record.kind == "input_applied":
-                tx.push("s", InboxItem.parse(canonical_json_bytes(record.payload["input"])))
-    lease = store.acquire("s", owner="restore-0341-fixture", ttl_ms=60000)
-    with store.atomic() as tx:
-        tx.append(
-            "s",
-            lease=lease,
-            expected_seq=1,
-            commit_id="restore-0341-fixture",
-            records=records[1:],
-            consume_input_ids=tuple(r.payload["input"]["input_id"] for r in records if r.kind == "input_applied"),
-        )
-    store.release(lease)
-    state, retained, _ = read_state(store, "s")
-    assert [r.record.encode() for r in retained] == [r.encode() for r in records]
-    completion = next(
-        r for r in retained if r.record.kind == "op_completed" and r.record.payload["result"].get("tool_call_id") == "a"
+    selected = next(
+        r["payload"]["result"]
+        for r in fixture["records"]
+        if r["kind"] == "op_completed" and r["payload"]["result"].get("tool_call_id") == "a"
     )
-    stored = completion.record.payload["result"]
-    artifact = ToolArtifactRef.from_dict(stored["artifact"])
-    callback = fixture["callback"]
-    original_body = callback["payload"]["result"]["content"]
+    artifact = ToolArtifactRef.from_dict(selected["artifact"])
+    payload = fixture["callback"]["payload"]
+    original_body = payload["result"]["content"]
     backend = LocalWorkspaceBackend(tmp_path / "workspace")
     backend.write_text_exclusive(artifact.path, original_body)
     verify_text_artifact(backend, artifact)
     files = {p: (p.read_bytes(), p.stat().st_mtime_ns, p.stat().st_ino) for p in backend._artifact_root.rglob("*.txt")}
+
+    submitted = []
+
+    class ReceiptProvider:
+        def authenticate(self, item, plan):
+            return canonical_json_bytes(item.payload) == canonical_json_bytes(payload)
+
+        def submit(self, plan, *, context):
+            assert not submitted, "completed effect must not execute again"
+            submitted.append(plan.operation_id)
+            return Definitive(provider_result_identity(selected), tuple(payload["evidence"]), usage=payload["usage"])
+
+        def query(self, *args, **kwargs):
+            raise AssertionError("completed effect must not be queried")
+
+    provider = ReceiptProvider()
+    store = wrap_fixture_store(store)
+    start(store)
+    rt = runtime(
+        database,
+        [LLMResponse("", [ToolCall("a", "effect", {})]), LLMResponse("done")],
+        [effect_tool()],
+        providers={"effect": provider},
+    )
+    rt.config = replace(rt.config, workspace_backend=backend)
+    rt.workspace_backend = backend
+    drive(store, "s", runtime=rt)
+
+    before = [row.record.encode() for row in store.read("s").records]
+    state, retained, _ = read_fixture_state(store, "s")
+    completion = next(
+        r for r in retained if r.record.kind == "op_completed" and r.record.payload["result"].get("tool_call_id") == "a"
+    )
     assert completion.record.operation_id is not None
     plan = state.operations[completion.record.operation_id].attempts[1].execution_plan
-    assert prepare_tool_resources(plan, stored, backend)["artifact"] == stored["artifact"]
+    stored = completion.record.payload["result"]
+    assert stored["artifact"] == selected["artifact"]
     assert project_tool_result(completion)["resources"][0]["status"] == "retained"
-    payload = callback["payload"]
+    payload.update(request_digest=plan.payload["request_digest"], provider_binding=plan.payload["provider_binding"])
     if mutation == "body":
         payload["result"]["content"] = original_body[:15000] + "Q" + original_body[15001:]
     elif mutation == "length":
@@ -94,23 +118,9 @@ def test_0341_original_receipt_uses_saved_artifact_without_rewriting(store, data
         payload["result"][mutation] = "different"
     ToolExecutionResult.from_dict(payload["result"])
 
-    class ReceiptProvider:
-        def authenticate(self, item, plan):
-            return canonical_json_bytes(item.payload) == canonical_json_bytes(payload)
-
-        def submit(self, *args, **kwargs):
-            raise AssertionError("completed effect must not execute again")
-
-        def query(self, *args, **kwargs):
-            raise AssertionError("completed effect must not be queried")
-
-    rt = runtime(database, [], [effect_tool()], providers={"effect": ReceiptProvider()})
-    rt.config = replace(rt.config, workspace_backend=backend)
-    rt.workspace_backend = backend
-    with store.atomic() as tx:
-        tx.push("s", InboxItem.parse(canonical_json_bytes(callback | {"input_id": "repeat-original"})))
+    push_fixture_input(store, "s", InboxItem("repeat-original", "provider_result", payload, plan.turn_id, 0))
     drive(store, "s", runtime=rt)
-    state, after, _ = read_state(store, "s")
+    state, after, _ = read_fixture_state(store, "s")
     applied = state.applied_inputs["repeat-original"].payload
     print(
         "LEGACY_DUPLICATE",
@@ -119,7 +129,8 @@ def test_0341_original_receipt_uses_saved_artifact_without_rewriting(store, data
     assert (applied["disposition"], applied["reason"]) == (
         ("noop", "retained result") if mutation is None else ("rejected", "result conflict")
     )
-    assert [r.record.encode() for r in after[: len(records)]] == [r.encode() for r in records]
+    assert [row.record.encode() for row in store.read("s").records[: len(before)]] == before
+    assert submitted == [completion.record.operation_id]
     assert len([r for r in after if r.record.kind == "op_completed"]) == len(
         [r for r in retained if r.record.kind == "op_completed"]
     )
