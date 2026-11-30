@@ -391,11 +391,19 @@ class _KernelThreadStore:
             replayed = True
         return self._thread_receipt(input_id, agent_key=agent_key, cwd=cwd, replayed=replayed)
 
-    def _thread_metadata(self, thread_id, state, records):
-        creation = hydrate_record_payload(records[0], self._hydration(thread_id))
+    @staticmethod
+    def _thread_binding_fields(thread_id, creation):
         attributes = creation["attributes"].get("app_server")
         if attributes is None:
             raise KeyError(thread_id)
+        metadata = attributes["metadata"] | (
+            {"lineage": attributes["app_server_fork"]["lineage"]} if "app_server_fork" in attributes else {}
+        )
+        return attributes["agent_key"], attributes["cwd"], metadata
+
+    def _thread_metadata(self, thread_id, state, records):
+        creation = hydrate_record_payload(records[0], self._hydration(thread_id))
+        agent_key, cwd, metadata = self._thread_binding_fields(thread_id, creation)
         pending = [
             x.item
             for x in self.kernel.store.peek_inbox(thread_id)
@@ -419,15 +427,14 @@ class _KernelThreadStore:
         )
         return ThreadRecord(
             thread_id,
-            attributes["agent_key"],
-            attributes["cwd"],
+            agent_key,
+            cwd,
             records[0].created_ms / 1000,
             records[-1].created_ms / 1000,
             archived,
             project_thread_status(state, pending=bool(pending), now_ms=self.clock.now_ms()).value,
             state.active_turn_id or (f"{thread_id}/turn/{pending[-1].input_id}" if pending else None),
-            attributes["metadata"]
-            | ({"lineage": attributes["app_server_fork"]["lineage"]} if "app_server_fork" in attributes else {}),
+            metadata,
         )
 
     def _input_content(self, thread_id: str, item: InboxItem) -> Any:
@@ -1568,10 +1575,7 @@ class _KernelRunAdapter(RunAdapter):
             )
             if item is not None:
                 content = hydrate_input(item, self._hydration(thread_id)).payload.get("content")
-        metadata = thread.metadata | (content.get("app_server", {}).get("metadata", {}) if content else {})
-        agent = self._host.resolve_agent(AgentResolutionRequest(thread_id, thread.agent_key, thread.cwd, metadata))
-        config = self._host.build_run_config(RunConfigResolutionRequest(thread_id, thread.agent_key, thread.cwd, metadata))
-        shared_state = config.shared_state
+        agent, config = self._resolve_host_binding(thread_id, thread.agent_key, thread.cwd, thread.metadata, content)
         if state.turns:
             prior = project_result(
                 self.kernel.store,
@@ -1579,12 +1583,23 @@ class _KernelRunAdapter(RunAdapter):
                 turn_id or next(reversed(state.turns)),
                 runtime=self._store._runtime_view(thread_id),
             )
-            shared_state = prior.raw_result.shared_state
-        return (
-            thread,
-            agent,
-            replace(config, shared_state=shared_state, initial_messages=None, metadata=config.metadata | metadata),
-        )
+            config = replace(config, shared_state=prior.raw_result.shared_state)
+        return thread, agent, config
+
+    def _resolve_host_binding(self, thread_id, agent_key, cwd, metadata, content):
+        metadata = metadata | (content.get("app_server", {}).get("metadata", {}) if content else {})
+        agent = self._host.resolve_agent(AgentResolutionRequest(thread_id, agent_key, cwd, metadata))
+        config = self._host.build_run_config(RunConfigResolutionRequest(thread_id, agent_key, cwd, metadata))
+        return agent, replace(config, initial_messages=None, metadata=config.metadata | metadata)
+
+    def _resource_binding(self, thread_id, state, creation, turn_id):
+        # A resource page needs the admitted turn's workspace metadata. The transcript and
+        # final shared state are unrelated to workspace binding and must not be rebuilt here.
+        agent_key, cwd, metadata = self._store._thread_binding_fields(thread_id, creation)
+        initial_id = state.turns[turn_id].start._payload["input_ids"][0]
+        item = self.kernel.store.read_input(thread_id, initial_id).item
+        content = hydrate_input(item, self._hydration(thread_id)).payload.get("content")
+        return self._resolve_host_binding(thread_id, agent_key, cwd, metadata, content)
 
     def submit_input(
         self,

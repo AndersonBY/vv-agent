@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-from dataclasses import replace
 
 from vv_agent.app_server.host import ToolResultResourceAuthorizationRequest
 from vv_agent.app_server.protocol.tool_result import ToolResultReadResponse, ToolResultRef
@@ -12,7 +11,7 @@ from vv_agent.types import ToolExecutionResult
 from vv_agent.workspace.resources import ToolResultResourceRef
 
 from .children import child_handles
-from .projection import hydrate_record_payload, hydration_for_session_store
+from .projection import hydrate_record_payload, hydrate_records, hydration_for_session_store
 from .store import Conflict
 from .tool_results import PAGE_BYTES, project_tool_result, public_content, resource_entries, result_owner
 
@@ -91,9 +90,9 @@ def read_tool_result(adapter, host, connection_id, params):
     if not isinstance(part, str):
         raise ToolResultReadError("invalid_result_ref")
     try:
-        root_stored = store.read(sid, limit=1).records[0]
+        state, root_records, _ = store.read_state(sid)
         root_hydration = hydration_for_session_store(store, sid)
-        root_payload = hydrate_record_payload(root_stored, root_hydration)
+        root_payload = hydrate_records(root_records[:1], root_hydration)[0].record.payload
         if "app_server" not in root_payload["attributes"]:
             raise ToolResultReadError("invalid_result_ref")
     except (KeyError, IndexError, Conflict):
@@ -105,7 +104,11 @@ def read_tool_result(adapter, host, connection_id, params):
             raise ToolResultReadError("permission_denied", denied=True)
         child_chain, root_turn = validate_child_graph(store, sid, ref.session_id)
     try:
-        rows = store.read(ref.session_id, after_seq=ref.seq - 1, through_seq=ref.seq, limit=1).records
+        rows = (
+            root_records[ref.seq - 1 : ref.seq]
+            if ref.session_id == sid
+            else store.read(ref.session_id, after_seq=ref.seq - 1, through_seq=ref.seq, limit=1).records
+        )
     except (KeyError, Conflict):
         raise ToolResultReadError("result_not_found") from None
     if not rows:
@@ -114,12 +117,9 @@ def read_tool_result(adapter, host, connection_id, params):
     record = stored.record
     if record.kind != "op_completed":
         raise ToolResultReadError("invalid_result_ref")
-    hydration = hydration_for_session_store(store, ref.session_id)
-    payload = hydrate_record_payload(stored, hydration)
-    hydrated_record = replace(record, payload=payload)
-    object.__setattr__(hydrated_record, "_body", record.encode())
-    object.__setattr__(hydrated_record, "_digest", record.digest)
-    hydrated_stored = replace(stored, record=hydrated_record)
+    hydration = root_hydration if ref.session_id == sid else hydration_for_session_store(store, ref.session_id)
+    hydrated_stored = hydrate_records((stored,), hydration)[0]
+    payload = hydrated_stored.record.payload
     # Model receipts have a different result shape and are never tool results.
     try:
         descriptor = project_tool_result(hydrated_stored)
@@ -141,7 +141,7 @@ def read_tool_result(adapter, host, connection_id, params):
         if entry["status"] != "retained":
             raise ToolResultReadError("resource_not_retained")
         # Rebuild dependencies without resume, dispatch, wake, tools or provider submits.
-        _, agent, config = adapter._binding(sid, turn_id=root_turn)
+        agent, config = adapter._resource_binding(sid, state, root_payload, root_turn)
         runtime = adapter.kernel.runtime(agent, config)
         if ref.session_id != sid:
             from .delegation import reconstruct
