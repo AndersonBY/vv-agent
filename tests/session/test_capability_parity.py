@@ -673,7 +673,6 @@ def test_session_memory_logged_extract_save_reload_parity(store, database, tmp_p
 
     def answer(request):
         requests.append(request)
-        assert "retain user goal" in request.prompt_bundle.flatten()
         return LLMResponse("reloaded")
 
     config2 = replace(config, metadata=meta | {"session_memory_min_tokens": 999999})
@@ -683,7 +682,13 @@ def test_session_memory_logged_extract_save_reload_parity(store, database, tmp_p
     drive(store, "control", runtime=rt)
     new2 = project_result(store, "control", "control/turn/second", runtime=rt)
     same_result(new2, old2)
+    assert new2.status == AgentStatus.COMPLETED
+    assert new2.final_output == "reloaded"
     assert len(requests) == 2
+    isolated_prompt, retained_prompt = (request.prompt_bundle for request in requests)
+    assert isolated_prompt is not None and retained_prompt is not None
+    assert "retain user goal" not in isolated_prompt.flatten()
+    assert retained_prompt.flatten().count("retain user goal") == 1
     replayed_memory_events = [
         event
         for event in SessionRunEventStore(store, "control").replay(run_id=new.run_id)

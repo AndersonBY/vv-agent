@@ -8,10 +8,13 @@ from vv_agent.events import MemoryCompactCompleted, MemoryCompactMode, MemoryCom
 from vv_agent.kernel._boundary_hydration import hydrate_boundary_data
 from vv_agent.memory.provider import call_after_memory_providers, call_before_memory_providers
 from vv_agent.memory.session_memory import SessionMemory, SessionMemoryConfig, SessionMemoryState
+from vv_agent.prompt.builder import inject_session_memory_section
 
 from .records import copy_json
 
 if TYPE_CHECKING:
+    from vv_agent.types import AgentTask
+
     from .kernel import _Driver
 
 
@@ -38,12 +41,25 @@ def session_memory(task, workspace=None) -> SessionMemory:
     return memory
 
 
+def _retained_memory(driver: _Driver, task: AgentTask) -> SessionMemory | None:
+    for (_, stage, _), record in reversed(driver.state.boundaries.items()):
+        if stage == "session_memory_saved":
+            memory = session_memory(task)
+            memory.state = SessionMemoryState.from_dict(copy_json(hydrate_boundary_data(driver, record)["state"]))
+            return memory
+    return None
+
+
+def freeze_retained_memory(driver: _Driver, task: AgentTask) -> None:
+    if task.metadata.get("session_memory_enabled"):
+        retained = _retained_memory(driver, task)
+        if retained is not None:
+            task.prompt_bundle = inject_session_memory_section(task.prompt_bundle, retained.render_as_system_context())
+
+
 def restore_memory(driver: _Driver) -> SessionMemory:
-    memory = session_memory(driver.task())
-    for (tid, stage, _), r in driver.state.boundaries.items():
-        if tid == driver.state.active_turn_id and stage == "session_memory_saved":
-            memory.state = SessionMemoryState.from_dict(copy_json(hydrate_boundary_data(driver, r)["state"]))
-    return memory
+    task = driver.task()
+    return _retained_memory(driver, task) or session_memory(task)
 
 
 def save_projection(driver: _Driver) -> None:

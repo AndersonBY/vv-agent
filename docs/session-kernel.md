@@ -742,8 +742,10 @@ recovery. A callback interrupted before its commit can run again; a recorded
 one never does.
 
 Session-memory extraction is a tools-free model operation with purpose
-`session_memory`. Its state is logged before the file is written atomically, so
-the file can be rebuilt from records.
+`session_memory`. The encrypted `session_memory_saved` boundary retains its
+state and extraction cursor. Each new turn in the same session loads that state
+when it freezes its prompt bundle. The session kernel keeps memory in the ledger
+and writes no plaintext workspace projection.
 
 Typed output checks and one tools-free repair use the `output_validation`
 helpers. The repair is a logged `output_repair` operation whose usage counts

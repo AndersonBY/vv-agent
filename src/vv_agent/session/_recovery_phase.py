@@ -241,7 +241,10 @@ class _Host:
         if isinstance(request, inputs.CommitInput):
             return driver.commit(request.records, request.input_ids, guarded=True)
         if isinstance(request, inputs.CompileTurn):
-            return driver.runtime.compile(request.content, request.turn_id, seed=request.seed, control=request.control)
+            task = driver.runtime.compile(request.content, request.turn_id, seed=request.seed, control=request.control)
+            if not request.control:
+                memory.freeze_retained_memory(driver, task)
+            return task
         if isinstance(request, inputs.ResolveModelSelection):
             client, resolved = driver.runtime.resolve_model(request.selection)
             return driver.runtime.model_binding(client, resolved)

@@ -29,6 +29,7 @@ from vv_agent.microcompaction import MicrocompactionPolicy
 from vv_agent.model_settings import ModelSettings
 from vv_agent.prompt import build_raw_system_prompt_bundle
 from vv_agent.runtime.context import ExecutionContext
+from vv_agent.session.surfaces import SessionDriver
 from vv_agent.tools import build_default_registry
 from vv_agent.types import AgentStatus, AgentTask, LLMResponse, Message
 from vv_agent.workspace import MemoryWorkspaceBackend
@@ -248,10 +249,15 @@ def test_runtime_routes_session_extraction_through_its_own_backend_model_pair(
 ) -> None:
     contract = _CONTRACT["session_extraction_route"]
     extraction_requests: list[LlmRequest] = []
+    primary_requests: list[LlmRequest] = []
 
     def extract(request: LlmRequest) -> LLMResponse:
         extraction_requests.append(request)
         return LLMResponse(content='[{"category":"decision","content":"route extraction separately","importance":8}]')
+
+    def answer(request: LlmRequest) -> LLMResponse:
+        primary_requests.append(request)
+        return LLMResponse("done")
 
     extraction_llm = ScriptedLLM(steps=[extract])
     resolved = ResolvedModelConfig(
@@ -265,7 +271,7 @@ def test_runtime_routes_session_extraction_through_its_own_backend_model_pair(
         routes={
             contract["model"]: (extraction_llm, resolved),
             "main-model": (
-                ScriptedLLM([LLMResponse("first run"), LLMResponse("done")]),
+                ScriptedLLM([answer, answer]),
                 ResolvedModelConfig(
                     backend="test",
                     requested_model="main-model",
@@ -278,31 +284,15 @@ def test_runtime_routes_session_extraction_through_its_own_backend_model_pair(
         default_model=contract["model"],
     )
 
-    def assert_current_run_is_frozen(request: LlmRequest) -> LLMResponse:
-        assert "route extraction separately" not in request.messages[0].content
-        return LLMResponse(content="first run")
-
-    def assert_new_run_loads_memory(request: LlmRequest) -> LLMResponse:
-        assert "route extraction separately" in request.messages[0].content
-        return LLMResponse(content="done")
-
-    runtime = KernelRuntime(
-        llm_client=ScriptedLLM(steps=[assert_current_run_is_frozen, assert_new_run_loads_memory]),
+    agent = Agent("memory-route", build_raw_system_prompt_bundle("system"), model="main-model")
+    config = RunConfig(
         model_provider=model_provider,
-        tool_registry=build_default_registry(),
-        default_workspace=tmp_path,
-    )
-    task = AgentTask(
-        task_id="session_memory_route",
-        model="main-model",
-        prompt_bundle=build_raw_system_prompt_bundle("system"),
-        user_prompt="remember this decision",
+        workspace=tmp_path,
         max_cycles=1,
         no_tool_policy="finish",
-        memory_compact_threshold=10_000,
+        session_memory_enabled=True,
         metadata={
-            "session_memory_enabled": True,
-            "session_memory_min_tokens": 1,
+            "session_memory_min_tokens": 250,
             "session_memory_min_text_messages": 1,
             "session_memory_extraction_backend": contract["backend"],
             "session_memory_extraction_model": contract["model"],
@@ -312,13 +302,32 @@ def test_runtime_routes_session_extraction_through_its_own_backend_model_pair(
         },
     )
 
-    result = runtime.run(task)
-    follow_up = runtime.run(task)
+    driver = SessionDriver()
+    sid = "session_memory_route"
+    try:
+        driver.create(sid, str(tmp_path))
+        result = driver.start(sid, agent, config, "remember this decision. " * 100, input_id="first").result(timeout=30)
+        follow_up = driver.start(sid, agent, config, "continue", input_id="second").result(timeout=30)
+        saved = [
+            row.record
+            for row in driver.store.read(sid).records
+            if row.record.kind == "boundary_recorded" and row.record.payload["stage"] == "session_memory_saved"
+        ]
+    finally:
+        driver.close()
 
-    assert result.status == AgentStatus.COMPLETED
-    assert follow_up.status == AgentStatus.COMPLETED
+    assert result.status == AgentStatus.COMPLETED, result.raw_result.error
+    assert follow_up.status == AgentStatus.COMPLETED, follow_up.raw_result.error
     assert set(model_provider.resolved_models) == {"main-model", contract["model"]}
     assert [request.model for request in extraction_requests] == [contract["request_model"]]
+    assert extraction_requests[0].metadata["vv_session"]["model_binding"]["backend"] == contract["backend"]
+    assert extraction_requests[0].tools == []
+    assert [request.model for request in primary_requests] == ["main-model", "main-model"]
+    first, second = (request.messages[0].content for request in primary_requests)
+    assert "route extraction separately" not in first
+    assert second.count("route extraction separately") == 1
+    assert len(saved) == 1 and "route extraction separately" not in saved[0].encode().decode()
+    assert not (tmp_path / ".memory").exists()
 
 
 class RecordingMemoryProvider:
