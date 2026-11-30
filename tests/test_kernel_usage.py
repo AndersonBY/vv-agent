@@ -1,6 +1,5 @@
 """The shared attempt ledger uses core values and the SDK consumes its result."""
 
-import json
 import subprocess
 import sys
 import textwrap
@@ -8,24 +7,12 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from support.s1_cycle_history import fold_cycle_history, write_cycle_history
 
 from vv_agent.kernel import _usage
-from vv_agent.kernel._records import InboxItem, Record, digest
-from vv_agent.kernel._reducer import Fold
+from vv_agent.kernel._records import InboxItem, digest
 
 _ROOT = Path(__file__).resolve().parents[1]
-_HISTORY = _ROOT / "tests/session/fixtures/step_cost_release_histories.json"
-
-
-def _history_state():
-    def unused(*args, **kwargs):
-        raise AssertionError("this history does not compact")
-
-    history = json.loads(_HISTORY.read_text())[-1]
-    records = [Record.parse(body.encode()) for body in history["records"]]
-    fold = Fold(normalize_memory_settings=unused, count_messages=unused)
-    state = fold.extend(records, consumed_inputs=[InboxItem(**r._payload["input"]) for r in records if r.kind == "input_applied"])
-    return state, next(iter(state.turns))
 
 
 @pytest.mark.parametrize("flags", [[], ["-S"]], ids=["normal", "no-site"])
@@ -35,6 +22,7 @@ def test_usage_core_imports_and_runs_without_outer_sdk(tmp_path, flags):
         import json
         import sys
         from pathlib import Path
+        from runpy import run_path
 
         root = Path(sys.argv[1])
         sys.path.insert(0, str(root / "src"))
@@ -47,8 +35,7 @@ def test_usage_core_imports_and_runs_without_outer_sdk(tmp_path, flags):
 
         sys.meta_path.insert(0, CoreOnly())
         from vv_agent.kernel import _usage
-        from vv_agent.kernel._records import Record, InboxItem
-        from vv_agent.kernel._reducer import Fold
+        fold_cycle_history = run_path(str(root / "tests/support/s1_cycle_history.py"))["fold_cycle_history"]
 
         fixture = json.loads((root / "tests/fixtures/parity/token_usage.json").read_text())
         case = fixture["normalization_cases"][0]
@@ -56,13 +43,7 @@ def test_usage_core_imports_and_runs_without_outer_sdk(tmp_path, flags):
         assert _usage.normalize_token_usage(values["raw_usage"], usage_source=values["usage_source_hint"],
                                             cache_status=values["cache_status_hint"]).to_dict() == case["expected"]
         assert _usage.model_usage({"prompt_tokens": 3, "session_elapsed_ms": 99}).provider_usage == {"prompt_tokens": 3}
-        history = json.loads((root / "tests/session/fixtures/step_cost_release_histories.json").read_text())[-1]
-        records = [Record.parse(body.encode()) for body in history["records"]]
-        def unused(*args, **kwargs):
-            raise AssertionError("history unexpectedly used compaction ports")
-        fold = Fold(normalize_memory_settings=unused, count_messages=unused)
-        state = fold.extend(records, consumed_inputs=[InboxItem(**r._payload["input"])
-                                                     for r in records if r.kind == "input_applied"])
+        state = fold_cycle_history(Path(sys.argv[2])).state
         usage, ledger = _usage.project_model_usage(state, next(iter(state.turns)))
         assert len(usage.model_calls) == len(ledger) == 2
         assert [c.cycle_index for c in usage.model_calls] == [1, 2]
@@ -78,7 +59,7 @@ def test_usage_core_imports_and_runs_without_outer_sdk(tmp_path, flags):
                    for name in sys.modules if name.startswith("vv_agent"))
     """)
     result = subprocess.run(
-        [sys.executable, "-I", *flags, "-B", "-c", script, str(_ROOT)],
+        [sys.executable, "-I", *flags, "-B", "-c", script, str(_ROOT), str(write_cycle_history(tmp_path))],
         cwd=tmp_path,
         capture_output=True,
         text=True,
@@ -101,8 +82,9 @@ def test_usage_facades_share_the_actual_core_functions_and_values():
     assert type(_usage.summarize_task_token_usage([])) is types.TaskTokenUsage
 
 
-def test_ledger_preserves_insertion_order_and_bills_every_started_receipt():
-    state, tid = _history_state()
+def test_ledger_preserves_insertion_order_and_bills_every_started_receipt(tmp_path):
+    state = fold_cycle_history(write_cycle_history(tmp_path)).state
+    tid = next(iter(state.turns))
     model_ids = [oid for oid, op in state.operations.items() if op.kind == "model"]
     oid, other_id = model_ids
     operation = state.operations[oid]
