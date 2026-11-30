@@ -726,13 +726,13 @@ def test_local_declaration_preserves_inbox_paging_and_consumption_order(store, t
                         InboxItem("stale-template", "follow_up", {"content": "old"}, "stale-turn", 0),
                         writer,
                     )
+                    template = driver._route_inbox_item(sid, replace(template, actor=actor))
                     content_ref = ContentRef.from_dict(template.payload["content"])
-                    for index in range(stale_input_count):
-                        input_id = f"stale-{index}"
-                        item = driver._route_inbox_item(sid, replace(template, input_id=input_id, actor=actor))
-                        tx.push(sid, item)
-                        writer.link_input_content(input_id, content_ref)
-                        writer.link_input_actor(input_id, actor_ref)
+                    stale_items = tuple(replace(template, input_id=f"stale-{index}") for index in range(stale_input_count))
+                    tx.push_many(sid, stale_items)
+                    for index, item in enumerate(stale_items):
+                        writer.link_input_content(item.input_id, content_ref)
+                        writer.link_input_actor(item.input_id, actor_ref)
                         atomic_write_ids[f"stale/{index}"] = transaction_id()
 
                     def record_delivery(point):
@@ -775,6 +775,7 @@ def test_local_declaration_preserves_inbox_paging_and_consumption_order(store, t
                 assert len(observed) == 1
                 assert any("Change direction now" in str(m.content) for m in observed[0].messages)
                 assert not store.peek_inbox(sid)
+                page_ids = {item.item.input_id for item in page}
                 consumed = [
                     (
                         r.seq,
@@ -783,8 +784,7 @@ def test_local_declaration_preserves_inbox_paging_and_consumption_order(store, t
                         r.record.payload["disposition"],
                     )
                     for r in records
-                    if r.record.kind == "input_applied"
-                    and r.record.payload["input"]["input_id"] in {i.item.input_id for i in page}
+                    if r.record.kind == "input_applied" and r.record.payload["input"]["input_id"] in page_ids
                 ]
                 stale_consumed = [row for row in consumed if row[2].startswith("stale-")]
                 assert [identity for _, _, identity, _ in stale_consumed] == [f"stale-{i}" for i in range(stale_input_count)]
