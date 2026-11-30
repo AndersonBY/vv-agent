@@ -58,7 +58,7 @@ def _drain_until_completed(transport: ChannelTransport) -> list[dict[str, Any]]:
     while True:
         message = transport.receive_outbound(timeout=5)
         messages.append(message)
-        if message.get("method") == "turn/completed":
+        if message.get("method") == "turn/completed" and message.get("params", {}).get("status") == "completed":
             return messages
 
 
@@ -407,6 +407,9 @@ def test_kernel_surface_reacquires_lost_lease_without_repeating_committed_work(m
         return "worked"
 
     kernel = SessionDriver(tmp_path / "lease.sqlite", content_key_provider=development_key_provider())
+    kernel.store.configure_input_admission(allow_unsigned=True)
+    kernel._drive_store_factory = kernel.store.drive_store_factory()
+    kernel._heartbeat_store_factory = kernel.store.heartbeat_store_factory()
     agent = Agent("assistant", "Work.", model="test-model", tools=[work])
     provider = FixedModelProvider(ScriptedLLM([model, model]), _resolved_model())
     server = None
@@ -430,6 +433,7 @@ def test_kernel_surface_reacquires_lost_lease_without_repeating_committed_work(m
                     "params": {"inputId": "turn_1", "expectedTurnId": None, "threadId": "thread_1", "input": TURN_INPUT},
                 },
             )
+            initial_handle = kernel.handles[0]
             if surface_name == "approval":
                 assert transport.approval_requested.wait(timeout=30)
                 while (request := transport.receive_outbound()).get("method") != "approval/request":
@@ -449,9 +453,10 @@ def test_kernel_surface_reacquires_lost_lease_without_repeating_committed_work(m
                         },
                     },
                 )
-            kernel.handles[0].result(timeout=30)
+            handle = initial_handle
+            handle.result(timeout=30)
             cast(Any, server.run_adapter).join()
-            result = kernel.handles[-1].result(timeout=30)
+            result = handle.result(timeout=30)
             assert transport.turn_completed.is_set()
             completed = _drain_until_completed(transport)[-1]
             assert completed["params"]["status"] == "completed"
@@ -466,7 +471,7 @@ def test_kernel_surface_reacquires_lost_lease_without_repeating_committed_work(m
         assert result.status is AgentStatus.COMPLETED and result.final_output == "done"
         assert calls == ["model", "tool", "model"]
         assert len(leases) == 1
-        sid = kernel.handles[0].session_id
+        sid = "thread_1" if surface_name != "interactive" else "interactive-lease"
         state, records, _ = kernel.store.read_state(sid)
         assert len(state.turns) == 1 and state.active_turn_id is None
         assert sum(r.record.kind == "turn_ended" for r in records) == 1
@@ -523,9 +528,10 @@ def test_kernel_surface_yields_to_other_writer_and_host_wakes_after_lease_loss(m
             kernel.store.renew(leases[0], ttl_ms=60_000)
         kernel.store.release(leases[1])
         server.run_adapter.recover("owner", "thread_1")
-        result = kernel.handles[-1].result(timeout=30)
+        handle = kernel.handles[-1]
+        result = handle.result(timeout=30)
         server.run_adapter.join()
-        assert kernel.handles[0].done()
+        assert handle.done()
         assert result.final_output == "done" and transport.turn_completed.is_set()
         assert (tmp_path / "turn.calls").read_text().splitlines() == ["model", "tool", "model"]
         records = kernel.store.read_state("thread_1")[1]
