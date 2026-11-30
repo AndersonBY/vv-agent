@@ -3616,6 +3616,7 @@ class SQLSessionTx:
                 return CommitReceipt(commit_id, stored_sequences, old[0][2], True)
             s._require_worker_accepts_row(row)
             if prepared_prefix is not None:
+                assert prepared_version is not None
                 if row[0] != prepared_version[0]:
                     raise SequenceConflict("session head changed during append preparation")
                 # Revalidate the immutable ledger and admission proofs after
