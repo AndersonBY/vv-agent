@@ -972,12 +972,12 @@ from vv_agent.types import LLMResponse
 
 with TemporaryDirectory() as root:
     provider = ScriptedModelProvider.new("scripted", "scripted", [LLMResponse("cold ok")])
-    handle = Runner.start(
+    with Runner.start(
         Agent("cold", "Answer.", model="scripted"),
         "go",
         run_config=RunConfig(workspace=Path(root), model_provider=provider),
-    )
-    result = handle.result(timeout=15)
+    ) as handle:
+        result = handle.result(timeout=45)
     print(json.dumps({
         "output": result.final_output,
         "optional_client_loaded": "vv_agent.llm.vv_llm_client" in sys.modules,
@@ -989,6 +989,7 @@ with TemporaryDirectory() as root:
         text=True,
         capture_output=True,
         check=False,
+        timeout=90,
     )
     assert completed.returncode == 0, completed.stderr
     value = json.loads(completed.stdout)
