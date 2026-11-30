@@ -471,8 +471,7 @@ def test_historical_oversize_form_remains_parked_and_reports_explicit_error(stor
                     (store.tenant_id, THREAD),
                 )
                 link_rows = store._rows(
-                    "SELECT content_id,record_seq,input_id,slot FROM sk_content_link "
-                    "WHERE tenant_id=%s AND session_id=%s",
+                    "SELECT content_id,record_seq,input_id,slot FROM sk_content_link WHERE tenant_id=%s AND session_id=%s",
                     (store.tenant_id, THREAD),
                 )
                 provider = AUTHOR["fixture_key_provider_for_store"](historical)
