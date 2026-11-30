@@ -224,7 +224,7 @@ def test_writer_command_digest_matches_canonical_fixture_inside_caller_transacti
             assert first == second == vector["command_digest"]
             assert prepared == preparation["prepared_command_digest"]
             assert other_policy != first
-            assert provider.unwrap_calls == unwraps_before + 4
+            assert provider.unwrap_calls == unwraps_before
             assert provider.generate_calls == 1
         with pytest.raises(RuntimeError, match="open transaction"):
             writer.command_digest(
