@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import cast
+from unittest.mock import Mock
 
 import pytest
 from support import FixedModelProvider
@@ -29,6 +30,7 @@ from vv_agent.app_server import (
     TurnStartParams,
     TurnSteerParams,
 )
+from vv_agent.app_server.client import run_debug_message
 from vv_agent.app_server.schema import CLIENT_METHOD_SPECS
 from vv_agent.config import EndpointConfig, EndpointOption, ResolvedModelConfig
 from vv_agent.llm import ScriptedLLM
@@ -283,11 +285,15 @@ def test_client_resolves_approval_through_stable_request_method() -> None:
     resolutions: list[dict[str, object]] = []
     while True:
         message = client.next_message(timeout=30)
+        params = message.get("params")
         if message.get("method") == "approval/resolved":
-            params = message.get("params")
             assert isinstance(params, dict)
             resolutions.append(params)
-        if message.get("method") == "turn/completed":
+        if (
+            message.get("method") == "turn/completed"
+            and isinstance(params, dict)
+            and params.get("status") in {"completed", "failed"}
+        ):
             break
 
     assert calls == ["ran"]
@@ -299,6 +305,22 @@ def test_client_resolves_approval_through_stable_request_method() -> None:
     metadata = cast(dict[str, object], raw_metadata)
     assert metadata["ticket"] == 7
     assert client.close() is True
+
+
+def test_debug_client_responds_to_approval_and_waits_for_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = Mock(spec=AppServerClient)
+    client.start_thread.return_value = {"threadId": "thread_1"}
+    messages = [
+        {"method": "approval/request", "id": "approval_1"},
+        {"method": "turn/completed", "params": {"status": "interrupted"}},
+        {"method": "turn/completed", "params": {"status": "completed"}},
+    ]
+    client.next_message.side_effect = messages
+    monkeypatch.setattr(AppServerClient, "for_host", lambda *_args, **_kwargs: client)
+
+    assert run_debug_message("run approval tool") == messages
+    client.send_response.assert_called_once_with("approval_1", {"decision": "allow", "reason": "Approved by the debug client."})
+    client.close.assert_called_once_with()
 
 
 def test_client_facade_covers_stable_method_inventory() -> None:

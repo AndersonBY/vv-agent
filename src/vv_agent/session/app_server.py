@@ -1060,39 +1060,44 @@ class _KernelRunAdapter(RunAdapter):
         if not rows:
             return through_seq is None and self._publish_child_wait(sid, store, position)
         notifications: list[tuple[int, str, dict[str, Any]]] = []
+        approval_owners: dict[int, str] = {}
         user_wait = False
         state, all_records, _ = store.read_state(sid)
+        snapshot = (state, all_records, 0)
         runtime = self._store._runtime_view(sid, store=store)
         for stored in rows:
             record = stored.record
-            if record.kind == "op_parked":
-                handle = record._payload["handle"]
-                if handle["kind"] == "child" and not handle["background"]:
-                    position.child_wait_pending = True
-            parked_for_user = record.kind == "turn_parked" or (
-                record.kind == "op_parked" and record._payload["handle"]["kind"] == "user"
-            )
+            handle = record._payload["handle"] if record.kind == "op_parked" else {}
+            kind = handle.get("kind")
+            if kind == "child" and not handle["background"]:
+                position.child_wait_pending = True
+            parked_for_user = record.kind == "turn_parked" or kind == "user"
             user_wait |= parked_for_user
             if position.implicit_child:
                 continue
             if record.kind == "turn_started":
                 self._ensure_turn_connection(sid, record.turn_id, store=store)
                 notifications.append((stored.seq, "turn/started", {"threadId": sid, "turnId": record.turn_id}))
-            elif parked_for_user:
-                result = project_result(store, sid, record.turn_id, runtime=runtime, snapshot=(state, all_records, 0))
-                notifications.append(
-                    (
-                        stored.seq,
-                        "thread/status/changed",
-                        thread_status(
-                            self.kernel,
-                            sid,
-                            snapshot=(state, all_records, 0),
-                            clock=self.clock,
-                            store=store,
-                        ),
-                    )
-                )
+            elif parked_for_user or kind == "approval":
+                pending = None
+                if kind == "approval":
+                    request_id = handle["request_id"]
+                    pending = self._router.get_pending_server_request(RequestId(request_id))
+                    if (
+                        pending is None
+                        or pending.method != "approval/request"
+                        or (pending.params or {}).get("threadId") != sid
+                        or (pending.params or {}).get("turnId") != record.turn_id
+                    ):
+                        continue
+                status = thread_status(self.kernel, sid, snapshot=snapshot, clock=self.clock, store=store)
+                if pending is not None:
+                    form = status["pendingInteraction"]
+                    if status["waitKind"] != "approval" or form is None or form.get("requestId") != handle["request_id"]:
+                        continue
+                    approval_owners[stored.seq] = pending.connection_id
+                result = project_result(store, sid, record.turn_id, runtime=runtime, snapshot=snapshot)
+                notifications.append((stored.seq, "thread/status/changed", status))
                 notifications.append(
                     (
                         stored.seq,
@@ -1159,8 +1164,13 @@ class _KernelRunAdapter(RunAdapter):
             )
         position.seq = max(position.seq, rows[-1].seq)
         rank = {"turn/started": 0, "turn/completed": 2}
-        for _, method, params in sorted(notifications, key=lambda entry: (entry[0], rank.get(entry[1], 1))):
-            self._notify_subscribers(sid, method, params)
+        for seq, method, params in sorted(notifications, key=lambda entry: (entry[0], rank.get(entry[1], 1))):
+            owner = approval_owners.get(seq)
+            if owner is not None and method in {"thread/status/changed", "turn/completed"}:
+                if self._state_manager.is_subscribed(sid, owner):
+                    self._router.send_notification(owner, method, params)
+            else:
+                self._notify_subscribers(sid, method, params)
         if user_wait:
             self._notify_ancestor_wait_status(sid, all_records[0].record._payload.get("parent_session_id"), store)
         for turn_id in {row.record.turn_id for row in rows if row.record.kind == "turn_ended"}:

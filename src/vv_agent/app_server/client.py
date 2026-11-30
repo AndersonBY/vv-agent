@@ -264,7 +264,12 @@ def run_debug_message(message: str) -> list[dict[str, object]]:
                     item["id"],
                     {"decision": "allow", "reason": "Approved by the debug client."},
                 )
-            if item.get("method") == "turn/completed":
+            params = item.get("params")
+            if (
+                item.get("method") == "turn/completed"
+                and isinstance(params, dict)
+                and params.get("status") in {"completed", "failed"}
+            ):
                 return outbound
     finally:
         client.close()

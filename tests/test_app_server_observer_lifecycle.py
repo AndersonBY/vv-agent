@@ -619,7 +619,12 @@ def test_reconnect_while_model_runs_moves_live_owner_without_duplicate_approval(
                 "result": {"decision": "allow", "reason": "reconnected owner"},
             },
         )
-        _until(reconnected, lambda message: message.get("method") == "turn/completed")
+        _until(
+            reconnected,
+            lambda message: (
+                message.get("method") == "turn/completed" and message.get("params", {}).get("status") in {"completed", "failed"}
+            ),
+        )
         assert calls == ["ran"]
 
 

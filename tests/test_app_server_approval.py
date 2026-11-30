@@ -55,6 +55,13 @@ def test_app_server_approval_allow_runs_tool_and_completes_turn() -> None:
     assert approval_request["method"] == "approval/request"
     assert approval_params["toolName"] == "dangerous_tool"
     assert calls == []
+    parked = _drain_until_turn_status(transport, "interrupted")
+    assert any(
+        message.get("method") == "thread/status/changed"
+        and cast(dict[str, object], message["params"])["status"] == "approval_wait"
+        for message in parked
+    )
+    assert server.router.pending_server_request_count() == 1 and calls == []
 
     _send(
         transport,
@@ -710,7 +717,7 @@ def test_app_server_approval_deadline_is_retained_after_subscriber_disconnect(su
     started = _drain_until(observer, lambda message: message.get("method") == "turn/started")
     observer_before_disconnect = _drain_available(observer)
     assert cast(dict[str, object], started["params"])["turnId"] == thread_id + "/turn/turn_1"
-    assert not any(message.get("method") == "approval/request" for message in observer_before_disconnect)
+    assert not any(message.get("method") in {"approval/request", "turn/completed"} for message in observer_before_disconnect)
     state, _, _ = surface.store.read_state(thread_id)
     deadline_ms = next(iter(state.waits.values()))["deadline_ms"]
     now_ms = [deadline_ms - 1]
@@ -1344,7 +1351,12 @@ def _drain_until_turn_completed(transport: ChannelTransport, *, timeout: float =
     while True:
         message = transport.receive_outbound(timeout=max(0.0, deadline - time.monotonic()))
         outbound.append(message)
-        if message.get("method") == "turn/completed":
+        params = message.get("params")
+        if (
+            message.get("method") == "turn/completed"
+            and isinstance(params, dict)
+            and params.get("status") in {"completed", "failed"}
+        ):
             return outbound
 
 
