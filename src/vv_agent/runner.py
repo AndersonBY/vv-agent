@@ -30,7 +30,9 @@ def _finish_run(handle: RunHandle) -> RunResult:
         result = handle.result()
         registration = handle.kernel._runtimes.get(handle.session_id)
         if registration is not None and registration.config.event_store_fail_closed:
-            handle.kernel._worker.post_observation(handle.kernel._observe_with_driver)
+            observer = handle.kernel._worker.support.observe
+            if observer is not None:
+                handle.kernel._worker.post_observation(observer)
             handle.kernel._worker.wait_idle()
             failure = handle.kernel._terminal_failure(handle.session_id, handle.run_id)
             if failure is not None:
