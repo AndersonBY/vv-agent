@@ -56,7 +56,9 @@ class Opaque:
 
     @contextmanager
     def atomic(self):
-        with self._store.atomic() as tx:
+        # The driver supplies the content adapter, which needs the concrete SQL transaction.
+        base = self._store._store if isinstance(self._store, _ContentSessionStoreAdapter) else self._store
+        with base.atomic() as tx:
             yield PlainTx(tx) if self._plain else tx
 
 
@@ -527,7 +529,7 @@ def test_private_file_renew_boundary_keeps_commit_precheck_nonblocking(tmp_path,
 
         @contextmanager
         def renewal_store():
-            with SQLiteStore.standalone(str(database)) as renewal:
+            with store.heartbeat_store() as renewal:
                 renewal_threads.append(threading.get_ident())
                 renewal_connections.append(id(renewal.connection))
                 yield renewal
@@ -553,7 +555,7 @@ def test_private_file_renew_boundary_keeps_commit_precheck_nonblocking(tmp_path,
         heartbeat.start()
         closer = threading.Thread(target=heartbeat.close, daemon=True)
         try:
-            assert entered.wait(5)
+            assert entered.wait(5), heartbeat.heartbeat_error
             assert renewal_threads == [renewal_threads[0]]
             assert renewal_threads[0] != threading.get_ident()
             assert renewal_connections[0] != id(store.connection)
@@ -567,7 +569,10 @@ def test_private_file_renew_boundary_keeps_commit_precheck_nonblocking(tmp_path,
             assert closer.is_alive(), "close returned while a committed renewal was still in flight"
         finally:
             finish.set()
-            closer.join(5)
+            if closer.ident is None:
+                heartbeat.close()
+            else:
+                closer.join(5)
         assert not closer.is_alive()
         assert heartbeat.latest_poll is receipts[-1]
         assert heartbeat.lease is receipts[-1].lease
