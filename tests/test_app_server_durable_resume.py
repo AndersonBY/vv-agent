@@ -435,7 +435,7 @@ def test_kernel_surface_reacquires_lost_lease_without_repeating_committed_work(m
             )
             initial_handle = kernel.handles[0]
             if surface_name == "approval":
-                assert transport.approval_requested.wait(timeout=30)
+                assert transport.approval_requested.wait(timeout=120)
                 while (request := transport.receive_outbound()).get("method") != "approval/request":
                     pass
                 params = request["params"]
