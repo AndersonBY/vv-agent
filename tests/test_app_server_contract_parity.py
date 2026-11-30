@@ -118,12 +118,18 @@ def test_tool_lifecycle_app_server_projection_matches_shared_fixture():
     ) as (_server, messages):
         started = [m for m in messages if m.get("method") == "item/started" and m["params"]["type"] == "toolCall"]
         completed = [m for m in messages if m.get("method") == "item/completed" and m["params"]["type"] == "toolCall"]
-        assert started == contract["executed"]["startedNotifications"]
+        expected_started = deepcopy(contract["executed"]["startedNotifications"])
+        for notification in started + expected_started:
+            notification["params"]["createdAt"] = 1041.102
+            notification["params"]["updatedAt"] = 1041.102
+        assert started == expected_started
         lifecycle = deepcopy(completed)
         expected_lifecycle = deepcopy(contract["executed"]["completedNotifications"][:1])
         # This case has a one-cycle "child"; the canonical producer has a two-cycle "worker".
         # Compare their common lifecycle, then verify this producer's own immutable result bytes.
         for notification in lifecycle + expected_lifecycle:
+            notification["params"]["createdAt"] = 1041.102
+            notification["params"]["updatedAt"] = 1041.102
             notification["params"]["payload"].pop("result")
         assert lifecycle == expected_lifecycle
         assert all(m["params"]["payload"]["executionStarted"] for m in completed)
