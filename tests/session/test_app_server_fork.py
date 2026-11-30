@@ -1,12 +1,17 @@
 """Fork creation and inherited context work on every SQL backend."""
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from hashlib import sha256
+from threading import Event
 from time import monotonic, sleep
+
+import pytest
 
 from vv_agent import Agent, RunConfig, ScriptedModelProvider, ThreadForkParams
 from vv_agent.app_server import AppServer, AppServerClient, ChannelTransport, DefaultAppServerHost
 from vv_agent.kernel._content import Principal
+from vv_agent.kernel._postgres import _PostgresContentBackend
 from vv_agent.kernel._requirements import SessionRequirements
 from vv_agent.memory import MemoryManager
 from vv_agent.model import ModelRef
@@ -27,6 +32,7 @@ from vv_agent.session.surfaces import _verified_routing_cache
 from vv_agent.types import LLMResponse, Message, ToolArtifactRef, ToolCall
 from vv_agent.workspace.local import LocalWorkspaceBackend
 
+from .conftest import open_store
 from .helpers import create_fixture_session, wrap_fixture_store
 from .test_compaction import SUMMARY, tool_history
 
@@ -98,6 +104,47 @@ def run_turn(server, sid, identity, expected=None):
 
 def set_write_level(store, level):
     store._rows("UPDATE sk_settings SET write_level=%s WHERE singleton=1", (level,))
+
+
+@pytest.mark.postgres
+def test_turn_start_leaves_session_unlocked_while_waiting_for_content_key(store, database, tmp_path, monkeypatch):
+    provider = ScriptedModelProvider.new("test", "base", [])
+    host = DefaultAppServerHost(agent=Agent("test", "Be precise."), run_config=RunConfig(model_provider=provider))
+    server = server_for(store, host, tmp_path / "lock-order-keys.sqlite3")
+    try:
+        send(server, "create", "thread/start", {"inputId": "source"})
+        monkeypatch.setattr(server.run_adapter, "recover", lambda *args: None)
+        key_requested = Event()
+        fetchone = _PostgresContentBackend.fetchone
+
+        def observe_key_lock(self, query, params=()):
+            if "FROM sk_session_key " in query and query.endswith("FOR UPDATE"):
+                key_requested.set()
+            return fetchone(self, query, params)
+
+        monkeypatch.setattr(_PostgresContentBackend, "fetchone", observe_key_lock)
+        with ThreadPoolExecutor(1) as pool, open_store(database) as ledger:
+            with ledger.atomic():
+                scope = (ledger.tenant_id, "source")
+                ledger._one("SELECT 1 FROM sk_session_key WHERE tenant_id=%s AND session_id=%s FOR UPDATE", scope)
+                pending = pool.submit(
+                    send,
+                    server,
+                    "turn",
+                    "turn/start",
+                    {
+                        "threadId": "source",
+                        "inputId": "start",
+                        "expectedTurnId": None,
+                        "input": [{"type": "text", "text": "start"}],
+                    },
+                )
+                assert key_requested.wait(5)
+                # The ledger needs this lock to finish append, and renewal uses the same row.
+                ledger._one("SELECT 1 FROM sk_session WHERE tenant_id=%s AND session_id=%s FOR NO KEY UPDATE NOWAIT", scope)
+            assert pending.result(timeout=10)["accepted"]
+    finally:
+        server.kernel.close()
 
 
 def test_selected_model_settings_limits_and_clear_are_frozen_default(store, tmp_path, monkeypatch):

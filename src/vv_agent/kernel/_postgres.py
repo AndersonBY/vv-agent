@@ -623,6 +623,8 @@ class PostgresStore(SQLStore):
     # Session keys never change. This still serializes writers while allowing
     # child inserts to retain their parent foreign-key KEY SHARE locks.
     lock_clause = " FOR NO KEY UPDATE"
+    # Readers pin the ceiling against configuration updates and can coexist.
+    write_ceiling_lock_clause = " FOR SHARE"
     _worker_handler_filter_sql = (
         "(s.handler_version IS NULL OR s.handler_version IN (SELECT jsonb_array_elements_text(%s::jsonb)))"
     )

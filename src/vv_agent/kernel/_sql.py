@@ -381,6 +381,7 @@ class SQLStore:
     """One connection per thread. atomic() nests as a savepoint in host transactions."""
 
     lock_clause = ""
+    write_ceiling_lock_clause = ""
     _worker_handler_filter_sql = (
         "(s.handler_version IS NULL OR s.handler_version IN (SELECT CAST(value AS TEXT) FROM json_each(%s)))"
     )
@@ -635,7 +636,7 @@ class SQLStore:
 
     def _write_ceiling(self) -> int:
         """Read and lock the database-wide write ceiling inside the caller transaction."""
-        rows = self._rows(f"SELECT storage_major,write_level FROM sk_settings WHERE singleton=1{self.lock_clause}")
+        rows = self._rows(f"SELECT storage_major,write_level FROM sk_settings WHERE singleton=1{self.write_ceiling_lock_clause}")
         if len(rows) != 1 or rows[0][0] != "S1":
             raise LedgerIntegrityError("settings do not identify an S1 store")
         return _level(rows[0][1], "write_level")

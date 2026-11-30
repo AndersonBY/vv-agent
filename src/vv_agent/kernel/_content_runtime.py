@@ -612,6 +612,16 @@ class SessionContentWriter:
     def create_session_key(self):
         return self._durable.create_session_key(self.tenant_id, self.session_id)
 
+    def _lock_existing_session_key(self) -> None:
+        """Take the content publication lock without reading or unwrapping the key."""
+        self.tx._active()
+        backend = self._durable._backend
+        if backend.lock_clause:
+            backend.fetchone(
+                f"SELECT 1 FROM sk_session_key WHERE tenant_id={{p}} AND session_id={{p}}{backend.lock_clause}",
+                (self.tenant_id, self.session_id),
+            )
+
     def command_digest(
         self,
         *,

@@ -1629,6 +1629,7 @@ class _KernelRunAdapter(RunAdapter):
                 state, records, _ = self.kernel.store.read_state(thread_id)
                 try:
                     with self.kernel.store.atomic() as tx:
+                        writer = self.kernel._input_admission_writer(tx, thread_id)
                         tx.lock_session(thread_id)
                         previous_registration = self.kernel._runtimes.get(thread_id)
                         if self.kernel.store.lease_status(thread_id)[0] != records[-1].seq:
@@ -1687,6 +1688,7 @@ class _KernelRunAdapter(RunAdapter):
                             actor=actor,
                             actor_subject_id="app-server",
                             registration=start_registration,
+                            writer=writer,
                         )
                         break
                 except BaseException:
@@ -2120,6 +2122,7 @@ class _KernelRunAdapter(RunAdapter):
                 if (position.head_seq, position.inbox_seq) != (head, watermark):
                     continue
                 with self.kernel.store.atomic() as tx:
+                    writer = self.kernel._input_admission_writer(tx, thread_id)
                     tx.lock_session(thread_id)
                     position = self.kernel.store.read(thread_id, after_seq=head, through_seq=head, limit=1)
                     if (position.head_seq, position.inbox_seq) != (head, watermark):
@@ -2137,6 +2140,7 @@ class _KernelRunAdapter(RunAdapter):
                         item,
                         actor=actor,
                         actor_subject_id="app-server",
+                        writer=writer,
                     )
                     break
         except Conflict as exc:

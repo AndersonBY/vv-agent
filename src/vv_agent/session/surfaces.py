@@ -2704,6 +2704,7 @@ class SessionDriver:
 
         armed = replace(registration, armed=True)
         with self.store.atomic() as tx:
+            writer = self._input_admission_writer(tx, sid)
             ceiling = cast(Any, self.store)._write_ceiling()
             tx.lock_session(sid)
             previous_registration = self._runtimes.get(sid)
@@ -2724,6 +2725,7 @@ class SessionDriver:
                     actor_subject_id=actor_subject_id,
                     registration=armed,
                     ceiling=ceiling,
+                    writer=writer,
                 )
                 token = armed.config.cancellation_token
                 if token is not None and token.cancelled:
@@ -2735,6 +2737,7 @@ class SessionDriver:
                         actor_subject_id="run-handle",
                         registration=armed,
                         ceiling=ceiling,
+                        writer=writer,
                     )
             except BaseException:
                 if self._runtimes.get(sid) is armed:
@@ -2859,6 +2862,12 @@ class SessionDriver:
         self._notify_session(sid)
         return receipt
 
+    def _input_admission_writer(self, tx, sid: str) -> SessionContentWriter:
+        writer = SessionContentWriter.bind(tx, tenant_id=self.tenant_id, session_id=sid)
+        # Ledger commits publish encrypted content before locking the session row.
+        writer._lock_existing_session_key()
+        return writer
+
     def _push_in_transaction(
         self,
         tx,
@@ -2869,9 +2878,11 @@ class SessionDriver:
         actor_subject_id: str = "local",
         registration: _RuntimeRegistration | None = None,
         ceiling: int | None = None,
+        writer: SessionContentWriter | None = None,
     ):
         _reject_public_provider_ingress(item, actor=actor, actor_subject_id=actor_subject_id)
-        writer = SessionContentWriter.bind(tx, tenant_id=self.tenant_id, session_id=sid)
+        if writer is None:
+            writer = self._input_admission_writer(tx, sid)
         item = self._route_inbox_item(sid, item, registration=registration, ceiling=ceiling)
         item = self._prepare_item(sid, item, writer)
         persisted = False
@@ -3171,6 +3182,7 @@ class SessionDriver:
         state, _, _ = captured[target.session_id]
         validate_reply(state, target.session_id, target, answer)
         with self.store.atomic() as tx:
+            self._input_admission_writer(tx, target.session_id)
             # Prepare outside row locks; recheck the captured heads before mutation.
             for identity in [sid, *chain]:
                 tx.lock_session(identity)
