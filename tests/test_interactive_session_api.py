@@ -27,6 +27,7 @@ from vv_agent.constants import CREATE_SUB_TASK_TOOL_NAME
 from vv_agent.guardrails import GuardrailResult
 from vv_agent.llm import LlmRequest
 from vv_agent.runtime.hooks import BaseRuntimeHook, BeforeLLMEvent
+from vv_agent.session.projection import hydrate_record_payload, hydration_for_session_store
 from vv_agent.types import LLMResponse, SubAgentConfig, ToolCall
 
 
@@ -356,7 +357,13 @@ def test_interactive_client_preserves_complete_public_agent(surface, tmp_path: P
     assert configured_child.description == "Research the request."
 
 
-def test_interactive_client_preserves_public_agent_handoff(surface, tmp_path: Path) -> None:
+@pytest.fixture
+def l2_surface(surface):
+    surface.store._rows("UPDATE sk_settings SET write_level=2 WHERE singleton=1")
+    return surface
+
+
+def test_interactive_client_preserves_public_agent_handoff(l2_surface, tmp_path: Path) -> None:
     provider = ScriptedModelProvider.new(
         "test",
         "shared-model",
@@ -518,7 +525,7 @@ def test_interactive_live_steer_and_durable_follow_up(surface, tmp_path):
 
 
 @pytest.mark.capability("interactive")
-def test_interactive_child_wait_reply_keeps_child_identity(surface, tmp_path):
+def test_interactive_child_wait_reply_keeps_child_identity(l2_surface, tmp_path):
     from vv_agent.types import ToolDirective, ToolExecutionResult
 
     @function_tool
@@ -546,11 +553,11 @@ def test_interactive_child_wait_reply_keeps_child_identity(surface, tmp_path):
     assert wait["question"] == "Need child input" and wait["session_id"] != session.session_id
     final = session.continue_run("child answer")
     assert final.run_id == first.run_id and final.final_output == "parent done"
-    child_state = surface.store.read_state(wait["session_id"])[0]
+    child_state = l2_surface.store.read_state(wait["session_id"])[0]
     assert len(child_state.turns) == 1 and child_state.active_turn_id is None
 
 
-def test_interactive_sequential_children_complete_in_one_prompt(surface, tmp_path):
+def test_interactive_sequential_children_complete_in_one_prompt(l2_surface, tmp_path):
     child = Agent("worker", "Work.", model="m")
     provider = ScriptedModelProvider.new(
         "test",
@@ -566,12 +573,12 @@ def test_interactive_sequential_children_complete_in_one_prompt(surface, tmp_pat
     client = InteractiveAgentClient(options=AgentSessionOptions(model_provider=provider, workspace=tmp_path))
     session = client.create_session(agent=Agent("parent", "Delegate.", model="m", tools=[child.as_tool()]))
     assert session.prompt("go").final_output == "parent done"
-    ids = surface.store.list_sessions()
+    ids = l2_surface.store.list_sessions()
     assert len(ids) == 3
-    assert all(surface.store.read_state(sid)[0].active_turn_id is None for sid in ids)
+    assert all(l2_surface.store.read_state(sid)[0].active_turn_id is None for sid in ids)
 
 
-def test_interactive_background_child_runs_independently(surface, tmp_path):
+def test_interactive_background_child_runs_independently(l2_surface, tmp_path):
     import threading
 
     entered, release, finished = threading.Event(), threading.Event(), threading.Event()
@@ -597,13 +604,16 @@ def test_interactive_background_child_runs_independently(surface, tmp_path):
     finally:
         release.set()
     assert finished.wait(3)
-    for handle in client.driver.handles:
-        handle.join(3)
-    children = [sid for sid in surface.store.list_sessions() if sid != session.session_id]
-    assert len(children) == 1
-    state, records, _ = surface.store.read_state(children[0])
+    store = l2_surface.store
+    (child_id,) = (sid for sid in store.list_sessions() if sid != session.session_id)
+    parent = next(handle for handle in client.driver.handles if handle.session_id == session.session_id)
+    child = parent.runtime.child_tasks(store, session.session_id).wait(child_id, timeout=10)
+    assert child is not None and child.outcome.status is AgentStatus.COMPLETED
+    state, records, _ = store.read_state(child_id)
+    assert child.session_id == child_id and records[0].record.payload["parent_session_id"] == session.session_id
     assert state.active_turn_id is None
-    assert any(r.record.kind == "turn_ended" and r.record._payload["result"] == "child done" for r in records)
+    (terminal,) = (row for row in records if row.record.kind == "turn_ended")
+    assert hydrate_record_payload(terminal, hydration_for_session_store(store, child_id))["result"] == "child done"
 
 
 @pytest.mark.capability("interactive")
