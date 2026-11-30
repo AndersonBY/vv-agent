@@ -261,6 +261,9 @@ def fork_thread(kernel, host, params, principal: PrincipalInput | None = None):
             source_workspace = page.records[0].record._payload["workspace"]
 
             def destination_spec(writer):
+                # A concurrent creator can commit after the initial receipt check.
+                if _replay(kernel, sid, params) is not None:
+                    raise Conflict("fork destination already exists")
                 source_content.assert_record(1, source_principal["attributes"], SESSION_PRINCIPAL_ATTRIBUTES)
                 source_content.assert_record(1, source_workspace, SESSION_WORKSPACE)
                 workspace = writer.copy_json_from(source_content, source_workspace)

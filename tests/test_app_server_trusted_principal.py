@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 from session.app_server_s1_helpers import bind_development_content
+from session.test_sql_ledger_integrity import Signer
 
 from vv_agent import Agent, RunConfig, ScriptedModelProvider
 from vv_agent.app_server import AppServer, ChannelTransport, DefaultAppServerHost
@@ -102,6 +103,8 @@ def _app_server(
 ) -> tuple[AppServer, ChannelTransport, SQLiteStore]:
     root_store = SQLiteStore(str(database))
     root_store.install_schema()
+    root_store.configure_input_admission(Signer())
+    root_store._rows("UPDATE sk_settings SET write_level=2 WHERE singleton=1")
     bind_development_content(root_store)
     store = root_store.for_tenant(principal["tenant_id"] if principal is not None else "tenant-a")
     transport = ChannelTransport(connection_id=connection_id)
@@ -195,6 +198,7 @@ def test_trusted_principal_reaches_creation_and_all_durable_write_paths(tmp_path
             {"inputId": "thread", "agentKey": "default", "cwd": str(tmp_path)},
             observed=observed,
         )
+        assert "result" in started, started
         thread_id = started["result"]["threadId"]
         creation = server.kernel.store.read(thread_id, limit=1).records[0].record.payload
         _assert_principal(creation["principal"])

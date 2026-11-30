@@ -695,7 +695,12 @@ def test_wrong_turn_response_leaves_pending_and_does_not_run_tool(tmp_path) -> N
         assert server.kernel.store.read_input(thread_id, f"approval/{unknown_request_id}/answer") is None
 
         assert server.router.cancel_server_request(RequestId(unknown_request_id))
-        server.wake(thread_id)
+        server.processor.disconnect_connection(transport.connection_id)
+        transport = ChannelTransport(connection_id="tenant-a-reconnected")
+        server.router.register_transport(transport)
+        _initialize(server, transport)
+        resumed = _request(server, transport, 3, "thread/resume", {"threadId": thread_id})
+        assert "result" in resumed, resumed
         pending = _wait_for_pending(server.router, RequestId(request_id))
         assert pending.params is not None
         assert pending.params["turnId"] == turn_id
