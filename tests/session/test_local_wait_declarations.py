@@ -532,7 +532,8 @@ def test_steer_held_fact_matches_real_core_apply_input(one_turn, target_tid, gen
 
 
 @pytest.mark.parametrize("entry", ["runner", "interactive", "app_server"])
-def test_local_declaration_preserves_inbox_paging_and_consumption_order(store, tmp_path, monkeypatch, entry):
+@pytest.mark.parametrize("declared", [False, True], ids=["undeclared", "declared"])
+def test_local_declaration_preserves_inbox_paging_and_consumption_order(store, tmp_path, monkeypatch, entry, declared):
     assemble = assemble_child_specs
     stale_input_count = 255
     page_limit = stale_input_count + 2
@@ -787,9 +788,10 @@ def test_local_declaration_preserves_inbox_paging_and_consumption_order(store, t
                     if r.record.kind == "input_applied" and r.record.payload["input"]["input_id"] in page_ids
                 ]
                 stale_consumed = [row for row in consumed if row[2].startswith("stale-")]
-                assert [identity for _, _, identity, _ in stale_consumed] == [f"stale-{i}" for i in range(stale_input_count)]
+                assert [(identity, disposition) for _, _, identity, disposition in stale_consumed] == [
+                    (f"stale-{i}", "rejected") for i in range(stale_input_count)
+                ]
                 assert [seq for seq, _, _, _ in stale_consumed] == sorted(seq for seq, _, _, _ in stale_consumed)
-                assert all(disposition == "rejected" for _, _, _, disposition in stale_consumed)
                 child_consumed = [
                     (seq, commit_id, disposition)
                     for seq, commit_id, identity, disposition in consumed
@@ -811,16 +813,9 @@ def test_local_declaration_preserves_inbox_paging_and_consumption_order(store, t
                 assert len({commit_id for _, commit_id, _ in steer_consumed}) == 1
                 assert child_consumed[0][0] < steer_consumed[0][0]
                 assert child_consumed[0][2] == steer_consumed[0][2] == "applied"
-                return (
-                    tuple((identity, disposition) for _, _, identity, disposition in stale_consumed),
-                    child_consumed[0][2],
-                    steer_consumed[0][2],
-                    child_consumed[0][0] < steer_consumed[0][0],
-                )
             finally:
                 if server is not None:
                     server.run_adapter.close()
                 driver.close()
 
-    baseline = exercise(False)
-    assert exercise(True) == baseline
+    exercise(declared)
