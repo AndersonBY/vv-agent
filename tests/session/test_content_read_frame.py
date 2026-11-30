@@ -7,6 +7,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -495,6 +496,48 @@ def test_record_batch_reuses_only_authorized_nested_json(
     assert parse_count == 1
     assert len(decoded_memos) == 2 and decoded_memos[0] is decoded_memos[1]
     assert decoded_memos[0] == {}
+
+
+def test_driver_frame_fingerprints_one_row_and_rechecks_each_link(
+    content_setup,
+    database: Database,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, _wrapped, reader, _provider, _cipher = content_setup
+    refs = _link_values(store, {"request.messages[0]": "shared", "request.messages[1]": "shared"})
+    ref = refs["request.messages[0]"]
+    assert refs["request.messages[1]"] == ref
+    scope = (store.tenant_id, SESSION, record_owner(1))
+    sha256 = Mock(wraps=_boundary_hydration.hashlib.sha256)
+    monkeypatch.setattr(_boundary_hydration, "hashlib", Mock(sha256=sha256))
+
+    with reader._read_frame(record_seqs=(1,)) as frame:
+        scoped = _boundary_hydration._ScopedContentFrameReader(frame, reader, None, Mock(), record_seqs=(1,))
+        assert scoped.read(*scope, "request.messages[0]", ref) == b'"shared"'
+        original = scoped.fingerprints[(*scope, "request.messages[0]", ref)]
+        assert scoped.fingerprint(*scope, "request.messages[1]", ref) == original
+        with pytest.raises(MissingContentLink):
+            scoped.fingerprint(*scope, "request.messages[2]", ref)
+        assert sha256.call_count == 1
+
+    with open_store(database) as mutating_store, mutating_store.atomic():
+        row = mutating_store._one(
+            "SELECT ciphertext FROM sk_content WHERE tenant_id=%s AND session_id=%s AND content_id=%s",
+            (store.tenant_id, SESSION, ref.content_id),
+        )
+        assert row is not None
+        ciphertext = bytes(row[0])
+        mutating_store._rows(
+            "UPDATE sk_content SET ciphertext=%s WHERE tenant_id=%s AND session_id=%s AND content_id=%s",
+            (ciphertext[:-1] + bytes([ciphertext[-1] ^ 1]), store.tenant_id, SESSION, ref.content_id),
+        )
+
+    with reader._read_frame(record_seqs=(1,)) as frame:
+        scoped = _boundary_hydration._ScopedContentFrameReader(frame, reader, None, Mock(), record_seqs=(1,))
+        assert scoped.fingerprint(*scope, "request.messages[1]", ref) != original
+        with pytest.raises(IntegrityFailure):
+            scoped.read(*scope, "request.messages[1]", ref)
+        assert sha256.call_count == 2
 
 
 def test_frame_enforces_owner_slot_and_tenant_bindings(content_setup) -> None:

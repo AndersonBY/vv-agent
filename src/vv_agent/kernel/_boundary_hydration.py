@@ -297,6 +297,7 @@ class _ScopedContentFrameReader:
         self.driver = driver
         self._values: dict[tuple[str, str, str, str, ContentRef], bytes] = {}
         self._fingerprints: dict[tuple[str, str, str, str, ContentRef], str] = {}
+        self._row_fingerprints: dict[ContentRef, str] = {}
         self._record_seqs = frozenset(record_seqs)
         self._input_ids = frozenset(input_ids)
 
@@ -354,6 +355,11 @@ class _ScopedContentFrameReader:
                 return fallback.fingerprint(tenant_id, session_id, owner, slot, ref)
             raise IntegrityFailure("content frame fingerprint is unavailable")
 
+        # The caller validates each owner link; the physical row is immutable within this frame.
+        cached = self._row_fingerprints.get(ref)
+        if cached is not None:
+            return cached
+
         values: Iterable[Any]
         if parsed is not None:
             values = parsed[1:]
@@ -365,11 +371,14 @@ class _ScopedContentFrameReader:
             if value is None:
                 digest.update(b"N")
             elif isinstance(value, bytes):
-                digest.update(b"B" + len(value).to_bytes(8, "big") + value)
+                digest.update(b"B" + len(value).to_bytes(8, "big"))
+                digest.update(value)
             else:
                 encoded = str(value).encode("utf-8")
                 digest.update(b"V" + len(encoded).to_bytes(8, "big") + encoded)
-        return digest.hexdigest()
+        fingerprint = digest.hexdigest()
+        self._row_fingerprints[ref] = fingerprint
+        return fingerprint
 
     def assert_link(
         self,
