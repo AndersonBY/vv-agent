@@ -6,7 +6,6 @@ import subprocess
 import sys
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -376,6 +375,7 @@ class FixtureDriver(CoreDriver):
 
 
 with SQLiteStore.standalone(sys.argv[2], clock=clock, fold_factory=factory) as raw_store:
+    raw_store.configure_input_admission(allow_unsigned=True)
     raw_store.install_schema()
     binding = bind_content_runtime(
         raw_store,
@@ -602,6 +602,7 @@ def test_prepared_producer_publishes_request_tool_hook_and_shared_state_refs(tmp
         return text
 
     sessions = SessionDriver(tmp_path / "dispatch.sqlite", content_key_provider=LocalKeyProvider(b"k" * 32))
+    sessions.store.configure_input_admission(allow_unsigned=True)
     sessions.create("s", "/workspace", {})
     runtime = sessions.runtime(
         Agent("dispatch", "Work.", tools=[effect], model="scripted"),
@@ -701,24 +702,6 @@ def test_prepared_producer_publishes_request_tool_hook_and_shared_state_refs(tmp
 
         def hydrate_plan(self, record: Record) -> Record:
             return record
-
-        def record(
-            self,
-            kind: str,
-            payload: dict[str, Any],
-            plan: Record | None = None,
-            *,
-            tid: str | None = None,
-        ) -> Record:
-            del tid
-            return make_record_before_publication(
-                kind,
-                session_id="s",
-                turn_id=plan.turn_id if plan else turn_id,
-                operation_id=plan.operation_id if plan else None,
-                attempt=plan.attempt if plan else None,
-                payload=payload,
-            )
 
     driver = object.__new__(Driver)
     attempt = Attempt(plan)
