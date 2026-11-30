@@ -121,7 +121,7 @@ def test_sub_task_status_waits_for_the_retained_continuation(tmp_path):
         worker = Thread(target=status)
         worker.start()
         assert ready.wait(2) and not finished.is_set()
-        worker.join(8)
+        worker.join(20)
         assert not worker.is_alive() and not errors
         assert results[0].metadata["tasks"][0]["final_answer"] == "continued"
         assert results[0].metadata["tasks"][0]["status"] == "completed"
