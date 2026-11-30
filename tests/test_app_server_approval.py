@@ -135,6 +135,16 @@ def test_app_server_approval_request_includes_tool_arguments() -> None:
     approval_items = [item for item in cast(list[dict[str, object]], items) if item["type"] == "approval"]
     assert cast(dict[str, object], approval_items[0]["payload"])["arguments"] == arguments
 
+    _send(
+        transport,
+        server,
+        {"jsonrpc": "2.0", "id": 4, "method": "thread/events/list", "params": {"threadId": "thread_1", "limit": 100}},
+    )
+    page = _drain_until(transport, lambda message: message.get("id") == 4)
+    events = cast(dict[str, Any], page["result"])["events"]
+    approval_event = next(entry["event"] for entry in events if entry["event"]["type"] == "approval_requested")
+    assert "arguments" not in approval_event["metadata"]
+
     assert calls == [arguments]
     assert _completed_status(outbound) == "completed"
 
