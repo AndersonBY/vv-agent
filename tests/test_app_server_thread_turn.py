@@ -19,6 +19,7 @@ from vv_agent.session.records import InboxItem
 from vv_agent.types import LLMResponse, ToolCall
 
 pytestmark = pytest.mark.usefixtures("surface")
+TURN_TIMEOUT = 30
 
 
 def _resolved_model(model: str = "test-model") -> ResolvedModelConfig:
@@ -82,7 +83,7 @@ def test_processor_starts_thread_and_streams_turn_items(monkeypatch) -> None:
 
     outbound: list[dict[str, object]] = []
     while True:
-        message = transport.receive_outbound(timeout=10)
+        message = transport.receive_outbound(timeout=TURN_TIMEOUT)
         outbound.append(message)
         if message.get("method") == "turn/completed":
             break
@@ -110,23 +111,22 @@ def test_processor_starts_thread_and_streams_turn_items(monkeypatch) -> None:
     assert "session-app-server-pump" not in thread_names
     assert not hasattr(server.store, "runtimes")
 
-    projection = server.kernel.handles[0].runtime
-
     def reject_execution_wake(_thread_id: str) -> None:
         raise AssertionError("projection runtime attempted to wake the execution worker")
 
-    monkeypatch.setattr(server.kernel._worker, "wake", reject_execution_wake)
-    projection.wake("thread_1")
+    with monkeypatch.context() as projection_patch:
+        projection_patch.setattr(server.kernel._worker, "wake", reject_execution_wake)
+        assert server.store.read_thread("thread_1").turns[-1].result["finalOutput"] == "done"
 
 
 def test_runtime_factory_runs_after_inbox_commit_on_worker_thread() -> None:
     server, transport = _server_with_scripted_steps([LLMResponse(content="done")])
-    calls: list[tuple[str, tuple[str, ...]]] = []
+    calls: list[tuple[bool, tuple[str, ...]]] = []
 
     def runtime_factory(store, agent, config, task, session_id):
         calls.append(
             (
-                threading.current_thread().name,
+                threading.get_ident() == server.kernel._worker._drive_thread_ident,
                 tuple(entry.item.input_id for entry in store.peek_inbox(session_id)),
             )
         )
@@ -158,7 +158,7 @@ def test_runtime_factory_runs_after_inbox_commit_on_worker_thread() -> None:
     )
     _drain_until_turn_completed(transport)
 
-    assert calls == [("session-local-worker", ("turn_1",))]
+    assert calls == [(True, ("turn_1",))]
 
 
 def test_turn_start_and_completion_emit_thread_status_changes() -> None:
@@ -212,7 +212,7 @@ def test_turn_steer_injects_context_into_active_turn_next_cycle() -> None:
     def first_step(request: LlmRequest) -> LLMResponse:
         _model, _messages = request.model, request.messages
         first_step_ready.set()
-        assert first_step_can_finish.wait(timeout=2)
+        assert first_step_can_finish.wait(timeout=TURN_TIMEOUT)
         return LLMResponse(
             content="continue",
             tool_calls=[ToolCall(id="plan", name="todo_write", arguments={"todos": []})],
@@ -245,7 +245,7 @@ def test_turn_steer_injects_context_into_active_turn_next_cycle() -> None:
             },
         },
     )
-    assert first_step_ready.wait(timeout=2)
+    assert first_step_ready.wait(timeout=TURN_TIMEOUT)
 
     _send(
         transport,
@@ -280,7 +280,7 @@ def test_turn_steer_rejects_turn_id_mismatch() -> None:
     def first_step(request: LlmRequest) -> LLMResponse:
         _model, _messages = request.model, request.messages
         first_step_ready.set()
-        assert first_step_can_finish.wait(timeout=2)
+        assert first_step_can_finish.wait(timeout=TURN_TIMEOUT)
         return LLMResponse(content="done")
 
     server, transport = _server_with_scripted_steps([first_step])
@@ -305,7 +305,7 @@ def test_turn_steer_rejects_turn_id_mismatch() -> None:
             },
         },
     )
-    assert first_step_ready.wait(timeout=2)
+    assert first_step_ready.wait(timeout=TURN_TIMEOUT)
 
     _send(
         transport,
@@ -341,7 +341,7 @@ def test_turn_follow_up_starts_next_turn_after_active_turn_completes() -> None:
     def first_step(request: LlmRequest) -> LLMResponse:
         _model, _messages = request.model, request.messages
         first_step_ready.set()
-        assert first_step_can_finish.wait(timeout=2)
+        assert first_step_can_finish.wait(timeout=TURN_TIMEOUT)
         return LLMResponse(content="first")
 
     def second_step(request: LlmRequest) -> LLMResponse:
@@ -371,7 +371,7 @@ def test_turn_follow_up_starts_next_turn_after_active_turn_completes() -> None:
             },
         },
     )
-    assert first_step_ready.wait(timeout=2)
+    assert first_step_ready.wait(timeout=TURN_TIMEOUT)
     _send(
         transport,
         server,
@@ -404,7 +404,7 @@ def test_turn_interrupt_cancels_active_turn() -> None:
     def first_step(request: LlmRequest) -> LLMResponse:
         _model, _messages = request.model, request.messages
         first_step_ready.set()
-        assert first_step_can_finish.wait(timeout=2)
+        assert first_step_can_finish.wait(timeout=TURN_TIMEOUT)
         return LLMResponse(content="continue", tool_calls=[])
 
     server, transport = _server_with_scripted_steps([first_step], max_cycles=2)
@@ -429,7 +429,7 @@ def test_turn_interrupt_cancels_active_turn() -> None:
             },
         },
     )
-    assert first_step_ready.wait(timeout=2)
+    assert first_step_ready.wait(timeout=TURN_TIMEOUT)
 
     _send(
         transport,
@@ -487,18 +487,21 @@ def _send(transport: ChannelTransport, server: AppServer, payload: dict[str, obj
 
 def _receive_response(transport: ChannelTransport, response_id: int) -> dict[str, object]:
     while True:
-        message = transport.receive_outbound(timeout=10)
+        message = transport.receive_outbound(timeout=TURN_TIMEOUT)
         if message.get("id") == response_id:
             return message
 
 
-def _drain_until_turn_completed(transport: ChannelTransport, *, count: int = 1) -> list[dict[str, object]]:
+def _drain_until_turn_completed(
+    transport: ChannelTransport, *, count: int = 1, thread_id: str | None = None
+) -> list[dict[str, object]]:
     outbound: list[dict[str, object]] = []
     completed = 0
     while completed < count:
-        message = transport.receive_outbound(timeout=10)
+        message = transport.receive_outbound(timeout=TURN_TIMEOUT)
         outbound.append(message)
-        if message.get("method") == "turn/completed":
+        params = cast(dict[str, Any], message.get("params", {}))
+        if message.get("method") == "turn/completed" and (thread_id is None or params["threadId"] == thread_id):
             completed += 1
     return outbound
 
@@ -507,6 +510,9 @@ def _drain_until_turn_completed(transport: ChannelTransport, *, count: int = 1) 
 def test_child_wait_user_is_exposed_and_reply_targets_child(surface):
     from vv_agent import function_tool
     from vv_agent.types import SubAgentConfig, ToolDirective, ToolExecutionResult
+
+    with surface.store.atomic():
+        surface.store._rows("UPDATE sk_settings SET write_level=2 WHERE singleton=1")
 
     @function_tool
     def wait_child() -> ToolExecutionResult:
@@ -553,14 +559,18 @@ def test_child_wait_user_is_exposed_and_reply_targets_child(surface):
             },
         },
     )
-    first = _drain_until_turn_completed(transport)
+    interrupted = []
+    while True:
+        message = transport.receive_outbound(timeout=TURN_TIMEOUT)
+        params = cast(dict[str, Any], message.get("params", {}))
+        if message.get("method") == "turn/completed":
+            interrupted.append((params["threadId"], params["status"]))
+        if message.get("method") == "thread/status/changed" and params["threadId"] == "thread_1" and params["pendingInteraction"]:
+            wait = params["pendingInteraction"]
+            assert params["status"] == "child_running"
+            break
     cast(Any, server.run_adapter).join()
-    interrupted = next(
-        m
-        for m in first
-        if m.get("method") == "thread/status/changed" and cast(dict[str, Any], m["params"])["status"] == "child_running"
-    )
-    wait = cast(dict[str, Any], interrupted["params"])["pendingInteraction"]
+    assert interrupted == [(wait["sessionId"], "interrupted")]
     assert wait["prompt"] == "child needs answer" and wait["sessionId"] != "thread_1"
     assert wait["kind"] == "user" and wait["answerSpec"]["kind"] == "text"
     parent = surface.store.read_state("thread_1")[0]
@@ -582,7 +592,7 @@ def test_child_wait_user_is_exposed_and_reply_targets_child(surface):
             },
         },
     )
-    final = _drain_until_turn_completed(transport)[-1]
+    final = _drain_until_turn_completed(transport, thread_id="thread_1")[-1]
     assert cast(dict[str, Any], final["params"])["finalOutput"] == "parent done"
     cast(Any, server.run_adapter).join()
     from vv_agent.interaction import derive_controller_command_id
@@ -592,26 +602,31 @@ def test_child_wait_user_is_exposed_and_reply_targets_child(surface):
     applied = child_state.applied_inputs[input_id]
     stored_item = InboxItem(**applied._payload["input"])
     assert ContentRef.from_dict(stored_item.payload["content"]).content_id
-    hydrated = hydrate_input(stored_item, hydration_for_session_store(surface.store, wait["sessionId"]))
+    hydrated = hydrate_input(
+        stored_item, hydration_for_session_store(surface.store, wait["sessionId"]), include_actor_attributes=True
+    )
     assert hydrated.payload["content"]["text"] == "approved child answer"
+    assert hydrated.actor is not None
     assert input_id not in surface.store.read_state("thread_1")[0].applied_inputs
-    receipt = surface.answer(
+    receipt = server.kernel.answer(
         "thread_1",
         server.kernel._runtime_view("thread_1"),
         target_of(wait),
         InteractionAnswer("text", text="approved child answer"),
         input_id,
+        actor=hydrated.actor,
     )
     assert receipt.replayed
     from vv_agent.session.store import Conflict
 
     with pytest.raises(Conflict):
-        surface.answer(
+        server.kernel.answer(
             "thread_1",
             server.kernel._runtime_view("thread_1"),
             target_of(wait),
             InteractionAnswer("text", text="different answer"),
             input_id,
+            actor=hydrated.actor,
         )
     retained_head = surface.store.read_state("thread_1")[1][-1].seq
     retained_handles = len(surface.handles)

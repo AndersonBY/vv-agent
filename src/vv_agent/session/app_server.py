@@ -1055,6 +1055,7 @@ class _KernelRunAdapter(RunAdapter):
         if not rows:
             return False
         notifications: list[tuple[int, str, dict[str, Any]]] = []
+        user_wait = False
         state, all_records, _ = store.read_state(sid)
         runtime = self._store._runtime_view(sid, store=store)
         for stored in rows:
@@ -1062,7 +1063,8 @@ class _KernelRunAdapter(RunAdapter):
             if record.kind == "turn_started":
                 self._ensure_turn_connection(sid, record.turn_id, store=store)
                 notifications.append((stored.seq, "turn/started", {"threadId": sid, "turnId": record.turn_id}))
-            elif record.kind == "op_parked" and record._payload["handle"]["kind"] == "user":
+            elif record.kind == "turn_parked" or (record.kind == "op_parked" and record._payload["handle"]["kind"] == "user"):
+                user_wait = True
                 result = project_result(store, sid, record.turn_id, runtime=runtime, snapshot=(state, all_records, 0))
                 notifications.append(
                     (
@@ -1137,12 +1139,24 @@ class _KernelRunAdapter(RunAdapter):
         rank = {"turn/started": 0, "turn/completed": 2}
         for _, method, params in sorted(notifications, key=lambda entry: (entry[0], rank.get(entry[1], 1))):
             self._notify_subscribers(sid, method, params)
+        if user_wait:
+            self._notify_ancestor_wait_status(sid, all_records[0].record._payload.get("parent_session_id"), store)
         for turn_id in {row.record.turn_id for row in rows if row.record.kind == "turn_ended"}:
             self._router.cancel_matching_server_requests(thread_id=sid, turn_id=turn_id)
         self._settle_turn_connections(sid, state, store)
         if state.active_turn_id is not None or self._has_pending_start_input(sid, store, state):
             self.kernel._worker.wake(sid)
         return True
+
+    def _notify_ancestor_wait_status(self, sid: str, parent_id: str | None, store) -> None:
+        seen = {sid}
+        while parent_id and parent_id not in seen:
+            seen.add(parent_id)
+            snapshot = store.read_state(parent_id)
+            if self._state_manager.subscribers(parent_id):
+                status = thread_status(self.kernel, parent_id, snapshot=snapshot, clock=self.clock, store=store)
+                self._notify_subscribers(parent_id, "thread/status/changed", status)
+            parent_id = snapshot[1][0].record._payload.get("parent_session_id")
 
     def _has_pending_start_input(self, thread_id: str, store, state) -> bool:
         if any(
