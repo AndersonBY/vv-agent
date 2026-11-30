@@ -9,16 +9,18 @@ import socket
 import sys
 import threading
 import time
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 
 import httpx2
 import pytest
+from session.helpers import wrap_fixture_store
 from session.test_recovery_matrix import records_of, runtime, start
 
 from vv_agent.llm import http_observation as h
 from vv_agent.llm.base import LlmRequest
 from vv_agent.llm.vv_llm_client import EndpointTarget, VvLlmClient
+from vv_agent.session.content_store import LocalKeyProvider
 from vv_agent.session.kernel import drive
 from vv_agent.session.sqlite import SQLiteStore
 from vv_agent.types import Message
@@ -148,7 +150,7 @@ def test_quota_rejection_through_real_http_kernel(
         store.install_schema()
         start(store)
         rt = configured(Path(store.path), [])
-        rt.heartbeat_store = lambda: nullcontext(store)
+        rt.heartbeat_store = store.heartbeat_store_factory()
         rt.memory_manager.compact_threshold = 999999
         rt.llm = VvLlmClient([EndpointTarget("a", "synthetic-unused", loopback.url)], backend=provider)
         drive(store, "s", runtime=rt)
@@ -234,28 +236,32 @@ def test_real_vv_llm_stalled_intermediate_429_releases_resources(loopback, monke
         clients.append(self)
 
     monkeypatch.setattr(httpx2.Client, "__init__", init)
-    with SQLiteStore.standalone(str(tmp_path / "stalled.sqlite")) as store:
+    # SQLite can defer closing a database descriptor while another connection is open.
+    with (
+        unchanged_resources("real_vv_llm_stalled_429", loopback, provider=provider, kernel=kernel),
+        closing(LocalKeyProvider(b"k" * 32, state_path=tmp_path / "content-keys.sqlite3")) as content_keys,
+        SQLiteStore.standalone(str(tmp_path / "stalled.sqlite")) as store,
+    ):
         store.install_schema()
-        start(store)
+        start(wrap_fixture_store(store, content_keys))
         rt = runtime(Path(store.path), [])
-        rt.heartbeat_store = lambda: nullcontext(store)
+        rt.heartbeat_store = store.heartbeat_store_factory()
         rt.llm = VvLlmClient(
             [EndpointTarget("a", "synthetic-unused", loopback.url)],
             backend=provider,
             max_retries_per_endpoint=1,
             timeout_seconds=5,
         )
-        with unchanged_resources("real_vv_llm_stalled_429", loopback, provider=provider, kernel=kernel):
-            if kernel:
-                drive(store, "s", runtime=rt)
-                terminal = records_of(store, "turn_ended")[-1].payload
-                assert terminal["reason"] == "model_outcome_unknown"
-                assert terminal["unconfirmed_operations"]
-                assert len(records_of(store, "op_unknown")) == 2
-                assert not records_of(store, "op_completed")
-                assert loopback.requests == 6
-            else:
-                with pytest.raises(RuntimeError):
-                    rt.llm.complete(LlmRequest(model="test", messages=[Message(role="user", content="synthetic")], tools=[]))
-                assert loopback.requests == 3
-            assert all(client.is_closed for client in clients)
+        if kernel:
+            drive(store, "s", runtime=rt)
+            terminal = records_of(store, "turn_ended")[-1].payload
+            assert terminal["reason"] == "model_outcome_unknown"
+            assert terminal["unconfirmed_operations"]
+            assert len(records_of(store, "op_unknown")) == 2
+            assert not records_of(store, "op_completed")
+            assert loopback.requests == 6
+        else:
+            with pytest.raises(RuntimeError):
+                rt.llm.complete(LlmRequest(model="test", messages=[Message(role="user", content="synthetic")], tools=[]))
+            assert loopback.requests == 3
+        assert all(client.is_closed for client in clients)
