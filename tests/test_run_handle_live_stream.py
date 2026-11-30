@@ -179,11 +179,13 @@ def test_completed_result_wins_over_late_cancel_request() -> None:
 
 
 def test_stream_sync_is_backed_by_live_handle() -> None:
-    gate = Event()
+    tool_entered = Event()
+    release_tool = Event()
 
     @function_tool
     def slow_tool() -> str:
-        gate.wait(timeout=2)
+        tool_entered.set()
+        release_tool.wait()
         return "slow done"
 
     agent = Agent(
@@ -202,11 +204,7 @@ def test_stream_sync_is_backed_by_live_handle() -> None:
         ]
     )
 
-    stream = Runner.stream_sync(
-        agent,
-        "go",
-        run_config=RunConfig(model_provider=FixedModelProvider(llm, _resolved_model())),
-    )
+    run_config = RunConfig(model_provider=FixedModelProvider(llm, _resolved_model()))
     seen_tool_started = Event()
     stream_finished = Event()
     events = []
@@ -214,7 +212,7 @@ def test_stream_sync_is_backed_by_live_handle() -> None:
 
     def consume_stream() -> None:
         try:
-            for event in stream:
+            for event in Runner.stream_sync(agent, "go", run_config=run_config):
                 events.append(event)
                 if event.type == "tool_call_started":
                     seen_tool_started.set()
@@ -223,18 +221,19 @@ def test_stream_sync_is_backed_by_live_handle() -> None:
         finally:
             stream_finished.set()
 
-    consumer = Thread(target=consume_stream)
+    consumer = Thread(target=consume_stream, daemon=True)
     consumer.start()
     try:
-        assert seen_tool_started.wait(timeout=0.5)
+        assert tool_entered.wait(timeout=10), "tool did not start"
+        assert seen_tool_started.wait(timeout=10), "stream did not yield tool_call_started while the tool was blocked"
         assert not stream_finished.is_set()
     finally:
-        gate.set()
-        consumer.join(timeout=2)
+        release_tool.set()
+        consumer.join(timeout=10)
 
-    assert events[0].type == "run_started"
-    assert not consumer.is_alive()
+    assert not consumer.is_alive(), "stream consumer did not finish"
     assert errors == []
+    assert events[0].type == "run_started"
     assert events[-1].type == "run_completed"
 
 
