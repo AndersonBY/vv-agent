@@ -1164,7 +1164,7 @@ class _PostgresContentBackend:
         from psycopg.rows import tuple_row
 
         with self._serialized(), self.connection.cursor(row_factory=tuple_row) as cursor:
-            cursor.execute(self._query(query), params)
+            cursor.execute(self._query(query), params, binary=True)
             return [tuple(row) for row in cursor.fetchall()]
 
     def fetch_frame_content_rows(self, tenant_id: str, session_id: str, content_ids: list[str]) -> list[tuple[Any, ...]]:
