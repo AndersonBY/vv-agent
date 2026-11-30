@@ -22,7 +22,7 @@ from vv_agent.kernel._content import (
     _tombstone_message,
 )
 from vv_agent.kernel._record_codec import RecordError
-from vv_agent.kernel._records import InboxItem, Record, SessionSpec, _MessageCache
+from vv_agent.kernel._records import InboxItem, Record, SessionSpec, _MessageCache, copy_json
 from vv_agent.kernel._reducer import Fold
 from vv_agent.kernel._requirements import SessionRequirements, normalize_requirements
 from vv_agent.kernel._state import ExecutionState, queued_input_starts_turn
@@ -250,6 +250,16 @@ def _input_body(item: InboxItem) -> bytes:
     return replace(item, admission_proof=None).encode()
 
 
+def _copy_input_item(item: InboxItem) -> InboxItem:
+    return replace(
+        item,
+        payload=copy_json(item.payload),
+        actor=copy_json(item.actor),
+        requirements=copy_json(item.requirements),
+        admission_proof=copy_json(item.admission_proof),
+    )
+
+
 def _require_expected_head(
     expected_head: SessionHead | tuple[int, str] | None,
     *,
@@ -410,7 +420,6 @@ class SQLStore:
         self._commit_parse_cache: dict[tuple[bytes, bytes], _CommitPayload] = {}
         self._stored_input_body_cache: dict[tuple[str, str, int], bytes] = {}
         self._stored_input_digest_cache: dict[tuple[str, str, int], str] = {}
-        self._stored_input_object_cache: dict[tuple[str, str, int], StoredInput] = {}
 
     @property
     def tenant_id(self) -> str:
@@ -502,7 +511,6 @@ class SQLStore:
         scoped._commit_parse_cache = {}
         scoped._stored_input_body_cache = {}
         scoped._stored_input_digest_cache = {}
-        scoped._stored_input_object_cache = {}
         return scoped
 
     @property
@@ -1425,16 +1433,16 @@ class SQLStore:
         body, seq, received, consumed, checksum, key_id, signature, signed_ms = row
         if sha256(body).hexdigest() != checksum:
             raise InputAdmissionProofError(f"stored input digest mismatch at input_seq {seq}")
-        base = _INPUT_ITEM_PARSE_CACHE.get(checksum)
-        if base is None:
-            base = InboxItem.parse(body)
+        cached = _INPUT_ITEM_PARSE_CACHE.get(checksum)
+        base = InboxItem.parse(body) if cached is None else cached
+        if enforce_reader:
+            self._require_reader_level(base.feature_level)
+        if cached is None:
+            if base.admission_proof is not None:
+                raise InputAdmissionProofError(f"stored input body duplicates admission proof at input_seq {seq}")
             if len(_INPUT_ITEM_PARSE_CACHE) >= _INPUT_ITEM_PARSE_CACHE_LIMIT:
                 _INPUT_ITEM_PARSE_CACHE.clear()
             _INPUT_ITEM_PARSE_CACHE[checksum] = base
-        if enforce_reader:
-            self._require_reader_level(base.feature_level)
-        if base.admission_proof is not None:
-            raise InputAdmissionProofError(f"stored input body duplicates admission proof at input_seq {seq}")
         columns = (key_id, signature, signed_ms)
         if any(value is None for value in columns) and not all(value is None for value in columns):
             raise InputAdmissionProofError(f"stored input admission proof is incomplete at input_seq {seq}")
@@ -1445,8 +1453,11 @@ class SQLStore:
                 "admission_signature": base64.b64encode(bytes(signature)).decode("ascii"),
                 "admission_signed_ms": signed_ms,
             }
-        item = replace(base, admission_proof=proof)
-        item.encode()
+        # The clear body was already validated. Keep its cached nested values private.
+        item = _copy_input_item(base)
+        if proof is not None:
+            item = replace(item, admission_proof=proof)
+            item.encode()
         if item.actor is None or item.actor["tenant_id"] != self.tenant_id:
             raise InputAdmissionProofError(f"input actor belongs to another tenant at input_seq {seq}")
 
@@ -1479,7 +1490,6 @@ class SQLStore:
         if not hasattr(self, "_stored_input_body_cache"):
             self._stored_input_body_cache = {}
             self._stored_input_digest_cache = {}
-            self._stored_input_object_cache = {}
 
         # The session row and inbox are updated in one transaction. Cap this
         # second statement at the watermark captured with the worker level so a
@@ -1520,6 +1530,7 @@ class SQLStore:
                     or checksum != expected_digest
                 ):
                     raise InputAdmissionProofError(f"stored input changed at input_seq {seq}")
+                self._require_reader_level(stored.item.feature_level)
                 proof = stored.item.admission_proof
                 expected = (
                     None,
@@ -1538,16 +1549,7 @@ class SQLStore:
                 StoredInput(stored.item, stored.input_seq, stored.received_ms, row[3])
                 for row, stored in zip(rows[: cached.inbox_seq], cached.stored_inputs, strict=True)
             )
-            appended_items = []
-            for row in rows[cached.inbox_seq :]:
-                cache_key = (self.tenant_id, session_id, row[1])
-                stored = self._stored_input_object_cache.get(cache_key)
-                appended_items.append(
-                    StoredInput(stored.item, stored.input_seq, stored.received_ms, row[3])
-                    if stored is not None
-                    else self._stored_input(session_id, row)
-                )
-            appended = tuple(appended_items)
+            appended = tuple(self._stored_input(session_id, row) for row in rows[cached.inbox_seq :])
             for row in rows[cached.inbox_seq :]:
                 cache_key = (self.tenant_id, session_id, row[1])
                 self._stored_input_body_cache[cache_key] = row[0]
@@ -1823,6 +1825,8 @@ class SQLStore:
             and snapshot_prefix.epoch == epoch
             and snapshot_prefix.inbox_seq == row[1]
         ):
+            for stored in snapshot_prefix.stored_inputs:
+                self._require_reader_level(stored.item.feature_level)
             self._verify_level_cache(snapshot_prefix.records, snapshot_prefix.stored_inputs, cached_level)
             return snapshot_prefix
         cold_reducer = self.fold_factory() if self._cached_prefix(session_id) is None else None
@@ -2109,7 +2113,12 @@ class SQLStore:
         row = self._require_live(session_id)
         self._require_reader_row(row)
         self._require_input_integrity_gate()
-        return self._prefix(session_id, row, require_worker=False)
+        prefix = self._prefix(session_id, row, require_worker=False)
+        reducer = prefix.reducer.fork()
+        reducer.state = prefix.reducer.snapshot()
+        reducer.consumed = {key: _copy_input_item(item) for key, item in prefix.reducer.consumed.items()}
+        stored_inputs = tuple(replace(stored, item=_copy_input_item(stored.item)) for stored in prefix.stored_inputs)
+        return replace(prefix, reducer=reducer, stored_inputs=stored_inputs)
 
     def _validate_projection_prefix(self, prefix: _Prefix, session_id: str, row: tuple[Any, ...]) -> None:
         if (prefix.tenant_id, prefix.session_id) != (self.tenant_id, session_id):
@@ -2151,7 +2160,9 @@ class SQLStore:
 
         row = self._require_live(session_id)
         self._require_reader_row(row)
-        prefix = self.projection_prefix(session_id) if prefix is None else prefix
+        if prefix is None:
+            self._require_input_integrity_gate()
+            prefix = self._prefix(session_id, row, require_worker=False)
         self._validate_projection_prefix(prefix, session_id, row)
         through = max((stored.seq for stored in records), default=prefix.head_seq)
         if through > prefix.head_seq:
@@ -3509,20 +3520,6 @@ class SQLSessionTx:
                             canonical_json_bytes(list(projected.capabilities), "input routing required_capabilities"),
                         ),
                     )
-                    cached_item = item
-                    if signature is not None:
-                        cached_item = replace(
-                            item,
-                            admission_proof={
-                                "admission_key_id": key_id,
-                                "admission_signature": base64.b64encode(signature).decode("ascii"),
-                                "admission_signed_ms": signed_ms,
-                            },
-                        )
-                    cache_key = (s.tenant_id, session_id, seq)
-                    s._stored_input_object_cache[cache_key] = StoredInput(cached_item, seq, now, None)
-                    s._stored_input_body_cache[cache_key] = body
-                    s._stored_input_digest_cache[cache_key] = sha256(body).hexdigest()
                     receipts[item.input_id] = InputReceipt(item.input_id, seq, now)
                 s._rows(
                     "UPDATE sk_session SET inbox_seq=%s,level=%s WHERE tenant_id=%s AND session_id=%s",

@@ -11,11 +11,18 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from vv_agent.kernel._canonical_json import canonical_json_bytes
 from vv_agent.kernel._content import ContentBindingMismatch
 from vv_agent.kernel._records import InboxItem
-from vv_agent.kernel._sql import InputAdmissionProofError, LedgerIntegrityError, SQLStore
+from vv_agent.kernel._sql import (
+    _INPUT_ITEM_PARSE_CACHE,
+    InputAdmissionProofError,
+    LedgerIntegrityError,
+    SQLStore,
+    UnsupportedFeatureLevel,
+)
 from vv_agent.session.ledger import Ed25519LedgerSigner
 from vv_agent.session.records import SessionSpec
 from vv_agent.session.sqlite import SQLiteContentStore, SQLiteStore
 
+from .conftest import open_store
 from .helpers import content_ref, item, principal, record
 
 EMPTY_CHAIN = "a2d9c7a09d36dc9a7d96c74bc641caa1d46fecffb66b884945e32c5d03cf2409"
@@ -67,6 +74,127 @@ def create(store: SQLStore) -> None:
 
 def extend(previous: str, seq: int, record_digest: str) -> str:
     return sha256(bytes.fromhex(previous) + seq.to_bytes(8, "big") + bytes.fromhex(record_digest)).hexdigest()
+
+
+@pytest.mark.parametrize("repair_digest", [False, True])
+def test_stored_input_normalizes_json_without_bypassing_stored_digest(store, database, repair_digest):
+    create(store)
+    with store.atomic() as tx:
+        tx.push_many("s", (item("first"),))
+    body, digest = store._one("SELECT body,digest FROM sk_inbox WHERE input_id='first'")
+    noncanonical = json.dumps(dict(reversed(list(json.loads(body).items()))), indent=1).encode()
+    assert noncanonical != body
+    assert InboxItem.parse(noncanonical).encode() == body
+
+    checksum = sha256(noncanonical).hexdigest() if repair_digest else digest
+    store._rows("UPDATE sk_inbox SET body=%s,digest=%s WHERE input_id='first'", (noncanonical, checksum))
+    with open_store(database) as reader:
+        if not repair_digest:
+            with pytest.raises(InputAdmissionProofError, match="digest mismatch"):
+                reader.read_input("s", "first")
+            return
+        assert reader.projection_prefix("s").stored_inputs[0].item.encode() == body
+        assert reader.peek_inbox("s")[0].item.encode() == body
+
+
+def test_stored_input_with_proof_in_body_does_not_enter_parse_cache(store, database):
+    create(store)
+    source = item("first")
+    with store.atomic() as tx:
+        tx.push("s", source)
+    with_proof = replace(
+        source,
+        admission_proof={"admission_key_id": "k", "admission_signature": "c2ln", "admission_signed_ms": 1},
+    ).encode()
+    checksum = sha256(with_proof).hexdigest()
+    store._rows("UPDATE sk_inbox SET body=%s,digest=%s WHERE input_id='first'", (with_proof, checksum))
+    with open_store(database) as reader, pytest.raises(InputAdmissionProofError, match="body duplicates admission proof"):
+        reader.read_input("s", "first")
+    assert checksum not in _INPUT_ITEM_PARSE_CACHE
+
+
+def test_verified_input_cache_owns_the_validated_values(store):
+    create(store)
+    store._rows("UPDATE sk_settings SET write_level=2 WHERE singleton=1")
+    source = item(
+        "first",
+        feature_level=2,
+        requirements={"level": 2, "handler_version": "1", "capabilities": ["tool:original"]},
+    )
+    canonical = source.encode()
+    with store.atomic() as tx:
+        tx.push_many("s", (source,))
+    source.payload["content"]["content_id"] = "content/admitter-mutation"
+    prefix = store.projection_prefix("s")
+    assert prefix.stored_inputs[0].item.encode() == canonical
+
+    stored = store.read_input("s", "first")
+    assert stored is not None and stored.item.actor is not None
+    assert isinstance(stored.item.requirements, dict)
+    stored.item.payload["content"]["content_id"] = "content/reader-mutation"
+    stored.item.actor["attributes"]["content_id"] = "content/reader-mutation"
+    stored.item.requirements["capabilities"].append("tool:reader-mutation")
+    assert store.peek_inbox("s")[0].item.encode() == canonical
+
+    store.configure_input_admission(Signer())
+    with pytest.raises(InputAdmissionProofError, match="signed input admission proof is missing"):
+        store.read_input("s", "first")
+
+
+def test_projection_prefix_rechecks_reader_level_for_cached_inputs(store, database):
+    create(store)
+    store._rows("UPDATE sk_settings SET write_level=2 WHERE singleton=1")
+    with store.atomic() as tx:
+        tx.push("s", item("first", feature_level=2, requirements={"level": 2, "handler_version": "1", "capabilities": []}))
+    assert store.projection_prefix("s").stored_inputs[0].item.feature_level == 2
+
+    # An understated SQL level must not hide the level of an already cached item.
+    store._rows("UPDATE sk_session SET level=1 WHERE session_id='s'")
+    store.configure_reader(level=1)
+    with open_store(database) as cold:
+        cold.configure_reader(level=1)
+        for reader in (store, cold):
+            with pytest.raises(UnsupportedFeatureLevel, match="level 2 exceeds reader feature level 1"):
+                reader.projection_prefix("s")
+
+
+def test_projection_prefix_detaches_consumed_inputs_from_retained_fold(store):
+    create(store)
+    incoming = item("first", kind="follow_up")
+    with store.atomic() as tx:
+        tx.push("s", incoming)
+    lease = store.acquire("s", owner="worker", ttl_ms=10_000)
+    assert lease is not None
+    with store.atomic() as tx:
+        tx.append(
+            "s",
+            lease=lease,
+            expected_seq=1,
+            commit_id="apply-first",
+            records=(
+                record(
+                    "input_applied",
+                    sid="s",
+                    tid=None,
+                    input=incoming.to_dict(),
+                    input_digest=incoming.digest,
+                    disposition="queued",
+                ),
+            ),
+            consume_input_ids=("first",),
+        )
+
+    prefix = store.projection_prefix("s")
+    inbox_item = prefix.stored_inputs[0].item
+    consumed_item = prefix.reducer.consumed["first"]
+    assert inbox_item.encode() == consumed_item.encode() == incoming.encode()
+    inbox_item.payload["content"]["content_id"] = "content/inbox-prefix-mutation"
+    assert consumed_item.actor is not None
+    consumed_item.actor["attributes"]["content_id"] = "content/fold-prefix-mutation"
+
+    subsequent = store.projection_prefix("s")
+    assert subsequent.stored_inputs[0].item.encode() == incoming.encode()
+    assert subsequent.reducer.consumed["first"].encode() == incoming.encode()
 
 
 def test_chain_vector_uses_binary_length_framing_and_sequence(tmp_path):
@@ -310,6 +438,10 @@ def test_signed_input_duplicate_reuses_and_verifies_the_original_proof(tmp_path)
         with pytest.raises(InputAdmissionProofError, match="does not match the original"), store.atomic() as tx:
             tx.push("s", forged)
         assert store._one("SELECT count(*) FROM sk_inbox")[0] == 1
+
+        signer.reject_input_messages = True
+        with pytest.raises(InputAdmissionProofError, match="signed input admission signature is invalid"):
+            store.read_input("s", "input")
 
 
 def test_expected_head_gates_reads_and_appends_before_signing(tmp_path):
