@@ -43,6 +43,7 @@ def test_creation_links_seed_and_child_admission_nested_slots(tmp_path: Path) ->
     }
 
     with SQLiteStore.standalone(str(tmp_path / "nested-slots.sqlite")) as store:
+        store.configure_input_admission(allow_unsigned=True)
         store.install_schema()
         driver = SessionDriver(store=store, content_key_provider=LocalKeyProvider(MASTER_KEY))
         driver.create(SESSION, "/workspace", attributes)
@@ -56,6 +57,7 @@ def test_creation_links_seed_and_child_admission_nested_slots(tmp_path: Path) ->
 
 def test_record_links_keep_provider_slots(tmp_path: Path) -> None:
     with SQLiteStore.standalone(str(tmp_path / "provider-slots.sqlite")) as store:
+        store.configure_input_admission(allow_unsigned=True)
         store.install_schema()
         driver = SessionDriver(store=store, content_key_provider=LocalKeyProvider(MASTER_KEY))
         driver.create(SESSION, "/workspace", {})
@@ -79,6 +81,7 @@ def test_record_links_keep_provider_slots(tmp_path: Path) -> None:
 )
 def test_writer_rejects_undeclared_or_recursive_slots_before_sql_link(tmp_path: Path, slot: str) -> None:
     with SQLiteStore.standalone(str(tmp_path / "rejected-slot.sqlite")) as store:
+        store.configure_input_admission(allow_unsigned=True)
         store.install_schema()
         driver = SessionDriver(store=store, content_key_provider=LocalKeyProvider(MASTER_KEY))
         driver.create(SESSION, "/workspace", {})

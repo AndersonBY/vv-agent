@@ -308,6 +308,7 @@ def test_pure_observer_continues_after_events_and_traces_are_acked(tmp_path):
         }
 
         tid = request(a, 3, "turn/start", submission())["result"]["turnId"]
+        a.run_adapter.join()
         _, messages = _until(b.transport, lambda message: message.get("method") == "turn/completed")
         assert _lifecycle(messages) == [("turn/started", tid), ("turn/completed", tid)]
         after = {
@@ -393,23 +394,24 @@ def test_blocked_local_model_does_not_block_observer_store_or_thread(tmp_path, m
         monkeypatch.setattr(b.run_adapter, "_observe", record_observation)
         request(a, 1, "thread/start", {"inputId": "thread"})
         assert "result" in request(b, 2, "thread/resume", {"threadId": "thread"})
-        monkeypatch.setattr(b.kernel.store, "read", lambda *_a, **_k: pytest.fail("observer used kernel.store.read"))
-        monkeypatch.setattr(
-            b.kernel.store,
-            "read_state",
-            lambda *_a, **_k: pytest.fail("observer used kernel.store.read_state"),
-        )
-        tid = request(a, 3, "turn/start", submission())["result"]["turnId"]
-        assert entered.wait(5)
-        _, messages = _until(b.transport, lambda message: message.get("method") == "turn/started")
-        assert _lifecycle(messages) == [("turn/started", tid)]
-        _eventually(lambda: bool(observed))
-        assert all(thread_id == b.kernel._worker._thread.ident for thread_id, _, _ in observed)
-        assert all(store_id != id(b.kernel.store) for _, store_id, _ in observed)
-        assert all(connection_id != id(getattr(b.kernel.store, "connection", None)) for _, _, connection_id in observed)
-        assert b.kernel._worker._drive_thread_ident is None
-        release.set()
-        _until(b.transport, lambda message: message.get("method") == "turn/completed")
+        with monkeypatch.context() as observation_guard:
+            observation_guard.setattr(b.kernel.store, "read", lambda *_a, **_k: pytest.fail("observer used kernel.store.read"))
+            observation_guard.setattr(
+                b.kernel.store,
+                "read_state",
+                lambda *_a, **_k: pytest.fail("observer used kernel.store.read_state"),
+            )
+            tid = request(a, 3, "turn/start", submission())["result"]["turnId"]
+            assert entered.wait(5)
+            _, messages = _until(b.transport, lambda message: message.get("method") == "turn/started")
+            assert _lifecycle(messages) == [("turn/started", tid)]
+            _eventually(lambda: bool(observed))
+            assert all(thread_id == b.kernel._worker._thread.ident for thread_id, _, _ in observed)
+            assert all(store_id != id(b.kernel.store) for _, store_id, _ in observed)
+            assert all(connection_id != id(getattr(b.kernel.store, "connection", None)) for _, _, connection_id in observed)
+            assert b.kernel._worker._drive_thread_ident is None
+            release.set()
+            _until(b.transport, lambda message: message.get("method") == "turn/completed")
 
 
 def test_observer_resume_never_claims_live_approval_request_owner(tmp_path):
@@ -740,7 +742,7 @@ def test_provider_result_invalid_warns_once_and_stays_parked_across_backoff(tmp_
             provider_server.messages.extend(_drain(reconnected, timeout=0.2))
             provider_server.join()
 
-            state, records, _ = store.read_state(PROVIDER_THREAD)
+            state, records, _ = provider_server.server.kernel._read_state(PROVIDER_THREAD)
             attempt = provider_server.attempt()
             assert business.count("query") == query_count
             assert business.count("submit") == 1
