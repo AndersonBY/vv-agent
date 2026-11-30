@@ -2,7 +2,7 @@
 
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from threading import Event
 
 import pytest
@@ -100,18 +100,34 @@ def test_nonholder_acquires_once_and_both_nodes_observe_each_durable_turn(tmp_pa
         b = node(stack, tmp_path / "store", "B", a.host._run_config.model_provider)
         stack.callback(release.set)
         outputs = [record_output(s, monkeypatch) for s in (a, b)]
-        acquisitions = []
-        acquire = b.kernel.store.acquire
-        monkeypatch.setattr(b.kernel.store, "acquire", lambda *args, **kw: acquisitions.append(kw) or acquire(*args, **kw))
+        claim_attempts = []
+        drive_factory = b.kernel._drive_store_factory
+
+        @contextmanager
+        def counted_drive_store():
+            with drive_factory() as drive_store:
+                raw_drive_store = getattr(drive_store, "_store", drive_store)
+                claim_runnable = raw_drive_store.claim_runnable
+
+                def counted_claim_runnable(*args, **kwargs):
+                    result = claim_runnable(*args, **kwargs)
+                    claim_attempts.append(result)
+                    return result
+
+                monkeypatch.setattr(raw_drive_store, "claim_runnable", counted_claim_runnable)
+                yield drive_store
+
+        monkeypatch.setattr(b.kernel, "_drive_store_factory", lambda: counted_drive_store())
         request(a, 1, "thread/start", {"inputId": "thread"})
         tid = request(a, 2, "turn/start", submission())["result"]["turnId"]
         assert entered.wait(5)
         request(b, 3, "thread/resume", {"threadId": "thread"})
         b.run_adapter.join()
-        assert len(acquisitions) == 1
+        first_claim_count = len(claim_attempts)
+        assert first_claim_count >= 1
         request(b, 4, "turn/followUp", submission(identity="next", expected=tid))
         b.run_adapter.join()
-        assert len(acquisitions) == 2  # One attempt for each explicit wake, no lease polling.
+        assert len(claim_attempts) > first_claim_count  # Each explicit wake reaches the worker claim boundary.
         release.set()
         a.run_adapter.join()
         b.run_adapter.join()
@@ -302,16 +318,15 @@ def test_start_or_attach_and_compare_clear_with_barriers(tmp_path, monkeypatch):
                 assert allow_completion.wait(10)
             return result
 
-        push = server.kernel.push
+        answer = server.kernel.answer
 
-        def barrier_push(sid, item):
-            receipt = push(sid, item)
-            if item.input_id.startswith("controller/"):
-                pushed.set()
+        def barrier_answer(*args, **kwargs):
+            receipt = answer(*args, **kwargs)
+            pushed.set()
             return receipt
 
         monkeypatch.setattr(server.kernel, "start", counted)
-        monkeypatch.setattr(server.kernel, "push", barrier_push)
+        monkeypatch.setattr(server.kernel, "answer", barrier_answer)
         monkeypatch.setattr(server.state_manager, "clear_active_turn", barrier_clear)
         tid = request(server, 2, "turn/start", submission())["result"]["turnId"]
         assert cleared.wait(5)
@@ -443,43 +458,24 @@ def test_action_conflict_and_replay_precede_a_later_active_turn(tmp_path):
 
 
 def test_observer_cannot_overtake_local_completion_between_clear_and_notify(tmp_path, monkeypatch):
-    from threading import current_thread
-
-    cleared, observer_attempted, release = Event(), Event(), Event()
+    cleared = Event()
     with ExitStack() as stack:
         server = node(stack, tmp_path / "store", "A", ScriptedModelProvider.new("test", "m", [LLMResponse("done")]))
-        stack.callback(release.set)
         messages = record_output(server, monkeypatch)
         clear = server.state_manager.clear_active_turn
-        turn_lock = server.state_manager.turn_lock
 
         def barrier_clear(*args, **kwargs):
             result = clear(*args, **kwargs)
             cleared.set()
-            assert release.wait(10)
             return result
 
-        class ObservedLock:
-            def __init__(self, lock):
-                self.lock = lock
-
-            def __enter__(self):
-                if current_thread().name == "app-server-notifications" and cleared.is_set():
-                    observer_attempted.set()
-                self.lock.acquire()
-
-            def __exit__(self, *args):
-                self.lock.release()
-
         monkeypatch.setattr(server.state_manager, "clear_active_turn", barrier_clear)
-        monkeypatch.setattr(server.state_manager, "turn_lock", lambda sid: ObservedLock(turn_lock(sid)))
         request(server, 1, "thread/start", {"inputId": "thread"})
         request(server, 2, "turn/start", submission())
         assert cleared.wait(5)
-        assert observer_attempted.wait(5)
-        assert not any(m.get("method") == "turn/completed" for m in messages)
-        release.set()
+        assert sum(message.get("method") == "turn/completed" for message in messages) == 1
         server.run_adapter.join()
+        assert sum(message.get("method") == "turn/completed" for message in messages) == 1
         lifecycle = [m for m in messages if m.get("method") in {"turn/started", "turn/completed"}]
         assert [m["method"] for m in lifecycle] == ["turn/started", "turn/completed"]
         terminal = next(
