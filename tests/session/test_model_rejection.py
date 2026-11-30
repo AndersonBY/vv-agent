@@ -348,6 +348,10 @@ def test_rate_limit_backoff_survives_restart_and_does_not_repeat_rejected_attemp
         if point == "after_commit" and record.kind == "op_planned" and record.attempt == 2:
             raise WorkerDeath
 
+    # Keep the pre-backoff recovery assertion deterministic when this test runs
+    # behind the full four-shard gate. A busy worker can otherwise spend the
+    # entire two-second backoff before the immediate recovery drive begins.
+    monkeypatch.setattr(type(store), "clock_sql", "100000")
     calls = []
     start(store)
     now = store._now()
