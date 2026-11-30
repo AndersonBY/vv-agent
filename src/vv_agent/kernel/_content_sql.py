@@ -230,9 +230,18 @@ def _labels_from_storage(value: object) -> tuple[ContentLabels, bytes]:
 
 def _content_from_row(
     row: tuple[Any, ...],
+    *,
+    labels_cache: dict[bytes, ContentLabels] | None = None,
 ) -> tuple[ContentRef, ContentState, bytes, bytes | None, bytes | None]:
     content_id, key_id, mac, size, labels_value, state_value, nonce_value, ciphertext_value, locator_value = row
-    labels, _labels_bytes = _labels_from_storage(labels_value)
+    if labels_cache is None:
+        labels, _ = _labels_from_storage(labels_value)
+    else:
+        raw = _blob(labels_value, "content labels")
+        labels = labels_cache.get(raw)
+        if labels is None:
+            labels, _ = _labels_from_storage(raw)
+            labels_cache[raw] = labels
     try:
         state = ContentState(state_value)
         ref = ContentRef(content_id=content_id, mac=mac, size=size, key_id=key_id, labels=labels)
@@ -321,6 +330,7 @@ class _ContentReadFrame:
         self._validate_each_read = validate_each_read
         self._session_key: SessionKeyRecord | None = None
         self._parsed_content: dict[str, tuple[ContentRef, ContentState, bytes, bytes | None, bytes | None]] = {}
+        self._labels_cache: dict[bytes, ContentLabels] = {}
         self._data_key: bytes | None = None
         self._plaintext: dict[ContentRef, bytes] = {}
 
@@ -418,7 +428,7 @@ class _ContentReadFrame:
             row = self._content.get(ref.content_id)
             if row is None:
                 raise ContentUnavailable("content is unavailable")
-            parsed = _content_from_row(row)
+            parsed = _content_from_row(row, labels_cache=self._labels_cache)
             self._parsed_content[ref.content_id] = parsed
             del self._content[ref.content_id]
         stored, state, nonce, ciphertext, locator = parsed
@@ -572,6 +582,7 @@ class _ContentReadFrame:
     def close(self) -> None:
         self._session_key = None
         self._parsed_content.clear()
+        self._labels_cache.clear()
         self._data_key = None
         self._plaintext.clear()
         self._links.clear()

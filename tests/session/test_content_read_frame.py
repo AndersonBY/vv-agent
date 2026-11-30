@@ -254,13 +254,20 @@ def test_frame_deduplicates_key_metadata_aead_and_returns_mutable_isolation(
     _track_snapshots(reader, provider, monkeypatch)
     provider.unwrap_calls = provider.restore_calls = cipher.decrypt_calls = 0
     decoded_content_ids: list[str] = []
+    label_decode_calls = 0
     key_decode_calls = 0
     original_content_decoder = _content_sql._content_from_row
+    original_label_decoder = _content_sql._labels_from_storage
     original_key_decoder = _content_sql._key_from_row
 
-    def tracked_content_decoder(row):
+    def tracked_content_decoder(row, *, labels_cache=None):
         decoded_content_ids.append(row[0])
-        return original_content_decoder(row)
+        return original_content_decoder(row, labels_cache=labels_cache)
+
+    def tracked_label_decoder(raw):
+        nonlocal label_decode_calls
+        label_decode_calls += 1
+        return original_label_decoder(raw)
 
     def tracked_key_decoder(tenant_id, session_id, row):
         nonlocal key_decode_calls
@@ -268,6 +275,7 @@ def test_frame_deduplicates_key_metadata_aead_and_returns_mutable_isolation(
         return original_key_decoder(tenant_id, session_id, row)
 
     monkeypatch.setattr(_content_sql, "_content_from_row", tracked_content_decoder)
+    monkeypatch.setattr(_content_sql, "_labels_from_storage", tracked_label_decoder)
     monkeypatch.setattr(_content_sql, "_key_from_row", tracked_key_decoder)
 
     captured_frame: _ContentReadFrame | None = None
@@ -287,12 +295,14 @@ def test_frame_deduplicates_key_metadata_aead_and_returns_mutable_isolation(
     assert provider.restore_calls == 0
     assert cipher.decrypt_calls == 2
     assert decoded_content_ids == [ref.content_id, refs["request.messages[2]"].content_id]
+    assert label_decode_calls == 1
     assert key_decode_calls == 1
     assert captured_frame is not None
     assert captured_frame._key_row is None
     assert captured_frame._session_key is None
     assert captured_frame._content == {}
     assert captured_frame._parsed_content == {}
+    assert captured_frame._labels_cache == {}
     assert captured_frame._data_key is None
     assert captured_frame._plaintext == {}
     assert captured_frame._links == {}
