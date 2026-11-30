@@ -10,6 +10,7 @@ import pytest
 from vv_agent.kernel._boundary_hydration import (
     hydrate_boundary_data,
     hydrate_context_compacted,
+    hydrate_session_stored_record,
     hydrate_turn_ended,
 )
 from vv_agent.kernel._canonical_json import canonical_json_bytes
@@ -17,7 +18,7 @@ from vv_agent.kernel._content import Classification, ContentLabels, ContentRef, 
 from vv_agent.kernel._content_publication import _payload_slots, publish_record_content
 from vv_agent.kernel._content_runtime import SessionContentWriter as ContentSessionWriter
 from vv_agent.kernel._driver import CoreDriver
-from vv_agent.kernel._hydration import MissingContentLink, ReferenceDigestMismatch, reference_digest
+from vv_agent.kernel._hydration import MissingContentLink, ReferenceDigestMismatch, SessionHydrator, reference_digest
 from vv_agent.kernel._record_codec import RecordError
 from vv_agent.kernel._records import Record, record_identity
 from vv_agent.kernel._store import StoredRecord
@@ -325,7 +326,21 @@ def test_boundary_publication_and_hydration_share_full_payload_paths(stage: str,
     assert reader.calls == [("record:10", link.slot, link.ref.content_id) for link in publication.links]
 
 
-def test_turn_ended_hydrates_reason_result_and_budget() -> None:
+def test_record_without_content_slots_preserves_its_frozen_payload() -> None:
+    stored = _stored(
+        5,
+        "op_started",
+        {"dispatch_id": "dispatch", "authorization_version": "v1", "epoch": 1, "mode": "sync"},
+    )
+    hydrated = hydrate_session_stored_record(stored, None)
+
+    assert hydrated is stored
+    exposed = hydrated.record.payload
+    exposed["dispatch_id"] = "changed"
+    assert stored.record.payload["dispatch_id"] == "dispatch"
+
+
+def test_turn_ended_hydrates_reason_result_and_budget(monkeypatch: pytest.MonkeyPatch) -> None:
     reason = _ref("terminal-reason", "tool_finish")
     result = _ref("terminal-result", {"content": "done"})
     budget = _ref("terminal-budget", {"cycles": 1})
@@ -346,8 +361,22 @@ def test_turn_ended_hydrates_reason_result_and_budget() -> None:
     reader.add("record:6", "turn_ended_result", result, {"content": "done"})
     reader.add("record:6", "turn_ended_budget", budget, {"cycles": 1})
 
+    owners = []
+    original = SessionHydrator.__init__
+
+    def bind(self, reader, **kwargs):
+        owners.append(kwargs["owner"])
+        original(self, reader, **kwargs)
+
+    monkeypatch.setattr(SessionHydrator, "__init__", bind)
     hydrated = hydrate_turn_ended(_driver((stored,), reader), stored.record)
 
+    assert owners == ["record:6"]
+    assert reader.calls == [
+        ("record:6", "turn_ended_reason", reason.content_id),
+        ("record:6", "turn_ended_result", result.content_id),
+        ("record:6", "turn_ended_budget", budget.content_id),
+    ]
     assert hydrated.payload["reason"] == "tool_finish"
     assert hydrated.payload["result"] == {"content": "done"}
     assert hydrated.payload["budget"] == {"cycles": 1}

@@ -115,7 +115,7 @@ class SessionHydration:
         record_payload: dict[str, Any] | None = None,
     ) -> Any:
         projected, _ = self._read_projected(
-            owner,
+            self._owner_hydrator(owner),
             slot,
             ref,
             expected_reference_digest=expected_reference_digest,
@@ -124,9 +124,18 @@ class SessionHydration:
         )
         return projected
 
+    def _owner_hydrator(self, owner: str) -> SessionHydrator:
+        return SessionHydrator(
+            self.reader,
+            tenant_id=self.tenant_id,
+            session_id=self.session_id,
+            owner=owner,
+            validated_json_refs=self._validated_json_refs,
+        )
+
     def _read_projected(
         self,
-        owner: str,
+        hydrator: SessionHydrator,
         slot: str,
         ref: ContentRef,
         *,
@@ -135,13 +144,7 @@ class SessionHydration:
         record_payload: dict[str, Any] | None = None,
         hydrate_nested: bool = True,
     ) -> tuple[Any, Any]:
-        hydrator = SessionHydrator(
-            self.reader,
-            tenant_id=self.tenant_id,
-            session_id=self.session_id,
-            owner=owner,
-            validated_json_refs=self._validated_json_refs,
-        )
+        owner = hydrator.binding[2]
         try:
             selected = HydrationSlot(slot)
         except ValueError:
@@ -164,17 +167,14 @@ class SessionHydration:
                     nested_ref = declared_content_ref(nested_value)
                     if nested_ref is None:
                         raise TypedSchemaFailure(f"{nested_slot} requires a ContentRef")
-                    _path_set(
-                        value,
-                        path,
-                        self.read(
-                            owner,
-                            nested_slot,
-                            nested_ref,
-                            record_kind=record_kind,
-                            record_payload=record_payload,
-                        ),
+                    projected, _ = self._read_projected(
+                        hydrator,
+                        nested_slot,
+                        nested_ref,
+                        record_kind=record_kind,
+                        record_payload=record_payload,
                     )
+                    _path_set(value, path, projected)
             except ValueError as exc:
                 raise TypedSchemaFailure(f"{slot} nested content inventory is invalid") from exc
             if selected is HydrationSlot.DEFINITION:
@@ -622,6 +622,7 @@ def hydrate_session_record_payload(
     source = record._payload
     payload = copy_json(source)
     owner = f"record:{stored.seq}"
+    hydrator = None
     for path, slot, value in _payload_slots(record.kind, source):
         if not include_input and record.kind == "input_applied" and path[:1] == ("input",):
             continue
@@ -639,9 +640,11 @@ def hydrate_session_record_payload(
             raise MissingContentLink(f"{owner}/{slot} requires a content hydration reader")
         if record.session_id != hydration.session_id:
             raise MissingContentLink("record session does not match the content reader binding")
+        if hydrator is None:
+            hydrator = hydration._owner_hydrator(owner)
         expected = _REFERENCE_DIGESTS.get((record.kind, slot))
         projected, hydrated_value = hydration._read_projected(
-            owner,
+            hydrator,
             slot,
             ref,
             expected_reference_digest=payload.get(expected) if expected is not None else None,
@@ -699,7 +702,10 @@ def hydrate_session_stored_record(
     include_actor_attributes: bool = False,
     hydrate_nested: bool = True,
 ) -> StoredRecord:
-    retained_body = stored.record.encode()
+    source = stored.record
+    retained_body = source.encode()
+    if not _content_slot_specs(source.kind, source._payload):
+        return stored
     decoded_values: dict[tuple[str | int, ...], Any] = {}
     payload = hydrate_session_record_payload(
         stored,
