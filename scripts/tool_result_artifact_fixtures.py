@@ -7,7 +7,6 @@ import hashlib
 import json
 import sys
 import time
-from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -150,7 +149,7 @@ def produce(text, *, backend=None, truncated=False, named=False, forged=False, t
                 config=RunConfig(workspace_backend=backend, session_memory_enabled=False),
                 resolved=ResolvedModelConfig("scripted", "scripted", "scripted", "scripted", []),
                 llm=ScriptedLLM([LLMResponse("", [ToolCall("call-s1", "output", {})]), LLMResponse("done")]),
-                heartbeat_store=lambda: nullcontext(store),
+                heartbeat_store=store.heartbeat_store,
                 providers={"output": NamedProvider()} if named else {},
                 content_reader=fixture_content_reader(store, "s1"),
             )
