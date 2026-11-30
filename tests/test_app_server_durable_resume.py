@@ -292,17 +292,16 @@ def test_kernel_process_restart_retains_calls_approval_image_and_client_cursor(t
             )
         transport = subscriber
         assert transport.turn_completed.wait(timeout=120)
-        while (completed := transport.receive_outbound()).get("method") != "turn/completed":
-            pass
-        assert completed["params"]["status"] == "completed"
-        assert completed["params"]["finalOutput"] == "done"
+        completed = transport.turn_completions[-1]
+        assert completed["status"] == "completed"
+        assert completed["finalOutput"] == "done"
         server.run_adapter.join()
         assert server.router.pending_server_request_count() == 0
         assert path.with_suffix(".calls").read_text().splitlines() == ["model", "tool", "model"]
         after = server.store.read_thread("thread_1")
         assert len(after.turns) == 1 and after.turns[0].turn_id == before.turns[0].turn_id
         assert after.turns[0].input == _contract()["input"]["valid"]
-        assert after.turns[0].result["tokenUsage"] == completed["params"]["tokenUsage"]
+        assert after.turns[0].result["tokenUsage"] == completed["tokenUsage"]
         state, records, _ = kernel.store.read_state("thread_1")
         assert records[-1].writer_epoch > epoch
         assert sum(r.record.kind == "turn_ended" for r in records) == 1
