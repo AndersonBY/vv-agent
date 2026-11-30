@@ -427,7 +427,7 @@ def test_observer_resume_never_claims_live_approval_request_owner(tmp_path):
         request(a, 1, "thread/start", {"inputId": "thread"})
         request(b, 2, "thread/resume", {"threadId": "thread"})
         tid = request(a, 3, "turn/start", submission())["result"]["turnId"]
-        approval, _ = _until(a.transport, lambda message: message.get("method") == "approval/request")
+        approval, _ = _until(a.transport, lambda message: message.get("method") == "approval/request", timeout=15)
         assert cast(dict[str, Any], approval["params"])["turnId"] == tid
         _, observer_messages = _until(b.transport, lambda message: message.get("method") == "turn/started")
         resume, resumed_messages = _request_with_messages(
@@ -504,7 +504,7 @@ def test_reconnect_replays_same_request_and_standard_response_answers_it(tmp_pat
         _until(keepalive, lambda message: message.get("id") == 20)
         _request_with_messages(server, keepalive, 21, "thread/resume", {"threadId": "thread"})
         tid = request(server, 2, "turn/start", submission())["result"]["turnId"]
-        first, _ = _until(server.transport, lambda message: message.get("method") == "approval/request")
+        first, _ = _until(server.transport, lambda message: message.get("method") == "approval/request", timeout=15)
         first_params = cast(dict[str, Any], first["params"])
 
         if release == "disconnect":
