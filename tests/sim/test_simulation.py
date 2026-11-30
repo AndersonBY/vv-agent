@@ -3,7 +3,11 @@
 import hashlib
 import json
 import os
+import subprocess
+import sys
 from concurrent.futures import Executor, Future
+from pathlib import Path
+from textwrap import dedent
 
 import pytest
 
@@ -259,67 +263,72 @@ def test_context_compaction_calls_real_normalizer_and_token_counter(sim_database
     assert counted and all(result > 0 for _messages, _model, result in counted)
 
 
-def test_process_start_method_falls_back_to_spawn_for_open_sqlite_connection(monkeypatch):
-    import sqlite3
-    import threading
-
-    from . import report
-
-    connection = sqlite3.connect(":memory:")
-    try:
-        assert report._has_open_sqlite_connections()
-    finally:
-        connection.close()
-
-    monkeypatch.setattr(report.multiprocessing, "get_all_start_methods", lambda: ["fork", "spawn"])
-    monkeypatch.setattr(report, "_has_open_sqlite_connections", lambda: False)
-    assert report._process_start_method("sqlite") == "fork"
-    assert report._process_start_method("postgres") == "spawn"
-
-    started, release = threading.Event(), threading.Event()
-
-    def hold_worker_thread():
-        started.set()
-        release.wait(timeout=5)
-
-    thread = threading.Thread(target=hold_worker_thread)
-    thread.start()
-    assert started.wait(timeout=5)
-    try:
-        assert report._process_start_method("sqlite") == "spawn"
-    finally:
-        release.set()
-        thread.join(timeout=5)
-    assert not thread.is_alive()
-    assert report._process_start_method("sqlite") == "fork"
-
-    monkeypatch.setattr(report.multiprocessing, "get_all_start_methods", lambda: ["spawn"])
-    assert report._process_start_method("sqlite") == "spawn"
-
-    monkeypatch.setattr(report.multiprocessing, "get_all_start_methods", lambda: ["fork", "spawn"])
-    monkeypatch.setattr(report, "_has_open_sqlite_connections", lambda: True)
-    assert report._process_start_method("sqlite") == "spawn"
+def _run_process_probe(script):
+    # Fork safety depends on all connections and threads in the process.
+    imports = "import sys; sys.path.insert(0, sys.argv[1]); from sim import report\n"
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", imports + dedent(script), str(Path(__file__).resolve().parents[1])],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_fork_selection_rechecks_after_warmup(monkeypatch):
-    import sqlite3
+def test_process_start_method_falls_back_to_spawn_for_open_sqlite_connection():
+    _run_process_probe(
+        """
+        import sqlite3
+        import threading
+        from unittest.mock import patch
 
-    from . import report
+        with patch.object(report.multiprocessing, "get_all_start_methods", return_value=["fork", "spawn"]):
+            assert report._process_start_method("sqlite") == "fork"
+            assert report._process_start_method("postgres") == "spawn"
+            connection = sqlite3.connect(":memory:")
+            try:
+                assert report._has_open_sqlite_connections()
+                assert report._process_start_method("sqlite") == "spawn"
+            finally:
+                connection.close()
 
-    opened = []
+            release = threading.Event()
+            thread = threading.Thread(target=release.wait, daemon=True)
+            thread.start()
+            try:
+                assert report._process_start_method("sqlite") == "spawn"
+            finally:
+                release.set()
+                thread.join(timeout=5)
+            assert not thread.is_alive()
+            assert report._process_start_method("sqlite") == "fork"
 
-    def warm_and_open_connection():
-        opened.append(sqlite3.connect(":memory:"))
+        with patch.object(report.multiprocessing, "get_all_start_methods", return_value=["spawn"]):
+            assert report._process_start_method("sqlite") == "spawn"
+        """
+    )
 
-    monkeypatch.setattr(report.multiprocessing, "get_all_start_methods", lambda: ["fork", "spawn"])
-    monkeypatch.setattr(report, "_warm_fork_worker_runtime", warm_and_open_connection)
-    try:
-        start_method, mp_context = report._worker_process_context("sqlite", 2)
-        assert start_method == "spawn"
-        assert mp_context.get_start_method() == "spawn"
-    finally:
-        for connection in opened:
-            connection.close()
+
+def test_fork_selection_rechecks_after_warmup():
+    _run_process_probe(
+        """
+        import sqlite3
+        from contextlib import ExitStack
+        from unittest.mock import patch
+
+        with ExitStack() as stack:
+            def warm_and_open_connection():
+                stack.callback(sqlite3.connect(":memory:").close)
+
+            stack.enter_context(patch.object(report.multiprocessing, "get_all_start_methods", return_value=["fork", "spawn"]))
+            warm = stack.enter_context(patch.object(report, "_warm_fork_worker_runtime", side_effect=warm_and_open_connection))
+            start_method, mp_context = report._worker_process_context("sqlite", 2)
+            warm.assert_called_once()
+            assert start_method == "spawn"
+            assert mp_context.get_start_method() == "spawn"
+        """
+    )
 
 
 def test_spawn_fallback_worker_plan_is_affinity_bounded(monkeypatch):
@@ -345,16 +354,17 @@ def test_spawn_fallback_worker_plan_is_affinity_bounded(monkeypatch):
 
 
 def test_spawned_or_forked_warmup_has_no_connection_or_thread_side_effect():
-    import threading
+    _run_process_probe(
+        """
+        import threading
 
-    from . import report
-
-    threads = set(threading.enumerate())
-    report._warm_fork_worker_runtime.cache_clear()
-    assert not report._has_open_sqlite_connections()
-    report._warm_fork_worker_runtime()
-    assert not report._has_open_sqlite_connections()
-    assert set(threading.enumerate()) == threads
+        threads = set(threading.enumerate())
+        assert not report._has_open_sqlite_connections()
+        report._warm_fork_worker_runtime()
+        assert not report._has_open_sqlite_connections()
+        assert set(threading.enumerate()) == threads
+        """
+    )
 
 
 def test_spawned_or_forked_parallel_seeds_match_serial_real_driver_traces():
