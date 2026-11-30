@@ -231,6 +231,7 @@ def test_direct_inbox_uses_kernel_validation_and_labels_free_text(store, typed, 
         )
         runtime = server.server.kernel._build_runtime_for_claim(store, THREAD)
         drive(store, THREAD, runtime=runtime, _one_turn=True)
+        server.join()
         receipt = store.read_state(THREAD)[0].applied_inputs["direct"]._payload
         assert receipt["disposition"] == ("rejected" if invalid else "applied")
         if invalid:
