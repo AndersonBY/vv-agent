@@ -6,13 +6,15 @@ from contextlib import nullcontext
 from typing import Any
 
 import pytest
-from session.helpers import create_fixture_session, push_fixture_input, wrap_fixture_store
+from session.helpers import create_fixture_session, fixture_content_reader, push_fixture_input, wrap_fixture_store
 
 from vv_agent import Agent, GuardrailResult, OutputValidationResult, RunConfig
 from vv_agent.config import ResolvedModelConfig
+from vv_agent.kernel._boundary_hydration import SessionHydration, hydrate_session_records
+from vv_agent.kernel._content import ContentRef
 from vv_agent.llm import ScriptedLLM
 from vv_agent.session.kernel import drive
-from vv_agent.session.records import InboxItem
+from vv_agent.session.records import InboxItem, Record
 from vv_agent.session.result import project_result
 from vv_agent.session.runtime import Runtime
 from vv_agent.session.sqlite import SQLiteStore
@@ -33,6 +35,12 @@ CASES = (
     "validator_mutates_settings",
     "repairs_disabled",
 )
+
+
+def is_output_record(record: Record) -> bool:
+    return (record.kind == "boundary_recorded" and record.payload["stage"] == "output_checked") or (
+        record.kind == "op_planned" and record.payload["purpose"] == "output_repair"
+    )
 
 
 def produce(case: str, database, *, guardrail_error: Exception | None = None) -> dict[str, Any]:
@@ -102,17 +110,8 @@ def produce(case: str, database, *, guardrail_error: Exception | None = None) ->
         return LLMResponse("invalid")
 
     def hook(point, record):
-        if point != "after_commit" or record is None:
-            return
-        if record.kind == "boundary_recorded" and record.payload["stage"] == "output_checked":
-            trace.append(["boundary", record.payload["boundary_id"], record.payload["data"]])
-        elif record.kind == "op_planned" and record.payload["purpose"] == "output_repair":
-            request = record.payload.get("request")
-            model = request.get("model") if isinstance(request, dict) else None
-            tools = request.get("tools", []) if isinstance(request, dict) else []
-            trace.append(["plan_repair", model or agent.output_repair_model or agent.model, tools])
-        elif record.kind == "turn_ended":
-            trace.append(["terminal", record.payload["status"], record.payload["reason"], record.payload["result"]])
+        if point == "after_commit" and record is not None and (is_output_record(record) or record.kind == "turn_ended"):
+            trace.append(["committed", record.record_id])
 
     with SQLiteStore.standalone(str(database)) as raw_store:
         raw_store.install_schema()
@@ -129,29 +128,49 @@ def produce(case: str, database, *, guardrail_error: Exception | None = None) ->
             hook=hook,
         )
         drive(store, "s", runtime=runtime)
-        rows = store.read_state("s")[1]
-        records = [row.record for row in rows]
+        _, rows, inbox_seq = store.read_state("s")
+        reader = fixture_content_reader(store, "s")
+        content = []
+
+        class CaptureReads:
+            def read(self, tenant_id, sid, owner, slot, ref: ContentRef) -> bytes:
+                body = reader.read(tenant_id, sid, owner, slot, ref)
+                content.append([tenant_id, sid, owner, slot, ref.to_dict(), body.decode()])
+                return body
+
+        hydration = SessionHydration(CaptureReads(), tenant_id=store.tenant_id, session_id="s")
+        logical = {row.record.record_id: row.record for row in hydrate_session_records(rows, hydration)}
         result = project_result(store, "s", "s/turn/initial", runtime=runtime)
         before_replay = list(trace)
         drive(store, "s", runtime=runtime)
         project_result(store, "s", "s/turn/initial", runtime=runtime)
         assert trace == before_replay
+        for index, entry in enumerate(trace):
+            if entry[0] != "committed":
+                continue
+            record = logical[entry[1]]
+            payload = record.payload
+            if record.kind == "boundary_recorded":
+                trace[index] = ["boundary", payload["boundary_id"], payload["data"]]
+            elif record.kind == "op_planned":
+                request = payload["request"]
+                trace[index] = ["plan_repair", request["model"], request["tools"]]
+            else:
+                trace[index] = ["terminal", payload["status"], payload["reason"], payload["result"]]
         return {
             "trace": trace,
             "settings": settings,
-            "output_records": [
-                r.encode().decode()
-                for r in records
-                if (r.kind == "boundary_recorded" and r.payload["stage"] == "output_checked")
-                or (r.kind == "op_planned" and r.payload["purpose"] == "output_repair")
-            ],
+            "output_records": [record.to_dict() for record in logical.values() if is_output_record(record)],
             "result": {
                 "status": result.status.value,
                 "output": result.final_output,
                 "error": result.raw_result.error,
                 "partial": result.partial_output,
             },
-            "records": [r.to_dict() for r in records],
+            "rows": [[row.seq, row.commit_id, row.writer_epoch, row.created_ms, row.record.encode().decode()] for row in rows],
+            "content": content,
+            "tenant_id": store.tenant_id,
+            "inbox_seq": inbox_seq,
         }
 
 
@@ -203,10 +222,22 @@ class OnlyCore(importlib.abc.MetaPathFinder):
                 or fullname.split('.')[0] in sys.stdlib_module_names), fullname
 sys.meta_path.insert(0, OnlyCore())
 from vv_agent.kernel import _output_phase as phase, _event_validation, _message_codec
+from vv_agent.kernel._boundary_hydration import hydrate_record
+from vv_agent.kernel._content import ContentRef
+from vv_agent.kernel._driver import CoreDriver
 from vv_agent.kernel._driver_requests import CommitRecords, CreateBoundary, PlanModel
-from vv_agent.kernel._records import Record, InboxItem, make_record
+from vv_agent.kernel._records import Record, InboxItem
 from vv_agent.kernel._reducer import Fold
-records = [Record(**value) for value in data['records']]
+from vv_agent.kernel._store import StoredRecord
+def retained_row(seq, commit, epoch, ms, body):
+    wire = body.encode()
+    record = Record.parse(wire)
+    assert record.encode() == wire
+    return StoredRecord(record, seq, commit, epoch, ms)
+rows = tuple(retained_row(*fields) for fields in data['rows'])
+records = [row.record for row in rows]
+content = {(tenant, sid, owner, slot, ContentRef.from_dict(ref)): body.encode()
+           for tenant, sid, owner, slot, ref, body in data['content']}
 observations = iter(data['observations'])
 def forbidden(*args, **kwargs): raise AssertionError('unexpected core effect')
 time.monotonic = time.monotonic_ns = time.time = time.sleep = forbidden
@@ -214,23 +245,41 @@ def audit(event, args):
     if event in {'open', 'os.listdir', 'os.scandir', 'socket.connect', 'socket.getaddrinfo', 'subprocess.Popen'}:
         forbidden()
 sys.addaudithook(audit)
+def new_fold():
+    return Fold(normalize_memory_settings=forbidden, count_messages=forbidden)
+def at_cut(cut):
+    prefix = rows[:cut]
+    fold = new_fold()
+    fold.extend((row.record for row in prefix), consumed_inputs=[
+        InboxItem(**row.record._payload['input']) for row in prefix if row.record.kind == 'input_applied'])
+    def read_state(sid, *, expected_head):
+        assert sid == 's' and expected_head is None
+        return fold.state, prefix, data['inbox_seq']
+    def read(tenant, sid, owner, slot, ref):
+        return content[tenant, sid, owner, slot, ref]
+    store = SimpleNamespace(read_state=read_state, tenant_id=data['tenant_id'])
+    reader = SimpleNamespace(read=read, binding=(data['tenant_id'], 's'))
+    return CoreDriver(store, 's', None, fold_factory=new_fold, clock=SimpleNamespace(monotonic_ns=lambda: 0),
+        observe_cost=forbidden, hook=forbidden, emit_phase=forbidden, content_reader=reader)
+
+durable = at_cut(len(rows))
 boundaries = [r for r in records if r.kind == 'boundary_recorded' and r._payload['stage'] == 'output_checked']
 terminal = next(r for r in records if r.kind == 'turn_ended')
 for target in boundaries or [terminal]:
-    prefix = records[:records.index(target)]
-    fold = Fold(normalize_memory_settings=forbidden, count_messages=forbidden)
-    fold.extend(prefix, consumed_inputs=[InboxItem(**r._payload['input']) for r in prefix if r.kind == 'input_applied'])
-    steps = phase.prepare_output(fold.state, 'invalid')
+    cut = records.index(target)
+    observed_boundary = hydrate_record(durable, target)._payload['data'] if target is not terminal else None
+    steps = phase.prepare_output(at_cut(cut), 'invalid')
     expected = [target] if target is not terminal else []
     repairing = target is not terminal and target._payload['boundary_id'] == 'initial'
     if repairing:
         expected.append(next(r for r in records if r.kind == 'op_planned' and r._payload['purpose'] == 'output_repair'))
+        assert durable.stored_record(target).commit_id == durable.stored_record(expected[1]).commit_id
     response, proposed, trace = None, [], []
     while True:
         try: request = steps.send(response)
         except StopIteration as done:
             expected_outcome = (None if repairing else ['completed', None, 'invalid'] if target is terminal else
-                                [target._payload['data'][key] for key in ('status', 'reason', 'value')])
+                                [observed_boundary[key] for key in ('status', 'reason', 'value')])
             assert (list(done.value) if done.value else None) == expected_outcome
             break
         response = None
@@ -256,16 +305,16 @@ for target in boundaries or [terminal]:
         elif isinstance(request, phase.SerializeOutput):
             response = phase.serializable_output(request.value)
         elif isinstance(request, CreateBoundary):
-            response = make_record('boundary_recorded', session_id='s', turn_id='s/turn/initial', payload={
-                'stage': request.stage, 'boundary_id': request.identity, 'source_operation_id': None,
-                'source_digest': None, 'data': request.data,
-            })
-            assert response.encode() == expected[0].encode()
+            assert request.stage == target._payload['stage'] and request.identity == target._payload['boundary_id']
+            assert request.data == observed_boundary
+            assert target._payload['source_operation_id'] is None and target._payload['source_digest'] is None
+            assert target.session_id == 's' and target.turn_id == 's/turn/initial'
+            response = target
             proposed.append(response)
         elif isinstance(request, PlanModel):
             saved = expected[1]
             assert request.oid == saved.operation_id and request.purpose == 'output_repair'
-            expected_request = saved.payload['request']
+            expected_request = hydrate_record(durable, saved)._payload['request']
             metadata = {k: v for k, v in expected_request['metadata'].items() if k != 'vv_session'}
             expected_request = expected_request | {'metadata': metadata}
             assert request.request == expected_request and request.request['tools'] == []
@@ -282,21 +331,17 @@ for target in boundaries or [terminal]:
         assert trace[-2:] == (['PlanModel', 'CommitRecords'] if repairing else ['CreateBoundary', 'CommitRecords'])
     if target is not terminal and target._payload['boundary_id'] == 'final':
         # A durable final boundary wins before any SDK setting or callback is requested.
-        fold.extend([target])
-        replay = phase.prepare_output(fold.state, 'different')
+        replay = phase.prepare_output(at_cut(cut + 1), 'different')
         try: next(replay)
         except StopIteration as done:
-            assert list(done.value) == [target._payload['data'][key] for key in ('status', 'reason', 'value')]
+            assert list(done.value) == [observed_boundary[key] for key in ('status', 'reason', 'value')]
         else: raise AssertionError('replayed final output requested SDK work')
 assert next(observations, None) is None
 if data['settings']['has_output_type'] and len(boundaries) == 2:
     initial = boundaries[0]
     plan = next(r for r in records if r.kind == 'op_planned' and r._payload['purpose'] == 'output_repair')
     for target in (initial, plan):
-        prefix = records[:records.index(target) + 1]
-        fold = Fold(normalize_memory_settings=forbidden, count_messages=forbidden)
-        fold.extend(prefix, consumed_inputs=[InboxItem(**r._payload['input']) for r in prefix if r.kind == 'input_applied'])
-        steps = phase.prepare_output(fold.state, 'invalid')
+        steps = phase.prepare_output(at_cut(records.index(target) + 1), 'invalid')
         assert next(steps) is phase.OutputSetting.HAS_GUARDRAILS
         assert steps.send(False) is phase.OutputSetting.HAS_OUTPUT_TYPE
         if target is initial:
@@ -335,7 +380,6 @@ assert all(n in {'vv_agent', 'vv_agent.kernel'} or n.startswith('vv_agent.kernel
     ],
 )
 @pytest.mark.parametrize("site_flags", [[], ["-S"]], ids=["normal", "no-site"])
-@pytest.mark.skip(reason="legacy core-only replay fixture predates trusted S1 content publication")
 def test_core_decisions_replay_real_producer_observations_without_sdk(case, site_flags, monkeypatch, tmp_path):
     import json
     import subprocess
@@ -405,28 +449,34 @@ def test_core_decisions_replay_real_producer_observations_without_sdk(case, site
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-# Captured on the committed 4f5b2bb producer before extraction: callback order,
-# terminal projection and full canonical output-boundary/repair-plan bytes.
-BASELINE_SHA256 = {
-    "guardrail_rewrite": "2585675cf2bb4b69180cb6e6283c41c6d59bb5788feb9cf0a5e79b6090594c65",
-    "guardrail_block": "b11dcad67f808c854fe2ad3f35b8298cbb36854119794d0f5f7517c076caaec3",
-    "type_invalid": "f266a2d13ed912d645ddf28c13b882621aec2141ffd3780eaa8001957519b0dc",
-    "type_repair": "fb5cb06b69454d5c13a53daa8487cb28079bfa3502bfe102d2b42a1f42068d08",
-    "validation_repair": "e614b3ea7b7573ce758ee1eb24a1efccfe77a152681241dc2fe9f8d8f87c1275",
-    "receipt_error": "631b9e0b6c1b015e0e0397c65013f36cb118998262ec2a002ae80c10a0a06fd7",
+# The 4f5b2bb producer was verified against the original wire hashes from c038a82.
+# These hashes retain its callback trace, result and logical output records, excluding storage version and request digest.
+PRE_S1_SEMANTICS_SHA256 = {
+    "guardrail_rewrite": "ce2e74df5948a19262335fe91313a1af3cd0068a08fb66e060570c6a96fa97be",
+    "guardrail_block": "af1b138a6b03ca2c15b363eb8b2cf7fe9f0c924092e1079c32caab445f8bd741",
+    "type_invalid": "52004cdef85a885a19602fce43a666d8614823ba8160604c3da84fb4d8023fa4",
+    "type_repair": "2c6058e203a85a9e1556f629ef48889bc3642a5a8ef4d8c1cf192e52d0550cf0",
+    "validation_repair": "730f018ed9a53ac71275f7d4953600116e5de2876318549986f340535d901303",
+    "receipt_error": "e779bdfd54eb93abbae266e8eb4d53fd13fcb0ea22dff2a88df75a610c51c694",
 }
 
 
-@pytest.mark.parametrize("case", BASELINE_SHA256)
-@pytest.mark.skip(reason="legacy canonical bytes baseline predates trusted S1 content publication")
-def test_before_after_traces_and_canonical_output_bytes(case, tmp_path):
+@pytest.mark.parametrize("case", PRE_S1_SEMANTICS_SHA256)
+def test_s1_output_preserves_pre_s1_trace_and_logical_records(case, tmp_path):
     import hashlib
     import json
 
     observed = produce(case, tmp_path / "output.sqlite")
     projection = {key: observed[key] for key in ("trace", "result", "output_records")}
+    for record in projection["output_records"]:
+        assert record.pop("schema_version") == "S1"
+        assert record.pop("feature_level") == 1
+        if record["kind"] == "op_planned":
+            assert record["payload"].pop("policy_decision") is None
+            # S1 binds the request digest to its retained ContentRef.
+            del record["payload"]["request_digest"]
     body = json.dumps(projection, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
-    assert hashlib.sha256(body).hexdigest() == BASELINE_SHA256[case]
+    assert hashlib.sha256(body).hexdigest() == PRE_S1_SEMANTICS_SHA256[case], projection
 
 
 def test_sdk_and_session_share_the_actual_serializer():
