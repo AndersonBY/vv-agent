@@ -121,6 +121,9 @@ def test_public_completion_policy_matrix(case: dict[str, Any], tmp_path: Path) -
             no_tool_policy=cast(NoToolPolicy | None, case["run_policy"]),
         ),
     )
+    if result._session_driver is not None:
+        result._session_driver.close()
+        result._session_driver = None
 
     expected = case["expected"]
     assert result.status.value == expected["status"]
@@ -196,7 +199,7 @@ def test_output_guardrail_runs_only_after_same_turn_wait_is_resolved(tmp_path: P
         calls.append(value)
         return GuardrailResult.rewrite(case["guardrail_rewrite_output"])
 
-    handle = Runner.start(
+    with Runner.start(
         Agent("guardrail-wait-contract", "Ask.", model="test-model", output_guardrails=[rewrite_output]),
         "ask",
         run_config=RunConfig(
@@ -211,22 +214,22 @@ def test_output_guardrail_runs_only_after_same_turn_wait_is_resolved(tmp_path: P
                 ]
             ),
         ),
-    )
-    waiting = handle.result()
-    assert waiting.status.value == "wait_user" and calls == []
-    assert waiting.final_output == case["candidate_output"]
-    assert not any(e.type in {"run_completed", "run_failed"} for e in waiting.events)
-    handle.kernel.answer(
-        handle.session_id,
-        handle.runtime,
-        displayed_target(handle.kernel, handle.session_id),
-        InteractionAnswer("text", text="answer"),
-        "answer",
-    )
-    resumed = handle.resume()
-    assert resumed.status.value == "completed"
-    assert resumed.final_output == case["guardrail_rewrite_output"]
-    assert calls == ["done"]
+    ) as handle:
+        waiting = handle.result()
+        assert waiting.status.value == "wait_user" and calls == []
+        assert waiting.final_output == case["candidate_output"]
+        assert not any(e.type in {"run_completed", "run_failed"} for e in waiting.events)
+        handle.kernel.answer(
+            handle.session_id,
+            handle.runtime,
+            displayed_target(handle.kernel, handle.session_id),
+            InteractionAnswer("text", text="answer"),
+            "answer",
+        )
+        resumed = handle.resume()
+        assert resumed.status.value == "completed"
+        assert resumed.final_output == case["guardrail_rewrite_output"]
+        assert calls == ["done"]
 
 
 def test_ordinary_llm_failure_returns_typed_terminal() -> None:

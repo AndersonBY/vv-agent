@@ -146,9 +146,12 @@ def test_quota_rejection_through_real_http_kernel(
     native = importlib.import_module(provider)
     monkeypatch.setattr(native._base_client.SyncAPIClient, "_sleep_for_retry", lambda *args, **kwargs: None)
     monkeypatch.setattr("vv_agent.kernel._driver_outcomes.MODEL_REJECTION_BACKOFF_SECONDS", 0)
-    with SQLiteStore.standalone(str(tmp_path / "quota.sqlite")) as store:
+    with (
+        closing(LocalKeyProvider(b"k" * 32, state_path=tmp_path / "quota-keys.sqlite3")) as content_keys,
+        SQLiteStore.standalone(str(tmp_path / "quota.sqlite")) as store,
+    ):
         store.install_schema()
-        start(store)
+        start(wrap_fixture_store(store, content_keys))
         rt = configured(Path(store.path), [])
         rt.heartbeat_store = store.heartbeat_store_factory()
         rt.memory_manager.compact_threshold = 999999
