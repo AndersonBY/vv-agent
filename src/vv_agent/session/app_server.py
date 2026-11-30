@@ -1888,11 +1888,25 @@ class _KernelRunAdapter(RunAdapter):
                 )
             return
         if durable_turn.ended:
+            # The initial thread snapshot and the reducer state are read from
+            # separate database snapshots. If the terminal record commits
+            # between those reads, refresh the turn projection before serving
+            # the durable result so the response carries the terminal output.
+            latest_turn = next(
+                (candidate for candidate in self._store.read_thread(thread_id).turns if candidate.turn_id == turn_id),
+                turn,
+            )
             if request_id is not None:
                 self._router.send_response(
                     connection_id,
                     request_id,
-                    {"threadId": thread_id, "turnId": turn_id, "runId": turn_id, "status": turn.status, **turn.result},
+                    {
+                        "threadId": thread_id,
+                        "turnId": turn_id,
+                        "runId": turn_id,
+                        "status": latest_turn.status,
+                        **latest_turn.result,
+                    },
                 )
             return
         if state.active_turn_id != turn_id:
