@@ -387,11 +387,9 @@ def test_oversize_new_form_never_opens_a_wait(store, form):
         state, rows, _ = store.read_state(THREAD)
         assert not state.waits and server.form() is None
         assert not any(r.record.kind == "op_parked" for r in rows)
-        errors = [
-            r.record.payload["result"]
-            for r in rows
-            if r.record.kind == "op_completed" and r.record.payload["result"].get("error_code") == "interaction_form_too_large"
-        ]
+        hydration = hydration_for_session_store(store, THREAD)
+        completed_results = [hydrate_record_payload(r, hydration)["result"] for r in rows if r.record.kind == "op_completed"]
+        errors = [result for result in completed_results if result.get("error_code") == "interaction_form_too_large"]
         assert errors and all(e["directive"] == "continue" and e["status_code"] == "ERROR" for e in errors)
         assert all(json.loads(e["content"])["error_code"] == "interaction_form_too_large" for e in errors)
     finally:
