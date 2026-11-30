@@ -99,7 +99,11 @@ def configure(store, *, level: int, handler_version: str, capabilities: tuple[st
 def assert_skipped_but_claimable(store, session_id: str, *, visible: bool = True) -> None:
     assert store.acquire(session_id, owner="incompatible", ttl_ms=10_000) is None
     assert (session_id in {work.session_id for work in store.list_runnable()}) is visible
-    assert session_id not in {work.session_id for work in store.claim_runnable(owner="incompatible", ttl_ms=10_000)}
+    assert session_id not in {
+        work.work.session_id
+        for work in store.claim_runnable(owner="incompatible", ttl_ms=10_000)
+        if work.lease is not None
+    }
     assert store._one(
         "SELECT deletion_state,lease_epoch,lease_owner,lease_until_ms FROM sk_session WHERE tenant_id=%s AND session_id=%s",
         (store.tenant_id, session_id),
@@ -230,11 +234,22 @@ def test_runnable_candidates_are_unlocked_and_claim_lock_is_worker_only(binding:
     store._all_tenants = False
     store._worker_supports = WorkerSupports()
     store._reader_level = 2
+    store._input_admission_configured = True
+    store._input_admission_allow_unsigned = True
     store._tenant_id = "default"
     queries: list[str] = []
     store._rows = lambda query, params=(): queries.append(query) or []  # type: ignore[method-assign]
 
-    assert store._runnable_work(limit=1, after=None, apply_worker_filter=True) == ()
+    assert (
+        store._runnable_work(
+            limit=1,
+            after=None,
+            apply_worker_filter=True,
+            work_kinds=None,
+            projection_consumers=None,
+        )
+        == ()
+    )
     assert store._runnable_lock_clause() == expected
     assert " FOR NO KEY UPDATE OF s SKIP LOCKED" not in queries[0]
     assert store.lock_clause == " FOR NO KEY UPDATE"
@@ -287,6 +302,7 @@ def test_postgres_worker_claim_skips_locked_session(store, database: str) -> Non
         )
         with PostgresStore.standalone(database) as scanner:
             scanner._runtime_binding = RuntimeBinding("worker")
+            scanner.configure_input_admission(allow_unsigned=True)
             scanner.configure_worker(level=1, handler_versions=("1",), capabilities=())
             claimed = scanner.claim_runnable(owner="scanner", ttl_ms=10_000, limit=1)
 
@@ -296,6 +312,7 @@ def test_postgres_worker_claim_skips_locked_session(store, database: str) -> Non
     assert claimed[0].lease is not None
     with PostgresStore.standalone(database) as releaser:
         releaser._runtime_binding = RuntimeBinding("worker")
+        releaser.configure_input_admission(allow_unsigned=True)
         assert releaser.release(claimed[0].lease)
 
 
@@ -306,6 +323,7 @@ def test_parallel_postgres_workers_never_hold_the_same_lease(store, database: st
 
     def claim(owner: str) -> str | None:
         with PostgresStore.standalone(database) as worker:
+            worker.configure_input_admission(allow_unsigned=True)
             worker.configure_worker(level=1, handler_versions=("1",), capabilities=())
             barrier.wait(timeout=10)
             lease = worker.acquire("shared", owner=owner, ttl_ms=10_000)
