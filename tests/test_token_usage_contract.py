@@ -194,37 +194,52 @@ def test_vv_llm_cache_creation_is_not_added_to_inclusive_prompt_tokens() -> None
 
 @pytest.mark.parametrize("case", _contract()["compaction_cases"][:3], ids=lambda case: case["name"])
 def test_compaction_accounting_real_producer(case):
+    from support.s1_capture import CapturedContent
+
     from vv_agent import Agent, RunConfig, ScriptedModelProvider, ToolOutputText, function_tool
+    from vv_agent.kernel._boundary_hydration import SessionHydration
     from vv_agent.llm import ScriptedLLM
     from vv_agent.llm.scripted import ScriptStep
     from vv_agent.memory import MemoryManager
     from vv_agent.microcompaction import MicrocompactionPolicy
     from vv_agent.session.kernel import drive
+    from vv_agent.session.projection import hydrate_stored_record
     from vv_agent.session.records import InboxItem, Record
     from vv_agent.session.result import project_result
+    from vv_agent.session.store import StoredRecord
     from vv_agent.session.surfaces import SessionDriver
     from vv_agent.tools import ToolRegistry, build_default_registry
-    from vv_agent.types import LLMResponse
+    from vv_agent.types import AgentStatus, LLMResponse, ToolCall
     from vv_agent.workspace import MemoryWorkspaceBackend
 
     sid = case["input"]["session_id"]
-    source = json.loads((FIXTURE_PATH.parent / "session_projection.json").read_text())["source_records"][sid]
-    wires = [r["wire"] for r in source]
-    start = next(r for r in wires if r["kind"] == "turn_started")
-    definition = start["payload"]["definition"]
-    task = Record(**start).task()
-    summary_source = json.loads((FIXTURE_PATH.parent / "session_projection.json").read_text())["source_records"]["summary"]
-    summary = next(r["wire"]["payload"]["result"]["content"] for r in summary_source if r["wire"]["kind"] == "op_completed")
+    projection = json.loads((FIXTURE_PATH.parent / "session_projection_s1.json").read_text())
+    source = projection["source_records"]
+    reader = CapturedContent(json.loads((FIXTURE_PATH.parent / "session_content_capture_s1.json").read_text()))
+
+    def hydrate(row):
+        wire = Record(**row["wire"])
+        stored = StoredRecord(wire, row["seq"], row["commit_id"], row["writer_epoch"], row["created_ms"])
+        return hydrate_stored_record(stored, SessionHydration(reader, tenant_id="default", session_id=wire.session_id)).record
+
+    start = hydrate(next(row for row in source[sid] if row["wire"]["kind"] == "turn_started"))
+    definition = start.payload["definition"]
+    task = start.task()
+    summary_result = hydrate(next(row for row in source["summary"] if row["wire"]["kind"] == "op_completed"))
+    summary = summary_result.payload["result"]["content"]
     steps: list[ScriptStep]
     if sid == "micro":
         steps = [LLMResponse("done")]
     elif sid == "summary":
         steps = [LLMResponse(summary), LLMResponse("done")]
     else:
-        from vv_agent.types import ToolCall
-
-        tool = next(r["payload"]["request"] for r in wires if r["kind"] == "op_planned" and r["payload"]["op_kind"] == "tool")
-        steps = [LLMResponse(summary), LLMResponse("", [ToolCall.from_dict(tool)]), LLMResponse(summary), LLMResponse("done")]
+        tool_plan = hydrate(
+            next(
+                row for row in source[sid] if row["wire"]["kind"] == "op_planned" and row["wire"]["payload"]["op_kind"] == "tool"
+            )
+        )
+        tool = ToolCall.from_dict(tool_plan.payload["request"])
+        steps = [LLMResponse(summary), LLMResponse("", [tool]), LLMResponse(summary), LLMResponse("done")]
 
     @function_tool
     def more() -> ToolOutputText:
@@ -244,13 +259,25 @@ def test_compaction_accounting_real_producer(case):
     provider = ScriptedModelProvider("scripted", "m", ScriptedLLM(steps), context_length=None, max_output_tokens=None)
     driver = SessionDriver()
     try:
-        config = RunConfig(model_provider=provider, workspace="/fixture", tool_registry_factory=registry)
-        runtime = driver.runtime(Agent("fixture", task.prompt_bundle, model="m"), config, task)
+        workspace = MemoryWorkspaceBackend()
+        config = RunConfig(
+            model_provider=provider, workspace="/fixture", workspace_backend=workspace, tool_registry_factory=registry
+        )
+        driver.create(
+            sid,
+            "/fixture",
+            {
+                "seed": {
+                    "messages": [message.to_dict() for message in task.initial_messages],
+                    "shared_state": task.initial_shared_state,
+                    "unseen_input_protection": False,
+                }
+            },
+        )
+        runtime = driver.runtime(Agent("fixture", task.prompt_bundle, model="m"), config, task, session_id=sid)
         settings = dict(definition["memory_settings"])
         settings["microcompaction_policy"] = MicrocompactionPolicy.from_dict(settings["microcompaction_policy"])
-        runtime.memory_manager = MemoryManager(**settings, workspace_backend=MemoryWorkspaceBackend())
-        # Reproduce the source fixture's imported-history creation policy.
-        driver.create(sid, "/fixture", {"seed": {"unseen_input_protection": False}} if task.initial_messages else None)
+        runtime.memory_manager = MemoryManager(**settings, workspace_backend=workspace)
         driver.push(sid, InboxItem("initial", "user", {"content": "go"}))
         if sid == "second_summary":
 
@@ -262,6 +289,10 @@ def test_compaction_accounting_real_producer(case):
             runtime.hook = steer
         drive(driver.store, sid, runtime=runtime)
         result = project_result(driver.store, sid, f"{sid}/turn/initial", runtime=runtime)
+        assert result.status is AgentStatus.COMPLETED
+        assert result.final_output == "done"
+        compactions = [row.record.record_id for row in driver.store.read(sid).records if row.record.kind == "context_compacted"]
+        assert compactions == [record_id for record_id in case["producer"]["records"] if record_id.startswith("compact/")]
         calls = [r.to_dict() for r in result.token_usage.model_calls if r.operation is ModelCallOperation.MEMORY_COMPACTION]
         expected = case["expected"]
         assert calls == expected["model_calls"]
