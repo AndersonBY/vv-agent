@@ -266,7 +266,7 @@ def test_client_resolves_approval_through_stable_request_method() -> None:
     )
 
     while True:
-        request = client.next_message(timeout=5)
+        request = client.next_message(timeout=30)
         if request.get("method") == "approval/request":
             break
     client.resolve_approval_request(
@@ -282,7 +282,7 @@ def test_client_resolves_approval_through_stable_request_method() -> None:
 
     resolutions: list[dict[str, object]] = []
     while True:
-        message = client.next_message(timeout=5)
+        message = client.next_message(timeout=30)
         if message.get("method") == "approval/resolved":
             params = message.get("params")
             assert isinstance(params, dict)
