@@ -100,9 +100,7 @@ def assert_skipped_but_claimable(store, session_id: str, *, visible: bool = True
     assert store.acquire(session_id, owner="incompatible", ttl_ms=10_000) is None
     assert (session_id in {work.session_id for work in store.list_runnable()}) is visible
     assert session_id not in {
-        work.work.session_id
-        for work in store.claim_runnable(owner="incompatible", ttl_ms=10_000)
-        if work.lease is not None
+        work.work.session_id for work in store.claim_runnable(owner="incompatible", ttl_ms=10_000) if work.lease is not None
     }
     assert store._one(
         "SELECT deletion_state,lease_epoch,lease_owner,lease_until_ms FROM sk_session WHERE tenant_id=%s AND session_id=%s",
