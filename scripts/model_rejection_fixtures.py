@@ -256,6 +256,7 @@ def produce() -> dict:
             else:
                 drive(store, "s", runtime=rt)
             stored_records = read_state(store, "s")[1]
+            terminal_record = next(row for row in reversed(stored_records) if row.record.kind == "turn_ended")
             hydrated_payloads = {
                 row.record.record_id: hydrate_record_payload(
                     row,
@@ -283,7 +284,7 @@ def produce() -> dict:
                     for r in records_of(store, "op_completed")
                 ],
                 "unknowns": [hydrated_payloads[r.record_id] for r in records_of(store, "op_unknown")],
-                "terminal": hydrated_payloads[records_of(store, "turn_ended")[-1].record_id],
+                "terminal": hydrated_payloads[terminal_record.record.record_id],
                 "context_compacted": len(records_of(store, "context_compacted")),
                 "events": [
                     {k: v for k, v in e.to_dict().items() if k in {"type", "error", "error_code", "outcome", "metadata"}}
@@ -294,6 +295,9 @@ def produce() -> dict:
                     if e.type in {"model_call_failed", "model_retry_duplicate_risk", "run_failed"}
                 ],
             }
+            for event in wire["events"]:
+                if event["type"] == "run_failed":
+                    assert event["metadata"]["session_seq"] == terminal_record.seq, name
             if http_requests is not None:
                 wire["physical_http_requests"] = http_requests
             if retry_sleeps is not None:
