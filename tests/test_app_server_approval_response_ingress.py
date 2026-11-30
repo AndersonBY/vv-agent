@@ -261,7 +261,7 @@ def _drain_until_turn_completed(transport: ChannelTransport) -> list[dict[str, A
     while True:
         message = transport.receive_outbound(timeout=max(0.0, deadline - time.monotonic()))
         outbound.append(message)
-        if message.get("method") == "turn/completed":
+        if message.get("method") == "turn/completed" and message["params"]["status"] in {"completed", "failed", "cancelled"}:
             return outbound
 
 

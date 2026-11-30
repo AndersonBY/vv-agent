@@ -556,8 +556,12 @@ def test_reconnect_replays_same_request_and_standard_response_answers_it(tmp_pat
                 "result": {"decision": "allow", "reason": "reconnected"},
             },
         )
-        completed, _ = _until(reconnected, lambda message: message.get("method") == "turn/completed")
-        assert cast(dict[str, Any], completed["params"])["turnId"] == tid
+        completed, _ = _until(
+            reconnected,
+            lambda message: message.get("method") == "turn/completed" and message["params"]["status"] in {"completed", "failed"},
+        )
+        assert completed["params"]["turnId"] == tid
+        assert completed["params"]["status"] == "completed"
         assert calls == ["ran"]
 
 
