@@ -105,13 +105,14 @@ def local_response_transport(case, status=413):
 @pytest.mark.parametrize("provider", ["openai", "anthropic"])
 @pytest.mark.parametrize("case", ["pre_raw", "flush", "mid_body", "closed_unread"])
 def test_incomplete_vendor_413_stays_unknown(provider, case, tmp_path):
+    database = tmp_path / "incomplete.sqlite"
     with (
         local_response_transport(case) as (responses, bodies, clients),
-        SQLiteStore.standalone(str(tmp_path / "incomplete.sqlite")) as store,
+        SQLiteStore.standalone(str(database)) as store,
     ):
         store.install_schema()
         start(store)
-        rt = runtime(store, [])
+        rt = runtime(database, [])
         rt.llm = VvLlmClient([EndpointTarget("a", "unused", "https://provider.invalid")], backend=provider)
         drive(store, "s", runtime=rt)
         assert len(responses) == 2
@@ -131,13 +132,14 @@ def test_incomplete_vendor_413_stays_unknown(provider, case, tmp_path):
 @pytest.mark.parametrize("provider", ["openai", "anthropic"])
 @pytest.mark.parametrize("status", [400, 429])
 def test_complete_streamed_vendor_errors_still_settle(provider, status, tmp_path):
+    database = tmp_path / "streamed.sqlite"
     with (
         local_response_transport("gzip_complete", status) as (responses, bodies, _),
-        SQLiteStore.standalone(str(tmp_path / "streamed.sqlite")) as store,
+        SQLiteStore.standalone(str(database)) as store,
     ):
         store.install_schema()
         start(store)
-        rt = runtime(store, [])
+        rt = runtime(database, [])
         rt.llm = VvLlmClient([EndpointTarget("a", "unused", "https://provider.invalid")], backend=provider)
         drive(store, "s", runtime=rt)
         assert len(responses) == (6 if status == 429 else 1)
@@ -151,13 +153,14 @@ def test_complete_streamed_vendor_errors_still_settle(provider, status, tmp_path
 
 @pytest.mark.parametrize("provider", ["openai", "anthropic"])
 def test_successful_vendor_stream_still_completes(provider, tmp_path):
+    database = tmp_path / "successful.sqlite"
     with (
         local_response_transport(f"success_{provider}", 200) as (responses, bodies, _),
-        SQLiteStore.standalone(str(tmp_path / "successful.sqlite")) as store,
+        SQLiteStore.standalone(str(database)) as store,
     ):
         store.install_schema()
         start(store)
-        rt = runtime(store, [])
+        rt = runtime(database, [])
         rt.llm = VvLlmClient([EndpointTarget("a", "unused", "https://provider.invalid")], backend=provider)
         drive(store, "s", runtime=rt)
         assert len(responses) == 1
