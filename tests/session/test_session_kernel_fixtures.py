@@ -174,6 +174,38 @@ def test_child_wait_capture_only_places_parent_delta_at_its_start(parent_arrival
     assert captured == [first, input_applied, parent_delta, parent_start, child_delta, last]
 
 
+def test_fixture_worker_suspension_drains_coordinator_scan(monkeypatch: pytest.MonkeyPatch):
+    fixtures = AUTHOR["Fixtures"]()
+    worker = fixtures.kernel._worker
+    scan_started = Event()
+    release_scan = Event()
+    configure_store = worker._configure_store
+    wait_for_pass = worker.wait_for_coordinate_pass
+
+    def pause_captured_support(store, *, all_tenants=False, support=None):
+        if support is not None and support.drive is not None and not scan_started.is_set():
+            scan_started.set()
+            assert release_scan.wait(5)
+        return configure_store(store, all_tenants=all_tenants, support=support)
+
+    def release_previous_scan(previous, timeout=None):
+        assert worker.support.drive is None
+        release_scan.set()
+        return wait_for_pass(previous, timeout)
+
+    monkeypatch.setattr(worker, "_configure_store", pause_captured_support)
+    monkeypatch.setattr(worker, "wait_for_coordinate_pass", release_previous_scan)
+    try:
+        worker.start()
+        assert scan_started.wait(5)
+        previous = worker.coordinate_pass
+        fixtures.suspend_worker_execution()
+        assert worker.coordinate_pass > previous
+    finally:
+        release_scan.set()
+        fixtures.kernel.close()
+
+
 def test_app_server_timeout_uses_public_resume_and_retains_durable_decision(monkeypatch: pytest.MonkeyPatch):
     approval_calls = 0
     replay_blocked = Event()

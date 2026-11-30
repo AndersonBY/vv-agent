@@ -475,8 +475,6 @@ class Fixtures:
         worker = self.kernel._worker
         if hasattr(self, "_suspended_worker_support"):
             return
-        if worker.started:
-            worker.wait_idle(5)
         self._suspended_worker_support = worker.support
         worker.support = replace(
             worker.support,
@@ -485,6 +483,11 @@ class Fixtures:
             observe=None,
             projection_consumers=(),
         )
+        if worker.running:
+            # A coordinator pass can already hold the previous support without a live drive yet.
+            previous = worker.coordinate_pass
+            assert worker.wait_for_coordinate_pass(previous, timeout=5)
+            worker.wait_idle(5)
 
     def resume_worker_execution(self):
         """Restore the fixture worker callbacks after the competing owner exits."""
@@ -1015,9 +1018,10 @@ class Fixtures:
         )
         rt.model_resolver = lambda request: (rt.llm, rt.resolved)
         complete = rt.complete
+        dispatched_metadata = []
 
         def dispatched(request, attempt, stream_callback=None, *, planned_request=None, prepared_client=None):
-            self.semantics.append({"case": "dispatch_request", "metadata": deepcopy(request.metadata)})
+            dispatched_metadata.append(deepcopy(request.metadata))
             return complete(request, attempt, stream_callback, planned_request=planned_request, prepared_client=prepared_client)
 
         rt.complete = dispatched
@@ -1027,6 +1031,8 @@ class Fixtures:
             patch.object(VvLlmClient, "_should_use_stream", return_value=False),
         ):
             self.run("endpoint")
+        assert len(dispatched_metadata) == 1 and self.result("endpoint").final_output == "done"
+        self.semantics.append({"case": "dispatch_request", "metadata": dispatched_metadata[0]})
         self.admission_negatives()
 
     def compaction_cases(self, history, backend):
