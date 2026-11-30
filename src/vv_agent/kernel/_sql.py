@@ -1309,33 +1309,31 @@ class SQLStore:
         if len(records_by_seq) != len(record_rows) or len(records_by_id) != len(record_rows):
             raise LedgerIntegrityError("duplicate ledger record identity")
 
-        # These append-only tables are read as one bounded inventory per pass.
-        # A commit body is still parsed only after its current SQL digest matches.
-        consumed_inputs = self._rows(
-            "SELECT input_id,consumed_seq FROM sk_inbox "
-            "WHERE tenant_id=%s AND session_id=%s AND consumed_seq IS NOT NULL ORDER BY input_id",
-            (self.tenant_id, session_id),
+        # Read one current inventory at the captured head, with inputs and consumers
+        # ordered before the commits that refer to them.
+        scope = (self.tenant_id, session_id)
+        inventory = self._rows(
+            "SELECT 2 AS row_kind,commit_id AS identity,body,digest,record_sequences,head_seq AS seq,created_ms "
+            "FROM sk_commit WHERE tenant_id=%s AND session_id=%s AND head_seq<=%s "
+            "UNION ALL SELECT 0,input_id,NULL,NULL,NULL,consumed_seq,NULL FROM sk_inbox "
+            "WHERE tenant_id=%s AND session_id=%s AND consumed_seq IS NOT NULL AND consumed_seq<=%s "
+            "UNION ALL SELECT 1,consumer,NULL,NULL,NULL,NULL,NULL FROM sk_consumer "
+            "WHERE tenant_id=%s AND session_id=%s ORDER BY row_kind,created_ms,identity",
+            (*scope, through, *scope, through, *scope),
         )
         consumed_by_id: dict[str, Any] = {}
-        for input_id, consumed_seq in consumed_inputs:
-            if input_id in consumed_by_id:
-                raise LedgerIntegrityError("commit consumed input identity is duplicated")
-            consumed_by_id[input_id] = consumed_seq
-        committed_consumers = {
-            row[0]
-            for row in self._rows(
-                "SELECT consumer FROM sk_consumer WHERE tenant_id=%s AND session_id=%s ORDER BY consumer",
-                (self.tenant_id, session_id),
-            )
-        }
-
-        commits = self._rows(
-            "SELECT commit_id,body,digest,record_sequences,head_seq,created_ms FROM sk_commit "
-            "WHERE tenant_id=%s AND session_id=%s AND head_seq<=%s ORDER BY created_ms,commit_id",
-            (self.tenant_id, session_id, through),
-        )
+        committed_consumers: set[str] = set()
         claimed: dict[int, tuple[str, str, int]] = {}
-        for commit_id, body, checksum, sequence_body, stored_head, created_ms in commits:
+        for row_kind, identity, body, checksum, sequence_body, sequence, created_ms in inventory:
+            if row_kind == 0:
+                if identity in consumed_by_id:
+                    raise LedgerIntegrityError("commit consumed input identity is duplicated")
+                consumed_by_id[identity] = sequence
+                continue
+            if row_kind == 1:
+                committed_consumers.add(identity)
+                continue
+            commit_id, stored_head = identity, sequence
             _identity(commit_id)
             _natural(stored_head, "commit head_seq")
             _natural(created_ms, "commit created_ms")
