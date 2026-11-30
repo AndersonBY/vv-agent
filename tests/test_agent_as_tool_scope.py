@@ -96,31 +96,34 @@ def _run_parent(entrypoint, child, config, parent_llm):
     elif entrypoint == "app_server":
         transport = ChannelTransport(connection_id="scope-test")
         server = AppServer(transport=transport, host=DefaultAppServerHost(agent=parent, run_config=config))
-        for payload in [
-            {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"clientInfo": {"name": "test"}}},
-            {"jsonrpc": "2.0", "method": "initialized"},
-            {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "thread/start",
-                "params": {"inputId": "thread_1", "agentKey": "default", "cwd": str(config.workspace)},
-            },
-            {
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "turn/start",
-                "params": {
-                    "threadId": "thread_1",
-                    "inputId": "turn_1",
-                    "expectedTurnId": None,
-                    "input": [{"type": "text", "text": "go"}],
+        try:
+            for payload in [
+                {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"clientInfo": {"name": "test"}}},
+                {"jsonrpc": "2.0", "method": "initialized"},
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "thread/start",
+                    "params": {"inputId": "thread_1", "agentKey": "default", "cwd": str(config.workspace)},
                 },
-            },
-        ]:
-            transport.send_inbound(payload)
-            server.processor.process_next(transport)
-        while transport.receive_outbound(timeout=10).get("method") != "turn/completed":
-            pass
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "turn/start",
+                    "params": {
+                        "threadId": "thread_1",
+                        "inputId": "turn_1",
+                        "expectedTurnId": None,
+                        "input": [{"type": "text", "text": "go"}],
+                    },
+                },
+            ]:
+                transport.send_inbound(payload)
+                server.processor.process_next(transport)
+            while transport.receive_outbound(timeout=10).get("method") != "turn/completed":
+                pass
+        finally:
+            server.kernel.close()
     elif entrypoint == "background":
         parent.as_background_task().start(Runner, None, {"task_description": "go"}, run_config=config).wait(timeout=10)
     else:
@@ -161,7 +164,7 @@ def _run_runtime(parent, config, llm, registry):
 
 @pytest.mark.parametrize("entrypoint", ENTRYPOINTS)
 @pytest.mark.parametrize("capability", ["provider", "cancellation", "policy", "approval"])
-def test_agent_tool_inherits_parent_scope(entrypoint, capability, tmp_path: Path, monkeypatch):
+def test_agent_tool_inherits_parent_scope(entrypoint, capability, tmp_path: Path):
     token = CancellationToken()
     effects = []
     observations = []
@@ -204,18 +207,6 @@ def test_agent_tool_inherits_parent_scope(entrypoint, capability, tmp_path: Path
     if capability == "approval":
         config.approval_provider = DenyApproval()
     child = Agent(name="child", instructions="Do work.", model="child", tools=[forbidden])
-
-    if capability != "provider":
-        # The broken closure first fails for lack of a provider. Supply only that
-        # capability at the child boundary to expose the independent scope losses.
-        run_sync = Runner.run_sync
-
-        def run_with_test_provider(cls, agent, input, *, run_config=None):
-            if agent is child:
-                run_config = replace(run_config or RunConfig(), model_provider=provider)
-            return run_sync(agent, input, run_config=run_config)
-
-        monkeypatch.setattr(Runner, "run_sync", classmethod(run_with_test_provider))
 
     try:
         _run_parent(entrypoint, child, config, parent_llm)

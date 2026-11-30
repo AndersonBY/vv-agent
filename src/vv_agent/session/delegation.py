@@ -285,7 +285,11 @@ def _static_child_declarations(parent: Agent, config: RunConfig) -> Iterator[_St
                 workspace_backend=None,
             ),
         )
-    for tool in parent.tools:
+    tools = list(parent.tools)
+    if config.tool_registry_factory is not None:
+        registry = config.tool_registry_factory()
+        tools.extend(registry.get_executor(name) for name in registry.list_tool_names())
+    for tool in tools:
         metadata = getattr(tool, "metadata", None)
         if not isinstance(metadata, Mapping):
             continue
@@ -335,6 +339,8 @@ def reconstruct(runtime: Runtime, store: SessionStore, sid: str) -> Runtime:
         context.workspace_backend = LocalWorkspaceBackend(context.workspace)
     sub = SubAgentConfig.from_dict(admission["sub_config"]) if admission["sub_config"] else None
     config = child_config(runtime, cast(ToolContext, context), agent, admission["mode"], sub)
+    if runtime.config.cancellation_token is not None:
+        config = replace(config, cancellation_token=runtime.config.cancellation_token)
     if admission["exclude_files_pattern"]:
         config = replace(
             config,

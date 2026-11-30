@@ -234,24 +234,25 @@ def _static_capability_tags(
     *,
     extra_capabilities: Iterable[str],
     complete_catalog: bool = False,
+    registry: ToolRegistry | None = None,
 ) -> tuple[str, ...]:
-    effective = effective_run_config(agent, config)
     if resolved is None:
-        resolved = _resolve_static_model_config(agent, effective)
-    registry, _ = _build_configured_registry(agent, effective, runtime=None)
+        resolved = _resolve_static_model_config(agent, config)
+    if registry is None:
+        registry, _ = _build_configured_registry(agent, config, runtime=None)
     schemas = (
         registry.list_openai_schemas()
         if complete_catalog
         else plan_tool_schemas(
             registry=registry,
-            task=_trusted_planning_task(agent, effective, registry, resolved),
+            task=_trusted_planning_task(agent, config, registry, resolved),
             include_dynamic_hints=False,
         )
     )
     tools = [(schema, registry.tool_metadata(schema["function"]["name"])) for schema in schemas]
     return capability_supports(
         tools=tools,
-        models=_static_model_bindings(agent, effective, resolved),
+        models=_static_model_bindings(agent, config, resolved),
         extra_capabilities=extra_capabilities,
     )
 
@@ -270,10 +271,17 @@ def static_session_requirements(
     extra = tuple(extra_capabilities)
     if handler_version is None and not extra:
         raise ValueError("null handler requirements require an explicit trusted family capability")
+    config = effective_run_config(agent, config)
+    registry, _ = _build_configured_registry(agent, config, runtime=None)
     declares_children = bool(agent.sub_agents or agent.handoffs) or any(
         isinstance(metadata.get("agent"), Agent)
         for tool in agent.tools
         if isinstance(metadata := getattr(tool, "metadata", None), Mapping)
+    )
+    declares_children = declares_children or any(
+        isinstance(metadata.get("agent"), Agent)
+        for name in registry.list_tool_names()
+        if isinstance(metadata := getattr(registry.get_executor(name), "metadata", None), Mapping)
     )
     return static_capability_requirements(
         level=max(level, 2 if declares_children else 1),
@@ -283,6 +291,7 @@ def static_session_requirements(
             config,
             resolved,
             extra_capabilities=extra,
+            registry=registry,
         ),
     )
 
@@ -298,7 +307,7 @@ def static_worker_supports(
 
     return _static_capability_tags(
         agent,
-        config,
+        effective_run_config(agent, config),
         resolved,
         extra_capabilities=extra_capabilities,
         complete_catalog=True,
