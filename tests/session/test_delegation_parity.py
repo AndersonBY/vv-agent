@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
 from io import BytesIO
-from threading import Event, Thread
+from threading import Event
 from time import monotonic, sleep
 from typing import Any
 
@@ -1149,31 +1149,23 @@ def test_sub_task_status_message_continuation_and_wait_projection_parity(store, 
     with store.atomic() as tx:
         child_delivery(store, tx, sid)
     rt = runtime(store, database, parent, config, rt.llm)
-    errors = []
+    assert drive(store, "control", runtime=rt)
+    state, _, _ = store.read_state("control")
+    assert any(wait["handle"].get("provider") == "sub_task_status" for wait in state.waits.values())
+    assert any(i.item.kind == "follow_up" for i in store.peek_inbox(sid))
+    assert rt.child_tasks(store, "control").get(sid).is_running()
+    store._fold_cache = None
+    assert drive(store, sid, runtime=rt.child_runtime(store, sid))
 
-    def parent_worker():
-        try:
-            with open_store(database) as raw_store:
-                drive(wrap_fixture_store(raw_store), "control", runtime=rt)
-        except BaseException as exc:
-            errors.append(exc)
-
-    worker = Thread(target=parent_worker)
-    worker.start()
-    try:
-        for _ in range(500):
-            if any(i.item.kind == "follow_up" for i in store.peek_inbox(sid)):
-                break
-            Event().wait(0.01)
-        else:
-            pytest.fail("status message did not arrive")
-        assert rt.child_tasks(store, "control").get(sid).is_running()
-        store._fold_cache = None
-        drive(store, sid, runtime=rt.child_runtime(store, sid))
-    finally:
-        worker.join(5)
-    assert not worker.is_alive() and not errors, errors
+    with open_fixture_store(database) as reopened:
+        resumed = runtime(reopened, database, parent, config, rt.llm)
+        deadline = monotonic() + 5
+        while (delay := reopened.next_drive_delay_ms("control")) != 0:
+            assert delay is not None and monotonic() < deadline, "sub_task_status provider poll did not become due"
+            sleep(min(delay / 1000, 0.1))
+        assert drive(reopened, "control", runtime=resumed)
     new = project_result(store, "control", "control/turn/initial", runtime=rt)
+    assert new.final_output == old.final_output == "parent done"
     assert tool_values(new) == tool_values(old)
     assert rt.child_tasks(store, "control").get(sid).outcome.final_answer == "second result"
     manager = rt.child_tasks(store, "control")
