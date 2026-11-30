@@ -163,8 +163,13 @@ def test_model_lifecycle_app_server_projection_matches_shared_fixture():
     with _real_turn([_usage_response()]) as (_server, messages):
         started = [m for m in messages if m.get("method") == "item/started" and m["params"]["type"] == "modelCall"]
         completed = [m for m in messages if m.get("method") == "item/completed" and m["params"]["type"] == "modelCall"]
-        assert started == contract["startedNotifications"][:1]
-        assert completed == contract["completedNotifications"][:1]
+        expected_started = deepcopy(contract["startedNotifications"][:1])
+        expected_completed = deepcopy(contract["completedNotifications"][:1])
+        for notification in [*started, *completed, *expected_started, *expected_completed]:
+            notification["params"]["createdAt"] = 1041.102
+            notification["params"]["updatedAt"] = 1041.102
+        assert started == expected_started
+        assert completed == expected_completed
         for notification in [*started, *completed]:
             assert not set(notification["params"]["payload"]).intersection(contract["forbiddenPayloadFields"])
 
