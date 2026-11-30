@@ -1,14 +1,20 @@
 # Changelog
 
-## 0.36.0 — Unreleased
+## 0.40.0 — Unreleased
+
+The S1 store uses tenant-bound sessions, authenticated ledger checkpoints and
+input admission proofs, and encrypted session content. Drain sessions on the
+old runtime and verify their product copies before switching stores.
+See the [upgrade instructions](docs/upgrading.md#0400--unreleased).
+
+## 0.36.0
 
 P1 introduces the standard-library kernel boundary and seeded simulation gates.
 Contract 39 narrows failed closed-session diagnostics to `invalid session schema`
-without changing record, inbox, SQL, or canonical-byte formats. P2 introduces
-the S1 storage boundary, tenant-scoped encrypted content, explicit ledger
-integrity modes, and fail-closed verification. Publication and central adoption
-are separate gates; see [release notes](docs/releases/0.36.0.md) and the
-[upgrade notes](docs/upgrading.md#0360--unreleased).
+without changing record, inbox, SQL, or canonical-byte formats. Public SDK entry
+points remain. The canonical lock pins immutable Contract 39.0.0, with verified
+central adoption. See [release notes](docs/releases/0.36.0.md) and the
+[upgrade notes](docs/upgrading.md#0360).
 
 ## 0.35.4 — 2026-11-15
 
