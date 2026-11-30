@@ -151,7 +151,7 @@ def observe_three_ttls(store, ttl_ms=TTL):
         expiries.add(row[2])
         return row[3] - begin >= 3 * ttl_ms and len(expiries) >= 4
 
-    wait_until(observed)
+    wait_until(observed, timeout=3 * ttl_ms / 1000 + 5)
     return initial, expiries
 
 
@@ -163,7 +163,8 @@ def test_long_admission_hold_renews_or_fails_before_commit(store, database, comp
     store._rows("CREATE TABLE host_child (id INTEGER PRIMARY KEY)")
     entered, finish, calls = threading.Event(), threading.Event(), []
     caplog.set_level(logging.DEBUG, logger=kernel.__name__)
-    observed_ttl = 1000
+    # Child publication holds the parent row after preparation releases the callback.
+    observed_ttl = 2000 if phase == "prepare" else 1000
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(
             run_parent,
