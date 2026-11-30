@@ -9,7 +9,7 @@ import pytest
 
 from vv_agent.budget import RunBudgetLimits
 from vv_agent.session.kernel import drive, read_state
-from vv_agent.session.projection import project_records
+from vv_agent.session.projection import hydration_for_session_store, project_records
 from vv_agent.session.records import InboxItem
 from vv_agent.session.runtime import budget
 from vv_agent.session.store import Conflict
@@ -18,6 +18,7 @@ from vv_agent.types import LLMResponse, ToolCall
 
 from .conftest import open_store
 from .controlled import ControlledProvider
+from .helpers import push_fixture_input, read_fixture_state, wrap_fixture_store
 from .test_recovery_matrix import effect_tool, receive, runtime, spawn_worker, start
 
 
@@ -33,15 +34,15 @@ def test_concurrent_same_and_different_callback_bytes(store, database):
         ),
     )
     original = provider.callback()
-    other = replace(original, payload=original.payload | {"result": {"different": True}})
+    other = replace(original, payload=original.payload | {"result": original.payload["result"] | {"content": "different"}})
     barrier = Barrier(20)
 
     def deliver(index):
         with open_store(database) as connection:
+            writer = wrap_fixture_store(connection)
             barrier.wait(timeout=10)
             try:
-                with connection.atomic() as tx:
-                    receipt = tx.push("s", original if index % 2 else other)
+                receipt = push_fixture_input(writer, "s", original if index % 2 else other)
                 return index % 2, receipt.replayed
             except Conflict:
                 return index % 2, "conflict"
@@ -58,8 +59,7 @@ def test_concurrent_same_and_different_callback_bytes(store, database):
     drive(store, "s", runtime=rt)
     if winning == [0]:
         assert read_state(store, "s")[0].applied_inputs[original.input_id].payload["disposition"] == "rejected"
-        with store.atomic() as tx:
-            tx.push("s", replace(original, input_id="authenticated-replacement"))
+        push_fixture_input(store, "s", replace(original, input_id="authenticated-replacement"))
         drive(store, "s", runtime=rt)
     state, rows, _ = read_state(store, "s")
     assert state.active_turn_id is None
@@ -81,18 +81,20 @@ def test_model_attempt_cost_identity_survives_restart(store, database):
     assert [r["attempt"] for r in requests] == [1, 2]
     assert all(r["call_id"] == f"{r['operation_id']}/{r['attempt']}" for r in requests)
     assert len({r["call_id"] for r in requests}) == 2
-    with open_store(database) as fresh:
+    with open_store(database) as connection:
+        fresh = wrap_fixture_store(connection)
         state, rows, _ = read_state(fresh, "s")
         unknowns = [r.record for r in rows if r.record.kind == "op_unknown"]
         assert len(unknowns) == 2 and all(r.payload["duplicate_cost_risk"] for r in unknowns)
-        projected = [e.to_dict() for e in project_records(rows)]
+        hydration = hydration_for_session_store(fresh, "s")
+        projected = [e.to_dict() for e in project_records(rows, hydration=hydration)]
         failures = [e for e in projected if e["type"] == "model_call_failed"]
         assert [e["call_id"] for e in failures] == [r["call_id"] for r in requests]
         assert all(e["outcome"] == "ambiguous" for e in failures)
         assert len([e for e in projected if e["type"] == "model_retry_duplicate_risk"]) == 2
         assert state.active_turn_id is None
         drive(fresh, "s", runtime=runtime(database, []))
-        assert [e.to_dict() for e in project_records(read_state(fresh, "s")[1])] == projected
+        assert [e.to_dict() for e in project_records(read_state(fresh, "s")[1], hydration=hydration)] == projected
     assert len(requests) == 2
 
 
@@ -122,17 +124,17 @@ def test_budget_accounting_survives_result_unknown_and_cancel_restart(store, dat
     rt.config.budget_limits = RunBudgetLimits(max_tool_calls=10)
     if mode == "cancel":
         drive(store, "s", runtime=rt)
-        with store.atomic() as tx:
-            tx.push("s", InboxItem("cancel", "control", {"action": "cancel"}, "s/turn/initial"))
+        push_fixture_input(store, "s", InboxItem("cancel", "control", {"action": "cancel"}, "s/turn/initial"))
     with pytest.raises(Restart):
         drive(store, "s", runtime=rt)
-    state, _, _ = read_state(store, "s")
+    state, _, _ = read_fixture_state(store, "s")
     assert state.active_turn_id is not None
     baseline = budget(state, state.active_turn_id)
     assert baseline is not None
     before = baseline.snapshot().to_dict()
     assert before["tool_calls"] == 1 and before["elapsed_ms"] > 0
-    with open_store(database) as fresh:
+    with open_store(database) as connection:
+        fresh = wrap_fixture_store(connection)
         drive(
             fresh,
             "s",
@@ -140,7 +142,7 @@ def test_budget_accounting_survives_result_unknown_and_cancel_restart(store, dat
                 database, [] if mode == "cancel" else [LLMResponse("done")], [effect_tool()], providers={"effect": provider}
             ),
         )
-        _, rows, _ = read_state(fresh, "s")
+        _, rows, _ = read_fixture_state(fresh, "s")
     end = next(r.record for r in rows if r.record.kind == "turn_ended")
     assert end.payload["status"] == ("cancelled" if mode == "cancel" else "completed")
     assert end.payload["budget"]["tool_calls"] == before["tool_calls"]
