@@ -22,6 +22,7 @@ from vv_agent.kernel._boundary_hydration import (
     _session_content_frame,
     declared_content_ref,
     hydrate_and_fold_records,
+    logical_owner_links,
     validate_logical_content_frame,
 )
 from vv_agent.kernel._budget import BudgetObservation, HostCostObservation, _BudgetStopIteration
@@ -99,6 +100,8 @@ class _LogicalPrefix(HydratedFoldResult):
     retry_record_ids: frozenset[str]
     retry_source_record_ids: frozenset[str]
     deep_record_ids: frozenset[str]
+    raw_records: tuple[StoredRecord, ...]
+    owner_links: tuple[tuple[str, str, ContentRef], ...]
 
 
 def _is_content_ref(value: Any) -> bool:
@@ -314,6 +317,11 @@ class _Driver(CoreDriver):
             and self._logical_projected_state is not None
             and len(self._active_logical_fold.history) == len(self.records)
         ):
+            prefix = self._logical_prefix
+            if prefix is not None and self._matches_raw_prefix(prefix.raw_records):
+                owner_links = prefix.owner_links + tuple(logical_owner_links(self.records[len(prefix.raw_records) :]))
+            else:
+                owner_links = tuple(logical_owner_links(self.records))
             self._logical_prefix = _LogicalPrefix(
                 self._active_logical_fold,
                 self._logical_projected_state,
@@ -321,6 +329,8 @@ class _Driver(CoreDriver):
                 frozenset(self._logical_retry_record_ids),
                 frozenset(self._logical_retry_source_record_ids),
                 frozenset(self._logical_deep_record_ids),
+                self.records,
+                owner_links,
             )
             self._logical_prefix_fingerprints = dict(self._logical_frame_fingerprints)
         self._discard_active_logical_view()
@@ -541,14 +551,21 @@ class _Driver(CoreDriver):
 
         return deep, retry_sources
 
+    def _matches_raw_prefix(self, records: tuple[StoredRecord, ...]) -> bool:
+        # Exact bytes and owner sequence, never record ID alone, authorize retained expectations.
+        return len(records) <= len(self.records) and all(
+            previous is current or (previous.seq == current.seq and previous.record.encode() == current.record.encode())
+            for previous, current in zip(records, self.records, strict=False)
+        )
+
     def _resume_logical_prefix(self, hydration: SessionHydration) -> HydratedFoldResult | None:
         prefix = self._logical_prefix
-        if prefix is None or len(prefix.fold.history) != len(self.records):
+        if prefix is None:
             return None
-        if any(
-            folded.record.record_id != stored.record.record_id
-            for folded, stored in zip(prefix.fold.history, self.records, strict=True)
-        ):
+        if not self._matches_raw_prefix(prefix.raw_records):
+            self._invalidate_logical_view()
+            return None
+        if len(prefix.raw_records) != len(self.records):
             return None
 
         reused_fingerprints = {
@@ -562,6 +579,7 @@ class _Driver(CoreDriver):
         verified_ids = validate_logical_content_frame(
             self.records,
             hydration,
+            owner_links=prefix.owner_links,
             deep_record_ids=active_record_ids,
             expected_fingerprints=reused_fingerprints,
         )

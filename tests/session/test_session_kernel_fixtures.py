@@ -2449,6 +2449,42 @@ def test_logical_content_frame_fails_closed_after_cached_prefix_frame(tmp_path: 
         provider.close()
 
 
+def test_logical_prefix_discards_fold_after_same_id_record_body_change(tmp_path: Path):
+    session_id = "logical-frame-body-change"
+    provider = LocalKeyProvider(b"k" * 32)
+    try:
+        with SQLiteStore.standalone(str(tmp_path / "logical-frame-body-change.sqlite")) as store:
+            store.install_schema()
+            store.configure_input_admission(allow_unsigned=True)
+            sessions = SessionDriver(store=store, content_key_provider=provider)
+            driver, lease = _start_logical_driver(sessions, store, session_id)
+            try:
+                with driver._logical_state_scope():
+                    pass
+                started = driver.records[-1]
+                assert started.record.kind == "turn_started"
+                payload = started.record.payload
+                payload["definition"] = payload["budget"]
+                payload["definition_digest"] = digest(payload["definition"])
+                replacement = replace(started.record, payload=payload)
+                assert replacement.record_id == started.record.record_id
+                assert replacement.encode() != started.record.encode()
+                # A refreshed SQL prefix can expose a different body for the same record ID.
+                driver.records = (*driver.records[:-1], replace(started, record=replacement))
+
+                with (
+                    patch.object(kernel_module, "hydrate_and_fold_records", wraps=kernel_module.hydrate_and_fold_records) as fold,
+                    pytest.raises(MissingContentLink),
+                    driver._logical_state_scope(),
+                ):
+                    pass
+                assert fold.call_count == 1
+            finally:
+                assert sessions.store.release(lease)
+    finally:
+        provider.close()
+
+
 def test_logical_prefix_resume_reuses_fold_through_one_fresh_frame(tmp_path: Path):
     session_id = "logical-prefix-resume"
     provider = LocalKeyProvider(b"k" * 32)

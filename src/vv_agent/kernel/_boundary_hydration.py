@@ -499,22 +499,10 @@ def hydrate_session_input_payload(
     return payload
 
 
-def validate_logical_content_frame(
-    records: Iterable[StoredRecord],
-    hydration: SessionHydration,
-    *,
-    deep_record_ids: Iterable[str],
-    expected_fingerprints: Mapping[tuple[str, str, str, str, ContentRef], str] | None = None,
-) -> frozenset[str]:
-    """Validate every raw owner link and deeply reopen only active logical content."""
+def logical_owner_links(records: Iterable[StoredRecord]) -> Iterator[tuple[str, str, ContentRef]]:
+    """Read expected links from the raw committed records."""
 
-    sources = tuple(records)
-    reader = hydration.reader
-    assert_link = getattr(reader, "assert_link", None)
-    if not callable(assert_link):
-        raise MissingContentLink("logical content frame does not support link-only validation")
-
-    def checked_ref(owner: str, slot: str, value: Any) -> None:
+    def checked_ref(owner: str, slot: str, value: Any) -> Iterator[tuple[str, str, ContentRef]]:
         if value is _MISSING or value is None:
             return
         try:
@@ -523,13 +511,13 @@ def validate_logical_content_frame(
             raise TypedSchemaFailure(f"{owner}/{slot} contains a malformed ContentRef") from exc
         if ref is None:
             raise TypedSchemaFailure(f"{owner}/{slot} requires a ContentRef")
-        assert_link(hydration.tenant_id, hydration.session_id, owner, slot, ref)
+        yield owner, slot, ref
 
-    for stored in sources:
+    for stored in records:
         record = stored.record
         owner = f"record:{stored.seq}"
         for _path, slot, value in _payload_slots(record.kind, record._payload):
-            checked_ref(owner, slot, value)
+            yield from checked_ref(owner, slot, value)
         if record.kind != "input_applied":
             continue
         item = InboxItem(**record._payload["input"])
@@ -539,18 +527,38 @@ def validate_logical_content_frame(
                 value = _path_get(item.payload, content_slot.path)
             except (KeyError, IndexError):
                 continue
-            checked_ref(input_owner, content_slot.slot, value)
+            yield from checked_ref(input_owner, content_slot.slot, value)
 
+
+def validate_logical_content_frame(
+    records: tuple[StoredRecord, ...],
+    hydration: SessionHydration,
+    *,
+    owner_links: tuple[tuple[str, str, ContentRef], ...],
+    deep_record_ids: Iterable[str],
+    expected_fingerprints: Mapping[tuple[str, str, str, str, ContentRef], str],
+) -> frozenset[str]:
+    """Validate the expected links in the current frame and reopen active content."""
+
+    reader = hydration.reader
+    assert_link = getattr(reader, "assert_link", None)
     fingerprint = getattr(reader, "fingerprint", None)
+    if not callable(assert_link):
+        raise MissingContentLink("logical content frame does not support link-only validation")
     if not callable(fingerprint):
         raise MissingContentLink("logical content frame does not support content fingerprint validation")
-    for (tenant_id, session_id, owner, slot, ref), expected in (expected_fingerprints or {}).items():
+    # fingerprint also validates its link, so its exact owner/slot/ref needs only one check.
+    for owner, slot, ref in owner_links:
+        key = (hydration.tenant_id, hydration.session_id, owner, slot, ref)
+        if key not in expected_fingerprints:
+            assert_link(*key)
+    for (tenant_id, session_id, owner, slot, ref), expected in expected_fingerprints.items():
         actual = fingerprint(tenant_id, session_id, owner, slot, ref)
         if not hmac.compare_digest(actual, expected):
             raise IntegrityFailure("content frame changed since logical hydration")
 
     selected_ids = frozenset(deep_record_ids)
-    selected = tuple(stored for stored in sources if stored.record.record_id in selected_ids)
+    selected = tuple(stored for stored in records if stored.record.record_id in selected_ids)
     hydrate_session_records(selected, hydration)
     return selected_ids
 
