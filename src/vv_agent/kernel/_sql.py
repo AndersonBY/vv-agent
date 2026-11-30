@@ -3582,7 +3582,9 @@ class SQLSessionTx:
             )
         prepared_prefix: _Prefix | None = None
         prepared_version: tuple[int, int] | None = None
-        if expected_seq == preparation_row[0]:
+        cached_prefix = s._cached_prefix(session_id)
+        # A retained fold only needs the locked verification pass.
+        if expected_seq == preparation_row[0] and (cached_prefix is None or cached_prefix.head_seq != expected_seq):
             existing_commit = s._rows(
                 "SELECT 1 FROM sk_commit WHERE tenant_id=%s AND session_id=%s AND commit_id=%s",
                 (s.tenant_id, session_id, commit_id),

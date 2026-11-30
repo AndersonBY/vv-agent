@@ -271,6 +271,30 @@ def test_append_validates_current_locked_context_once(store, monkeypatch):
     assert prefix_calls["changed"] == 1
 
 
+def test_warm_append_scans_current_ledger_once(store, monkeypatch):
+    create_fixture_session(store, "warm")
+    lease = acquire_fixture_lease(store, "warm", owner="warm-worker", ttl_ms=15000)
+    assert lease is not None
+    raw = store._root
+    verify = raw._verified_records
+    heads: list[int] = []
+
+    def counted_verify(session_id, head, **kwargs):
+        heads.append(head)
+        return verify(session_id, head, **kwargs)
+
+    monkeypatch.setattr(raw, "_verified_records", counted_verify)
+    with store.atomic() as tx:
+        tx.append(
+            "warm",
+            lease=lease,
+            expected_seq=1,
+            commit_id="warm",
+            records=(record("turn_started", sid="warm"),),
+        )
+    assert heads == [1]
+
+
 def test_record_body_reuse_is_bound_to_tenant_and_session(store):
     store.configure_input_admission(allow_unsigned=True)
     create_fixture_session(store, "s")
