@@ -1458,6 +1458,7 @@ class Fixtures:
         self.resume_worker_execution()
 
     def app_server(self):
+        self.suspend_worker_execution()
         transport = ChannelTransport(connection_id="owner")
         provider = ScriptedModelProvider.new("scripted", "m", [LLMResponse("app done", raw={"usage": USAGE})])
         agent = Agent("app", "Be precise.", model="m")
@@ -1589,10 +1590,14 @@ class Fixtures:
             assert request(index, "thread/start", {"inputId": bad_id})["error"]["code"] == -32602
         drain()
         transport = original_transport
-        request(5, "turn/resume", {"threadId": "thread_1", "turnId": "thread_1/turn/turn_1", "checkpointKey": "old"})
+        rejected = request(5, "turn/resume", {"threadId": "thread_1", "turnId": "thread_1/turn/turn_1", "checkpointKey": "old"})
+        assert rejected["error"] == {"code": -32602, "message": "turn/resume requires exactly threadId and turnId"}
+        (rejected_wire,) = independent_bytes([transcript[-1].pop("request")])
+        transcript[-1]["rejected_request"] = facts(rejected_wire)
         request(6, "thread/unsubscribe", {"threadId": "thread_1"})
         close_runtime = self.kernel.runtime(agent, config, session_id="thread_1")
         close_runtime._requirements_bound = bootstrap
+        self.resume_worker_execution()
         self.kernel.control("thread_1", "close", "host/close", runtime=close_runtime)
         request(13, "thread/archive", {"threadId": "thread_1"})
         assert request(14, "thread/status", {"threadId": "thread_1"})["result"]["status"] == "closed"
