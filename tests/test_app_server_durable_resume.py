@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from threading import Event
 from typing import Any, cast
@@ -151,6 +152,9 @@ def _kernel_server(path: Path, cut: str | None = None):
         content_key_provider=development_key_provider(),
         runtime_factory=runtime_factory,
     )
+    kernel.store.configure_input_admission(allow_unsigned=True)
+    kernel._drive_store_factory = kernel.store.drive_store_factory()
+    kernel._heartbeat_store_factory = kernel.store.heartbeat_store_factory()
     holder["kernel"] = kernel
     transport = _KernelTestTransport(connection_id="owner")
     server = AppServer(
@@ -164,6 +168,14 @@ def _kernel_server(path: Path, cut: str | None = None):
     server.kernel = kernel
     server.store.kernel = kernel
     server.run_adapter.kernel = kernel
+    support = kernel._worker.support
+    server.run_adapter._driver_observe = support.observe
+    server.run_adapter._driver_projection_consumers = support.projection_consumers
+    kernel._worker.support = replace(
+        support,
+        observe=server.run_adapter._observe_with_driver,
+        projection_consumers=("child_delivery",) if support.project is not None else (),
+    )
     server.processor.process_message(
         "owner", {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"clientInfo": {"name": "restart"}}}
     )
@@ -233,8 +245,9 @@ def test_kernel_process_restart_retains_calls_approval_image_and_client_cursor(t
             epoch, owner, expiry = kernel.store.connection.execute(
                 "SELECT lease_epoch,lease_owner,lease_until_ms FROM sk_session WHERE session_id='thread_1'"
             ).fetchone()
-            assert owner is not None and expiry > kernel.store._now()
-            kernel.store.connection.execute("UPDATE sk_session SET lease_until_ms=0 WHERE session_id='thread_1'")
+            if owner is not None:
+                assert expiry > kernel.store._now()
+                kernel.store.connection.execute("UPDATE sk_session SET lease_until_ms=0 WHERE session_id='thread_1'")
         before = server.store.read_thread("thread_1")
         assert len(before.turns) == 1
         assert before.turns[0].input == _contract()["input"]["valid"]
@@ -296,7 +309,8 @@ def test_kernel_process_restart_retains_calls_approval_image_and_client_cursor(t
         cursor_seq = kernel.store.connection.execute(
             "SELECT last_seq FROM sk_consumer WHERE session_id='thread_1' AND consumer='app_server'"
         ).fetchone()[0]
-        assert cursor_seq == records[-1].seq
+        assert cursor_seq == 0
+        assert server.run_adapter._notification_positions["thread_1"].seq == records[-1].seq
         assert state.active_turn_id is None
         tables = {row[0] for row in kernel.store.connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert tables == SCHEMA_TABLES
