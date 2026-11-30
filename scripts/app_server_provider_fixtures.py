@@ -27,6 +27,7 @@ from vv_agent.types import LLMResponse, ToolCall, ToolExecutionResult, ToolResul
 
 THREAD = "provider-thread"
 TURN = f"{THREAD}/turn/work"
+CRASH_LEASE_TTL_MS = 4_000
 
 
 class BusinessDB:
@@ -460,6 +461,14 @@ if __name__ == "__main__":
         opener = PostgresStore if "dbname=" in args.worker_store else SQLiteStore
         with opener.standalone(args.worker_store) as store:
             server = Server(store, business, supported=bool(args.supported))
+            if args.cut == "accepted":
+                kernel = server.server.kernel
+
+                def crash_runtime(store, agent, config, task, sid):
+                    runtime = kernel.runtime(agent, config, task, session_id=sid, store=store)
+                    return replace(runtime, ttl_ms=CRASH_LEASE_TTL_MS)
+
+                kernel.runtime_factory = crash_runtime
             server.start()
             assert server.attempt().state == "parked"
             business.setting("parked", True)

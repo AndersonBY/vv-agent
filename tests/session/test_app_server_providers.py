@@ -26,6 +26,7 @@ from .conftest import open_store
 
 PRODUCER = runpy.run_path(str(Path(__file__).parents[2] / "scripts/app_server_provider_fixtures.py"))
 THREAD, TURN = PRODUCER["THREAD"], PRODUCER["TURN"]
+CRASH_LEASE_TTL_MS = PRODUCER["CRASH_LEASE_TTL_MS"]
 BusinessDB, JobsHost, JobsProvider, Server = (PRODUCER[name] for name in ("BusinessDB", "JobsHost", "JobsProvider", "Server"))
 produce = PRODUCER["produce"]
 business_tool = PRODUCER["business_tool"]
@@ -477,6 +478,8 @@ def test_real_sigkill_at_accept_and_parked_boundaries(database, store, business,
             wait_for(lambda: business.setting("accepted") is True)
             _, records, _ = store.read_state(THREAD)
             assert not any(row.record.kind == "op_parked" for row in records)
+            # Confirm the runtime heartbeat has replaced the longer factory lease.
+            wait_for(lambda: 0 < store.lease_status(THREAD)[2] <= CRASH_LEASE_TTL_MS)
         else:
             wait_for(lambda: business.setting("parked") is True)
             assert any(row.record.kind == "op_parked" for row in store.read_state(THREAD)[1])
@@ -491,11 +494,13 @@ def test_real_sigkill_at_accept_and_parked_boundaries(database, store, business,
         stdout, stderr = worker.communicate(timeout=5)
         unexpected = [line for line in stderr.splitlines() if not line.startswith(b"Incremental token counting disabled for ")]
         assert not stdout and not unexpected, (stdout, stderr)
+    _, worker_epoch, remaining_ms = store.lease_status(THREAD)
+    if remaining_ms:
+        Event().wait(remaining_ms / 1000)
+        wait_for(lambda: store.lease_status(THREAD)[2] == 0)
     business.setting("pause_after_accept", False)
     server = Server(store, business, supported=supported)
     try:
-        # Real lease expiry, without editing the store's lease or clock.
-        Event().wait(60.1)
         server.resume()
         if cut == "accepted" and not supported:
             assert server.attempt().state == "unknown"
@@ -508,6 +513,7 @@ def test_real_sigkill_at_accept_and_parked_boundaries(database, store, business,
             server.due()
             server.resume()
             assert server.attempt().state == "completed"
+        assert store.lease_status(THREAD)[1] > worker_epoch
         assert business.count("effect") == 1 and business.count("sync") == 0
     finally:
         server.close()
