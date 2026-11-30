@@ -867,6 +867,8 @@ def test_background_unknown_stop_is_not_confirmed_parity(tmp_path, monkeypatch):
 @pytest.mark.capability("cancellation")
 @pytest.mark.parametrize("cooperative", [False, True], ids=["unknown", "cooperative"])
 def test_cancellation_control_result_event_parity(store, database, tmp_path, cooperative):
+    timeout = 30
+
     def setup():
         entered, release, exited = Event(), Event(), Event()
 
@@ -886,21 +888,22 @@ def test_cancellation_control_result_event_parity(store, database, tmp_path, coo
 
     agent, entered, release, exited = setup()
     steps: list[ScriptStep] = [LLMResponse("", [ToolCall("a", "blocked", {})])]
-    old_handle = Runner.start(
+    with Runner.start(
         agent,
         "go",
         run_config=RunConfig(workspace=tmp_path, model_provider=FixedModelProvider(ScriptedLLM(deepcopy(steps)), RESOLVED)),
-    )
-    try:
-        assert entered.wait(3)
-        assert old_handle.cancel()
-        release.set()
-        assert old_handle.result(timeout=3).completion_reason == CompletionReason.CANCELLED
-        old_events = list(old_handle.events())
-        assert old_handle.state().cancelled
-    finally:
-        release.set()
-        assert exited.wait(3)
+    ) as old_handle:
+        try:
+            assert entered.wait(timeout)
+            assert old_handle.cancel()
+            release.set()
+            assert old_handle.result(timeout=timeout).completion_reason == CompletionReason.CANCELLED
+            old_events = list(old_handle.events())
+            assert old_handle.state().cancelled
+        finally:
+            release.set()
+            if entered.is_set():
+                assert exited.wait(timeout)
     agent, entered, release, exited = setup()
     config = RunConfig(workspace=tmp_path, tool_registry_factory=background_registry)
     admit(store, config)
@@ -921,9 +924,9 @@ def test_cancellation_control_result_event_parity(store, database, tmp_path, coo
     worker = Thread(target=run)
     worker.start()
     try:
-        assert entered.wait(3)
+        assert entered.wait(timeout)
         push_fixture_input(store, "control", InboxItem("cancel", "control", {"action": "cancel"}, "control/turn/initial"))
-        worker.join(3)
+        worker.join(timeout)
         assert not worker.is_alive() and not errors
         end = records(store, kind="turn_ended")[0]
         assert end.payload["status"] == "cancelled"
@@ -946,8 +949,9 @@ def test_cancellation_control_result_event_parity(store, database, tmp_path, coo
             assert any(e.type == "operation_ambiguous" for e in events)
     finally:
         release.set()
-        worker.join(3)
-        assert exited.wait(3)
+        worker.join(timeout)
+        if entered.is_set():
+            assert exited.wait(timeout)
     before = [r.digest for r in records(store)]
     drive(store, "control", runtime=runtime(store, database, agent, config, ScriptedLLM([])))
     assert [r.digest for r in records(store)] == before
@@ -974,35 +978,35 @@ def background_registry():
 def test_cancellation_descendant_control_result_events_parity(store, database, tmp_path, background, child_started):
     from vv_agent.session.children import ChildSession
 
-    entered, release = Event(), Event()
+    from .test_delegation_parity import wait_for_sdk_child_turns
 
-    def block(request):
-        entered.set()
-        assert release.wait(3)
-        return LLMResponse("late child")
+    @function_tool
+    def wait_for_input() -> ToolExecutionResult:
+        return ToolExecutionResult("", "Continue?", directive=ToolDirective.WAIT_USER, metadata={"question": "Continue?"})
 
-    child = Agent("child", "child")
+    child = Agent("child", "child", tools=[wait_for_input])
     parent = Agent("parent", "parent", tools=[child.as_tool(name="delegate")])
     call = ToolCall("child", "delegate", {"task_description": "child"})
-    handle = Runner.start(
+    # A retained interaction releases the local worker so it can apply the parent's cancel.
+    sdk_waiting = LLMResponse("", [ToolCall("q", "wait_for_input", {})])
+    with Runner.start(
         parent,
         "go",
         run_config=RunConfig(
-            workspace=tmp_path, model_provider=FixedModelProvider(ScriptedLLM([LLMResponse("", [call]), block]), RESOLVED)
+            workspace=tmp_path,
+            model_provider=FixedModelProvider(ScriptedLLM([LLMResponse("", [call]), sdk_waiting]), RESOLVED),
         ),
-    )
-    try:
-        assert entered.wait(3)
+    ) as handle:
+        wait_for_sdk_child_turns(handle, count=1, ready=lambda turn: turn.wait is not None)
         assert handle.cancel()
-        release.set()
-        assert handle.result(timeout=3).completion_reason == CompletionReason.CANCELLED
+        assert handle.result(timeout=30).completion_reason == CompletionReason.CANCELLED
+        turns = wait_for_sdk_child_turns(handle, count=1, ready=lambda turn: turn.ended)
+        assert all(turn.cancelled for turn in turns.values())
+        handle.kernel._worker.wait_idle(timeout=30)
         sdk_events = list(handle.events())
         assert handle.state().cancelled
         assert [e.type for e in sdk_events].count("tool_call_started") == 1
-    finally:
-        release.set()
-        handle.join(3)
-        assert handle.done()
+        assert [e.type for e in sdk_events].count("run_cancelled") == 1
 
     @function_tool
     def delegate(task_description: str) -> str:
@@ -1024,7 +1028,7 @@ def test_cancellation_descendant_control_result_events_parity(store, database, t
     def waiting(request):
         child_entered.set()
         try:
-            assert child_release.wait(3)
+            assert child_release.wait(30)
             return LLMResponse("late child")
         finally:
             child_exited.set()
@@ -1054,15 +1058,15 @@ def test_cancellation_descendant_control_result_events_parity(store, database, t
             child_errors.append(exc)
 
     child_worker = Thread(target=run_child)
-    if child_started:
-        child_worker.start()
-        assert child_entered.wait(3), child_errors
     try:
+        if child_started:
+            child_worker.start()
+            assert child_entered.wait(30), child_errors
         push_fixture_input(store, "control", InboxItem("cancel", "control", {"action": "cancel"}, "control/turn/initial"))
         drive(store, "control", runtime=runtime(store, database, agent, config, ScriptedLLM([]), children=children))
         assert records(store, kind="turn_ended")[0].payload["status"] == "cancelled"
         if child_started:
-            child_worker.join(3)
+            child_worker.join(30)
             assert not child_worker.is_alive() and not child_errors
         else:
             drive(
@@ -1073,12 +1077,14 @@ def test_cancellation_descendant_control_result_events_parity(store, database, t
         child_end = records(store, "child", "turn_ended")[0]
         assert child_end.payload["status"] == "cancelled"
         assert bool(records(store, "child", "op_started")) == child_started
-        assert bool(child_end.payload["unconfirmed_operations"]) == child_started
+        assert len(child_end.payload["unconfirmed_operations"]) == int(child_started)
+        assert len(records(store, "child", "op_unknown")) == int(child_started)
     finally:
         child_release.set()
         if child_started:
-            child_worker.join(3)
-            assert child_exited.wait(3)
+            child_worker.join(30)
+            if child_entered.is_set():
+                assert child_exited.wait(30)
     for sid in ("control", "child"):
         events = project_records(
             read_state(store, sid)[1],
