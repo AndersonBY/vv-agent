@@ -75,13 +75,13 @@ def test_two_session_prefixes_reuse_validated_bytes_with_bounded_eviction(store,
         for sid in ("parent", "child"):
             store.read_state(sid)
         calls = []
-        stored = store._root._stored
+        parse = records.Record._parse
 
-        def counted(*args):
-            calls.append(True)
-            return stored(*args)
+        def counted(body, messages=None):
+            calls.append(body)
+            return parse(body, messages)
 
-        monkeypatch.setattr(store._root, "_stored", counted)
+        monkeypatch.setattr(records.Record, "_parse", staticmethod(counted))
         for _ in range(3):
             for sid in ("parent", "child"):
                 store.read_state(sid)
