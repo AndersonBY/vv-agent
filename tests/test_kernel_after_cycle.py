@@ -9,6 +9,7 @@ import textwrap
 from pathlib import Path
 
 import pytest
+from support.s1_cycle_history import write_cycle_history
 
 from vv_agent.kernel import _after_cycle as phase
 from vv_agent.kernel._cycles import project_cycles
@@ -20,11 +21,12 @@ _ROOT = Path(__file__).resolve().parents[1]
 
 @pytest.mark.parametrize("flags", [[], ["-S"]], ids=["normal", "no-site"])
 def test_core_phase_and_cycle_projection_without_sdk(tmp_path, flags):
+    history_path = write_cycle_history(tmp_path)
     script = textwrap.dedent("""
         import importlib.abc
-        import json
         import sys
         from pathlib import Path
+        from runpy import run_path
 
         root = Path(sys.argv[1])
         sys.path.insert(0, str(root / "src"))
@@ -38,22 +40,14 @@ def test_core_phase_and_cycle_projection_without_sdk(tmp_path, flags):
         from vv_agent.kernel._context import project_context
         from vv_agent.kernel._cycles import project_cycles
         from vv_agent.kernel._cycle_values import AfterCycleDecision
-        from vv_agent.kernel._records import InboxItem, Record
-        from vv_agent.kernel._reducer import Fold
-        from vv_agent.kernel._store import StoredRecord
         from vv_agent.kernel._usage import project_model_usage
 
-        history = json.loads((root / "tests/session/fixtures/step_cost_release_histories.json").read_text())[-1]
-        records = [Record.parse(body.encode()) for body in history["records"]]
         # The actual producer prefix immediately before its terminal record.
-        records = records[:next(i for i, r in enumerate(records) if r.kind == "turn_ended")]
-        def unused(*args, **kwargs):
-            raise AssertionError("this retained history has no compaction")
-        state = Fold(normalize_memory_settings=unused, count_messages=unused).extend(
-            records, consumed_inputs=[InboxItem(**r._payload["input"]) for r in records if r.kind == "input_applied"]
-        )
+        fold_cycle_history = run_path(str(root / "tests/support/s1_cycle_history.py"))["fold_cycle_history"]
+        fold = fold_cycle_history(Path(sys.argv[2]), unfinished=True)
+        state = fold.state
         tid = state.active_turn_id
-        rows = tuple(StoredRecord(r, i + 1, "retained", 1, 0) for i, r in enumerate(records))
+        rows = tuple(fold.history)
         usage, _ = project_model_usage(state, tid)
         cycles = project_cycles(state, rows, tid, usage)
         assert [c.index for c in cycles] == [1, 2]
@@ -86,7 +80,7 @@ def test_core_phase_and_cycle_projection_without_sdk(tmp_path, flags):
                    for name in sys.modules if name.startswith("vv_agent"))
     """)
     result = subprocess.run(
-        [sys.executable, "-I", *flags, "-B", "-c", script, str(_ROOT)],
+        [sys.executable, "-I", *flags, "-B", "-c", script, str(_ROOT), str(history_path)],
         cwd=tmp_path,
         capture_output=True,
         text=True,
@@ -265,7 +259,9 @@ def test_host_stop_iteration_is_not_phase_completion(monkeypatch, tmp_path, fail
 def test_retained_event_descriptor_failure_precedes_hooks_and_next_model(tmp_path, call_id_length):
     from vv_agent import Agent, RunConfig, ScriptedModelProvider, function_tool
     from vv_agent.app_server import ToolResultRef
+    from vv_agent.events import DiagnosticEvent
     from vv_agent.session.kernel import drive
+    from vv_agent.session.projection import hydrate_stored_record, hydration_for_session_store, project_records
     from vv_agent.session.records import InboxItem
     from vv_agent.session.reducer import Fold
     from vv_agent.session.surfaces import SessionDriver
@@ -325,16 +321,25 @@ def test_retained_event_descriptor_failure_precedes_hooks_and_next_model(tmp_pat
             and state.operations[row.record.operation_id].kind != "model"
         )
         record = row.record
+        hydration = hydration_for_session_store(surface.store, "phase")
+        hydrated = hydrate_stored_record(row, hydration).record
         assert record.turn_id is not None and record.operation_id is not None and record.attempt is not None
         ref = ToolResultRef(
             record.session_id,
             record.turn_id,
             record.operation_id,
             record.attempt,
-            record._payload["result"]["tool_call_id"],
+            hydrated._payload["result"]["tool_call_id"],
             row.seq,
             hashlib.sha256(record.encode()).hexdigest(),
         )
         assert ToolResultRef.from_dict(ref.to_dict()) == ref
+        if not overflow:
+            descriptors = [
+                event.details
+                for event in project_records(rows, hydration=hydration)
+                if isinstance(event, DiagnosticEvent) and event.code == "tool_result"
+            ]
+            assert [descriptor["ref"] for descriptor in descriptors] == [ref.to_dict()]
     finally:
         surface.close()

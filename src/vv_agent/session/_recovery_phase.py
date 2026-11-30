@@ -15,6 +15,7 @@ from vv_agent.kernel import _driver_outcomes as outcomes
 from vv_agent.kernel import _driver_planning as planning
 from vv_agent.kernel import _driver_recovery as core
 from vv_agent.kernel import _output_phase as output_core
+from vv_agent.kernel._boundary_hydration import SessionHydration
 from vv_agent.kernel._budget import BudgetObservation
 from vv_agent.kernel._child_store import cancel_children
 from vv_agent.kernel._content_publication import (
@@ -35,6 +36,7 @@ from . import compaction, memory
 from . import output as output_host
 from ._driver_scope import _invoke
 from .delegation import result_for_children
+from .projection import project_records
 from .runtime import InvalidTrustedEnvironmentBinding, _is_vv_endpoint_client
 from .store import Conflict
 from .tool_results import prepare_tool_resources, project_tool_content
@@ -351,6 +353,9 @@ class _Host:
                         attempt.plan = driver.hydrate_plan(attempt.plan)
                 usage, _ = project_model_usage(state, request.turn_id)
                 cycles = project_cycles(state, records, request.turn_id, usage)
+                reader, tenant_id = driver._content_reader_binding()
+                # Keep retained event validation ahead of hook execution.
+                project_records(records, hydration=SessionHydration(reader, tenant_id, driver.sid))
                 return cycles, usage
             finally:
                 for attempt, plan in plans:
