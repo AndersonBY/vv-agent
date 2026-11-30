@@ -29,6 +29,7 @@ from vv_agent.kernel._provider_outcomes import ProviderResultInvalid
 from vv_agent.llm import ScriptedLLM
 from vv_agent.session.runtime import static_session_requirements
 from vv_agent.session.sqlite import SQLiteStore
+from vv_agent.session.timing import SystemClock
 from vv_agent.types import LLMResponse, ToolCall
 
 
@@ -171,30 +172,49 @@ def _create_level2_provider_thread(provider_server) -> None:
     )
 
 
-def _start_invalid_provider_wait(provider_server, business):
+class _ProviderSetupClock(SystemClock):
+    def __init__(self) -> None:
+        self._setup_ms = super().now_ms()
+        self._offset_ms: int | None = None
+
+    def now_ms(self) -> int:
+        offset_ms = self._offset_ms
+        return self._setup_ms if offset_ms is None else super().now_ms() + offset_ms
+
+    def release_at(self, poll_at_ms: int) -> None:
+        self._offset_ms = poll_at_ms - super().now_ms()
+
+
+@pytest.fixture
+def provider_setup_clock() -> _ProviderSetupClock:
+    return _ProviderSetupClock()
+
+
+def _start_invalid_provider_wait(provider_server, business, clock: _ProviderSetupClock):
     _create_level2_provider_thread(provider_server)
     provider_server.start()
-    handle = provider_server.attempt().wait["handle"]
-    business.finish()
+    wait = provider_server.attempt().wait
+    assert business.count("query") == 0
     business.setting("invalid", "call")
-    provider_server.due()
-    provider_server.resume()
-    if not any(
-        message.get("method") == "error/warning" and message.get("params", {}).get("code") == "provider_result_invalid"
-        for message in provider_server.messages
-    ):
-        _, warning_messages = _until(
-            provider_server.transport,
-            lambda message: (
-                message.get("method") == "error/warning" and message.get("params", {}).get("code") == "provider_result_invalid"
-            ),
-        )
-        provider_server.messages.extend(warning_messages)
+    business.finish()
+    # Let the coordinator make the initial query before any explicit retry.
+    clock.release_at(wait["poll_at_ms"])
+    provider_server.server.wake(PROVIDER_THREAD)
+    _, warning_messages = _until(
+        provider_server.transport,
+        lambda message: (
+            message.get("method") == "error/warning" and message.get("params", {}).get("code") == "provider_result_invalid"
+        ),
+    )
+    provider_server.messages.extend(warning_messages)
     failure = provider_server.server.kernel._errors[PROVIDER_THREAD]
     assert isinstance(failure.error, ProviderResultInvalid) and failure.terminal
-    assert failure.warning_sent is True
+    _eventually(lambda: failure.warning_sent is True)
+    attempt = provider_server.attempt()
+    assert attempt.state == "parked" and attempt.unknown is None
+    assert attempt.wait["handle"] == wait["handle"]
     assert business.count("submit") == business.count("effect") == business.count("query") == 1
-    return handle, failure
+    return wait["handle"], failure
 
 
 def _provider_invalid_warning_count(messages: list[dict[str, Any]]) -> int:
@@ -1096,9 +1116,9 @@ def store_is_terminal(store) -> bool:
     return state.active_turn_id is None and turn is not None and turn.ended
 
 
-def test_standard_tx_valid_provider_result_advances_invalid_fence_after_wake(tmp_path, monkeypatch):
+def test_standard_tx_valid_provider_result_advances_invalid_fence_after_wake(tmp_path, monkeypatch, provider_setup_clock):
     business = BusinessDB(tmp_path / "standard-tx-business.sqlite")
-    with SQLiteStore.standalone(str(tmp_path / "standard-tx-session.sqlite")) as store:
+    with SQLiteStore.standalone(str(tmp_path / "standard-tx-session.sqlite"), clock=provider_setup_clock) as store:
         store.configure_input_admission(allow_unsigned=True)
         store.install_schema()
         with store.atomic():
@@ -1114,7 +1134,7 @@ def test_standard_tx_valid_provider_result_advances_invalid_fence_after_wake(tmp
 
         monkeypatch.setattr(provider_server.server.kernel, "runtime", runtime)
         try:
-            _handle, failure = _start_invalid_provider_wait(provider_server, business)
+            _handle, failure = _start_invalid_provider_wait(provider_server, business, provider_setup_clock)
             business.setting("invalid", "")
             callback = _callback_for_business_job(business, input_id="trusted-standard-result")
             _tx_push_provider_result(provider_server, callback)
@@ -1136,9 +1156,9 @@ def test_standard_tx_valid_provider_result_advances_invalid_fence_after_wake(tmp
             provider_server.close()
 
 
-def test_declared_yield_provider_steer_continues_parent_without_query(tmp_path, monkeypatch):
+def test_declared_yield_provider_steer_continues_parent_without_query(tmp_path, monkeypatch, provider_setup_clock):
     business = BusinessDB(tmp_path / "declared-yield-business.sqlite")
-    with SQLiteStore.standalone(str(tmp_path / "declared-yield-session.sqlite")) as store:
+    with SQLiteStore.standalone(str(tmp_path / "declared-yield-session.sqlite"), clock=provider_setup_clock) as store:
         store.configure_input_admission(allow_unsigned=True)
         store.install_schema()
         with store.atomic():
@@ -1154,7 +1174,7 @@ def test_declared_yield_provider_steer_continues_parent_without_query(tmp_path, 
 
         monkeypatch.setattr(provider_server.server.kernel, "runtime", runtime)
         try:
-            _start_invalid_provider_wait(provider_server, business)
+            _start_invalid_provider_wait(provider_server, business, provider_setup_clock)
             result = provider_server.rpc(
                 "turn/steer",
                 {
@@ -1180,16 +1200,16 @@ def test_declared_yield_provider_steer_continues_parent_without_query(tmp_path, 
             provider_server.close()
 
 
-def test_archive_and_forged_callback_keep_invalid_failure_without_query(tmp_path):
+def test_archive_and_forged_callback_keep_invalid_failure_without_query(tmp_path, provider_setup_clock):
     business = BusinessDB(tmp_path / "archive-forged-business.sqlite")
-    with SQLiteStore.standalone(str(tmp_path / "archive-forged-session.sqlite")) as store:
+    with SQLiteStore.standalone(str(tmp_path / "archive-forged-session.sqlite"), clock=provider_setup_clock) as store:
         store.configure_input_admission(allow_unsigned=True)
         store.install_schema()
         with store.atomic():
             store._rows("UPDATE sk_settings SET write_level=2 WHERE singleton=1")
         provider_server = ProviderServer(store, business)
         try:
-            handle, failure = _start_invalid_provider_wait(provider_server, business)
+            handle, failure = _start_invalid_provider_wait(provider_server, business, provider_setup_clock)
             archived = provider_server.rpc("thread/archive", {"threadId": PROVIDER_THREAD})
             assert "result" in archived
             provider_server.join()
@@ -1221,56 +1241,18 @@ def test_archive_and_forged_callback_keep_invalid_failure_without_query(tmp_path
 
 
 @pytest.mark.parametrize("recovery", ["resume", "cancel"])
-def test_provider_invalid_fence_survives_unrelated_rpc_inputs_before_recovery(tmp_path, recovery):
+def test_provider_invalid_fence_survives_unrelated_rpc_inputs_before_recovery(tmp_path, recovery, provider_setup_clock):
     business = BusinessDB(tmp_path / f"held-invalid-business-{recovery}.sqlite")
     if recovery == "cancel":
         business.setting("cancel", "confirmed")
-    with SQLiteStore.standalone(str(tmp_path / f"held-invalid-session-{recovery}.sqlite")) as store:
+    with SQLiteStore.standalone(str(tmp_path / f"held-invalid-session-{recovery}.sqlite"), clock=provider_setup_clock) as store:
         store.configure_input_admission(allow_unsigned=True)
         store.install_schema()
         with store.atomic():
             store._rows("UPDATE sk_settings SET write_level=2 WHERE singleton=1")
         provider_server = ProviderServer(store, business)
         try:
-            kernel = provider_server.server.kernel
-            kernel._next_session_requirements = static_session_requirements(
-                provider_server.host._agent,
-                provider_server.host._run_config,
-                handler_version="1",
-            )
-            kernel.create(
-                PROVIDER_THREAD,
-                "/fixture",
-                attributes={"app_server": {"agent_key": "default", "cwd": None, "metadata": {}}},
-                principal={
-                    "tenant_id": kernel.tenant_id,
-                    "subject_id": "app-server",
-                    "subject_kind": "service",
-                    "attributes": {"role": "app-server"},
-                },
-            )
-            provider_server.start()
-            handle = provider_server.attempt().wait["handle"]
-            business.finish()
-            business.setting("invalid", "call")
-            provider_server.due()
-            provider_server.resume()
-            if not any(
-                message.get("method") == "error/warning" and message.get("params", {}).get("code") == "provider_result_invalid"
-                for message in provider_server.messages
-            ):
-                _, warning_messages = _until(
-                    provider_server.transport,
-                    lambda message: (
-                        message.get("method") == "error/warning"
-                        and message.get("params", {}).get("code") == "provider_result_invalid"
-                    ),
-                )
-                provider_server.messages.extend(warning_messages)
-
-            failure = provider_server.server.kernel._errors[PROVIDER_THREAD]
-            assert failure.warning_sent is True
-            assert business.count("submit") == business.count("effect") == business.count("query") == 1
+            handle, failure = _start_invalid_provider_wait(provider_server, business, provider_setup_clock)
             selection = {"threadId": PROVIDER_THREAD, "inputId": "select", "selection": {"model": "m", "route": {}}}
             selected = provider_server.rpc("thread/model/select", selection)
             replayed = provider_server.rpc("thread/model/select", selection)
