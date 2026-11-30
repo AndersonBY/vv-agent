@@ -46,6 +46,7 @@ def _principal(subject_id: str) -> dict[str, Any]:
 def _open_sqlite(path: Path) -> Iterator[SQLiteStore]:
     with SQLiteStore.standalone(str(path)) as store:
         store.install_schema()
+        store.configure_input_admission(allow_unsigned=True)
         yield store
 
 
