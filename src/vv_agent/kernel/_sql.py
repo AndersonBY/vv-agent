@@ -21,6 +21,7 @@ from vv_agent.kernel._content import (
     TombstoneState,
     _tombstone_message,
 )
+from vv_agent.kernel._record_codec import RecordError
 from vv_agent.kernel._records import InboxItem, Record, SessionSpec, _MessageCache
 from vv_agent.kernel._reducer import Fold
 from vv_agent.kernel._requirements import SessionRequirements, normalize_requirements
@@ -1671,6 +1672,7 @@ class SQLStore:
         *,
         verifier: Any = _CONFIGURED_VERIFIER,
         signed: bool | None = None,
+        parse_for_fold: tuple[dict[int, Record], _MessageCache] | None = None,
     ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
         explicitly_unsigned = signed is False
         signed, verifier = self._resolve_ledger_verifier(verifier, signed)
@@ -1681,6 +1683,7 @@ class SQLStore:
         stored_rows: list[tuple[Any, ...]] = []
         commit_record_rows: list[tuple[Any, ...]] = []
         cached = self._cached_prefix(session_id)
+        cached_chain_count = len(cached.chains) if cached is not None else 0
         cursor = 0
         while cursor < through:
             rows = self._rows(
@@ -1712,10 +1715,25 @@ class SQLStore:
                 ) = row
                 if seq != expected_seq:
                     raise LedgerIntegrityError(f"log sequence gap or reorder at seq {expected_seq}; found {seq}")
-                actual_digest = sha256(body).hexdigest()
+                record = self._cached_record_for_body(cached, seq, body)
+                if record is None:
+                    actual_digest = sha256(body).hexdigest()
+                    cached_chain_count = 0
+                else:
+                    actual_digest = record.digest
                 if actual_digest != checksum:
                     raise LedgerIntegrityError(f"stored record digest mismatch at seq {seq}")
-                record = self._cached_record_for_body(cached, seq, body)
+                if record is None and parse_for_fold is not None:
+                    parsed_records, messages = parse_for_fold
+                    try:
+                        parsed = Record._parse(body, messages)
+                    except RecordError:
+                        # Report invalid records after checking the ledger and input proofs.
+                        pass
+                    else:
+                        if parsed.encode() == body:
+                            record = parsed
+                            parsed_records[seq] = parsed
                 if record is None:
                     try:
                         value = json.loads(body)
@@ -1760,7 +1778,10 @@ class SQLStore:
                     _natural(commit_position, "record commit_position")
                 except ValueError as exc:
                     raise LedgerIntegrityError(f"stored record metadata is invalid at seq {seq}") from exc
-                actual_chain = _extend_chain_digest(previous, expected_seq, actual_digest)
+                if cached is not None and seq <= cached_chain_count:
+                    actual_chain = cached.chains[seq - 1]
+                else:
+                    actual_chain = _extend_chain_digest(previous, expected_seq, actual_digest)
                 if stored_chain != actual_chain:
                     raise LedgerIntegrityError(f"stored record chain digest mismatch at seq {seq}")
                 previous = actual_chain
@@ -1800,7 +1821,13 @@ class SQLStore:
         ):
             self._verify_level_cache(snapshot_prefix.records, snapshot_prefix.stored_inputs, cached_level)
             return snapshot_prefix
-        stored_rows, chains = self._verified_records(session_id, head)
+        cold_reducer = self.fold_factory() if self._cached_prefix(session_id) is None else None
+        parsed_records: dict[int, Record] = {}
+        stored_rows, chains = self._verified_records(
+            session_id,
+            head,
+            parse_for_fold=(parsed_records, cold_reducer._messages) if cold_reducer is not None else None,
+        )
         stored_inputs = self._stored_inputs(session_id, row[1])
         cached = self._cached_prefix(session_id)
         if cached is not None:
@@ -1846,7 +1873,7 @@ class SQLStore:
                 self._read_snapshot_prefix = cached
             return cached
         records, bodies = [], []
-        reducer = cached.reducer.fork() if cached else self.fold_factory()
+        reducer = cached.reducer.fork() if cached else cold_reducer or self.fold_factory()
         head_digest = chains[-1]
         cursor = through
         while cursor < head:
@@ -1854,7 +1881,12 @@ class SQLStore:
             for row_data in rows:
                 if row_data[1] != cursor + 1:
                     raise LedgerIntegrityError("log sequence gap or reorder")
-                stored = self._stored(session_id, row_data, reducer._messages)
+                parsed = parsed_records.get(cursor + 1) if reducer is cold_reducer else None
+                stored = (
+                    self._stored(session_id, row_data, reducer._messages)
+                    if parsed is None
+                    else StoredRecord(parsed, row_data[1], row_data[2], row_data[3], row_data[4])
+                )
                 stored.record._share_messages(reducer._messages)
                 records.append(stored)
                 bodies.append(row_data[0])
