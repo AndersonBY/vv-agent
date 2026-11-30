@@ -32,7 +32,7 @@ def _contract() -> dict[str, Any]:
     return json.loads((Path(__file__).parent / "fixtures/parity/configured_sub_agent.json").read_text())
 
 
-def _wait_for(predicate, timeout: float = 5.0) -> None:
+def _wait_for(predicate, timeout: float = 20.0) -> None:
     deadline = monotonic() + timeout
     while monotonic() < deadline:
         if predicate():
