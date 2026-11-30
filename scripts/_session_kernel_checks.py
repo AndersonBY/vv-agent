@@ -185,7 +185,9 @@ def validate_outputs(values, base: Path, keep, replacements):
                 assert not stale, f"{location}: superseded discriminator {sorted(stale)}"
                 unknown = set(SCHEMA_TOKEN.findall(node)) - current
                 assert not unknown, f"{location}: unknown discriminator {sorted(unknown)}"
-                for match in REFERENCE.finditer(node):
+                # A fixture path contains "fixtures/" and an unprefixed reference requires "#".
+                matches = REFERENCE.finditer(node) if "fixtures/" in node or "#" in node else ()
+                for match in matches:
                     target, fragment = (match[1], match[2]) if match[1] else (match[3], match[4])
                     assert target in values or target in kept, f"{location}: missing fixture {target}"
                     if fragment is not None:
