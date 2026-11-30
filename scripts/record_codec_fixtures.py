@@ -6,7 +6,6 @@ import argparse
 import base64
 import json
 import subprocess
-from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import replace
 from hashlib import sha256
@@ -146,7 +145,7 @@ def model_selection_reason() -> str:
             config=RunConfig(workspace="/fixture", session_memory_enabled=False),
             resolved=resolved,
             llm=client,
-            heartbeat_store=lambda: nullcontext(store),
+            heartbeat_store=store.heartbeat_store,
             model_resolver=lambda _request: (client, replace(resolved, backend="")),
             content_reader=fixture_content_reader(store, "selection"),
         )
