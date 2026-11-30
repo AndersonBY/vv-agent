@@ -134,7 +134,24 @@ def test_app_server_approval_request_includes_tool_arguments() -> None:
         server,
         {"jsonrpc": "2.0", "id": approval_request["id"], "result": {"decision": "allow"}},
     )
-    outbound = _drain_until_turn_completed(transport)
+    try:
+        outbound = _drain_until_turn_completed(transport)
+    except queue.Empty as exc:
+        store = server.kernel.store
+        input_id = f"approval/{approval_request['id']}/answer"
+        try:
+            state, rows, _ = store.read_state("thread_1")
+            receipt_exists = store.read_input("thread_1", input_id) is not None
+        except Exception as read_error:
+            exc.add_note(f"approval state unavailable: {type(read_error).__name__}")
+        else:
+            turn = state.turns.get(cast(str, approval_params["turnId"]))
+            exc.add_note(
+                f"approval receipt exists={receipt_exists}, applied={input_id in state.applied_inputs}, "
+                f"turn ended={turn is not None and turn.ended}, tool calls={len(calls)}, "
+                f"record kinds={[row.record.kind for row in rows]}"
+            )
+        raise
 
     _send(transport, server, {"jsonrpc": "2.0", "id": 3, "method": "thread/read", "params": {"threadId": "thread_1"}})
     read = _drain_until(transport, lambda message: message.get("id") == 3)
@@ -1354,7 +1371,11 @@ def _drain_until_turn_completed(transport: ChannelTransport, *, timeout: float =
     outbound: list[dict[str, object]] = []
     deadline = time.monotonic() + timeout
     while True:
-        message = transport.receive_outbound(timeout=max(0.0, deadline - time.monotonic()))
+        try:
+            message = transport.receive_outbound(timeout=max(0.0, deadline - time.monotonic()))
+        except queue.Empty as exc:
+            exc.add_note(f"observed notification methods: {[m['method'] for m in outbound if 'method' in m]}")
+            raise
         outbound.append(message)
         params = message.get("params")
         if (
