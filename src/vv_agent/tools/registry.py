@@ -142,7 +142,7 @@ class ToolRegistry:
         return deepcopy(schema)
 
     def list_openai_schemas(self, *, tool_names: list[str] | None = None) -> list[dict[str, Any]]:
-        ordered_names = tool_names if tool_names is not None else list(self._tools.keys())
+        ordered_names = tool_names if tool_names is not None else list(self._schemas)
         return [self.get_schema(name) for name in ordered_names if self._is_model_visible(name)]
 
     def _is_model_visible(self, name: str) -> bool:
