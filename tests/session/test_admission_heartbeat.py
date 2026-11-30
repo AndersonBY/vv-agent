@@ -326,8 +326,11 @@ def test_heartbeat_database_timeout_is_bounded_lease_loss(store, database, monke
         assert monotonic() - begin < 3
         assert heartbeat.lost
         assert isinstance(heartbeat.heartbeat_error, LeaseLost)
-        expected_cause = "LockNotAvailable" if fault == "row_lock" else "QueryCanceled"
-        assert type(heartbeat.heartbeat_error.__cause__).__name__ == expected_cause
+        expected_causes = {"QueryCanceled"}
+        if fault == "row_lock":
+            # PostgreSQL can report the statement deadline when both timers are overdue.
+            expected_causes.add("LockNotAvailable")
+        assert type(heartbeat.heartbeat_error.__cause__).__name__ in expected_causes
         heartbeat.close()
     with pytest.raises(LeaseLost), heartbeat.committing():
         pytest.fail("lost heartbeat admitted an append")
