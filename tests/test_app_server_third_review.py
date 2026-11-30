@@ -64,20 +64,33 @@ def test_disconnected_recovery_does_not_resubscribe_and_approval_is_durable(tmp_
     )
     with ExitStack() as stack:
         server = node(stack, tmp_path / "store", "A", models, agent=Agent("test", "Answer.", tools=[protected]))
+        now_ms = server.kernel._root_store.clock.now_ms()
+
+        def bind_clock(app):
+            # Every SQLite connection must see the same clock across takeover.
+            root = app.kernel._root_store
+            monkeypatch.setattr(root.clock, "now_ms", lambda: now_ms)
+            root.connection.create_function("session_now_ms", 0, root.clock.now_ms)
+
+        bind_clock(server)
         messages = record_output(server, monkeypatch)
         request(server, 1, "thread/start", {"inputId": "thread"})
-        holder = server.kernel.store.acquire("thread", owner="dead", ttl_ms=2_000)
+        store = server.kernel.store
+        holder = store.acquire("thread", owner="dead", ttl_ms=2_000)
         assert holder is not None
         tid = request(server, 2, "turn/start", submission())["result"]["turnId"]
         server.run_adapter.join()
-        assert server.kernel.store.read_input("thread", "prompt") is not None
-        assert not server.kernel.store.read_state("thread")[0].turns
+        queued = store.read_input("thread", "prompt")
+        assert queued is not None and queued.consumed_seq is None
+        assert not store.read_state("thread")[0].turns
         server.processor.disconnect_connection("A")
         assert not server.router.is_registered("A")
         if trigger == "wake":
-            assert server.kernel.store.release(holder)
+            assert store.release(holder)
             server.wake("thread")
-        eventually(lambda: bool(server.kernel.store.read_state("thread")[0].turns))
+        else:
+            now_ms = holder.expires_at_ms
+        eventually(lambda: bool(store.read_state("thread")[0].turns))
         server.run_adapter.join()
         assert server.state_manager.subscribers("thread") == set()
         assert server.run_adapter._notification_positions == {}
@@ -85,17 +98,32 @@ def test_disconnected_recovery_does_not_resubscribe_and_approval_is_durable(tmp_
         if approval:
             assert effects == []
             eventually(lambda: server.run_adapter.public_thread_status("thread")["status"] == "approval_wait")
-            rid = server.kernel.waits("thread")[0][2]["request_id"]
+            ((_, _, wait),) = server.kernel.waits("thread")
+            rid = wait["request_id"]
             other = node(stack, tmp_path / "store", "B", models, agent=server.host._agent)
+            bind_clock(other)
             assert (
                 request(
                     other, 3, "approval/resolve", {"threadId": "thread", "turnId": tid, "requestId": rid, "decision": "allow"}
                 )["result"]
                 == {}
             )
+            input_id = f"approval/{rid}/answer"
+            receipt = other.kernel.store.read_input("thread", input_id)
+            assert receipt is not None and receipt.item.kind == "approval_answer"
+            assert receipt.item.payload["request_digest"] == wait["request_digest"]
             other.run_adapter.join()
+            # The node accepting the answer can finish its local join while
+            # the other worker still owns the drive. Check shared durability.
+            eventually(lambda: store.read_state("thread")[0].turns[tid].ended)
+            state, rows, _ = store.read_state("thread")
+            applied = state.applied_inputs[input_id]._payload
+            assert applied["disposition"] == "applied" and applied["input"]["payload"]["decision"] == "approve"
+            assert sum(row.record.kind == "op_started" and row.record.operation_id == wait["operation_id"] for row in rows) == 1
+            (terminal,) = (row.record for row in rows if row.record.kind == "turn_ended" and row.record.turn_id == tid)
+            assert terminal._payload["status"] == "completed"
             assert effects == ["once"]
-        assert server.kernel.store.read_state("thread")[0].turns[tid].ended
+        assert store.read_state("thread")[0].turns[tid].ended
         assert server.router.pending_server_request_count() == 0
         assert not any(m.get("method") == "approval/request" for m in messages)
         assert server.state_manager.subscribers("thread") == set()
