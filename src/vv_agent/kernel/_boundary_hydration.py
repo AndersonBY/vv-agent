@@ -83,6 +83,7 @@ class SessionHydration:
     tenant_id: str
     session_id: str
     _validated_json_refs: set[ContentRef] | None = field(default=None, repr=False, compare=False)
+    _decoded_nested_json: dict[ContentRef, tuple[bytes, Any]] | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.tenant_id, str) or not self.tenant_id:
@@ -143,6 +144,7 @@ class SessionHydration:
         record_kind: str | None = None,
         record_payload: dict[str, Any] | None = None,
         hydrate_nested: bool = True,
+        nested_leaf: bool = False,
     ) -> tuple[Any, Any]:
         owner = hydrator.binding[2]
         try:
@@ -173,6 +175,7 @@ class SessionHydration:
                         nested_ref,
                         record_kind=record_kind,
                         record_payload=record_payload,
+                        nested_leaf=True,
                     )
                     _path_set(value, path, projected)
             except ValueError as exc:
@@ -188,6 +191,7 @@ class SessionHydration:
                 slot,
                 ref,
                 expected_reference_digest=expected_reference_digest,
+                decoded=self._decoded_nested_json if nested_leaf else None,
             )
         else:
             value = hydrator.hydrate(selected, ref, expected_reference_digest=expected_reference_digest)
@@ -201,6 +205,7 @@ class SessionHydration:
         ref: ContentRef,
         *,
         expected_reference_digest: str | None = None,
+        decoded: dict[ContentRef, tuple[bytes, Any]] | None = None,
     ) -> Any:
         if hydrator.binding != (self.tenant_id, self.session_id, owner):
             raise MissingContentLink("content hydrator owner binding does not match")
@@ -232,16 +237,22 @@ class SessionHydration:
             raise IntegrityFailure(f"{slot} reader returned a non-bytes value")
         if len(body) != ref.size:
             raise IntegrityFailure(f"{slot} size does not match ContentRef")
+        cached = decoded.get(ref) if decoded is not None else None
+        # Each owner reads first, and only the exact immutable bytes can reuse the parsed value.
+        if cached is not None and cached[0] is body:
+            return copy_json(cached[1])
         try:
             value = json.loads(body)
         except (TypeError, ValueError, json.JSONDecodeError) as exc:
             raise TypedSchemaFailure(f"{slot} is not valid canonical JSON") from exc
         validated_refs = self._validated_json_refs
-        if validated_refs is None or ref not in validated_refs:
+        if decoded is not None or validated_refs is None or ref not in validated_refs:
             if canonical_json_bytes(value, slot) != body:
                 raise TypedSchemaFailure(f"{slot} is not canonical JSON")
             if validated_refs is not None:
                 validated_refs.add(ref)
+        if decoded is not None:
+            decoded[ref] = (body, copy_json(value))
         return value
 
 
@@ -773,17 +784,21 @@ def _hydrate_session_records_batch(
         ),
         validate_each_read=False,
     ) as reader:
-        framed = replace(hydration, reader=reader, _validated_json_refs=set())
-        return tuple(
-            hydrate_session_stored_record(
-                stored,
-                framed,
-                include_input=include_input,
-                include_actor_attributes=include_actor_attributes,
-                hydrate_nested=stored.record.record_id not in shallow_ids,
+        decoded_nested_json: dict[ContentRef, tuple[bytes, Any]] = {}
+        framed = replace(hydration, reader=reader, _validated_json_refs=set(), _decoded_nested_json=decoded_nested_json)
+        try:
+            return tuple(
+                hydrate_session_stored_record(
+                    stored,
+                    framed,
+                    include_input=include_input,
+                    include_actor_attributes=include_actor_attributes,
+                    hydrate_nested=stored.record.record_id not in shallow_ids,
+                )
+                for stored in sources
             )
-            for stored in sources
-        )
+        finally:
+            decoded_nested_json.clear()
 
 
 def _prepare_fold_records(

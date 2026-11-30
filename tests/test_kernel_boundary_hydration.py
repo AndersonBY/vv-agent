@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from vv_agent.kernel._boundary_hydration import (
+    SessionHydration,
     hydrate_boundary_data,
     hydrate_context_compacted,
     hydrate_session_stored_record,
@@ -18,7 +19,13 @@ from vv_agent.kernel._content import Classification, ContentLabels, ContentRef, 
 from vv_agent.kernel._content_publication import _payload_slots, publish_record_content
 from vv_agent.kernel._content_runtime import SessionContentWriter as ContentSessionWriter
 from vv_agent.kernel._driver import CoreDriver
-from vv_agent.kernel._hydration import MissingContentLink, ReferenceDigestMismatch, SessionHydrator, reference_digest
+from vv_agent.kernel._hydration import (
+    MissingContentLink,
+    ReferenceDigestMismatch,
+    SessionHydrator,
+    TypedSchemaFailure,
+    reference_digest,
+)
 from vv_agent.kernel._record_codec import RecordError
 from vv_agent.kernel._records import Record, record_identity
 from vv_agent.kernel._store import StoredRecord
@@ -62,6 +69,30 @@ def _ref(label: str, value: Any) -> ContentRef:
         key_id="key/session",
         labels=ContentLabels((SourceKind.INTERNAL,), Classification.INTERNAL),
     )
+
+
+def test_nested_json_memo_revalidates_changed_bytes_for_the_same_reference() -> None:
+    reader = _Reader()
+    message = {"a": [1], "b": 2}
+    nested = _ref("message", message)
+    request = {"messages": [nested.to_dict()]}
+    outer = _ref("request", request)
+    nested_slot = "request.messages[0]"
+    for owner in ("record:1", "record:2"):
+        reader.add(owner, "request", outer, request)
+    reader.add("record:1", nested_slot, nested, message)
+    changed = b'{"b":2,"a":[1]}'
+    assert len(changed) == nested.size
+    reader.links["record:2", nested_slot, nested.content_id] = changed
+
+    hydration = SessionHydration(reader, tenant_id="tenant", session_id="session", _decoded_nested_json={})
+    record = {"request": outer.to_dict()}
+    assert hydration.read("record:1", "request", outer, record_kind="op_planned", record_payload=record) == {
+        "messages": [message]
+    }
+    with pytest.raises(TypedSchemaFailure, match="not canonical JSON"):
+        hydration.read("record:2", "request", outer, record_kind="op_planned", record_payload=record)
+    assert reader.calls[-1] == ("record:2", nested_slot, nested.content_id)
 
 
 def _stored(seq: int, kind: str, payload: dict[str, Any]) -> StoredRecord:

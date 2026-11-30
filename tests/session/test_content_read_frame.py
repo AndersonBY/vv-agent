@@ -14,9 +14,11 @@ from tests.sim.content import SimContentKeyProvider
 from vv_agent.kernel import _boundary_hydration, _content_sql
 from vv_agent.kernel._boundary_hydration import (
     SessionHydration,
+    hydrate_and_fold_records,
     hydrate_session_input,
     hydrate_session_records,
 )
+from vv_agent.kernel._budget_values import RunBudgetLimits
 from vv_agent.kernel._content import (
     Classification,
     ContentLabels,
@@ -28,6 +30,7 @@ from vv_agent.kernel._content import (
     WrappedDataKey,
 )
 from vv_agent.kernel._content import KeyUnavailable as BackendKeyUnavailable
+from vv_agent.kernel._content_publication import make_record_before_publication
 from vv_agent.kernel._content_reader import DurableContentReader, input_owner, record_owner
 from vv_agent.kernel._content_runtime import (
     _ValidatedContentFrame,
@@ -45,11 +48,13 @@ from vv_agent.session.content_runtime import (
 from vv_agent.session.content_store import AESGCMCipher, LocalKeyProvider
 from vv_agent.session.deletion import SessionDeletionStore
 from vv_agent.session.records import InboxItem, digest
+from vv_agent.session.reducer import _fold_factory_for
 from vv_agent.session.sqlite import SQLiteStore
 
 from .conftest import Database, open_store
 from .helpers import append_fixture_records, create_fixture_session, push_fixture_input
 from .helpers import record as fixture_record
+from .test_recovery_matrix import runtime
 
 MASTER_KEY = b"f" * 32
 SESSION = "frame"
@@ -396,6 +401,102 @@ def test_frame_reuses_canonical_json_proof_without_sharing_mutable_values(
     assert second == {"items": [1], "shared": True}
 
 
+@pytest.mark.sqlite_file
+@pytest.mark.parametrize("failure", [None, "missing-link", "revoked-key"])
+def test_record_batch_reuses_only_authorized_nested_json(
+    content_setup,
+    database: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str | None,
+) -> None:
+    store, wrapped, reader, provider, _cipher = content_setup
+    rt = runtime(database, [])
+    rt.model_binding(rt.llm, rt.resolved)
+    message = {"role": "assistant", "content": "shared", "metadata": {"items": [1]}}
+    budget = RunBudgetLimits().to_dict()
+    pending = []
+    for turn_id in ("first", "second"):
+        definition = rt.definition(rt.compile("retained task", turn_id))
+        definition["task"]["initial_messages"].append(message)
+        start = fixture_record("turn_started", sid=SESSION, tid=turn_id).payload | {
+            "definition": definition,
+            "definition_digest": digest(definition),
+            "budget": budget,
+        }
+        end = fixture_record("turn_ended", sid=SESSION, tid=turn_id).payload | {"budget": budget}
+        pending.extend(
+            make_record_before_publication(kind, session_id=SESSION, turn_id=turn_id, payload=payload)
+            for kind, payload in (("turn_started", start), ("turn_ended", end))
+        )
+    append_fixture_records(wrapped, SESSION, pending)
+    _, records, _ = wrapped.read_state(SESSION)
+    owners = [row.seq for row in records if row.record.kind == "turn_started"]
+    slot = "definition.task.initial_messages[0]"
+    if failure == "missing-link":
+        with store.atomic():
+            store._rows(
+                "DELETE FROM sk_content_link WHERE tenant_id=%s AND session_id=%s AND record_seq=%s AND slot=%s",
+                (store.tenant_id, SESSION, owners[1], slot),
+            )
+
+    nested_calls = []
+    decoded_memos = []
+    parse_count = 0
+    original_read = DurableContentReader.read
+    original_loads = json.loads
+    original_hydrate = _boundary_hydration.hydrate_session_stored_record
+
+    def observe_read(frame, tenant_id, session_id, owner, read_slot, ref):
+        if read_slot == slot:
+            nested_calls.append((tenant_id, session_id, owner, ref))
+        body = original_read(frame, tenant_id, session_id, owner, read_slot, ref)
+        if read_slot == slot and owner == record_owner(owners[1]) and failure == "revoked-key":
+            assert provider.destroy(store.tenant_id, ref.key_id).accepted
+            _change_session_key_state_from_other_connection(path=database, tenant_id=store.tenant_id, key_id=ref.key_id)
+        return body
+
+    def count_parse(body, *args, **kwargs):
+        nonlocal parse_count
+        value = original_loads(body, *args, **kwargs)
+        if value == message:
+            parse_count += 1
+        return value
+
+    def capture_memo(stored, binding, **kwargs):
+        if stored.record.kind == "turn_started":
+            decoded_memos.append(binding._decoded_nested_json)
+        return original_hydrate(stored, binding, **kwargs)
+
+    monkeypatch.setattr(DurableContentReader, "read", observe_read)
+    monkeypatch.setattr(_boundary_hydration.json, "loads", count_parse)
+    monkeypatch.setattr(_boundary_hydration, "hydrate_session_stored_record", capture_memo)
+    hydration = SessionHydration(reader, tenant_id=store.tenant_id, session_id=SESSION)
+    if failure == "missing-link":
+        with pytest.raises(MissingContentLink, match=rf"{record_owner(owners[1])}/definition\.task"):
+            hydrate_and_fold_records(records, _fold_factory_for(wrapped), hydration)
+    elif failure == "revoked-key":
+        with pytest.raises(BackendKeyUnavailable):
+            hydrate_and_fold_records(records, _fold_factory_for(wrapped), hydration)
+    else:
+        result = hydrate_and_fold_records(records, _fold_factory_for(wrapped), hydration)
+        assert [row.record.encode() for row in result.hydrated_records] == [row.record.encode() for row in records]
+        first, second = (
+            row.record._payload["definition"]["task"]["initial_messages"][0]
+            for row in result.hydrated_records
+            if row.record.kind == "turn_started"
+        )
+        assert first == second == message
+        first["metadata"]["items"].append(2)
+        assert second == message
+
+    assert len(nested_calls) == 2
+    ref = nested_calls[0][3]
+    assert nested_calls == [(store.tenant_id, SESSION, record_owner(seq), ref) for seq in owners]
+    assert parse_count == 1
+    assert len(decoded_memos) == 2 and decoded_memos[0] is decoded_memos[1]
+    assert decoded_memos[0] == {}
+
+
 def test_frame_enforces_owner_slot_and_tenant_bindings(content_setup) -> None:
     store, _wrapped, reader, _provider, _cipher = content_setup
     ref = _link_values(store, {"request.messages[0]": {"body": "owned"}})["request.messages[0]"]
@@ -418,6 +519,8 @@ def test_frame_enforces_owner_slot_and_tenant_bindings(content_setup) -> None:
             hydration.read(record_owner(1), "input.content", ref)
         with pytest.raises(MissingContentLink):
             frame_reader.read("other-tenant", SESSION, record_owner(1), "request.messages[0]", ref)
+        with pytest.raises(MissingContentLink):
+            frame_reader.read(store.tenant_id, "other-session", record_owner(1), "request.messages[0]", ref)
 
 
 def test_frame_hydrates_nested_refs_inside_the_same_owner(content_setup) -> None:
