@@ -559,18 +559,16 @@ def test_child_wait_user_is_exposed_and_reply_targets_child(surface):
             },
         },
     )
-    interrupted = []
-    while True:
-        message = transport.receive_outbound(timeout=TURN_TIMEOUT)
-        params = cast(dict[str, Any], message.get("params", {}))
-        if message.get("method") == "turn/completed":
-            interrupted.append((params["threadId"], params["status"]))
-        if message.get("method") == "thread/status/changed" and params["threadId"] == "thread_1" and params["pendingInteraction"]:
-            wait = params["pendingInteraction"]
-            assert params["status"] == "child_running"
-            break
+    notifications = _drain_until_turn_completed(transport, thread_id="thread_1")
+    assert notifications[-1]["params"]["status"] == "interrupted"
+    status = next(
+        message["params"]
+        for message in notifications
+        if message.get("method") == "thread/status/changed" and message["params"]["pendingInteraction"]
+    )
+    assert status["status"] == "child_running"
+    wait = status["pendingInteraction"]
     cast(Any, server.run_adapter).join()
-    assert interrupted == [(wait["sessionId"], "interrupted")]
     assert wait["prompt"] == "child needs answer" and wait["sessionId"] != "thread_1"
     assert wait["kind"] == "user" and wait["answerSpec"]["kind"] == "text"
     parent = surface.store.read_state("thread_1")[0]
@@ -592,8 +590,10 @@ def test_child_wait_user_is_exposed_and_reply_targets_child(surface):
             },
         },
     )
-    final = _drain_until_turn_completed(transport, thread_id="thread_1")[-1]
+    notifications += _drain_until_turn_completed(transport, thread_id="thread_1")
+    final = notifications[-1]
     assert cast(dict[str, Any], final["params"])["finalOutput"] == "parent done"
+    assert all(message.get("params", {}).get("threadId", "thread_1") == "thread_1" for message in notifications)
     cast(Any, server.run_adapter).join()
     from vv_agent.interaction import derive_controller_command_id
 

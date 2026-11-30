@@ -42,7 +42,7 @@ from .reducer import ExecutionState
 from .result import project_result
 from .runtime import static_model_selection_requirements, static_session_requirements, static_worker_supports
 from .store import Conflict
-from .surfaces import PrincipalInput, SessionDriver, _principal_payload
+from .surfaces import PrincipalInput, SessionDriver, _principal_payload, _read_snapshot
 from .timing import Clock, SystemClock
 
 
@@ -206,10 +206,12 @@ def _database_now_ms(store) -> int | None:
 @dataclass
 class _NotificationPosition:
     seq: int
+    implicit_child: bool = False
     due: float = 0.0
     delay: float = 0.05
     warning_at: float = 0.0
     replay_approvals: bool = False
+    child_wait_pending: bool = False
 
 
 class _KernelThreadStore:
@@ -1053,18 +1055,27 @@ class _KernelRunAdapter(RunAdapter):
         previous = position.seq
         rows = store.read(sid, after_seq=previous, through_seq=through_seq, limit=256).records
         if not rows:
-            return False
+            return through_seq is None and self._publish_child_wait(sid, store, position)
         notifications: list[tuple[int, str, dict[str, Any]]] = []
         user_wait = False
         state, all_records, _ = store.read_state(sid)
         runtime = self._store._runtime_view(sid, store=store)
         for stored in rows:
             record = stored.record
+            if record.kind == "op_parked":
+                handle = record._payload["handle"]
+                if handle["kind"] == "child" and not handle["background"]:
+                    position.child_wait_pending = True
+            parked_for_user = record.kind == "turn_parked" or (
+                record.kind == "op_parked" and record._payload["handle"]["kind"] == "user"
+            )
+            user_wait |= parked_for_user
+            if position.implicit_child:
+                continue
             if record.kind == "turn_started":
                 self._ensure_turn_connection(sid, record.turn_id, store=store)
                 notifications.append((stored.seq, "turn/started", {"threadId": sid, "turnId": record.turn_id}))
-            elif record.kind == "turn_parked" or (record.kind == "op_parked" and record._payload["handle"]["kind"] == "user"):
-                user_wait = True
+            elif parked_for_user:
                 result = project_result(store, sid, record.turn_id, runtime=runtime, snapshot=(state, all_records, 0))
                 notifications.append(
                     (
@@ -1124,7 +1135,10 @@ class _KernelRunAdapter(RunAdapter):
                 continue
             projection = map_run_event(event, thread_id=sid, turn_id=event.run_id)
             if projection.notification_method == "error/warning" or (
-                include_items and projection.item is not None and projection.notification_method is not None
+                include_items
+                and not position.implicit_child
+                and projection.item is not None
+                and projection.notification_method is not None
             ):
                 notifications.append(
                     (event.metadata["session_seq"], projection.notification_method, projection.notification_params)
@@ -1146,6 +1160,43 @@ class _KernelRunAdapter(RunAdapter):
         self._settle_turn_connections(sid, state, store)
         if state.active_turn_id is not None or self._has_pending_start_input(sid, store, state):
             self.kernel._worker.wake(sid)
+        if through_seq is None:
+            self._publish_child_wait(sid, store, position)
+        return True
+
+    def _publish_child_wait(self, sid: str, store, position: _NotificationPosition) -> bool:
+        if position.implicit_child or not position.child_wait_pending:
+            return False
+        with _read_snapshot(store):
+            snapshot = store.read_state(sid)
+            state, records, _ = snapshot
+            turn_id = state.active_turn_id
+            if turn_id is None or not any(
+                state.operations[operation_id].turn_id == turn_id
+                and (handle := wait["handle"])["kind"] == "child"
+                and not handle["background"]
+                for (operation_id, _), wait in state.waits.items()
+            ):
+                position.child_wait_pending = False
+                return False
+            if position.seq < records[-1].seq or state.phase != "parked":
+                return False
+            # A descendant can open a user wait without advancing this cursor.
+            _, quiescent, error = self.kernel._snapshot_status(store, sid, state, turn_id, captured_head=position.seq)
+            if error is not None or not quiescent:
+                return False
+            status = thread_status(self.kernel, sid, snapshot=snapshot, clock=self.clock, store=store)
+            if status["waitKind"] != "child" or status["pendingInteraction"] is None:
+                return False
+            runtime = self._store._runtime_view(sid, store=store)
+            result = project_result(store, sid, turn_id, runtime=runtime, snapshot=snapshot)
+        position.child_wait_pending = False
+        self._notify_subscribers(sid, "thread/status/changed", status)
+        self._notify_subscribers(
+            sid,
+            "turn/completed",
+            {"threadId": sid, "turnId": turn_id, "status": "interrupted", **_result_fields(result)},
+        )
         return True
 
     def _notify_ancestor_wait_status(self, sid: str, parent_id: str | None, store) -> None:
@@ -1153,9 +1204,13 @@ class _KernelRunAdapter(RunAdapter):
         while parent_id and parent_id not in seen:
             seen.add(parent_id)
             snapshot = store.read_state(parent_id)
-            if self._state_manager.subscribers(parent_id):
+            position = self._notification_positions.get(parent_id)
+            if position is not None and not position.implicit_child and self._state_manager.subscribers(parent_id):
                 status = thread_status(self.kernel, parent_id, snapshot=snapshot, clock=self.clock, store=store)
-                self._notify_subscribers(parent_id, "thread/status/changed", status)
+                if status["waitKind"] == "child":
+                    self._publish_child_wait(parent_id, store, position)
+                else:
+                    self._notify_subscribers(parent_id, "thread/status/changed", status)
             parent_id = snapshot[1][0].record._payload.get("parent_session_id")
 
     def _has_pending_start_input(self, thread_id: str, store, state) -> bool:
@@ -1269,7 +1324,7 @@ class _KernelRunAdapter(RunAdapter):
         owner = self._turn_connections.get((child_id, turn_id))
         if owner is None or not self._router.is_registered(owner):
             return
-        self._notification_positions[child_id] = _NotificationPosition(position, due=0.0)
+        self._notification_positions[child_id] = _NotificationPosition(position, implicit_child=True, due=0.0)
         self._state_manager.subscribe(child_id, owner)
 
     def _settle_turn_connections(self, thread_id: str, state, store) -> None:
