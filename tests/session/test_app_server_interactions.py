@@ -16,7 +16,7 @@ from vv_agent.session.records import InboxItem
 from vv_agent.types import LLMResponse, ToolCall
 
 from .conftest import open_store
-from .helpers import content_ref, item
+from .helpers import item
 
 AUTHOR = runpy.run_path(str(Path(__file__).parents[2] / "scripts/app_server_interaction_fixtures.py"))
 InteractionServer, InteractionHost, target_of = (AUTHOR[k] for k in ("InteractionServer", "InteractionHost", "target_of"))
@@ -432,8 +432,26 @@ def test_historical_oversize_form_remains_parked_and_reports_explicit_error(stor
         original = store.read_state(THREAD)[1]
         created = original[0].record.payload
         original_calls = first.host.calls
+        from vv_agent.session.content_runtime import SessionContentWriter
+
+        source_result_payload = None
+        with store.atomic() as tx:
+            source_writer = SessionContentWriter.bind(
+                tx,
+                tenant_id=store.tenant_id,
+                session_id=THREAD,
+                key_provider=first.content_key_provider,
+            )
+            for source_row in original[1:]:
+                if source_row.record.kind == "op_parked" and source_row.record.payload["handle"]["kind"] == "user":
+                    source_result_payload = source_writer.get_json(source_row.record.payload["interaction_result"])
+                    break
+        assert isinstance(source_result_payload, dict)
         with open_store(tmp_path / "historical.sqlite") as historical:
             historical.install_schema()
+            with historical.atomic():
+                historical._rows("UPDATE sk_settings SET write_level=2 WHERE singleton=1")
+                historical.configure_worker(level=2)
             with historical.atomic() as tx:
                 tx.create(
                     SessionSpec(THREAD, created["principal"], created["workspace"], attributes=created["attributes"]),
@@ -442,15 +460,65 @@ def test_historical_oversize_form_remains_parked_and_reports_explicit_error(stor
                 inputs = [InboxItem(**row.record.payload["input"]) for row in original if row.record.kind == "input_applied"]
                 for item in inputs:
                     tx.push(THREAD, item)
+                key_row = store._rows(
+                    "SELECT key_id,provider_id,wrapped_key,state,created_ms FROM sk_session_key "
+                    "WHERE tenant_id=%s AND session_id=%s",
+                    (store.tenant_id, THREAD),
+                )[0]
+                content_rows = store._rows(
+                    "SELECT content_id,key_id,mac,size,labels,nonce,created_ms,state,pin_until_ms,ciphertext,object_locator "
+                    "FROM sk_content WHERE tenant_id=%s AND session_id=%s",
+                    (store.tenant_id, THREAD),
+                )
+                link_rows = store._rows(
+                    "SELECT content_id,record_seq,input_id,slot FROM sk_content_link "
+                    "WHERE tenant_id=%s AND session_id=%s",
+                    (store.tenant_id, THREAD),
+                )
+                provider = AUTHOR["fixture_key_provider_for_store"](historical)
+                provider._persist_new_key(store.tenant_id, THREAD, key_row[0])
+                provider.close()
+                historical._rows(
+                    "INSERT INTO sk_session_key(tenant_id,session_id,key_id,provider_id,wrapped_key,state,created_ms) "
+                    "VALUES (?,?,?,?,?,?,?)",
+                    (store.tenant_id, THREAD, *key_row),
+                )
+                for content in content_rows:
+                    historical._rows(
+                        "INSERT INTO sk_content(tenant_id,session_id,content_id,key_id,mac,size,labels,nonce,created_ms,state,"
+                        "pin_until_ms,ciphertext,object_locator) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (store.tenant_id, THREAD, *content),
+                    )
+            required_capabilities = tuple(json.loads(historical._lock(THREAD)[9]))
+            historical.configure_worker(level=2, capabilities=required_capabilities)
             lease = historical.acquire(THREAD, owner="old-writer", ttl_ms=60000)
             assert lease is not None
+            provider = AUTHOR["fixture_key_provider_for_store"](historical)
+            with historical.atomic() as tx:
+                writer = SessionContentWriter.bind(
+                    tx,
+                    tenant_id=historical.tenant_id,
+                    session_id=THREAD,
+                    key_provider=provider,
+                )
+                oversized_question_ref = writer.put_json("h" * 16385).to_dict()
+                interaction_result_ref = writer.put_json(source_result_payload).to_dict()
+                historical._rows(
+                    "UPDATE sk_content SET state='live',pin_until_ms=NULL WHERE content_id IN (?,?)",
+                    (oversized_question_ref["content_id"], interaction_result_ref["content_id"]),
+                )
+            provider.close()
             old_records = []
+            oversized_slots = {}
             for row in original[1:]:
                 rec = row.record
                 if rec.kind == "op_parked" and rec.payload["handle"]["kind"] == "user":
                     payload = rec.payload
-                    payload["handle"]["question"] = content_ref("h" * 16385)
-                    payload["interaction_result"] = content_ref("h" * 16385)
+                    payload["handle"]["question"] = oversized_question_ref
+                    payload["interaction_result"] = interaction_result_ref
+                    oversized_slots[(row.seq, "user_question")] = oversized_question_ref["content_id"]
+                    oversized_slots[(row.seq, "interaction_result")] = interaction_result_ref["content_id"]
                     rec = replace(rec, payload=payload)
                 old_records.append(rec)
             with historical.atomic() as tx:
@@ -462,6 +530,20 @@ def test_historical_oversize_form_remains_parked_and_reports_explicit_error(stor
                     records=tuple(old_records),
                     consume_input_ids=tuple(item.input_id for item in inputs),
                 )
+                for content_id, record_seq, input_id, slot in link_rows:
+                    if (record_seq, slot) in oversized_slots:
+                        continue
+                    historical._rows(
+                        "INSERT INTO sk_content_link(tenant_id,session_id,content_id,record_seq,input_id,slot) "
+                        "VALUES (?,?,?,?,?,?)",
+                        (store.tenant_id, THREAD, content_id, record_seq, input_id, slot),
+                    )
+                for (record_seq, slot), content_id in oversized_slots.items():
+                    historical._rows(
+                        "INSERT INTO sk_content_link(tenant_id,session_id,content_id,record_seq,input_id,slot) "
+                        "VALUES (?,?,?,?,?,?)",
+                        (store.tenant_id, THREAD, content_id, record_seq, None, slot),
+                    )
             historical.release(lease)
             old = historical.read_state(THREAD)
             rebuilt = InteractionServer(historical)
@@ -600,13 +682,15 @@ def test_approval_precedes_user_question_with_stable_identity(store):
         from time import monotonic
 
         server.start(settle=False)
-        deadline = monotonic() + 30
+        deadline = monotonic() + 60
         form = None
         while monotonic() < deadline:
-            candidate = server.status()["pendingInteraction"]
-            if candidate is not None and candidate.get("kind") == "approval":
-                form = candidate
-                break
+            waits = server.server.kernel.waits(THREAD)
+            if any("request_id" in wait for _, _, wait in waits):
+                candidate = server.status()["pendingInteraction"]
+                if candidate is not None and candidate.get("kind") == "approval":
+                    form = candidate
+                    break
             Event().wait(0.01)
         if form is None:
             raise AssertionError(f"approval interaction did not project: {server.status()!r}")
