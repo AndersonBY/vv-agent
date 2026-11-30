@@ -466,6 +466,12 @@ def test_approval_answered_uses_payload_request_id_for_custom_input_id() -> None
 
 @pytest.mark.parametrize(("record_kind", "expected_due"), [("approval", 10.05), ("turn", 10.05)])
 def test_committed_record_progress_immediately_resets_observation_backoff(record_kind: str, expected_due: float) -> None:
+    record = (
+        SimpleNamespace(kind="op_parked", _payload={"handle": {"kind": "approval"}})
+        if record_kind == "approval"
+        else SimpleNamespace(kind="turn_started")
+    )
+
     class Clock:
         def monotonic(self) -> float:
             return 10.0
@@ -475,8 +481,8 @@ def test_committed_record_progress_immediately_resets_observation_backoff(record
 
         def read(self, session_id: str, *, after_seq: int, limit: int):
             assert session_id == "thread_1"
-            assert after_seq == 0 and limit == 1
-            return SimpleNamespace(records=[object()] if self.committed else [])
+            assert after_seq == 0 and limit == 256
+            return SimpleNamespace(records=(SimpleNamespace(seq=1, record=record),) if self.committed else ())
 
     delivered: list[str] = []
     position = SimpleNamespace(seq=0, due=20.0, delay=0.8, warning_at=0.0, replay_approvals=False)
@@ -486,14 +492,13 @@ def test_committed_record_progress_immediately_resets_observation_backoff(record
     adapter._notification_positions = {"thread_1": position}
     adapter._state_manager = SimpleNamespace(subscribers=lambda _sid: {"conn_1"})
     adapter._publish_operational_error = lambda _sid, _store: False
-    adapter._next_approval_seq = lambda _sid, _store, *, after_seq: 1 if record_kind == "approval" and store.committed else None
 
     def send_pending_approvals(*_args, **_kwargs):
         delivered.append("approval")
         return None
 
-    def publish_turns(*_args, **kwargs):
-        if not store.committed or kwargs.get("through_seq") == 0:
+    def publish_turns(*_args, rows, **_kwargs):
+        if not rows:
             return False
         if record_kind == "turn":
             delivered.append("turn")

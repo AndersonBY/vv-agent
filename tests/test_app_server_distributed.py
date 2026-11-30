@@ -749,6 +749,11 @@ def test_level_two_approval_turn_start_replays_after_process_restart(tmp_path):
         assert resumed.run_adapter._turn_connections[("thread", turn_id)] == "B"
         assert resumed.kernel._worker.support.level == 2
 
+        interrupted = until_method(resumed, "turn/completed")
+        assert interrupted["params"]["turnId"] == turn_id
+        assert interrupted["params"]["status"] == "interrupted"
+        assert calls == []
+
         resumed.processor.process_message(
             resumed.transport.connection_id,
             {"jsonrpc": "2.0", "id": replayed["id"], "result": {"decision": "allow"}},
