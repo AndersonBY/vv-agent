@@ -16,7 +16,7 @@ from enum import StrEnum
 from hashlib import sha256
 from typing import Any, Protocol, cast, runtime_checkable
 
-from ._canonical_json import canonical_json_bytes
+from ._canonical_json import _SHA256_RE, canonical_json_bytes
 from ._record_codec import RecordError, validate
 from ._record_schema import CONTENT_LABELS, CONTENT_REF, PRINCIPAL
 from ._records import InboxItem, Record, SessionSpec
@@ -141,7 +141,7 @@ def _integer(
 
 
 def _hash(value: Any, field_name: str, error: type[ContentLifecycleError]) -> str:
-    if not isinstance(value, str) or len(value) != 64 or any(char not in "0123456789abcdef" for char in value):
+    if not isinstance(value, str) or _SHA256_RE.fullmatch(value) is None:
         raise error(f"{field_name} must be a lowercase SHA-256 digest")
     return value
 

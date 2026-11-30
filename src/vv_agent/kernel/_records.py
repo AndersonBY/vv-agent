@@ -43,26 +43,27 @@ from vv_agent.kernel._requirements import (
     normalize_requirements,
 )
 
-
-def _walk(value: Any):
-    yield value
-    if type(value) is dict:
-        for item in value.values():
-            yield from _walk(item)
-    elif type(value) is list:
-        for item in value:
-            yield from _walk(item)
+_CONTENT_REF_FIELDS = frozenset({"content_id", "mac", "size", "key_id", "labels"})
+_CONTENT_SOURCE_ORDER = {"system": 0, "user": 1, "internal": 2, "untrusted": 3}
 
 
 def _validate_content_refs(value: Any) -> None:
-    source_order = {"system": 0, "user": 1, "internal": 2, "untrusted": 3}
-    for node in _walk(value):
-        if type(node) is dict and set(node) == {"content_id", "mac", "size", "key_id", "labels"}:
-            source = node["labels"]["source"]
+    if type(value) is dict:
+        if value.keys() == _CONTENT_REF_FIELDS:
+            source = value["labels"]["source"]
             if len(source) != len(set(source)):
                 raise RecordError("ContentRef labels.source contains duplicates")
-            if [source_order[item] for item in source] != sorted(source_order[item] for item in source):
+            ranks = [_CONTENT_SOURCE_ORDER[item] for item in source]
+            if ranks != sorted(ranks):
                 raise RecordError("ContentRef labels.source is not in source-kind order")
+        children = value.values()
+    elif type(value) is list:
+        children = value
+    else:
+        return
+    for child in children:
+        if type(child) is dict or type(child) is list:
+            _validate_content_refs(child)
 
 
 def _validate_signature(value: str) -> None:

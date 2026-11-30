@@ -1181,7 +1181,7 @@ def _projection_value(slot: str, value: Any) -> Any:
         return value.to_dict()
     if slot == HydrationSlot.MESSAGES.value:
         return [message.to_dict() for message in value]
-    return copy_json(value)
+    return value
 
 
 def _definition_value(definition: DefinitionContent) -> dict[str, Any]:
