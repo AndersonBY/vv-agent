@@ -104,8 +104,6 @@ def produce() -> dict:
         server.run_adapter.join()
         before = request(2, "thread/context/read", {"threadId": "a2"})["result"]
         params = {"threadId": "a2", "actionId": "compact", "expectedContextVersion": before["contextVersion"]}
-        # Model the elapsed second retained by the canonical A2 timestamp fixture.
-        fixtures.clock += 1000
         receipt = request(3, "thread/compact/start", params)["result"]
         server.run_adapter.join()
         after = request(4, "thread/context/read", {"threadId": "a2"})["result"]
