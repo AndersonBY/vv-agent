@@ -5,7 +5,7 @@ import json
 import os
 import subprocess
 import sys
-from concurrent.futures import Executor, Future
+from concurrent.futures import Executor, Future, wait
 from pathlib import Path
 from textwrap import dedent
 
@@ -556,11 +556,46 @@ def test_empty_accounting_cannot_claim_i5(tmp_path):
 
 
 @pytest.fixture
-def controlled_seed_pool(monkeypatch):
+def controlled_seed_pool(monkeypatch, request):
     from . import report
 
     submitted, completed, closed, contexts = [], [], [], []
     failures = set()
+    on_submit, on_read = getattr(request, "param", ({}, {}))
+    release_on_read = dict(on_read)
+    delayed = {seed for seeds in (*on_submit.values(), *on_read.values()) for seed in seeds}
+
+    def complete(seed, pending):
+        result = {"seed": seed, "scenario": "controlled", "decisions": [], "covered": []}
+        if delayed:
+            result["sqlite_temporary_storage"] = {
+                "directory": f"/seed/{seed}",
+                "filesystem": "tmpfs",
+                "requested_TMPDIR": "/dev/shm",
+            }
+        if seed in failures:
+            result["error"] = f"seed {seed} failed"
+        pending.set_result(result)
+        completed.append(seed)
+
+    class ControlledFuture(Future):
+        def __init__(self, seed):
+            super().__init__()
+            self.seed = seed
+
+        def result(self, timeout=0):
+            result = super().result(timeout=timeout)
+            for seed in release_on_read.pop(self.seed, ()):
+                complete(seed, dict(submitted)[seed])
+            return result
+
+        def exception(self, timeout=0):
+            return super().exception(timeout=timeout)
+
+    def wait_for_ready(futures, *, return_when):
+        ready = wait(futures, timeout=0, return_when=return_when)
+        assert ready.done, "controlled pool must have a completed future"
+        return ready
 
     class Pool(Executor):
         def __init__(self, *, max_workers, mp_context):
@@ -573,23 +608,26 @@ def controlled_seed_pool(monkeypatch):
         def submit(self, fn, /, *args, **kwargs):
             assert fn is report._run_seed and len(args) == 1 and not kwargs
             number = args[0][1]
-            future = Future()
+            future = ControlledFuture(number)
             submitted.append((number, future))
-            # Complete the first window backwards, so result order cannot rely
-            # on completion order. Later jobs complete before older yields too.
-            ready = list(reversed(submitted)) if len(submitted) == 4 else [(number, future)] if len(submitted) > 4 else []
-            for seed, pending in ready:
-                result = {"seed": seed, "scenario": "controlled", "decisions": [], "covered": []}
-                if seed in failures:
-                    result["error"] = f"seed {seed} failed"
-                pending.set_result(result)
-                completed.append(seed)
+            if delayed:
+                if number not in delayed:
+                    complete(number, future)
+                for seed in on_submit.get(number, ()):
+                    complete(seed, dict(submitted)[seed])
+            elif len(submitted) == 4:
+                # Complete the first window backwards to exercise ordered delivery.
+                for seed, pending in reversed(submitted):
+                    complete(seed, pending)
+            elif len(submitted) > 4:
+                complete(number, future)
             return future
 
         def __exit__(self, exc_type, exc_val, exc_tb):
             closed.append(True)
 
     monkeypatch.setattr(report, "ProcessPoolExecutor", Pool)
+    monkeypatch.setattr(report, "wait", wait_for_ready)
     return submitted, completed, closed, failures, contexts
 
 
@@ -619,6 +657,24 @@ def test_campaign_stops_at_first_ordered_failure(controlled_seed_pool):
     assert len(submitted) - 2 <= 4
     assert closed == [True]
     assert result["environment"]["worker_start_method"] == contexts[0].get_start_method()
+
+
+@pytest.mark.parametrize("controlled_seed_pool", [({4: (3,)}, {3: (0, 1)})], indirect=True)
+def test_sqlite_campaign_refills_past_blocked_seed_and_reports_earliest_failure(controlled_seed_pool):
+    _submitted, completed, closed, failures, _contexts = controlled_seed_pool
+    failures.update({1, 3})
+
+    result = run_campaign(seeds=9, workers=2)
+
+    # Seed 4 is outside the initial window and runs before seed 0 finishes.
+    assert completed.index(4) < completed.index(0)
+    # Reading the later failure releases the two older seeds.
+    assert completed.index(3) < completed.index(1)
+    assert result["seed"] == 1 and result["error"] == "seed 1 failed"
+    storage = result["environment"]["sqlite_temporary_storage"]
+    assert storage["verified"] is True
+    assert [item["directory"] for item in storage["observations"]] == ["/seed/0", "/seed/1"]
+    assert closed == [True]
 
 
 def test_campaign_rejects_in_memory_mutants_before_parallel_execution(monkeypatch):
