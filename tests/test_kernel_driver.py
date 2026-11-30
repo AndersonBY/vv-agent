@@ -76,6 +76,7 @@ def push_input(store):
         return published.item
 with SQLiteStore.standalone(sys.argv[2],clock=clock,fold_factory=factory) as raw_store:
     raw_store.install_schema()
+    raw_store.configure_input_admission(allow_unsigned=True)
     binding=bind_content_runtime(raw_store,key_provider=KeyProvider(),cipher=Cipher())
     store=wrap_session_content_store(raw_store,binding)
     create_session(store)
@@ -98,9 +99,9 @@ with SQLiteStore.standalone(sys.argv[2],clock=clock,fold_factory=factory) as raw
     driver.commit([applied],consumed=('i',))
     assert len(driver.records)==2 and not store.peek_inbox('s')
     assert events==[
-        'before_commit','publish','before_commit','append','logical_preflight','finalize','after_commit',
-        'before_commit','publish','before_commit','append','finalize','after_commit',
-    ]
+        'before_commit','command_binding','publish','before_commit','append','logical_preflight','finalize','after_commit',
+        'before_commit','command_binding','publish','before_commit','append','finalize','after_commit',
+    ], events
     assert driver.store is store and driver.scope is scope
 assert all(n in {'vv_agent','vv_agent.kernel'} or n.startswith('vv_agent.kernel.')
            for n in sys.modules if n.startswith('vv_agent'))
