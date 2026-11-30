@@ -1,5 +1,6 @@
 """Build and test each supported wheel extra in an isolated, disposable venv."""
 
+import argparse
 import json
 import os
 import subprocess
@@ -161,11 +162,18 @@ def check_artifacts(sdist, wheel):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--build-constraints", type=Path, help="use a hash-pinned build environment")
+    args = parser.parse_args()
     env = {k: v for k, v in os.environ.items() if k not in {"PYTHONPATH", "VIRTUAL_ENV"}}
     env["PYTHONNOUSERSITE"] = "1"
     with tempfile.TemporaryDirectory(prefix="vv-agent-install-matrix-") as directory:
         temp = Path(directory)
-        command(["uv", "build", "--out-dir", str(temp / "dist")], cwd=ROOT, env=env)
+        build = ["uv", "build", "--out-dir", str(temp / "dist")]
+        if args.build_constraints is not None:
+            # The bundled uv backend can otherwise bypass build constraints.
+            build.extend(["--force-pep517", "--require-hashes", "--build-constraints", str(args.build_constraints.resolve())])
+        command(build, cwd=ROOT, env=env)
         wheel = next((temp / "dist").glob("*.whl"))
         artifacts = check_artifacts(next((temp / "dist").glob("*.tar.gz")), wheel)
         probe = temp / "probe.py"
