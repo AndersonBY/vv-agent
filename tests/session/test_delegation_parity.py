@@ -6,6 +6,7 @@ from copy import deepcopy
 from dataclasses import replace
 from io import BytesIO
 from threading import Event, Thread
+from time import monotonic, sleep
 from typing import Any
 
 import pytest
@@ -163,6 +164,24 @@ def routed(parent_steps, child_steps):
 def parent_llm(config):
     assert isinstance(config.model_provider, ModelMapProvider)
     return config.model_provider.routes["parent"][0]
+
+
+def wait_for_sdk_child_turns(handle, *, count, ready):
+    store = handle.kernel.store
+    deadline = monotonic() + 30
+    while True:
+        ids = [sid for sid in store.list_sessions() if sid != handle.session_id]
+        assert len(ids) <= count
+        turns = {}
+        for sid in ids:
+            state, _, _ = store.read_state(sid)
+            turn = next(reversed(state.turns.values()), None)
+            if turn is not None and ready(turn):
+                turns[sid] = turn
+        if len(turns) == count:
+            return turns
+        assert monotonic() < deadline, f"Expected {count} ready child turns, found {len(turns)}"
+        sleep(0.02)
 
 
 def test_configured_sub_agent_uses_child_static_config_without_provider_client():
@@ -980,19 +999,15 @@ def test_s3_streaming_workspace_paired_producers(store, database, tmp_path, stre
 @pytest.mark.capability("child-lifecycle")
 @pytest.mark.parametrize("mode", ["configured", "batch", "async", "as_tool", "background"])
 def test_sdk_parent_cancellation_cascades_after_reconstruction(store, database, tmp_path, mode):
-    entered, release = Event(), Event()
+    @function_tool
+    def wait_for_input() -> ToolExecutionResult:
+        return ToolExecutionResult("", "Continue?", directive=ToolDirective.WAIT_USER, metadata={"question": "Continue?"})
 
-    def block(_request):
-        # Async child startup can precede parent tool finalization; cancel at the parent's next model call.
-        if mode not in {"async", "background"} or _request.model == "parent":
-            entered.set()
-        assert release.wait(10)
-        return LLMResponse("cancelled child")
-
-    child = Agent("worker", "Work.", model="m")
+    child = Agent("worker", "Work.", model="m", tools=[wait_for_input])
     tool = child.as_background_task() if mode == "background" else child.as_tool()
     parent = configured() if mode in {"configured", "batch", "async"} else Agent("parent", "Parent.", tools=[tool])
     parent.model = "parent"
+    parent.tools.append(wait_for_input)
     args: dict[str, Any] = {"task_description": "work"}
     if parent.sub_agents:
         args["agent_id"] = "worker"
@@ -1001,22 +1016,17 @@ def test_sdk_parent_cancellation_cascades_after_reconstruction(store, database, 
     if mode == "async":
         args["wait_for_completion"] = False
     call = LLMResponse("", [ToolCall("delegate", "create_sub_task" if parent.sub_agents else tool.name, args)])
-    old_provider = routed([call, block], [block] * (2 if mode == "batch" else 1))
-    old_handle = Runner.start(parent, "go", run_config=RunConfig(workspace=tmp_path, model_provider=old_provider))
-    try:
-        assert entered.wait(5)
-        old_handle.cancel()
-    finally:
-        release.set()
-    old = old_handle.result(5)
-    assert old.completion_reason == CompletionReason.CANCELLED
-    for handle in list(old_handle.kernel.handles):
-        handle.join(5)
-    for sid in old_handle.kernel.store.list_sessions():
-        if sid != old.raw_result.session_id:
-            state, _, _ = old_handle.kernel.store.read_state(sid)
-            assert next(reversed(state.turns.values())).ended
-            assert next(reversed(state.turns.values())).cancelled
+    # A retained interaction parks the drive so the sole local worker can process cancellation.
+    waiting = LLMResponse("", [ToolCall("question", "wait_for_input", {})])
+    child_count = 2 if mode == "batch" else 1
+    old_provider = routed([call, waiting], [waiting] * child_count)
+    with Runner.start(parent, "go", run_config=RunConfig(workspace=tmp_path, model_provider=old_provider)) as old_handle:
+        wait_for_sdk_child_turns(old_handle, count=child_count, ready=lambda turn: turn.wait is not None)
+        assert old_handle.cancel()
+        old = old_handle.result(30)
+        assert old.completion_reason == CompletionReason.CANCELLED
+        turns = wait_for_sdk_child_turns(old_handle, count=child_count, ready=lambda turn: turn.ended)
+        assert all(turn.cancelled for turn in turns.values())
 
     config = RunConfig(workspace=tmp_path, model_provider=routed([call], []))
     admit(store, config)
@@ -1052,8 +1062,7 @@ def test_sdk_parent_cancellation_cascades_after_reconstruction(store, database, 
     drive(store, "control", runtime=rt)
     new = project_result(store, "control", "control/turn/initial", runtime=rt)
     assert new.status == AgentStatus.FAILED and new.completion_reason == CompletionReason.CANCELLED
-    if old is not None:
-        assert new.status == old.status and new.completion_reason == old.completion_reason
+    assert new.status == old.status and new.completion_reason == old.completion_reason
     assert len([r for r in store.read_state("control")[1] if r.record.kind == "turn_ended"]) == 1
     assert not any(
         r.record.payload["context"] == "normal"
@@ -1065,44 +1074,23 @@ def test_sdk_parent_cancellation_cascades_after_reconstruction(store, database, 
 @pytest.mark.capability("create-sub-task")
 @pytest.mark.parametrize("batch", [False, True])
 def test_configured_async_admission_status_and_late_delivery_parity(store, database, tmp_path, batch):
-    entered, release = Event(), Event()
-
-    def block(_request):
-        entered.set()
-        assert release.wait(10)
-        return LLMResponse("child done")
-
-    def final(_request):
-        assert entered.wait(5)
-        return LLMResponse("parent done")
-
     args: dict[str, Any] = {"agent_id": "worker", "wait_for_completion": False}
     args.update({"tasks": [{"task_description": "one"}, {"task_description": "two"}]} if batch else {"task_description": "one"})
     call = LLMResponse("", [ToolCall("delegate", "create_sub_task", args)])
     parent = configured()
     parent.model = "parent"
-    old_config = RunConfig(workspace=tmp_path, model_provider=routed([call, final], [block] * (2 if batch else 1)))
-    try:
-        sdk_handle = Runner.start(parent, "go", run_config=old_config)
-        old = sdk_handle.result()
-    finally:
-        release.set()
-    for handle in list(sdk_handle.kernel.handles):
-        handle.join(5)
-    for sid in sdk_handle.kernel.store.list_sessions():
-        if sid != old.raw_result.session_id:
-            child_state, _, _ = sdk_handle.kernel.store.read_state(sid)
-            child_result = project_result(
-                sdk_handle.kernel.store,
-                sid,
-                next(reversed(child_state.turns)),
-            )
+    child_count = 2 if batch else 1
+    parent_steps = [call, LLMResponse("parent done")]
+    child_steps = [LLMResponse("child done")] * child_count
+    old_config = RunConfig(workspace=tmp_path, model_provider=routed(parent_steps, child_steps))
+    with Runner.start(parent, "go", run_config=old_config) as sdk_handle:
+        old = sdk_handle.result(30)
+        assert old.final_output == "parent done"
+        for sid, turn in wait_for_sdk_child_turns(sdk_handle, count=child_count, ready=lambda turn: turn.ended).items():
+            child_result = project_result(sdk_handle.kernel.store, sid, turn.start.turn_id)
             assert child_result.final_output == "child done"
 
-    config = RunConfig(
-        workspace=tmp_path,
-        model_provider=routed([call, LLMResponse("parent done")], [LLMResponse("child done")] * (2 if batch else 1)),
-    )
+    config = RunConfig(workspace=tmp_path, model_provider=routed(parent_steps, child_steps))
     admit(store, config)
     rt = runtime(store, database, parent, config, parent_llm(config))
     drive(store, "control", runtime=rt)
@@ -1118,12 +1106,12 @@ def test_configured_async_admission_status_and_late_delivery_parity(store, datab
             child_delivery(store, tx, sid)
     drive(store, "control", runtime=rt)
     assert all(rt.child_tasks(store, "control").get(sid).outcome.final_answer == "child done" for sid in ids)
-    assert len([r for r in store.read_state("control")[1] if r.record.kind == "turn_ended"]) == 1
-    assert all(
-        r.record.payload["disposition"] == "noop"
-        for r in store.read_state("control")[1]
-        if r.record.kind == "input_applied" and r.record.payload["input"]["kind"] == "child_result"
-    )
+    rows = store.read_state("control")[1]
+    ended = [r.seq for r in rows if r.record.kind == "turn_ended"]
+    assert len(ended) == 1
+    delivered = [r for r in rows if r.record.kind == "input_applied" and r.record.payload["input"]["kind"] == "child_result"]
+    assert len(delivered) == child_count
+    assert all(r.seq > ended[0] and r.record.payload["disposition"] == "noop" for r in delivered)
 
 
 @pytest.mark.capability("sub-task-status")
