@@ -17,7 +17,7 @@ from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, cast
+from typing import Any
 from unittest.mock import patch
 
 from vv_agent import Agent, AppServerUserInteraction, InteractionAnswer, RunConfig, handoff, input_guardrail
@@ -1519,34 +1519,28 @@ class Fixtures:
         start = request(1, "thread/start", {"inputId": "thread_1", "agentKey": "default", "cwd": "/fixture"})
         assert start["result"]["replayed"] is False, start
         selection_params = {"threadId": "thread_1", "inputId": "select-app", "selection": {"model": "m", "route": {}}}
-        selection = request(16, "thread/model/select", selection_params)
-        assert selection.get("result") == {
-            "threadId": "thread_1",
-            "inputId": "select-app",
-            "accepted": True,
-        }, selection
-        assert request(17, "thread/model/select", selection_params)["result"]["accepted"] is True
-        assert request(18, "thread/model/select", selection_params | {"selection": None})["error"]["code"] == -32024
-        assert request(19, "thread/model/select", selection_params | {"extra": True})["error"]["code"] == -32602
-        request(
-            2,
-            "turn/start",
-            {"inputId": "turn_1", "expectedTurnId": None, "threadId": "thread_1", "input": [{"type": "text", "text": "go"}]},
-        )
+        # Queue the model selection before the turn without racing a worker claim for the idle thread.
+        worker = server.kernel._worker
+        with patch.object(worker, "_periodic_scan", return_value=None):
+            if worker.started:
+                previous_pass = worker.coordinate_pass
+                worker.wake("thread_1")
+                assert worker.wait_for_coordinate_pass(previous_pass, timeout=5)
+            selection = request(16, "thread/model/select", selection_params)
+            assert selection.get("result") == {
+                "threadId": "thread_1",
+                "inputId": "select-app",
+                "accepted": True,
+            }, selection
+            assert request(17, "thread/model/select", selection_params)["result"]["accepted"] is True
+            assert request(18, "thread/model/select", selection_params | {"selection": None})["error"]["code"] == -32024
+            assert request(19, "thread/model/select", selection_params | {"extra": True})["error"]["code"] == -32602
+            request(
+                2,
+                "turn/start",
+                {"inputId": "turn_1", "expectedTurnId": None, "threadId": "thread_1", "input": [{"type": "text", "text": "go"}]},
+            )
 
-        def drive_retry_at():
-            store = cast(Any, server.kernel.store)
-            return store._one(
-                "SELECT drive_retry_at_ms FROM sk_session WHERE tenant_id=%s AND session_id=%s",
-                (store.tenant_id, "thread_1"),
-            )[0]
-
-        retry_before_join = drive_retry_at()
-        server.run_adapter.join()
-        retry_after_join = drive_retry_at()
-        retry_values = tuple(value for value in (retry_before_join, retry_after_join) if value is not None)
-        if retry_values:
-            self.clock = max(self.clock, max(retry_values))
         server.wake("thread_1")
         server.run_adapter.join()
         drain()
