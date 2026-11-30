@@ -4,6 +4,7 @@ import base64
 import json
 import subprocess
 import sys
+from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 
@@ -109,6 +110,18 @@ def test_schema_rejection_never_contains_customer_or_schema_details(parse):
         }
     with pytest.raises(codec.RecordError, match=r"^invalid session schema$"):
         parse(json.dumps(value).encode())
+
+
+def test_record_replacement_keeps_retained_payload_detached():
+    source = records.SessionSpec("s", principal(), ref("workspace"), attributes=ref("attributes")).record()
+    body = source.encode()
+    wire_record = records.Record.parse(body)
+    exposed = wire_record.payload
+    exposed["workspace"]["size"] = -1
+
+    assert replace(wire_record).encode() == body
+    assert wire_record.payload["workspace"]["size"] == ref("workspace")["size"]
+    assert wire_record.encode() == body
 
 
 def test_record_and_inbox_keep_specific_semantic_and_content_ref_errors():

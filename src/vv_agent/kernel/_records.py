@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field, fields, replace
 from hashlib import sha256
-from typing import Any
+from typing import Any, cast
 
 from vv_agent.kernel._canonical_json import _stdlib_compatible, canonical_json_bytes, utf16_sort_key
 from vv_agent.kernel._execution_values import AgentTask, execution_id_for_values
@@ -529,6 +529,23 @@ def record_identity(
     return f"usage/{payload['meter_id']}/{payload['observation']}"
 
 
+class _RecordPayload:
+    def __get__(self, record: Record | None, owner: type[Record] | None = None) -> dict[str, Any]:
+        if record is None:
+            # A class lookup without a value makes this a required dataclass field.
+            raise AttributeError("payload")
+        value = record._value
+        if value is not None:
+            return copy_json(value["payload"])
+        return record.__dict__["payload"]
+
+    def __set__(self, record: Record, payload: dict[str, Any]) -> None:
+        record.__dict__["payload"] = payload
+
+
+_RECORD_PAYLOAD = cast(dict[str, Any], _RecordPayload())
+
+
 @dataclass(frozen=True)
 class Record:
     """encode() freezes logical JSON; payload and to_dict() return detached values."""
@@ -539,7 +556,7 @@ class Record:
     turn_id: str | None
     operation_id: str | None
     attempt: int | None
-    payload: dict[str, Any]
+    payload: dict[str, Any] = _RECORD_PAYLOAD
     schema_version: str = "S1"
     feature_level: int = 1
 
@@ -576,13 +593,6 @@ class Record:
             extra_tool_names=list(task.extra_tool_names),
             exclude_tools=list(task.exclude_tools),
         )
-
-    def __getattribute__(self, name: str) -> Any:
-        if name == "payload":
-            value = object.__getattribute__(self, "_value")
-            if value is not None:
-                return copy_json(value["payload"])
-        return object.__getattribute__(self, name)
 
     def __deepcopy__(self, memo: dict[int, Any]) -> Record:
         if self._body is not None:
