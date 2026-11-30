@@ -4,7 +4,6 @@ import queue
 import threading
 import time
 from collections.abc import Callable
-from contextlib import contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, cast
@@ -705,7 +704,14 @@ def test_app_server_approval_disconnect_resolves_at_retained_deadline(surface) -
     assert snapshot.turns[-1].status == "completed"
 
 
-def test_app_server_approval_deadline_is_retained_after_subscriber_disconnect(surface) -> None:
+def test_app_server_approval_deadline_is_retained_after_subscriber_disconnect(surface, monkeypatch: pytest.MonkeyPatch) -> None:
+    root_store = surface._root_store
+    clock = root_store.clock
+    now_ms = [clock.now_ms()]
+    # SQLite registers a bound method per connection. Fix the root clock before
+    # App Server opens the coordinator, drive, and heartbeat connections.
+    monkeypatch.setattr(clock, "now_ms", lambda: now_ms[0])
+    root_store.connection.create_function("session_now_ms", 0, clock.now_ms)
     calls: list[str] = []
     server, owner = _server_with_approval_tool(calls, approval_timeout_seconds=1)
     observer = ChannelTransport(connection_id="conn_2")
@@ -738,27 +744,57 @@ def test_app_server_approval_deadline_is_retained_after_subscriber_disconnect(su
     approval_request = _drain_until(owner, lambda message: message.get("method") == "approval/request")
     started = _drain_until(observer, lambda message: message.get("method") == "turn/started")
     observer_before_disconnect = _drain_available(observer)
-    assert cast(dict[str, object], started["params"])["turnId"] == thread_id + "/turn/turn_1"
+    turn_id = thread_id + "/turn/turn_1"
+    assert cast(dict[str, object], started["params"])["turnId"] == turn_id
     assert not any(message.get("method") in {"approval/request", "turn/completed"} for message in observer_before_disconnect)
     state, _, _ = surface.store.read_state(thread_id)
-    deadline_ms = next(iter(state.waits.values()))["deadline_ms"]
-    now_ms = [deadline_ms - 1]
-    with _controlled_session_clock(server.kernel, lambda: now_ms[0]):
-        server.router.unregister_transport(owner.connection_id)
-        join_started = time.monotonic()
-        cast(Any, server.run_adapter).join()
-        assert time.monotonic() - join_started < 3
-        before_deadline = _drain_available(observer)
-        assert not any(message.get("method") == "turn/completed" for message in before_deadline)
-        time.sleep(max(0.0, (deadline_ms - time.time() * 1000) / 1000) + 0.02)
-        now_ms[0] = deadline_ms
-        cast(Any, server.run_adapter).recover(observer.connection_id, thread_id)
-        observer_after_disconnect = _drain_until_turn_completed(observer, timeout=2)
+    ((wait_key, wait),) = state.waits.items()
+    deadline_ms = wait["deadline_ms"]
+    assert deadline_ms == now_ms[0] + 1_000
+    now_ms[0] = deadline_ms - 1
+    server.router.unregister_transport(owner.connection_id)
+    assert server.state_manager.subscribers(thread_id) == {observer.connection_id}
+    assert server.router.pending_server_request_count() == 0
+    join_started = time.monotonic()
+    cast(Any, server.run_adapter).join()
+    assert time.monotonic() - join_started < 3
+    before_deadline = _drain_available(observer)
+    assert not any(message.get("method") == "turn/completed" for message in before_deadline)
+    still_waiting, _, _ = surface.store.read_state(thread_id)
+    assert still_waiting.waits == {wait_key: wait}
+    assert not still_waiting.turns[turn_id].ended
+    assert calls == []
+
+    now_ms[0] = deadline_ms
+    cast(Any, server.run_adapter).recover(observer.connection_id, thread_id)
+    observer_after_disconnect = _drain_until_turn_completed(observer, timeout=2)
 
     assert approval_request["method"] == "approval/request"
     assert not any(message.get("method") == "approval/request" for message in observer_after_disconnect)
     assert _approval_resolutions(observer_after_disconnect) == ["timeout"]
+    assert _completed_status(observer_after_disconnect) == "completed"
     assert calls == []
+    completed, rows, _ = surface.store.read_state(thread_id)
+    assert completed.turns[turn_id].ended and not completed.waits
+    (timeout,) = (
+        row.record._payload
+        for row in rows
+        if row.record.kind == "input_applied" and row.record._payload["input"]["kind"] == "approval_answer"
+    )
+    assert timeout["disposition"] == "applied"
+    answer = timeout["input"]["payload"]
+    assert answer["decision"] == "timeout" and answer["request_id"] == approval_request["id"]
+    assert answer["request_digest"] == wait["handle"]["request_digest"]
+    assert not any(row.record.kind == "op_started" and row.record.operation_id == wait_key[0] for row in rows)
+    assert sum(row.record.kind == "turn_ended" for row in rows) == 1
+
+    server.wake(thread_id)
+    cast(Any, server.run_adapter).join()
+    assert surface.store.read(thread_id, limit=1).head_seq == rows[-1].seq
+    assert not any(
+        message.get("method") in {"approval/request", "approval/resolved", "turn/completed"}
+        for message in _drain_available(observer)
+    )
 
 
 def test_pure_observer_reconnect_replays_durable_approval_without_local_runtime(surface) -> None:
@@ -1229,48 +1265,6 @@ def _server_with_parameterized_approval_tool(
         ),
     )
     return AppServer(transport=transport, host=host), transport
-
-
-@contextmanager
-def _controlled_session_clock(surface, now_ms: Callable[[], int]):
-    """Apply test database time to worker drive and heartbeat connections."""
-
-    original_open = surface.open_store
-    original_heartbeat_open = surface._heartbeat_store_factory
-
-    def configure(store) -> None:
-        raw = store
-        seen = set()
-        while id(raw) not in seen:
-            seen.add(id(raw))
-            nested = getattr(raw, "_store", None)
-            if nested is None or nested is raw:
-                break
-            raw = nested
-        connection = getattr(raw, "connection", None)
-        if connection is None:
-            raise AssertionError("drive store has no SQLite connection")
-        connection.create_function("session_now_ms", 0, now_ms)
-
-    @contextmanager
-    def open_store():
-        with surface._open_default_drive_store() as store:
-            configure(store)
-            yield store
-
-    @contextmanager
-    def heartbeat_store():
-        with original_heartbeat_open() as store:
-            configure(store)
-            yield store
-
-    surface.open_store = open_store
-    surface._heartbeat_store_factory = heartbeat_store
-    try:
-        yield
-    finally:
-        surface.open_store = original_open
-        surface._heartbeat_store_factory = original_heartbeat_open
 
 
 def _start_and_wait_for_approval(server: AppServer, transport: ChannelTransport) -> dict[str, object]:
