@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -36,7 +37,7 @@ from vv_agent.session.content_runtime import SessionContentWriter
 from vv_agent.session.content_store import LocalKeyProvider
 from vv_agent.session.deletion import SessionDeletionStore
 from vv_agent.session.export import export_session
-from vv_agent.session.records import SessionSpec, digest
+from vv_agent.session.records import InboxItem, SessionSpec, digest
 from vv_agent.session.sqlite import SQLiteContentStore, SQLiteStore
 
 from .helpers import item, record
@@ -181,11 +182,12 @@ def _head(document, key_id: str) -> SessionHead:
 
 def test_export_session_builds_complete_verified_skeleton(tmp_path, key_provider: LocalKeyProvider) -> None:
     signer = Signer("export-builder-checkpoint-key")
+    private_marker = "private-jsonl-export-标记\nsecond-line"
     with SQLiteStore.standalone(str(tmp_path / "signed.sqlite")) as store:
         store.install_schema()
         store.configure_input_admission(signer)
         _create(store, key_provider)
-        push_fixture_input(store, SESSION, item("input-a"))
+        push_fixture_input(store, SESSION, InboxItem("input-a", "user", {"content": private_marker}))
         push_fixture_input(store, SESSION, item("input-b"))
         _append_turn(store)
         _consume_input(store, "input-a")
@@ -256,6 +258,18 @@ def test_export_session_builds_complete_verified_skeleton(tmp_path, key_provider
         assert b'"line":"content"' not in wire
         assert b'"decoded_value"' not in wire
         assert b"plaintext" not in wire
+
+    archive_path = tmp_path / "skeleton.jsonl"
+    with archive_path.open("wb") as archive:
+        archive.writelines(document.iter_jsonl())
+    with archive_path.open("rb") as archive:
+        raw_lines = list(archive)
+    assert b"private-jsonl-export-" not in b"".join(raw_lines)
+    header, *lines = [json.loads(raw_line) for raw_line in raw_lines]
+    assert {"header": header, "lines": lines} == document.to_dict()
+    assert raw_lines == [canonical_json_bytes(value) + b"\n" for value in [header, *lines]]
+    assert lines[-1] == manifest
+    ExportDocument.from_dict(header, lines).verify(head, signer, expected_head=(head.final_seq, head.chain_digest))
 
 
 def test_empty_inbox_hash_only_export_is_explicitly_unsigned(tmp_path, key_provider: LocalKeyProvider) -> None:

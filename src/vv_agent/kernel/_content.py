@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import base64
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
@@ -1302,6 +1302,13 @@ class ExportDocument:
             and exported_refs != expected_refs
         ):
             raise InvalidExport("include-content export does not cover every referenced content object")
+
+    def iter_jsonl(self) -> Iterator[bytes]:
+        """Yield the header and each export line as canonical UTF-8 JSON with a trailing LF."""
+
+        yield canonical_json_bytes(self.header.to_dict()) + b"\n"
+        for line in self.lines:
+            yield canonical_json_bytes(line.to_dict()) + b"\n"
 
     def to_dict(self) -> dict[str, Any]:
         return {"header": self.header.to_dict(), "lines": [line.to_dict() for line in self.lines]}

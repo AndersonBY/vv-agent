@@ -163,9 +163,19 @@ the cursor commit together and a replay writes the same rows again. Record the
 vv-agent version that produced the session next to the copy; you will want it
 when you upgrade.
 
-vv-agent ships a versioned S1 skeleton export for this. Use `export_session`
-for the verified ledger/archive form described below; hosts still own the shape
-of any product projection or UI history copy.
+Use a configured, tenant-bound S1 store to write a verified skeleton archive:
+
+```python
+from vv_agent.session.export import export_session
+
+document = export_session(store, session_id)
+with open("session.jsonl", "xb") as archive:
+    archive.writelines(document.iter_jsonl())
+```
+
+The default skeleton includes content references. Include decoded content only
+by explicitly choosing `include-content` when building the export. Hosts own
+the shape of any product projection or UI history copy.
 
 ### When a session no longer needs the store
 
