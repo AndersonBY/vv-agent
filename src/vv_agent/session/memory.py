@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from vv_agent.events import MemoryCompactCompleted, MemoryCompactMode, MemoryCompactStarted, MemoryCompactTrigger
 from vv_agent.kernel._boundary_hydration import hydrate_boundary_data
@@ -137,13 +137,21 @@ def select_extraction_messages(memory, source, current_tokens):
     return new
 
 
+def _retained_state(memory: SessionMemory) -> dict[str, Any]:
+    state = memory.state.to_dict()
+    if memory.state.last_extracted_message_index == -1:
+        # The durable S1 boundary represents a reset cursor as null.
+        state["last_extracted_message_index"] = None
+    return state
+
+
 def apply_extraction_receipt(memory, source, current_tokens, cycle, content):
     memory.config.extraction_callback = lambda *_: content
     memory.extract(source, current_cycle=cycle, current_tokens=current_tokens)
-    return memory.state.to_dict()
+    return _retained_state(memory)
 
 
 def session_memory_compacted(driver, current_tokens):
     memory = restore_memory(driver)
     memory.on_compaction(current_tokens=current_tokens)
-    return memory.state.to_dict()
+    return _retained_state(memory)

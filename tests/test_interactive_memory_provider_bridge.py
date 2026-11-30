@@ -52,9 +52,9 @@ def test_interactive_session_options_pass_memory_providers_to_run_config(monkeyp
     seen_configs = []
     original = SessionDriver.runtime
 
-    def capture(self, agent, config, task=None):
+    def capture(self, agent, config, task=None, **kwargs):
         seen_configs.append(config)
-        return original(self, agent, config, task)
+        return original(self, agent, config, task, **kwargs)
 
     monkeypatch.setattr(SessionDriver, "runtime", capture)
     client = InteractiveAgentClient(
@@ -69,7 +69,7 @@ def test_interactive_session_options_pass_memory_providers_to_run_config(monkeyp
     )
     try:
         assert session.prompt("hello").final_output == "done"
-        assert seen_configs[0].memory_providers == [provider]
+        assert seen_configs and all(config.memory_providers == [provider] for config in seen_configs)
     finally:
         client.driver.close()
 
@@ -81,9 +81,9 @@ def test_interactive_agent_definition_passes_memory_providers_to_run_config(monk
     seen_configs = []
     original = SessionDriver.runtime
 
-    def capture(self, agent, config, task=None):
+    def capture(self, agent, config, task=None, **kwargs):
         seen_configs.append(config)
-        return original(self, agent, config, task)
+        return original(self, agent, config, task, **kwargs)
 
     monkeypatch.setattr(SessionDriver, "runtime", capture)
     client = InteractiveAgentClient(
@@ -97,6 +97,6 @@ def test_interactive_agent_definition_passes_memory_providers_to_run_config(monk
     )
     try:
         assert session.prompt("hello").final_output == "done"
-        assert seen_configs[0].memory_providers == [provider]
+        assert seen_configs and all(config.memory_providers == [provider] for config in seen_configs)
     finally:
         client.driver.close()
