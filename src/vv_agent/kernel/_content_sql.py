@@ -15,7 +15,7 @@ import json
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Protocol, cast, runtime_checkable
 
 from ._canonical_json import canonical_json_bytes, validate_sha256
 from ._content import (
@@ -637,7 +637,7 @@ class CoreSQLContentStore:
         self._object_locator_cleaner = cleaner
 
     @contextmanager
-    def _read_snapshot(self) -> Iterator[None]:
+    def _read_snapshot(self) -> Iterator[bool]:
         """Join the backend snapshot; deferred admission backends proxy their SQL owner."""
 
         read_snapshot = getattr(self._backend, "read_snapshot", None)
@@ -645,8 +645,8 @@ class CoreSQLContentStore:
             read_snapshot = getattr(getattr(self._backend, "_backend", None), "read_snapshot", None)
         if not callable(read_snapshot):
             raise RuntimeError("content backend does not provide a read snapshot")
-        with read_snapshot():
-            yield
+        with read_snapshot() as stable_snapshot:
+            yield stable_snapshot is True
 
     def _require_transaction(self) -> None:
         try:
@@ -840,6 +840,24 @@ class CoreSQLContentStore:
             raise ContentIntegrityError("content metadata or ciphertext is malformed")
         return key, row, stored, state, nonce, ciphertext
 
+    def _dense_frame_content_rows(
+        self, tenant_id: str, session_id: str, first: int, last: int, inputs: tuple[str, ...]
+    ) -> list[tuple[Any, ...]]:
+        owner_filter = "FROM sk_content_link WHERE tenant_id={p} AND session_id={p} AND "
+        distinct = "" if inputs else "DISTINCT "
+        owners = f"SELECT {distinct}content_id {owner_filter}record_seq BETWEEN {{p}} AND {{p}}"
+        parameters: tuple[str | int, ...] = (tenant_id, session_id, first, last)
+        if inputs:
+            placeholders = ",".join("{p}" for _ in inputs)
+            owners += f" UNION SELECT content_id {owner_filter}input_id IN ({placeholders})"
+            parameters += (tenant_id, session_id, *inputs)
+        return self._backend.fetchall(
+            f"SELECT {_content_columns_prefixed('c')} FROM sk_content c "
+            f"JOIN ({owners}) exact_owners ON exact_owners.content_id=c.content_id "
+            "WHERE c.tenant_id={p} AND c.session_id={p}",
+            (*parameters, tenant_id, session_id),
+        )
+
     @contextmanager
     def _read_frame(
         self,
@@ -854,11 +872,12 @@ class CoreSQLContentStore:
 
         tenant_id = _text(tenant_id, "tenant_id")
         session_id = _text(session_id, "session_id")
-        records = tuple(sorted({_owner_identity(record_seq=value, input_id=None)[1] for value in record_seqs}))
-        inputs = tuple(sorted({_owner_identity(record_seq=None, input_id=value)[1] for value in input_ids}))
+        records = tuple(sorted({cast(int, _owner_identity(record_seq=value, input_id=None)[1]) for value in record_seqs}))
+        inputs = tuple(sorted({cast(str, _owner_identity(record_seq=None, input_id=value)[1]) for value in input_ids}))
+        dense_records = len(records) > _READ_FRAME_OWNER_BATCH and records[-1] - records[0] + 1 == len(records)
         link_rows: list[tuple[Any, ...]] = []
         content_rows: list[tuple[Any, ...]] = []
-        with self._read_snapshot():
+        with self._read_snapshot() as stable_snapshot:
             live_row = self._backend.fetchone(
                 "SELECT deletion_state FROM sk_session WHERE tenant_id={p} AND session_id={p}",
                 (tenant_id, session_id),
@@ -868,39 +887,42 @@ class CoreSQLContentStore:
             if live_row[0] != "live":
                 raise ContentUnavailable("content session is fenced for deletion")
             key_row = self._key_row(tenant_id, session_id)
-            for start in range(0, len(records), _READ_FRAME_OWNER_BATCH):
-                chunk = records[start : start + _READ_FRAME_OWNER_BATCH]
-                placeholders = ",".join("{p}" for _ in chunk)
+            owner_select = (
+                "SELECT record_seq,input_id,slot,content_id FROM sk_content_link WHERE tenant_id={p} AND session_id={p} AND "
+            )
+            if dense_records:
                 link_rows.extend(
                     self._backend.fetchall(
-                        "SELECT record_seq,input_id,slot,content_id FROM sk_content_link "
-                        f"WHERE tenant_id={{p}} AND session_id={{p}} AND record_seq IN ({placeholders}) "
-                        "ORDER BY record_seq,slot",
-                        (tenant_id, session_id, *chunk),
+                        owner_select + "record_seq BETWEEN {p} AND {p} ORDER BY record_seq,slot",
+                        (tenant_id, session_id, records[0], records[-1]),
                     )
                 )
-            for start in range(0, len(inputs), _READ_FRAME_OWNER_BATCH):
-                chunk = inputs[start : start + _READ_FRAME_OWNER_BATCH]
-                placeholders = ",".join("{p}" for _ in chunk)
-                link_rows.extend(
-                    self._backend.fetchall(
-                        "SELECT record_seq,input_id,slot,content_id FROM sk_content_link "
-                        f"WHERE tenant_id={{p}} AND session_id={{p}} AND input_id IN ({placeholders}) "
-                        "ORDER BY input_id,slot",
-                        (tenant_id, session_id, *chunk),
+            for column, owners in (("record_seq", () if dense_records else records), ("input_id", inputs)):
+                for start in range(0, len(owners), _READ_FRAME_OWNER_BATCH):
+                    chunk = owners[start : start + _READ_FRAME_OWNER_BATCH]
+                    placeholders = ",".join("{p}" for _ in chunk)
+                    link_rows.extend(
+                        self._backend.fetchall(
+                            owner_select + f"{column} IN ({placeholders}) ORDER BY {column},slot",
+                            (tenant_id, session_id, *chunk),
+                        )
                     )
-                )
-            content_ids = sorted({row[3] for row in link_rows})
-            for start in range(0, len(content_ids), _READ_FRAME_OWNER_BATCH):
-                chunk = content_ids[start : start + _READ_FRAME_OWNER_BATCH]
-                placeholders = ",".join("{p}" for _ in chunk)
-                content_rows.extend(
-                    self._backend.fetchall(
-                        f"SELECT {_CONTENT_COLUMNS} FROM sk_content "
-                        f"WHERE tenant_id={{p}} AND session_id={{p}} AND content_id IN ({placeholders})",
-                        (tenant_id, session_id, *chunk),
+            if dense_records and stable_snapshot and len(inputs) <= _READ_FRAME_OWNER_BATCH:
+                content_rows = self._dense_frame_content_rows(tenant_id, session_id, records[0], records[-1], inputs)
+            else:
+                # Caller transactions can be READ COMMITTED. Use the exact
+                # captured IDs rather than reading the owners a second time.
+                content_ids = sorted({row[3] for row in link_rows})
+                for start in range(0, len(content_ids), _READ_FRAME_OWNER_BATCH):
+                    chunk = content_ids[start : start + _READ_FRAME_OWNER_BATCH]
+                    placeholders = ",".join("{p}" for _ in chunk)
+                    content_rows.extend(
+                        self._backend.fetchall(
+                            f"SELECT {_CONTENT_COLUMNS} FROM sk_content "
+                            f"WHERE tenant_id={{p}} AND session_id={{p}} AND content_id IN ({placeholders})",
+                            (tenant_id, session_id, *chunk),
+                        )
                     )
-                )
 
         frame = _ContentReadFrame(
             tenant_id=tenant_id,

@@ -969,6 +969,61 @@ def test_record_batch_does_not_prefetch_unused_input_owner_links(content_setup, 
     assert not any("input_id IN" in statement for statement in statements)
 
 
+def test_dense_frame_uses_exact_owners_inside_and_outside_caller_transactions(
+    content_setup, store_backend: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, _wrapped, reader, provider, _cipher = content_setup
+    append_fixture_records(
+        store,
+        SESSION,
+        (
+            fixture_record("turn_started", sid=SESSION, tid="t"),
+            fixture_record("op_planned", sid=SESSION, tid="t"),
+            fixture_record("op_planned", sid=SESSION, tid="t", oid="excluded"),
+        ),
+        commit_id="dense-frame-owners",
+    )
+    for input_id in ("captured", "excluded"):
+        push_fixture_input(store, SESSION, InboxItem(input_id, "user", {"content": input_id}))
+    create_fixture_session(store, "other-session")
+
+    assert isinstance(reader._store, _ValidatedDurableContentStore)
+    assert isinstance(reader._store._durable, CoreSQLContentStore)
+    durable = reader._store._durable
+    binding = (store.tenant_id, SESSION)
+    unwrap_calls = provider.unwrap_calls
+    with durable._read_frame(*binding, record_seqs=(1, 2, 3), input_ids=("captured",)) as baseline:
+        expected = (dict(baseline._links), dict(baseline._content))
+    assert any(key[:2] == ("record_seq", 2) for key in expected[0])
+    assert any(key[:2] == ("input_id", "captured") for key in expected[0])
+
+    monkeypatch.setattr(_content_sql, "_READ_FRAME_OWNER_BATCH", 2)
+    statements = []
+    original_fetchall = durable._backend.fetchall
+
+    def track(statement, values=()):
+        statements.append(statement)
+        return original_fetchall(statement, values)
+
+    monkeypatch.setattr(durable._backend, "fetchall", track)
+    with durable._read_frame(*binding, record_seqs=(3, 2, 1, 3), input_ids=("captured",)) as frame:
+        assert (frame._links, frame._content) == expected
+    assert sum("record_seq BETWEEN" in sql and "exact_owners" not in sql for sql in statements) == 1
+    assert any("exact_owners" in sql for sql in statements) == (store_backend == "postgres")
+    assert provider.unwrap_calls == unwrap_calls
+
+    statements.clear()
+    with store.atomic(), durable._read_frame(*binding, record_seqs=(1, 2, 3), input_ids=("captured",)) as frame:
+        assert (frame._links, frame._content) == expected
+    assert any("content_id IN" in sql for sql in statements)
+    assert not any("exact_owners" in sql for sql in statements)
+
+    statements.clear()
+    with durable._read_frame(*binding, record_seqs=(1, 3, 4)) as frame:
+        assert all(owner != 2 for _, owner, _ in frame._links)
+    assert any("record_seq IN" in statement for statement in statements)
+
+
 def test_record_batch_uses_two_lifecycle_snapshots_and_disposes_frame(
     content_setup,
     monkeypatch: pytest.MonkeyPatch,

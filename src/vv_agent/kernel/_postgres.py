@@ -1120,8 +1120,8 @@ class _PostgresContentBackend:
             yield
 
     @contextmanager
-    def read_snapshot(self) -> Iterator[None]:
-        """Join a caller transaction or open one short repeatable read."""
+    def read_snapshot(self) -> Iterator[bool]:
+        """Report whether this call opened its own repeatable-read transaction."""
 
         from psycopg.pq import TransactionStatus
 
@@ -1129,14 +1129,14 @@ class _PostgresContentBackend:
             status = self.connection.info.transaction_status
             if status == TransactionStatus.INTRANS:
                 _bind_tenant_context(self.connection, self.tenant_context_id)
-                yield
+                yield False
                 return
             if status != TransactionStatus.IDLE:
                 raise RuntimeError(f"PostgreSQL content snapshot cannot join transaction status {status.name}")
             self.connection.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
             try:
                 _bind_tenant_context(self.connection, self.tenant_context_id)
-                yield
+                yield True
             except BaseException:
                 with suppress(BaseException):
                     self.connection.rollback()
