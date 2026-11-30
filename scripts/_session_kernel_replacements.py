@@ -413,10 +413,14 @@ class Author:
             observed = counts | result_facts(result)
             observed["trace_unchanged"] = counts["validator_calls"] == counts["repair_calls"] == 0
             observed["second_repair_attempted"] = counts["repair_calls"] > 1
-            _, records, _ = self.f.kernel.store.read_state(result.raw_result.session_id)
+            store = self.f.kernel.store
+            session_id = result.raw_result.session_id
+            _, records, _ = store.read_state(session_id)
+            hydration = hydration_for_session_store(store, session_id)
             observed["provider_error_is_observed"] = any(
-                r.record.kind == "op_completed" and r.record.payload["result"].get("error_code") == "repair_provider_error"
-                for r in records
+                row.record.kind == "op_completed"
+                and hydrate_record_payload(row, hydration)["result"].get("error_code") == "repair_provider_error"
+                for row in records
             )
             case["expected"] = {k: observed[k] for k in case["expected"]}
             case["model_calls"] = [c.to_dict() for c in result.token_usage.model_calls]
@@ -1172,7 +1176,7 @@ class Author:
             case["input"] = {
                 "session_id": sid,
                 "action": "reuse_summary_receipt" if replay else "drive",
-                "transcript_ref": f"session_projection.json#/source_records/{sid}",
+                "transcript_ref": f"session_projection_s1.json#/source_records/{sid}",
             }
             case["expected"] = {
                 "model_calls": calls,
@@ -1429,7 +1433,11 @@ class Author:
         d = self.outputs["configured_sub_agent.json"]
         parent = "children"
         _, rows, _ = self.f.kernel.store.read_state(parent)
-        admitted = [r.record for r in rows if r.record.kind == "op_parked" and r.record.payload["handle"]["kind"] == "child"]
+        admitted_rows = [
+            row for row in rows if row.record.kind == "op_parked" and row.record.payload["handle"]["kind"] == "child"
+        ]
+        admitted = [row.record for row in admitted_rows]
+        parent_hydration = hydration_for_session_store(self.f.kernel.store, parent)
         child_sid = admitted[0].payload["handle"]["session_id"]
         child_state, child_rows, _ = self.f.kernel.store.read_state(child_sid)
         child_turn = next(iter(child_state.turns.values())).start
@@ -1453,9 +1461,7 @@ class Author:
         d["continuation"] = {"same_turn_reply": True, "terminal_only_parent_adoption": True, "full_history_from_records": True}
         d["lifecycle"] = {
             "event_sequence": [
-                e.type
-                for e in project_records(rows, hydration=hydration_for_session_store(self.f.kernel.store, parent))
-                if e.type.startswith("sub_run_")
+                e.type for e in project_records(rows, hydration=parent_hydration) if e.type.startswith("sub_run_")
             ],
             "parent_owned": True,
         }
@@ -1465,7 +1471,12 @@ class Author:
             "terminal_delivery": "authenticated_inbox_and_cursor_transaction",
         }
         d["producer_cases"] = [
-            {"name": "configured_children", "admission": r.payload, "record_id": r.record_id} for r in admitted
+            {
+                "name": "configured_children",
+                "admission": hydrate_record_payload(row, parent_hydration),
+                "record_id": row.record.record_id,
+            }
+            for row in admitted_rows
         ]
         public = self.outputs["public_configured_sub_agent.json"]
         normalization = public["normalization"]
@@ -1553,9 +1564,9 @@ class Author:
         }
         manager["admission"] = admitted[0].payload["handle"]
         manager["terminal_results"] = [
-            r.record.payload["input"]["payload"]
-            for r in rows
-            if r.record.kind == "input_applied" and r.record.payload["input"]["kind"] == "child_result"
+            hydrate_record_payload(row, parent_hydration)["input"]["payload"]
+            for row in rows
+            if row.record.kind == "input_applied" and row.record.payload["input"]["kind"] == "child_result"
         ]
         handoff = self.outputs["handoff_contract.json"]
         handoff_rows = self.f.kernel.store.read_state("handoff")[1]
@@ -1624,11 +1635,14 @@ class Author:
                 {"name": case["name"], "definition": definition, "definition_digest": sha256(raw).hexdigest(), **self.facts(raw)}
             )
         for sid in ("tools", "multimodal", "bindings", "handoff", "children"):
-            state, _, _ = self.f.kernel.store.read_state(sid)
+            store = self.f.kernel.store
+            state, stored, _ = store.read_state(sid)
             turn = next(iter(state.turns.values())).start
-            definition = turn.payload["definition"]
+            start = next(row for row in stored if row.record.record_id == turn.record_id)
+            definition = hydrate_record_payload(start, hydration_for_session_store(store, sid))["definition"]
             raw = self.independent([definition])[0]
-            assert sha256(raw).hexdigest() == turn.payload["definition_digest"]
+            retained = self.independent([turn.payload["definition"]])[0]
+            assert sha256(retained).hexdigest() == turn.payload["definition_digest"]
             rows.append(
                 {
                     "name": "kernel_" + sid,
@@ -1977,13 +1991,14 @@ class Author:
                 released.set()
             outcome = cancelled.result()
             state, records, _ = kernel.store.read_state("handle-cancel")
-            end = next(r.record for r in records if r.record.kind == "turn_ended")
+            end = next(row for row in records if row.record.kind == "turn_ended")
+            payload = hydrate_record_payload(end, hydration_for_session_store(kernel.store, "handle-cancel"))
             cancellation = {
                 "accepted": accepted,
-                "terminal_status": end.payload["status"],
+                "terminal_status": payload["status"],
                 "repeated_request_accepted": repeated,
                 "late_request_accepted": cancelled.cancel(),
-                "reason": end.payload["reason"],
+                "reason": payload["reason"],
                 "read_only_phase": state.phase,
             }
             assert accepted and not repeated and not cancellation["late_request_accepted"]

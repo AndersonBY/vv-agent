@@ -1,4 +1,4 @@
-"""Real producer generation must match the published v24 snapshot byte-for-byte."""
+"""Check producer bytes and behavior against the selected canonical contract."""
 
 import base64
 import json
@@ -20,12 +20,14 @@ import pytest
 from jsonschema import Draft202012Validator
 from support.contract import fixture_root
 from support.interactions import displayed_target
+from support.s1_capture import CapturedContent
 
 from vv_agent import Agent, InteractionAnswer, RunConfig, Runner
 from vv_agent.approval import ApprovalBroker
 from vv_agent.events import ApprovalRequestedEvent, event_from_dict
 from vv_agent.kernel import _driver_inputs as inputs
 from vv_agent.kernel import _sql as sql_module
+from vv_agent.kernel._boundary_hydration import SessionHydration, _retain_record_payload, hydrate_and_fold_records
 from vv_agent.kernel._content import ContentIntegrityError, ContentLinkConflict, ContentRef, ContentUnavailable
 from vv_agent.kernel._content_publication import make_record_before_publication
 from vv_agent.kernel._content_reader import DurableContentReader
@@ -67,19 +69,40 @@ start_runner = REPLACEMENTS["start_runner"]
 CURATION = runpy.run_path(str(SCRIPT.with_name("_session_kernel_curation.py")))
 CHECKS = runpy.run_path(str(SCRIPT.with_name("_session_kernel_checks.py")))
 FILES = {
-    "session_record.schema.json",
-    "session_inbox.schema.json",
     "session_records.jsonl",
     "session_inbox.jsonl",
     "session_codec_vectors.json",
     "session_invalid.json",
     "session_semantics.json",
     "session_recovery.json",
-    "session_projection.json",
+    "session_projection_s1.json",
+    "session_content_capture_s1.json",
     "session_compaction.json",
     "app_server_protocol.json",
 }
 FILES.update(REPLACEMENTS["REPLACE"])
+
+
+@pytest.fixture(scope="module")
+def session_schemas():
+    return CHECKS["session_schema_validators"](REPLACEMENTS["load"])
+
+
+@pytest.mark.parametrize(("family", "missing_variant"), [("record", 2), ("inbox", 3)])
+def test_session_schema_inventory_rejects_missing_variant(family, missing_variant):
+    def load(name):
+        schema = REPLACEMENTS["load"](name)
+        if name == f"session_{family}.schema.json":
+            schema["oneOf"] = [
+                branch
+                for branch in schema["oneOf"]
+                if CHECKS["resolve_pointer"](schema, branch["allOf"][0]["$ref"][1:])["properties"]["feature_level"]["const"]
+                != missing_variant
+            ]
+        return schema
+
+    with pytest.raises(AssertionError, match=f"session_{family}.*expected one branch"):
+        CHECKS["session_schema_validators"](load)
 
 
 def test_contract_40_trusted_storage_has_real_python_producer_capture():
@@ -132,6 +155,23 @@ def test_generated_fixtures_match_vendored_snapshot(generated_fixtures):
     (produced, vendored), _, _, _ = generated_fixtures
     differences = sorted(name for name in FILES if (produced / name).read_bytes() != (vendored / name).read_bytes())
     assert not differences, differences
+
+
+@pytest.mark.parametrize("parent_arrival", [0, 2, 3])
+def test_child_wait_capture_only_places_parent_delta_at_its_start(parent_arrival):
+    fields = {"itemId": "parent-item"}
+    first = {"method": "turn/started"}
+    input_applied = {"method": "item/completed"}
+    parent_start = {"method": "item/started", "params": fields}
+    parent_delta = {"method": "item/toolCall/delta", "params": fields}
+    child_delta = {"method": "item/toolCall/delta", "params": {"itemId": "child-item"}}
+    last = {"method": "turn/completed"}
+    arrivals = [first, input_applied, parent_start, child_delta, last]
+    arrivals.insert(parent_arrival, parent_delta)
+
+    captured = AUTHOR["order_child_wait_notifications"](arrivals)
+
+    assert captured == [first, input_applied, parent_delta, parent_start, child_delta, last]
 
 
 def test_app_server_timeout_uses_public_resume_and_retains_durable_decision(monkeypatch: pytest.MonkeyPatch):
@@ -407,7 +447,7 @@ def test_memory_capacity_corpus_reaches_real_turn_terminals(tmp_path):
         ("model_selection", "model_selection", "select-B"),
     ],
 )
-def test_model_selection_fixture_producers_publish_l2_requirements(producer, session_id, input_id):
+def test_model_selection_fixture_producers_publish_l2_requirements(producer, session_id, input_id, session_schemas):
     fixtures = AUTHOR["Fixtures"]()
     try:
         getattr(fixtures, producer)()
@@ -421,6 +461,12 @@ def test_model_selection_fixture_producers_publish_l2_requirements(producer, ses
         assert created.payload["bootstrap"]["level"] == 2
         assert stored.item.feature_level == 2
         assert requirements["level"] == 2
+        for family, retained in (("record", created), ("inbox", stored.item)):
+            wire = json.loads(retained.encode())
+            validator = session_schemas[family]
+            validator.validate(wire)
+            assert not validator.is_valid(wire | {"feature_level": 1})
+            assert not validator.is_valid(wire | {"unexpected": True})
         assert requirements["capabilities"]
         assert all(capability.startswith("model:") for capability in requirements["capabilities"])
         assert fixtures.kernel._runtimes[session_id].requirements.level == 2
@@ -613,7 +659,7 @@ def validate_outputs(values):
     return CHECKS["validate_outputs"](values, REPLACEMENTS["BASE"], REPLACEMENTS["KEEP"], REPLACEMENTS["REPLACE"])
 
 
-def test_session_kernel_fixtures_deterministic_and_revalidated(generated_fixtures):
+def test_session_kernel_fixtures_deterministic_and_revalidated(generated_fixtures, session_schemas):
     directories, coverage_runs, _, _ = generated_fixtures
     first, _second = directories
 
@@ -642,13 +688,12 @@ def test_session_kernel_fixtures_deterministic_and_revalidated(generated_fixture
     assert len(coverage["handle_variants"]) == 4
     assert all(coverage["optional_fields"].values())
     assert coverage["optional_fields"]["boundary.output_checked.partial_output"] > 0
-    validators = {kind: Draft202012Validator(read(f"session_{kind}.schema.json")) for kind in ("record", "inbox")}
     sessions, records, inputs = defaultdict(list), {}, {}
     independent = AUTHOR["independent_bytes"]([v["wire"] for v in corpus["vectors"]])
     for vector, expected in zip(corpus["vectors"], independent, strict=True):
         raw = checked_bytes(vector)
         assert raw == expected
-        validators[vector["type"]].validate(vector["wire"])
+        session_schemas[vector["type"]].validate(vector["wire"])
         parsed = (Record if vector["type"] == "record" else InboxItem).parse(raw)
         assert parsed.encode() == raw
         if isinstance(parsed, Record):
@@ -662,11 +707,13 @@ def test_session_kernel_fixtures_deterministic_and_revalidated(generated_fixture
     for kind, name in (("record", "session_records.jsonl"), ("inbox", "session_inbox.jsonl")):
         assert (first / name).read_bytes() == b"".join(checked_bytes(v) + b"\n" for v in corpus["vectors"] if v["type"] == kind)
 
-    for wire in read("session_invalid.json")["source_records"]:
+    reader = CapturedContent(read("session_content_capture_s1.json"))
+    invalid_fixture = read("session_invalid.json")
+    for wire in invalid_fixture["source_records"]:
         record = Record(**wire)
         assert record.encode() == AUTHOR["independent_bytes"]([wire])[0]
         records[(record.session_id, record.record_id)] = record
-    invalid = read("session_invalid.json")["vectors"]
+    invalid = invalid_fixture["vectors"]
     classes = {v["rejection_class"] for v in invalid}
     assert {
         "missing_version",
@@ -725,35 +772,66 @@ def test_session_kernel_fixtures_deterministic_and_revalidated(generated_fixture
         else:
             assert layer == "admission"
             item = InboxItem.parse(raw)
-            audit = records[(vector["session_id"], vector["audit_record_id"])]
-            assert audit.payload["disposition"] == "rejected" and audit.payload["reason"] == vector["reason"]
-            assert InboxItem(**audit.payload["input"]).encode() == item.encode()
+            sid = vector["session_id"]
+            audit = records[(sid, vector["audit_record_id"])]
+            payload = audit.payload
+            assert payload["disposition"] == "rejected"
+            hydration = SessionHydration(reader, tenant_id="default", session_id=sid)
+            reason = hydration.read(audit.record_id, "input_reason", ContentRef.from_dict(payload["reason"]))
+            assert reason == vector["reason"]
+            assert InboxItem(**payload["input"]).encode() == item.encode()
 
     for name, key in (
         ("session_semantics.json", "cases"),
         ("session_recovery.json", "cases"),
-        ("session_projection.json", "sessions"),
+        ("session_projection_s1.json", "sessions"),
         ("app_server_protocol.json", "transcripts"),
     ):
         for vector in read(name)[key]:
             value = {k: v for k, v in vector.items() if k not in {"bytes_base64", "sha256", "record_id"}}
             assert checked_bytes(vector) == AUTHOR["independent_bytes"]([value])[0]
-    for projection in read("session_projection.json")["sessions"]:
+    projection_fixture = read("session_projection_s1.json")
+    for vector in invalid_fixture["logical_vectors"]:
+        sid = vector["session_id"]
+        prefix = tuple(
+            StoredRecord(records[(sid, record_id)], seq, "fixture", 0, 0) for seq, record_id in enumerate(vector["prefix_ids"], 1)
+        )
+        source = records[(sid, vector["source_record_id"])]
+        hydration = SessionHydration(reader, tenant_id="default", session_id=sid)
+        base = hydrate_and_fold_records(prefix, AUTHOR["Fold"], hydration).fold
+        payload = AUTHOR["hydrate_record_payload"](StoredRecord(source, len(prefix) + 1, "fixture", 0, 0), hydration)
+        body = source.encode()
+        valid = replace(source)
+        _retain_record_payload(valid, body, payload)
+        base.fork().extend([valid], bodies=[body])
+        changed = replace(source)
+        mutation = vector["mutation"]
+        _retain_record_payload(changed, body, payload | {mutation["field"]: mutation["value"]})
+        with pytest.raises(TransitionError, match=re.escape(vector["reason"])):
+            base.fork().extend([changed], bodies=[body])
+
+    for projection in projection_fixture["sessions"]:
+        sid = projection["session_id"]
         rows = tuple(
             StoredRecord(Record(**row["wire"]), row["seq"], row["commit_id"], row["writer_epoch"], row["created_ms"])
-            for row in read("session_projection.json")["source_records"][projection["session_id"]]
+            for row in projection_fixture["source_records"][sid]
         )
-        expected_events = {e.event_id: e.to_dict() for e in project_records(rows)}
+        hydration = SessionHydration(reader, tenant_id="default", session_id=sid)
+        expected_events = (
+            {e.event_id: e.to_dict() for e in project_records(rows, hydration=hydration)} if projection["events"] else {}
+        )
         assert projection["events"] == [expected_events[e["event_id"]] for e in projection["events"]]
-        assert projection["spans"]
+        if projection["spans"]:
+            expected_spans = {
+                (seq, method, span.span_id): span.to_dict() for seq, method, span in project_spans(rows, hydration=hydration)
+            }
         source_by_seq = {row.seq: row.record for row in rows}
         for entry in projection["spans"]:
             span = entry["span"]
             source = source_by_seq[entry["seq"]]
+            assert span == expected_spans[(entry["seq"], entry["method"], span["span_id"])]
             identity = (
-                ["tools", source.operation_id, source.attempt]
-                if span["name"] == "tool"
-                else ["tools", source.turn_id, span["name"]]
+                [sid, source.operation_id, source.attempt] if span["name"] == "tool" else [sid, source.turn_id, span["name"]]
             )
             assert span["span_id"] == "sk/span/" + sha256(AUTHOR["independent_bytes"]([identity])[0]).hexdigest()
         for event in projection["events"]:
@@ -1358,8 +1436,10 @@ def test_commit_verification_rejects_tampered_sql_after_warmed_pass(tamper, erro
             ),
         )
         handle.result(timeout=30)
-        kernel._worker.stop()
-        assert kernel._worker.join(5)
+        worker = kernel._worker
+        assert isinstance(worker, LocalWorker)
+        worker.stop()
+        assert worker.join(5)
 
         sid = handle.session_id
         raw = _tenant_bound_sql_store(kernel.store)
@@ -1433,7 +1513,7 @@ def test_commit_verification_rejects_tampered_sql_after_warmed_pass(tamper, erro
         kernel.close()
 
 
-def test_commit_verification_reads_inbox_and_consumer_inventory_once_per_pass():
+def test_commit_verification_reads_fresh_inventories_in_one_query_per_pass():
     kernel = SessionDriver()
     try:
         handle = start_runner(
@@ -1448,8 +1528,10 @@ def test_commit_verification_reads_inbox_and_consumer_inventory_once_per_pass():
             ),
         )
         handle.result(timeout=30)
-        kernel._worker.stop()
-        assert kernel._worker.join(5)
+        worker = kernel._worker
+        assert isinstance(worker, LocalWorker)
+        worker.stop()
+        assert worker.join(5)
 
         sid = handle.session_id
         raw = _tenant_bound_sql_store(kernel.store)
@@ -1478,12 +1560,12 @@ def test_commit_verification_reads_inbox_and_consumer_inventory_once_per_pass():
             raw._verified_records(sid, head)
             raw._verified_records(sid, head)
 
-        commit_rows_prefix = "SELECT commit_id,body,digest,record_sequences,head_seq,created_ms"
-        assert sum(query.startswith(commit_rows_prefix) for query in queries) == 2
-        assert sum("FROM sk_inbox" in query and "consumed_seq IS NOT NULL" in query for query in queries) == 2
-        assert sum("FROM sk_consumer" in query for query in queries) == 2
-        assert not any("FROM sk_inbox" in query and "input_id=%s" in query for query in queries)
-        assert not any("FROM sk_consumer" in query and "consumer=%s" in query for query in queries)
+        inventory_queries = [query for query in queries if "FROM sk_inbox" in query or "FROM sk_consumer" in query]
+        assert len(inventory_queries) == 2
+        for query in inventory_queries:
+            assert "FROM sk_commit" in query
+            assert "FROM sk_consumer" in query
+            assert "FROM sk_inbox" in query and "consumed_seq<=%s" in query
         assert canonical_calls == 2 * len(commit_count)
         assert len(raw._commit_parse_cache) == len(commit_count) <= 1024
     finally:
@@ -1514,8 +1596,10 @@ def test_projection_280_pages_share_one_verified_snapshot_frame():
                 ),
             )
             handle.result(timeout=60)
-        kernel._worker.stop()
-        assert kernel._worker.join(5)
+        worker = kernel._worker
+        assert isinstance(worker, LocalWorker)
+        worker.stop()
+        assert worker.join(5)
 
         sid = handle.session_id
         store = kernel.store
@@ -1640,7 +1724,7 @@ def test_projection_280_pages_share_one_verified_snapshot_frame():
         request_ref = ContentRef.from_dict(planned.record._payload["request"])
         with pytest.raises(MissingContentLink):
             hydration.read("record:1", "request", request_ref)
-        assert kernel.content_key_provider.destroy(store.tenant_id, request_ref.key_id).accepted
+        assert kernel.content_key_provider.destroy(kernel.tenant_id, request_ref.key_id).accepted
         with pytest.raises(KeyUnavailable):
             kernel._handle_event_page(
                 sid,
@@ -1730,7 +1814,7 @@ def _start_logical_driver(
     driver_store = sessions.store
     lease = driver_store.acquire(session_id, owner="logical-fold", ttl_ms=15_000)
     assert lease is not None
-    driver = _Driver(driver_store, session_id, runtime, _Scope(lease, runtime, now_ms=driver_store._now()))
+    driver = _Driver(driver_store, session_id, runtime, _Scope(lease, runtime, now_ms=store._now()))
     assert _recovery_phase.run(driver, inputs.apply_input(driver, one_turn=False))
     assert _recovery_phase.run(driver, inputs.start_turn(driver))
     return driver, lease
@@ -1787,7 +1871,7 @@ def projection_frame_bundle(tmp_path: Path):
                     sessions.store,
                     session_id,
                     driver.runtime,
-                    _Scope(lease, driver.runtime, now_ms=sessions.store._now()),
+                    _Scope(lease, driver.runtime, now_ms=store._now()),
                 )
                 request = {
                     "id": "projection-call",
@@ -1960,7 +2044,7 @@ def test_active_logical_fold_refreshes_same_batch_retry_records_once(tmp_path: P
                 sessions.store,
                 session_id,
                 driver.runtime,
-                _Scope(lease, driver.runtime, now_ms=sessions.store._now()),
+                _Scope(lease, driver.runtime, now_ms=store._now()),
             )
 
             request = {

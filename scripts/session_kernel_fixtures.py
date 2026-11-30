@@ -27,6 +27,7 @@ from vv_agent.budget import BudgetEvaluator, RunBudgetLimits, UnavailableMetricP
 from vv_agent.events import ModelCallCompletedEvent, event_from_dict
 from vv_agent.guardrails import GuardrailResult
 from vv_agent.interaction import HostInteractionOutcome, HostInteractionRequest
+from vv_agent.kernel._boundary_hydration import _retain_record_payload, hydrate_and_fold_records
 from vv_agent.kernel._content_publication import declare_input_content, link_declared_input_content
 from vv_agent.kernel._content_runtime import SessionContentWriter
 from vv_agent.llm.scripted import ScriptedLLM
@@ -48,15 +49,10 @@ from vv_agent.session.projection import (
 )
 from vv_agent.session.providers import Accepted, Unknown
 from vv_agent.session.records import (
-    APP_SERVER_ATTRIBUTES,
     BOUNDARY_DATA,
-    CHILD_ADMISSION,
     INPUT_PAYLOADS,
-    INPUT_SCHEMA,
     PAYLOADS,
-    RECORD_SCHEMA,
     REQUEST_SESSION_METADATA,
-    SEED,
     TASK_SESSION_METADATA,
     InboxItem,
     Record,
@@ -83,9 +79,11 @@ from vv_agent.workspace.memory import MemoryWorkspaceBackend
 JCS_JS = r"""
 const fs = require('fs');
 function jcs(x) {
+  if (typeof x === 'number' && !Number.isFinite(x)) throw new Error('Nonfinite JCS number');
+  if (typeof x === 'string' && /[\uD800-\uDFFF]/u.test(x)) throw new Error('Unpaired JCS surrogate');
   if (x === null || typeof x !== 'object') return JSON.stringify(x);
   if (Array.isArray(x)) return '[' + x.map(jcs).join(',') + ']';
-  return '{' + Object.keys(x).sort().map(k => JSON.stringify(k) + ':' + jcs(x[k])).join(',') + '}';
+  return '{' + Object.keys(x).sort().map(k => jcs(k) + ':' + jcs(x[k])).join(',') + '}';
 }
 for (const x of JSON.parse(fs.readFileSync(0, 'utf8'))) {
   process.stdout.write(Buffer.from(jcs(x), 'utf8').toString('base64') + '\n');
@@ -107,7 +105,7 @@ def _load_s1_fixture_values():
 S1_FIXTURE_VALUES = _load_s1_fixture_values()
 deterministic_content_secrets = S1_FIXTURE_VALUES.deterministic_content_secrets
 fixture_key_provider_for_store = S1_FIXTURE_VALUES.fixture_key_provider_for_store
-NOW = 1_000_000
+NOW = 1_001_000
 USAGE = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
 APPROVED_EFFECTS = []
 SUMMARY = json.dumps({"original_user_messages": ["request"], "current_work_state": "Continue the task"})
@@ -142,7 +140,11 @@ class _FixtureClock:
 
 def independent_bytes(values: list[Any]) -> list[bytes]:
     result = subprocess.run(
-        ["node", "-e", JCS_JS], input=json.dumps(values, ensure_ascii=True), text=True, capture_output=True, check=True
+        ["node", "-e", JCS_JS],
+        input=json.dumps(values, ensure_ascii=True, allow_nan=False),
+        text=True,
+        capture_output=True,
+        check=True,
     )
     return [base64.b64decode(line, validate=True) for line in result.stdout.splitlines()]
 
@@ -173,6 +175,24 @@ def expected_id(value: dict[str, Any]) -> str:
 
 def facts(raw: bytes, *, record_id: str | None = None) -> dict[str, Any]:
     return {"bytes_base64": base64.b64encode(raw).decode(), "sha256": sha256(raw).hexdigest(), "record_id": record_id}
+
+
+def order_child_wait_notifications(notices: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Place the parent tool's live arguments just before its durable start item."""
+    # The drive thread and record observer publish independently, with no fixed
+    # placement between the channels. This capture keeps both channel orders.
+    deltas = [index for index, notice in enumerate(notices) if notice["method"] == "item/toolCall/delta"]
+    parent, child = deltas
+    parent_item_started = next(
+        index
+        for index, notice in enumerate(notices)
+        if notice["method"] == "item/started" and notice["params"]["itemId"] == notices[parent]["params"]["itemId"]
+    )
+    assert parent_item_started < child, "parent tool start must precede the child's live arguments"
+    ordered = notices.copy()
+    ordered.pop(parent)
+    ordered.insert(parent_item_started - (parent < parent_item_started), notices[parent])
+    return ordered
 
 
 class Cut(BaseException):
@@ -678,14 +698,6 @@ class Fixtures:
                 and routes["selected"] == ["A", "B"]
             ):
                 routes["selected"] = ["C", "B"]
-            elif (
-                point == "after_commit"
-                and record.kind == "op_completed"
-                and record.turn_id == f"{sid}/turn/followup"
-                and record.payload["execution_started"] is False
-                and routes["selected"] == ["C", "B"]
-            ):
-                routes["selected"] = ["B"]
 
         rt.hook = remove
         self.kernel._register_runtime(sid, rt)
@@ -714,7 +726,7 @@ class Fixtures:
         terminal = next(
             payload for record, payload in records if record.kind == "turn_ended" and record.turn_id == f"{sid}/turn/followup"
         )
-        assert calls == ["B", "B"] and preferences == [None, "B", "B"]
+        assert calls == ["B", "C"] and preferences == [None, "B", "B"], (calls, preferences)
         assert [metadata["vv_session"]["endpoint_id"] for metadata in dispatched_metadata] == calls
         assert selected_plans[0]["request"]["metadata"]["vv_session"]["endpoint_order"] == ["A", "B"]
         assert not missing["execution_started"] and missing["usage"] == {} and missing["evidence"] == []
@@ -1469,23 +1481,8 @@ class Fixtures:
             config,
             extra_capabilities=server.kernel.capabilities,
         )
-        server.kernel._configure_static_worker(
-            level=bootstrap.level,
-            capabilities=supports,
-            requirements=bootstrap,
-        )
+        server.kernel._ensure_static_worker_support(level=bootstrap.level, capabilities=supports)
         self.kernel._ensure_static_worker_support(level=bootstrap.level, capabilities=supports)
-        server.kernel.create(
-            "thread_1",
-            "/fixture",
-            {"app_server": {"agent_key": "default", "cwd": "/fixture", "metadata": {}}},
-            principal={
-                "tenant_id": server.kernel.tenant_id,
-                "subject_id": "app-server",
-                "subject_kind": "service",
-                "attributes": {"role": "app-server"},
-            },
-        )
         transcript = []
         notices = []
 
@@ -1518,7 +1515,8 @@ class Fixtures:
 
         assert request(0, "initialize", {"clientInfo": {"name": "fixture"}})["result"]["protocolVersion"] == "v5"
         request(None, "initialized")
-        request(1, "thread/start", {"inputId": "thread_1", "agentKey": "default", "cwd": "/fixture"})
+        start = request(1, "thread/start", {"inputId": "thread_1", "agentKey": "default", "cwd": "/fixture"})
+        assert start["result"]["replayed"] is False, start
         selection_params = {"threadId": "thread_1", "inputId": "select-app", "selection": {"model": "m", "route": {}}}
         selection = request(16, "thread/model/select", selection_params)
         assert selection.get("result") == {
@@ -1667,7 +1665,8 @@ class Fixtures:
         server.run_adapter.join()
         server.run_adapter.wake(sid)
         server.run_adapter.join()
-        drain()
+        child_wait_notices = drain()
+        transcript[-1]["notifications"] = order_child_wait_notifications(child_wait_notices)
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             state = self.state(sid)
@@ -1992,6 +1991,7 @@ class Fixtures:
         assert not self.state("yieldable_child").turns
         assert not rt.llm.steps
         assert state.active_turn_id is None
+        hydration = hydration_for_session_store(self.kernel.store, sid)
         self.semantics.append(
             {
                 "case": "yieldable_wait_atomic_steer",
@@ -1999,7 +1999,7 @@ class Fixtures:
                 "input_id": "new-input",
                 "same_commit": True,
                 "child_stopped": False,
-                "result": receipt.record._payload["result"],
+                "result": hydrate_record_payload(receipt, hydration)["result"],
             }
         )
 
@@ -2055,56 +2055,6 @@ class Fixtures:
                 self.inbox[(sid, item.input_id)] = item
             streams.append((sid, stored))
         return streams
-
-
-def wire_schema(envelope, payloads, *, record=False):
-    variants = []
-    for kind, payload in payloads.items():
-        shape = deepcopy(envelope)
-        shape["properties"]["kind"] = {"const": kind}
-        shape["properties"]["payload"] = deepcopy(payload)
-        if not record and kind == "model_selection":
-            shape["properties"]["target_turn_id"] = {"type": "null"}
-            shape["properties"]["generation"] = {"type": "null"}
-        if record and kind == "session_created":
-            properties: dict[str, Any] = deepcopy(
-                {"seed": SEED, "app_server": APP_SERVER_ATTRIBUTES, "child_admission": CHILD_ADMISSION}
-            )
-            child_admission = properties["child_admission"]
-            assert isinstance(child_admission, dict)
-            child_properties = child_admission.get("properties")
-            assert isinstance(child_properties, dict)
-            child_properties["definition"] = {
-                "type": "object",
-                "properties": {
-                    "task": {
-                        "type": "object",
-                        "properties": {
-                            "metadata": {"type": "object", "properties": {"vv_session": deepcopy(TASK_SESSION_METADATA)}}
-                        },
-                    }
-                },
-            }
-            attributes = {"type": "object", "properties": properties}
-            shape["properties"]["payload"]["properties"]["attributes"] = attributes
-        if record and kind == "boundary_recorded":
-            shape["properties"]["payload"]["allOf"] = [
-                {"if": {"properties": {"stage": {"const": stage}}}, "then": {"properties": {"data": data}}}
-                for stage, data in BOUNDARY_DATA.items()
-            ]
-        if record:
-            payload_properties = shape["properties"]["payload"]["properties"]
-            for field, metadata_path, reserved in (
-                ("definition", ("task", "metadata"), TASK_SESSION_METADATA),
-                ("request", ("metadata",), REQUEST_SESSION_METADATA),
-            ):
-                if field in payload_properties:
-                    nested = {"type": "object", "properties": {"vv_session": deepcopy(reserved)}}
-                    for name in reversed(metadata_path):
-                        nested = {"type": "object", "properties": {name: nested}}
-                    payload_properties[field] = {"allOf": [payload_properties[field], nested]}
-        variants.append(shape)
-    return {"$schema": "https://json-schema.org/draft/2020-12/schema", "oneOf": variants}
 
 
 def fold_negatives(vectors):
@@ -2184,6 +2134,57 @@ def fold_negatives(vectors):
         else:
             add("micro_compaction_replacement", sid, index, changed(log[index], replacement=[]))
     return invalid
+
+
+def logical_compaction_negatives(streams, store):
+    by_session = dict(streams)
+    cases = []
+
+    def extend(prefix_fold, source, payload):
+        body = source.encode()
+        candidate = replace(source)
+        _retain_record_payload(candidate, body, payload)
+        return prefix_fold.fork().extend([candidate], bodies=[body])
+
+    for sid in ("summary", "micro"):
+        log = by_session[sid]
+        index = next(i for i, row in enumerate(log) if row.record.kind == "context_compacted")
+        prefix, source = log[:index], log[index]
+        hydration = hydration_for_session_store(store, sid)
+        validated = hydrate_and_fold_records(prefix, Fold, hydration)
+        payload = hydrate_record_payload(source, hydration)
+
+        assert extend(validated.fold, source.record, payload).compactions[-1].record_id == source.record.record_id
+        for field, value, reason in (
+            ("source_digest", "0" * 64, "compaction source mismatch"),
+            ("prefix_ids", ["forged"], "compaction identities mismatch"),
+            ("tail_ids", ["forged"], "compaction identities mismatch"),
+            (
+                "replacement",
+                [],
+                "replacement differs from accepted receipt" if sid == "summary" else "invalid micro replacement",
+            ),
+            ("evidence_manifest", {"artifacts": [], "cursors": [], "forged": True}, "compaction evidence mismatch"),
+        ):
+            label = f"{sid}_compaction_{field}"
+            try:
+                extend(validated.fold, source.record, payload | {field: value})
+            except TransitionError as exc:
+                assert str(exc) == reason, (label, str(exc))
+            else:
+                raise AssertionError(f"accepted logical compaction mutation: {label}")
+            cases.append(
+                {
+                    "rejection_class": label,
+                    "layer": "logical_fold",
+                    "session_id": sid,
+                    "prefix_ids": [row.record.record_id for row in prefix],
+                    "source_record_id": source.record.record_id,
+                    "mutation": {"field": field, "value": value},
+                    "reason": reason,
+                }
+            )
+    return cases
 
 
 def valid_vectors(streams, inbox):
@@ -2308,7 +2309,7 @@ def coverage(vectors, semantics, logical_records):
     }
 
 
-def invalid_vectors(vectors):
+def invalid_vectors(vectors, historical_vectors):
     sample = next(v["wire"] for v in vectors if v["type"] == "record" and v["wire"]["kind"] == "op_planned")
     invalid = []
 
@@ -2324,6 +2325,15 @@ def invalid_vectors(vectors):
                 raise AssertionError(f"accepted invalid vector: {label}")
         invalid.append({"rejection_class": label, "layer": category, **facts(raw)})
 
+    # Inline metadata cases were frozen before S1 moved these payloads behind ContentRefs.
+    for label in ("closed_reserved_metadata", "closed_task_metadata", "closed_child_task_metadata"):
+        prior = next(vector for vector in historical_vectors if vector["rejection_class"] == label)
+        assert prior["layer"] == "codec"
+        raw = base64.b64decode(prior["bytes_base64"], validate=True)
+        add(label, raw=raw)
+        invalid[-1]["record_id"] = expected_id(json.loads(raw))
+        assert invalid[-1] == prior, label
+
     for kind, field, invalid_values in (
         ("op_parked", "yield_on_steer", (False, 1, "true", None)),
         ("op_parked", "yieldable_children", ("invalid", [1], None)),
@@ -2336,6 +2346,24 @@ def invalid_vectors(vectors):
             wire = deepcopy(source)
             wire["payload"][field] = value
             add(f"{kind}_{field}_{index}", wire)
+    stopped = next(
+        v["wire"]
+        for v in vectors
+        if v["type"] == "record"
+        and v["wire"]["kind"] == "boundary_recorded"
+        and v["wire"]["payload"]["stage"] == "after_cycle"
+        and v["wire"]["payload"]["data"]["action"] == "stop_non_success"
+    )
+    Record.parse(independent_bytes([stopped])[0])
+    for suffix, code in (
+        ("unknown", "host.private_reason"),
+        ("whitespace", "host policy stop"),
+        ("newline", "host\npolicy_stop"),
+        ("overlong", "a" * 129),
+    ):
+        wire = deepcopy(stopped)
+        wire["payload"]["data"]["stop"]["code"] = code
+        add(f"after_cycle_stop_code_{suffix}", wire)
     acceptance = next(
         v["wire"]
         for v in vectors
@@ -2525,11 +2553,20 @@ def generate(output: Path):
                 assert spec is not None and spec.loader is not None
                 replacements = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(replacements)
+                spec = importlib.util.spec_from_file_location(
+                    "_session_kernel_checks", Path(__file__).with_name("_session_kernel_checks.py")
+                )
+                assert spec is not None and spec.loader is not None
+                checks = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(checks)
+                validators = checks.session_schema_validators(replacements.load)
                 replacement_report = replacements.generate_replacements(
                     fixtures, app, output, independent_bytes, facts, write_json
                 )
                 streams = fixtures.collect()
                 vectors = valid_vectors(streams, fixtures.inbox)
+                for vector in vectors:
+                    validators[vector["type"]].validate(vector["wire"])
                 logical_records = []
                 for sid, stored in streams:
                     shallow_nested_record_ids = {
@@ -2546,15 +2583,21 @@ def generate(output: Path):
                         )
                     )
                 inventory = coverage(vectors, fixtures.semantics, logical_records)
-                invalid = invalid_vectors(vectors) + fold_negatives(vectors) + fixtures.invalid
-                write_json(output, "session_record.schema.json", wire_schema(RECORD_SCHEMA, PAYLOADS, record=True))
-                write_json(output, "session_inbox.schema.json", wire_schema(INPUT_SCHEMA, INPUT_PAYLOADS))
+                invalid = (
+                    invalid_vectors(vectors, replacements.load("session_invalid.json")["vectors"])
+                    + fold_negatives(vectors)
+                    + fixtures.invalid
+                )
                 for kind, name in (("record", "session_records.jsonl"), ("inbox", "session_inbox.jsonl")):
                     (output / name).write_bytes(
                         b"".join(base64.b64decode(v["bytes_base64"]) + b"\n" for v in vectors if v["type"] == kind)
                     )
                 write_json(output, "session_codec_vectors.json", {"coverage": inventory, "vectors": vectors})
-                write_json(output, "session_invalid.json", {"vectors": invalid})
+                write_json(
+                    output,
+                    "session_invalid.json",
+                    {"vectors": invalid, "logical_vectors": logical_compaction_negatives(streams, fixtures.kernel.store)},
+                )
                 for cases in (fixtures.semantics, fixtures.recovery):
                     for case, raw in zip(cases, independent_bytes(cases), strict=True):
                         case.update(facts(raw))
@@ -2617,7 +2660,7 @@ def generate(output: Path):
                     projection.update(facts(raw))
                 for entry, raw in zip(app["transcripts"], independent_bytes(app["transcripts"]), strict=True):
                     entry.update(facts(raw))
-                write_json(output, "session_projection.json", {"sessions": projections})
+                write_json(output, "session_projection_s1.json", {"sessions": projections})
                 write_json(output, "session_compaction.json", {"vectors": compactions})
                 write_json(output, "app_server_protocol.json", app)
                 spec = importlib.util.spec_from_file_location(
@@ -2635,13 +2678,25 @@ def generate(output: Path):
                     logical_records,
                 )
                 replacements.validate_replacements({name: values[name] for name in replacements.REPLACE}, independent_bytes)
+                self_checks = checks.validate_outputs(values, replacements.BASE, replacements.KEEP, replacements.REPLACE)
                 spec = importlib.util.spec_from_file_location(
-                    "_session_kernel_checks", Path(__file__).with_name("_session_kernel_checks.py")
+                    "_session_kernel_catalog", Path(__file__).with_name("_session_kernel_catalog.py")
                 )
                 assert spec is not None and spec.loader is not None
-                checks = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(checks)
-                self_checks = checks.validate_outputs(values, replacements.BASE, replacements.KEEP, replacements.REPLACE)
+                catalog = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(catalog)
+                catalog_payload = catalog.capture_content_catalog(
+                    fixtures._raw_store,
+                    fixtures.content_key_provider,
+                    output,
+                    replacements.load("session_content_catalog.json"),
+                    independent_bytes=independent_bytes,
+                    fixture_values=S1_FIXTURE_VALUES,
+                )
+                catalog_name = "session_content_capture_s1.json"
+                catalog.write_captured_content(output / catalog_name, catalog_payload, independent_bytes=independent_bytes)
+                content_coverage = sorted(curation.coverage_keys(catalog_name, catalog_payload))
+                curated_coverage[catalog_name] = {"before": content_coverage, "after": content_coverage}
                 replacement_report["replaced"] = {
                     name: replacements.classify(replacements.load(name), values[name]) for name in replacements.REPLACE
                 }
