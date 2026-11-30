@@ -8,16 +8,15 @@ import pytest
 
 from vv_agent.memory import MemoryManager
 from vv_agent.session.kernel import drive, read_state
+from vv_agent.session.projection import hydration_for_session_store
 from vv_agent.session.records import InboxItem, digest
 from vv_agent.types import LLMResponse, Message
 
 from .conftest import open_store
-from .helpers import content_ref, create_fixture_session, principal, push_fixture_input, wrap_fixture_store
+from .helpers import create_fixture_session, push_fixture_input, read_fixture_state, wrap_fixture_store
 from .test_recovery_matrix import kill, receive, records_of, runtime
 
 SUMMARY = json.dumps({"original_user_messages": ["original request"], "current_work_state": "Continue the task"})
-
-pytestmark = pytest.mark.skip(reason="requires S1 content hydration in the later P2 storage phase")
 
 
 def start(store, sid="s", *, messages=None):
@@ -91,7 +90,9 @@ def test_threshold_summary_is_logged_and_applied(store, database):
     plans = records_of(store, "op_planned")
     assert [p.payload["purpose"] for p in plans] == ["compaction", "primary"]
     assert compact[0].payload["summary_operation_id"] == plans[0].operation_id
-    assert "old facts" in str(records_of(store, "turn_started")[0].payload)
+    started = records_of(store, "turn_started")[0]
+    assert "old facts" in started.payload["definition"]["task"]["initial_messages"][2]["content"]
+    assert b"old facts" not in started.encode()
 
 
 def summary_worker(database, pipe):
@@ -106,7 +107,7 @@ def summary_worker(database, pipe):
             pipe.recv()
 
     with open_store(database) as store:
-        drive(store, "s", runtime=configured(database, [summary], hook=hook))
+        drive(wrap_fixture_store(store), "s", runtime=configured(database, [summary], hook=hook))
 
 
 @pytest.mark.persistent_store
@@ -122,10 +123,13 @@ def test_kill_after_summary_receipt_reuses_result_once(store, database):
         receive(pipe, "barrier")
         kill(proc, pipe, database)
         assert not records_of(store, "context_compacted")
+        receipts = records_of(store, "op_completed")
+        assert len(receipts) == 1 and receipts[0].payload["result"]["content"] == SUMMARY
         drive(store, "s", runtime=configured(database, [LLMResponse("done")]))
         drive(store, "s", runtime=configured(database, []))
         assert store.connection.execute("SELECT count(*) FROM summary_calls").fetchone()[0] == 1
-        assert len(records_of(store, "context_compacted")) == 1
+        compact = records_of(store, "context_compacted")
+        assert len(compact) == 1 and compact[0].payload["summary_operation_id"] == receipts[0].operation_id
         assert records_of(store, "turn_ended")[0].payload["status"] == "completed"
     finally:
         if proc.is_alive():
@@ -186,17 +190,7 @@ def test_retry_after_compaction_keeps_frozen_context_with_late_steer(store, data
 
     def lost(request):
         seen.append([m.to_dict() for m in request.messages])
-        with store.atomic() as tx:
-            tx.push(
-                "s",
-                InboxItem(
-                    "late",
-                    "steer",
-                    {"content": content_ref("late input")},
-                    "s/turn/initial",
-                    actor=principal("session/late"),
-                ),
-            )
+        push_fixture_input(store, "s", InboxItem("late", "steer", {"content": "late input"}, "s/turn/initial"))
         raise TimeoutError("lost receipt")
 
     def retry(request):
@@ -209,6 +203,9 @@ def test_retry_after_compaction_keeps_frozen_context_with_late_steer(store, data
     plans = [p for p in records_of(store, "op_planned") if p.payload["purpose"] == "primary"]
     assert plans[0].payload["context_version"] == plans[1].payload["context_version"]
     assert digest(plans[0].payload["request"]) == digest(plans[1].payload["request"])
+    wire_a, wire_b = [json.loads(plan.encode())["payload"] for plan in plans[:2]]
+    assert wire_a["request"] == wire_b["request"]
+    assert wire_a["request_digest"] == wire_b["request_digest"]
     assert plans[2].payload["request"]["messages"][-1]["content"] == "late input"
     assert read_state(store, "s")[0].active_turn_id is None
 
@@ -241,7 +238,7 @@ def micro_runtime(database, root, steps, **kwargs):
             return count
 
     rt = configured(database, steps, **kwargs)
-    rt.config = replace(rt.config, initial_messages=tool_history(), workspace_backend=CountedBackend(Path(root)))
+    rt.config = replace(rt.config, workspace_backend=CountedBackend(Path(root)))
     rt.memory_manager.microcompaction_policy = MicrocompactionPolicy(keep_recent_cycles=1)
     return rt
 
@@ -253,12 +250,12 @@ def micro_worker(database, root, pipe):
             pipe.recv()
 
     with open_store(database) as store:
-        drive(store, "s", runtime=micro_runtime(database, root, [], hook=hook))
+        drive(wrap_fixture_store(store), "s", runtime=micro_runtime(database, root, [], hook=hook))
 
 
 @pytest.mark.persistent_store
 def test_micro_artifact_reused_after_kill_before_log_commit(store, database, tmp_path):
-    start(store)
+    start(store, messages=tool_history())
     store.connection.execute("CREATE TABLE artifact_writes (n integer)")
     ctx = multiprocessing.get_context("spawn")
     pipe, child = ctx.Pipe()
@@ -282,11 +279,12 @@ def test_micro_artifact_reused_after_kill_before_log_commit(store, database, tmp
             kill(proc, pipe, database)
 
 
-def test_two_successive_summaries_keep_artifact_and_cursor_evidence(store, database):
+def test_two_successive_summaries_keep_artifact_and_cursor_evidence(store, database, tmp_path):
     from vv_agent.microcompaction import MicrocompactionPolicy
     from vv_agent.tools.function import function_tool
     from vv_agent.tools.outputs import ToolOutputText
     from vv_agent.types import ToolArtifactRef, ToolCall, ToolExecutionResult, ToolResultCursor
+    from vv_agent.workspace.local import LocalWorkspaceBackend
 
     artifact = ToolArtifactRef(".vv-agent/artifacts/previous.txt", "text/plain", "utf-8", 5, "a" * 64)
     original = tool_history()
@@ -313,27 +311,17 @@ def test_two_successive_summaries_keep_artifact_and_cursor_evidence(store, datab
         seen.append(request)
         return LLMResponse(SUMMARY)
 
-    start(store)
+    start(store, messages=original)
     rt = configured(
         database, [summary, LLMResponse("", [ToolCall("new", "more", {})]), summary, LLMResponse("done")], tools=[more]
     )
-    rt.config = replace(rt.config, initial_messages=original)
+    rt.config = replace(rt.config, workspace_backend=LocalWorkspaceBackend(tmp_path))
     rt.memory_manager.microcompaction_policy = MicrocompactionPolicy(min_result_chars=999999)
 
     # Keep the new completed tool block out of the next raw tail by steering after its result.
     def hook(point, record):
         if point == "after_commit" and record.kind == "op_completed" and "/tool/" in (record.operation_id or ""):
-            with store.atomic() as tx:
-                tx.push(
-                    "s",
-                    InboxItem(
-                        "continue",
-                        "steer",
-                        {"content": content_ref("continue")},
-                        "s/turn/initial",
-                        actor=principal("session/continue"),
-                    ),
-                )
+            push_fixture_input(store, "s", InboxItem("continue", "steer", {"content": "continue"}, "s/turn/initial"))
 
     rt.hook = hook
     drive(store, "s", runtime=rt)
@@ -356,28 +344,32 @@ def test_two_successive_summaries_keep_artifact_and_cursor_evidence(store, datab
     "field", ["source_digest", "prefix_ids", "tail_ids", "replacement", "evidence_manifest", "summary_operation_id"]
 )
 def test_compaction_log_rejects_forged_source_or_replacement(store, database, field):
-    from vv_agent.session.records import make_record
-    from vv_agent.session.reducer import TransitionError, fold
+    from vv_agent.kernel._boundary_hydration import _retain_record_payload, fold_hydrated_records
+    from vv_agent.session.reducer import Fold, TransitionError
 
     start(store)
     drive(store, "s", runtime=configured(database, [LLMResponse(SUMMARY), LLMResponse("done")]))
-    log = [r.record for r in read_state(store, "s")[1]]
-    index = next(i for i, r in enumerate(log) if r.kind == "context_compacted")
-    record = log[index]
+    raw_log = read_state(store, "s")[1]
+    _, hydrated, _ = read_fixture_state(store, "s")
+    log = list(hydrated)
+    index = next(i for i, row in enumerate(log) if row.record.kind == "context_compacted")
+    record = log[index].record
     changes = {
-        "source_digest": "0" * 64,
-        "prefix_ids": ["forged"],
-        "tail_ids": ["forged"],
-        "replacement": [],
-        "evidence_manifest": {"artifacts": [], "cursors": [], "forged": True},
-        "summary_operation_id": None,
+        "source_digest": ("0" * 64, "compaction source mismatch"),
+        "prefix_ids": (["forged"], "compaction identities mismatch"),
+        "tail_ids": (["forged"], "compaction identities mismatch"),
+        "replacement": ([], "replacement differs from accepted receipt"),
+        "evidence_manifest": ({"artifacts": [], "cursors": [], "forged": True}, "compaction evidence mismatch"),
+        "summary_operation_id": (None, "summary has no adopted result"),
     }
-    log[index] = make_record(
-        "context_compacted", session_id="s", turn_id=record.turn_id, payload=record.payload | {field: changes[field]}
-    )
-    consumed = [InboxItem(**r.payload["input"]) for r in log if r.kind == "input_applied"]
-    with pytest.raises((TransitionError, ValueError)):
-        fold(log, consumed_inputs=consumed)
+    value, reason = changes[field]
+    payload = record.payload | {field: value}
+    forged = replace(record, payload=payload)
+    # Modify the logical projection while keeping the authenticated S1 body intact.
+    _retain_record_payload(forged, record.encode(), payload)
+    log[index] = replace(log[index], record=forged)
+    with pytest.raises(TransitionError, match=reason):
+        fold_hydrated_records(tuple(log), raw_log, Fold, hydration_for_session_store(store, "s"))
 
 
 def test_rejected_summary_receipt_after_restart_is_not_called_again(store, database):
@@ -436,7 +428,7 @@ def test_summary_is_internal_telemetry_not_an_app_answer(store, database):
 
     start(store)
     drive(store, "s", runtime=configured(database, [LLMResponse(SUMMARY), LLMResponse("done")]))
-    events = project_records(read_state(store, "s")[1])
+    events = project_records(read_state(store, "s")[1], hydration=hydration_for_session_store(store, "s"))
     assert [e.final_output for e in events if isinstance(e, RunCompletedEvent)] == ["done"]
     assert [e.operation for e in events if isinstance(e, ModelCallCompletedEvent)] == [
         ModelCallOperation.MEMORY_COMPACTION,
@@ -466,11 +458,10 @@ def test_emergency_resummarizes_previous_summary_with_smaller_raw_tail(store, da
         requests.append(request)
         return LLMResponse(SUMMARY)
 
-    start(store)
     rt = configured(database, [summary, too_long, too_long, summary, LLMResponse("done")])
-    rt.config = replace(
-        rt.config,
-        initial_messages=[*history(), Message("assistant", "tail one " * 2000), Message("assistant", "tail two " * 2000)],
+    start(
+        store,
+        messages=[*history(), Message("assistant", "tail one " * 2000), Message("assistant", "tail two " * 2000)],
     )
     rt.memory_manager.keep_recent_messages = 3
     drive(store, "s", runtime=rt)
@@ -496,7 +487,9 @@ def test_preserve_retention_blocks_micro_but_allows_summary(store, database, tmp
         return path
 
     store.connection.execute("CREATE TABLE artifact_writes (n integer)")
-    start(store)
+    messages = tool_history()
+    messages[2].tool_calls[0]["function"]["name"] = "protected"
+    start(store, messages=messages)
     rt = micro_runtime(
         database,
         str(tmp_path),
@@ -505,7 +498,6 @@ def test_preserve_retention_blocks_micro_but_allows_summary(store, database, tmp
     )
     if source == "manager":
         rt.memory_manager.tool_result_retentions = {"protected": ToolResultRetention.PRESERVE}
-    rt.config.initial_messages[2].tool_calls[0]["function"]["name"] = "protected"
     drive(store, "s", runtime=rt)
     assert [r.payload["mode"] for r in records_of(store, "context_compacted")] == ["summary"]
     assert store.connection.execute("SELECT count(*) FROM artifact_writes").fetchone()[0] == 0
@@ -516,7 +508,6 @@ def test_invalid_blocks_below_summary_threshold_do_not_prune_or_abort_turn(store
     from vv_agent.memory.token_utils import count_messages_tokens
 
     store.connection.execute("CREATE TABLE artifact_writes (n integer)")
-    start(store)
     seen = []
 
     def primary(request):
@@ -526,7 +517,7 @@ def test_invalid_blocks_below_summary_threshold_do_not_prune_or_abort_turn(store
     rt = micro_runtime(database, str(tmp_path), [primary])
     messages = tool_history()
     messages.insert(4, Message("tool", messages[3].content, tool_call_id="old"))
-    rt.config = replace(rt.config, initial_messages=messages)
+    start(store, messages=messages)
     source = [compiled_system(), *messages[1:], Message("user", "go")]
     rt.memory_manager.compact_threshold = count_messages_tokens([m.to_openai_message() for m in source]) + 1
     drive(store, "s", runtime=rt)
