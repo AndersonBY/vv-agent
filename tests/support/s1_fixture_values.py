@@ -134,6 +134,41 @@ def push_fixture_input(store, session_id: str, value: InboxItem, *, preserve_act
         return receipt
 
 
+def push_fixture_inputs(
+    store,
+    session_id: str,
+    values: tuple[InboxItem, ...],
+    *,
+    preserve_actor: bool = False,
+):
+    with store.atomic() as tx:
+        writer = SessionContentWriter.bind(tx, tenant_id=store.tenant_id, session_id=session_id)
+        published = []
+        actors: dict[str, dict[str, Any]] = {}
+        for value in values:
+            if preserve_actor:
+                if value.actor is None:
+                    raise ValueError("preserve_actor requires an existing Principal")
+                actor = value.actor
+            else:
+                subject_kind = "service" if value.kind in {"provider_evidence", "provider_result", "child_result"} else "user"
+                actor = actors.get(value.kind)
+                if actor is None:
+                    actor_attributes = writer.put_json({"role": f"fixture/{value.kind}"})
+                    actor = Principal(
+                        tenant_id=store.tenant_id,
+                        subject_id=f"fixture/{value.kind}",
+                        subject_kind=subject_kind,
+                        attributes=actor_attributes,
+                    ).to_dict()
+                    actors[value.kind] = actor
+            published.append(declare_input_content(writer, replace(value, actor=actor, admission_proof=None)))
+        receipts = tx.push_many(session_id, tuple(entry.item for entry in published))
+        for entry in published:
+            link_declared_input_content(writer, entry.item)
+        return receipts
+
+
 def append_fixture_records(
     store,
     session_id: str,

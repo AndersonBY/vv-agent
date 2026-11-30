@@ -63,7 +63,9 @@ _CHAIN_DOMAIN = b"vv-agent/S1"
 _CHECKPOINT_DOMAIN = "vv-agent/S1/checkpoint"
 _RECORD_READ_PAGE_SIZE = 256
 _COMMIT_PARSE_CACHE_LIMIT = 1024
+_INPUT_ITEM_PARSE_CACHE_LIMIT = 4096
 _CONFIGURED_VERIFIER = object()
+_INPUT_ITEM_PARSE_CACHE: dict[str, InboxItem] = {}
 
 
 @dataclass(frozen=True)
@@ -401,6 +403,9 @@ class SQLStore:
         self.fold_factory = fold_factory
         self._transaction_state = _TransactionState()
         self._commit_parse_cache: dict[tuple[bytes, bytes], _CommitPayload] = {}
+        self._stored_input_body_cache: dict[tuple[str, str, int], bytes] = {}
+        self._stored_input_digest_cache: dict[tuple[str, str, int], str] = {}
+        self._stored_input_object_cache: dict[tuple[str, str, int], StoredInput] = {}
 
     @property
     def tenant_id(self) -> str:
@@ -486,6 +491,9 @@ class SQLStore:
         scoped._fold_cache = None
         scoped._previous_prefix = None
         scoped._commit_parse_cache = {}
+        scoped._stored_input_body_cache = {}
+        scoped._stored_input_digest_cache = {}
+        scoped._stored_input_object_cache = {}
         return scoped
 
     @property
@@ -1410,7 +1418,12 @@ class SQLStore:
         body, seq, received, consumed, checksum, key_id, signature, signed_ms = row
         if sha256(body).hexdigest() != checksum:
             raise InputAdmissionProofError(f"stored input digest mismatch at input_seq {seq}")
-        base = InboxItem.parse(body)
+        base = _INPUT_ITEM_PARSE_CACHE.get(checksum)
+        if base is None:
+            base = InboxItem.parse(body)
+            if len(_INPUT_ITEM_PARSE_CACHE) >= _INPUT_ITEM_PARSE_CACHE_LIMIT:
+                _INPUT_ITEM_PARSE_CACHE.clear()
+            _INPUT_ITEM_PARSE_CACHE[checksum] = base
         if enforce_reader:
             self._require_reader_level(base.feature_level)
         if base.admission_proof is not None:
@@ -1456,6 +1469,11 @@ class SQLStore:
     def _stored_inputs(self, session_id: str, inbox_seq: int) -> tuple[StoredInput, ...]:
         """Validate the complete contiguous inbox snapshot used by a ledger boundary."""
 
+        if not hasattr(self, "_stored_input_body_cache"):
+            self._stored_input_body_cache = {}
+            self._stored_input_digest_cache = {}
+            self._stored_input_object_cache = {}
+
         # The session row and inbox are updated in one transaction. Cap this
         # second statement at the watermark captured with the worker level so a
         # concurrent level-raising push cannot enter this snapshot.
@@ -1471,7 +1489,69 @@ class SQLStore:
                 raise InputAdmissionProofError(f"stored input sequence gap or reorder at input_seq {expected_seq}")
         if len(rows) != inbox_seq:
             raise InputAdmissionProofError(f"stored input count exceeds session inbox_seq at input_seq {inbox_seq + 1}")
-        return tuple(self._stored_input(session_id, row) for row in rows)
+        cached = self._cached_prefix(session_id)
+        if (
+            cached is not None
+            and self._ledger_integrity_mode() == "hash-only"
+            and bool(self.lock_clause)
+            and cached.inbox_seq <= inbox_seq
+            and len(cached.stored_inputs) == cached.inbox_seq
+        ):
+            # Recheck immutable body/proof columns for the cached prefix, then only
+            # decode rows admitted since that prefix. This keeps repeated reads and
+            # pushes linear in the inbox size while retaining tamper detection.
+            for row, stored in zip(rows[: cached.inbox_seq], cached.stored_inputs, strict=True):
+                body, seq, received, _consumed, checksum, key_id, signature, signed_ms = row
+                expected_body = self._stored_input_body_cache.get((self.tenant_id, session_id, seq))
+                expected_digest = self._stored_input_digest_cache.get((self.tenant_id, session_id, seq))
+                if (
+                    seq != stored.input_seq
+                    or received != stored.received_ms
+                    or expected_body is None
+                    or body != expected_body
+                    or expected_digest is None
+                    or checksum != expected_digest
+                ):
+                    raise InputAdmissionProofError(f"stored input changed at input_seq {seq}")
+                proof = stored.item.admission_proof
+                expected = (
+                    None,
+                    None,
+                    None,
+                )
+                if proof is not None:
+                    expected = (
+                        proof["admission_key_id"],
+                        base64.b64decode(proof["admission_signature"]),
+                        proof["admission_signed_ms"],
+                    )
+                if (key_id, signature, signed_ms) != expected:
+                    raise InputAdmissionProofError(f"stored input admission proof changed at input_seq {seq}")
+            retained = tuple(
+                StoredInput(stored.item, stored.input_seq, stored.received_ms, row[3])
+                for row, stored in zip(rows[: cached.inbox_seq], cached.stored_inputs, strict=True)
+            )
+            appended_items = []
+            for row in rows[cached.inbox_seq :]:
+                cache_key = (self.tenant_id, session_id, row[1])
+                stored = self._stored_input_object_cache.get(cache_key)
+                appended_items.append(
+                    StoredInput(stored.item, stored.input_seq, stored.received_ms, row[3])
+                    if stored is not None
+                    else self._stored_input(session_id, row)
+                )
+            appended = tuple(appended_items)
+            for row in rows[cached.inbox_seq :]:
+                cache_key = (self.tenant_id, session_id, row[1])
+                self._stored_input_body_cache[cache_key] = row[0]
+                self._stored_input_digest_cache[cache_key] = row[4]
+            return retained + appended
+        stored = tuple(self._stored_input(session_id, row) for row in rows)
+        for row in rows:
+            cache_key = (self.tenant_id, session_id, row[1])
+            self._stored_input_body_cache[cache_key] = row[0]
+            self._stored_input_digest_cache[cache_key] = row[4]
+        return stored
 
     @contextmanager
     def _bound_append(self, lease: Lease) -> Iterator[None]:
@@ -3274,6 +3354,138 @@ class SQLSessionTx:
             routing = s._derive_routing_cache(prefix, now=now, minimum_level=required)
             s._write_routing_cache(session_id, routing, minimum_level=required)
             return InputReceipt(item.input_id, seq, now)
+
+    def push_many(self, session_id: str, items: Iterable[InboxItem]) -> tuple[InputReceipt, ...]:
+        """Admit a batch of inputs while holding one session-row lock.
+
+        Batch admission is used by high-volume ingress and deterministic fixtures
+        so each input does not re-parse the complete inbox under the same lock.
+        The final prefix is still fully validated before the transaction commits.
+        """
+
+        self._active()
+        self.store._require_configured_ledger("input push")
+        values = tuple(items)
+        if not values:
+            return ()
+        if len({item.input_id for item in values}) != len(values):
+            raise Conflict("duplicate input identity in batch")
+        s = self.store
+        configured, allow_unsigned, signer = s._input_admission_policy()
+        if configured and not allow_unsigned and signer is None:
+            raise InputAdmissionProofError("signed input admission signer is unavailable")
+        for item in values:
+            if item.actor is None or item.actor["tenant_id"] != s.tenant_id:
+                raise Conflict("input actor belongs to another tenant")
+            if item.admission_proof is not None:
+                raise InputAdmissionProofError("input admission proof is created inside the SQL transaction")
+
+        with s._transaction():
+            ceiling = s._write_ceiling()
+            row = s._lock(session_id)
+            s._require_live_row(row)
+            existing_rows = s._rows(
+                "SELECT body,input_id,input_seq,received_ms,consumed_seq,digest,admission_key_id,"
+                "admission_signature,admission_signed_ms FROM sk_inbox "
+                "WHERE tenant_id=%s AND session_id=%s",
+                (s.tenant_id, session_id),
+            )
+            existing = {stored[1]: stored for stored in existing_rows}
+            prefix_before = s._prefix(session_id, row, require_worker=False)
+            routing_before = s._require_routing_cache(session_id, row, prefix=prefix_before)
+            receipts: dict[str, InputReceipt] = {}
+            new_items: list[tuple[InboxItem, bytes, int]] = []
+            next_seq = row[1] + 1
+            required = s._level_floor(prefix_before.records, prefix_before.stored_inputs)
+            for item in values:
+                body = _input_body(item)
+                old = existing.get(item.input_id)
+                if old is not None:
+                    stored = s._stored_input(session_id, (old[0], old[2], old[3], old[4], old[5], old[6], old[7], old[8]))
+                    if old[0] != body:
+                        raise Conflict("input identity has different bytes")
+                    receipts[item.input_id] = InputReceipt(item.input_id, stored.input_seq, stored.received_ms, True)
+                    continue
+                if item.kind == "model_selection" and item.feature_level == 2:
+                    selection = s._inbox_requirements(item)
+                    if selection.handler_version != routing_before.requirements.handler_version:
+                        raise Conflict("model selection handler does not match the current route")
+                required = max(required, s._input_level(item, parent_session_id=session_id))
+                new_items.append((item, body, next_seq))
+                next_seq += 1
+            if new_items:
+                required = s._admit_level(ceiling=ceiling, required=required, current=1)
+                now = s._now()
+                for item, body, seq in new_items:
+                    key_id = signature = signed_ms = None
+                    if configured and not allow_unsigned:
+                        assert signer is not None
+                        bound = signer.bind_key()
+                        key_id = getattr(bound, "key_id", None)
+                        if not isinstance(key_id, str) or not key_id:
+                            raise InputAdmissionProofError("ledger signer returned an invalid key identity")
+                        message = _input_admission_message(
+                            s.tenant_id,
+                            session_id,
+                            item.input_id,
+                            seq,
+                            now,
+                            sha256(body).hexdigest(),
+                            key_id,
+                            now,
+                        )
+                        signature = bound.sign(message)
+                        if not isinstance(signature, bytes) or not signature or not signer.verify(key_id, message, signature):
+                            raise InputAdmissionProofError("ledger signer returned an invalid input signature")
+                        signed_ms = now
+                    projected = s._inbox_requirements(item, inherited=routing_before.requirements)
+                    s._rows(
+                        "INSERT INTO sk_inbox(tenant_id,session_id,input_id,input_seq,kind,body,digest,"
+                        "admission_key_id,admission_signature,admission_signed_ms,available_ms,received_ms,"
+                        "routing_level,routing_handler_version,routing_required_capabilities) "
+                        "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                        (
+                            s.tenant_id,
+                            session_id,
+                            item.input_id,
+                            seq,
+                            item.kind,
+                            body,
+                            sha256(body).hexdigest(),
+                            key_id,
+                            signature,
+                            signed_ms,
+                            item.available_ms,
+                            now,
+                            projected.level,
+                            projected.handler_version,
+                            canonical_json_bytes(list(projected.capabilities), "input routing required_capabilities"),
+                        ),
+                    )
+                    cached_item = item
+                    if signature is not None:
+                        cached_item = replace(
+                            item,
+                            admission_proof={
+                                "admission_key_id": key_id,
+                                "admission_signature": base64.b64encode(signature).decode("ascii"),
+                                "admission_signed_ms": signed_ms,
+                            },
+                        )
+                    cache_key = (s.tenant_id, session_id, seq)
+                    s._stored_input_object_cache[cache_key] = StoredInput(cached_item, seq, now, None)
+                    s._stored_input_body_cache[cache_key] = body
+                    s._stored_input_digest_cache[cache_key] = sha256(body).hexdigest()
+                    receipts[item.input_id] = InputReceipt(item.input_id, seq, now)
+                s._rows(
+                    "UPDATE sk_session SET inbox_seq=%s,level=%s WHERE tenant_id=%s AND session_id=%s",
+                    (next_seq - 1, required, s.tenant_id, session_id),
+                )
+                routing_row = (row[0], next_seq - 1, *row[2:6], required, *row[7:])
+                prefix = s._prefix(session_id, routing_row, require_worker=False)
+                routing = s._derive_routing_cache(prefix, now=now, minimum_level=required)
+                s._write_routing_cache(session_id, routing, minimum_level=required)
+            return tuple(receipts[item.input_id] for item in values)
 
     def append(
         self,

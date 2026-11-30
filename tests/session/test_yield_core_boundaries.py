@@ -11,7 +11,7 @@ from vv_agent.session.records import InboxItem, RecordError
 from vv_agent.session.reducer import TransitionError, fold
 from vv_agent.types import LLMResponse, ToolCall, ToolExecutionResult
 
-from .helpers import push_fixture_input, read_fixture_state, wrap_fixture_store
+from .helpers import push_fixture_input, push_fixture_inputs, read_fixture_state, wrap_fixture_store
 from .test_batch_children import complete, deliver, rows
 from .test_recovery_matrix import start
 from .test_yieldable_waits import YieldProvider, provider_runtime, steer, waiting_runtime
@@ -148,8 +148,11 @@ def test_terminal_beyond_first_inbox_page_precedes_steer(store, database):
     kernel.drive(store, "s", runtime=rt)
     complete(store, database, "yield-child-0")
     steer(store)
-    for index in range(255):
-        push_fixture_input(store, "s", InboxItem(f"stale-{index}", "steer", {"content": "old"}, "s/turn/initial", 99))
+    push_fixture_inputs(
+        store,
+        "s",
+        tuple(InboxItem(f"stale-{index}", "steer", {"content": "old"}, "s/turn/initial", 99) for index in range(255)),
+    )
     deliver(store, "yield-child-0")
     kernel.drive(store, "s", runtime=rt)
     assert len(observed) == 1

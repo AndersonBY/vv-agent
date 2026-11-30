@@ -1,6 +1,8 @@
 from typing import Any
 
-from support.s1_fixture_values import append_fixture_records as _append_fixture_records
+from support.s1_fixture_values import (
+    append_fixture_records as _append_fixture_records,
+)
 from support.s1_fixture_values import (
     content_ref,
     create_fixture_session,
@@ -9,6 +11,7 @@ from support.s1_fixture_values import (
     fixture_key_provider,
     principal,
     push_fixture_input,
+    push_fixture_inputs,
     read_fixture_state,
     wrap_fixture_store,
 )
@@ -27,6 +30,7 @@ __all__ = [
     "item",
     "principal",
     "push_fixture_input",
+    "push_fixture_inputs",
     "read_fixture_state",
     "record",
     "runtime_turn_record",

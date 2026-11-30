@@ -826,6 +826,9 @@ class _ContentSessionTxAdapter:
     def push(self, session_id: str, item) -> InputReceipt:
         return self._tx.push(session_id, item)
 
+    def push_many(self, session_id: str, items) -> tuple[InputReceipt, ...]:
+        return self._tx.push_many(session_id, items)
+
     def append(
         self,
         session_id: str,
