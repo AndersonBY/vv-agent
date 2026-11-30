@@ -2168,7 +2168,13 @@ class Author:
             with pytest.MonkeyPatch.context() as monkeypatch:
                 lifecycle_suite["test_prune_only_keeps_complete_history_contract"](monkeypatch)
             with patch.object(lifecycle_suite["SessionMemory"], "storage_path", return_value=None):
-                self.memory_routes(lifecycle_suite)
+                was_suspended = hasattr(self.f, "_suspended_worker_support")
+                self.f.suspend_worker_execution()
+                try:
+                    self.memory_routes(lifecycle_suite)
+                finally:
+                    if not was_suspended:
+                        self.f.resume_worker_execution()
         d = self.outputs["memory_local.json"]
         d["summary_compaction"]["control_failure_case"] = {
             k: ([c for c in v if "checkpoint" not in c["name"]] if k == "variants" else v)
