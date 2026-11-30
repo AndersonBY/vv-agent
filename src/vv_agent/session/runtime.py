@@ -273,7 +273,7 @@ def static_session_requirements(
     declares_children = bool(agent.sub_agents or agent.handoffs) or any(
         isinstance(metadata.get("agent"), Agent)
         for tool in agent.tools
-        for metadata in (tool.metadata if isinstance(tool.metadata, Mapping) else {},)
+        if isinstance(metadata := getattr(tool, "metadata", None), Mapping)
     )
     return static_capability_requirements(
         level=max(level, 2 if declares_children else 1),

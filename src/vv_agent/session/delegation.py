@@ -286,7 +286,9 @@ def _static_child_declarations(parent: Agent, config: RunConfig) -> Iterator[_St
             ),
         )
     for tool in parent.tools:
-        metadata = tool.metadata if isinstance(tool.metadata, Mapping) else {}
+        metadata = getattr(tool, "metadata", None)
+        if not isinstance(metadata, Mapping):
+            continue
         agent = metadata.get("agent")
         if isinstance(agent, Agent):
             mode = metadata.get("mode")
