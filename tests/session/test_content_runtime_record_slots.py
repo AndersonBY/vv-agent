@@ -1,14 +1,16 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from vv_agent import Agent, RunConfig, ScriptedModelProvider
 from vv_agent.kernel._content import ContentRef
+from vv_agent.kernel._driver_recovery import PushProviderEvidence
 from vv_agent.kernel._records import digest
-from vv_agent.session._recovery_phase import declare_input_content, link_declared_input_content
+from vv_agent.session._driver_scope import _Scope
+from vv_agent.session._recovery_phase import _Host
 from vv_agent.session.content_runtime import (
     SessionContentWriter,
     durable_content_store,
@@ -16,6 +18,7 @@ from vv_agent.session.content_runtime import (
     read_record_json,
 )
 from vv_agent.session.content_store import LocalKeyProvider
+from vv_agent.session.kernel import _Driver
 from vv_agent.session.records import InboxItem
 from vv_agent.session.sqlite import SQLiteStore
 from vv_agent.session.surfaces import SessionDriver
@@ -131,17 +134,22 @@ def test_record_inventory_slots_link_assert_and_read(tmp_path: Path) -> None:
 def test_provider_input_slots_use_real_input_owner_writer(tmp_path: Path) -> None:
     with _driver(tmp_path, "provider-input") as (store, driver):
         driver.create(SESSION, "/workspace", {})
-        for input_id, kind, payload, _slots in PROVIDER_INPUT_CASES:
-            item = InboxItem(input_id, kind, payload)
-            if kind == "provider_evidence":
-                with store.atomic() as tx:
-                    writer = SessionContentWriter.bind(tx, tenant_id="default", session_id=SESSION)
-                    actor, _ = writer.service_principal("provider-recovery")
-                    publication = declare_input_content(writer, replace(item, actor=actor))
-                    tx.push(SESSION, publication.item)
-                    link_declared_input_content(writer, publication.item)
-            else:
-                driver.push(SESSION, item)
+        result, evidence = PROVIDER_INPUT_CASES
+        driver.push(SESSION, InboxItem(*result[:3]))
+
+        runtime = driver.runtime(
+            Agent("record-slots", "Test provider input slots."),
+            RunConfig(model_provider=ScriptedModelProvider.new("scripted", "scripted", [])),
+            session_id=SESSION,
+        )
+        lease = driver.store.acquire(SESSION, owner="record-slots", ttl_ms=runtime.ttl_ms)
+        assert lease is not None
+        try:
+            worker = _Driver(driver.store, SESSION, runtime, _Scope(lease, runtime, now_ms=store._now()))
+            receipt = _Host(worker).handle(PushProviderEvidence(InboxItem(*evidence[:3])))
+            assert receipt.status == "admitted"
+        finally:
+            driver.store.release(lease)
 
         for input_id, _kind, payload, slots in PROVIDER_INPUT_CASES:
             stored = store.read_input(SESSION, input_id)
