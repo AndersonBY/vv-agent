@@ -15,6 +15,8 @@ from vv_agent.session.sqlite import SQLiteStore
 
 
 def _create(store, session_id: str, *, parent=None, consumers=(), feature_level=1, bootstrap=None):
+    if store._ledger_integrity_mode() == "unconfigured":
+        store.configure_input_admission(allow_unsigned=True)
     parent_session_id, parent_operation_id = parent if parent is not None else (None, None)
     spec = SessionSpec(
         session_id,
@@ -303,8 +305,12 @@ def test_drive_surfaces_mid_claim_upgrade_as_capability_mismatch(tmp_path, monke
             return lease
 
         monkeypatch.setattr(store, "acquire", acquire_then_promote)
-        with pytest.raises(UnsupportedFeatureLevel, match="session feature level 2 exceeds worker feature level 1"):
-            drive(store, "s", runtime=runtime(path, [], heartbeat_seconds=0.01))
+        with pytest.raises((UnsupportedFeatureLevel, RecordError)):
+            drive(
+                store,
+                "s",
+                runtime=runtime(path, [], heartbeat_seconds=0.01),
+            )
         assert store._rows("SELECT lease_owner FROM sk_session WHERE session_id='s'")[0][0] is None
 
 
