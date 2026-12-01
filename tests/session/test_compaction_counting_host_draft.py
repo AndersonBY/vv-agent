@@ -483,16 +483,20 @@ def test_host_keeps_legacy_admission_without_all_prerequisites(
         model_provider=ScriptedModelProvider.new("deepseek", "deepseek-chat", [LLMResponse("ordinary")]),
         session_memory_enabled=False,
     )
-    options = {"worker_level": 4} if opt_in else {}
-    with (
-        closing(LocalKeyProvider(bytes(range(32)), state_path=tmp_path / "keys.sqlite")) as provider,
-        closing(SessionDriver(store=store, content_key_provider=provider, **options)) as driver,
-    ):
-        driver.create("s", str(tmp_path))
-        assert driver.start("s", agent, config, "go", input_id="initial").result(timeout=15).final_output == "ordinary"
-        submitted = driver.store.read_input("s", "initial")
-        assert submitted is not None and submitted.item.requirements is None
-        [started] = [entry.record for entry in driver.store.read("s").records if entry.record.kind == "turn_started"]
-        assert started.payload["tokenizer_binding"] is None
-        assert store.max_feature_level == write_level
-        assert any(tag.startswith("tokenizer:") for tag in store.worker_supports.capabilities) == (opt_in and tokenizer_available)
+    with closing(LocalKeyProvider(bytes(range(32)), state_path=tmp_path / "keys.sqlite")) as provider:
+        driver = (
+            SessionDriver(store=store, content_key_provider=provider, worker_level=4)
+            if opt_in
+            else SessionDriver(store=store, content_key_provider=provider)
+        )
+        with closing(driver):
+            driver.create("s", str(tmp_path))
+            assert driver.start("s", agent, config, "go", input_id="initial").result(timeout=15).final_output == "ordinary"
+            submitted = driver.store.read_input("s", "initial")
+            assert submitted is not None and submitted.item.requirements is None
+            [started] = [entry.record for entry in driver.store.read("s").records if entry.record.kind == "turn_started"]
+            assert started.payload["tokenizer_binding"] is None
+            assert store.max_feature_level == write_level
+            assert any(tag.startswith("tokenizer:") for tag in store.worker_supports.capabilities) == (
+                opt_in and tokenizer_available
+            )
