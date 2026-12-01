@@ -7,9 +7,7 @@ from session.app_server_s1_helpers import bind_development_content
 
 from vv_agent.app_server import AppServerErrorCode, ChannelTransport, MessageProcessor, OutgoingRouter
 from vv_agent.app_server.thread_state import ThreadStateManager
-from vv_agent.app_server.thread_store import ThreadStore
 from vv_agent.session.app_server import _KernelThreadStore
-from vv_agent.session.store import SessionStore
 
 
 @pytest.fixture(autouse=True)
@@ -19,7 +17,7 @@ def explicit_development_content_keys(surface) -> None:
 
 def _initialized_processor(
     *,
-    store: SessionStore | _KernelThreadStore | None = None,
+    store: _KernelThreadStore,
 ) -> tuple[MessageProcessor, ChannelTransport, OutgoingRouter, ThreadStateManager]:
     transport = ChannelTransport(connection_id="conn_1")
     router = OutgoingRouter()
@@ -28,7 +26,7 @@ def _initialized_processor(
     processor = MessageProcessor(
         router=router,
         state_manager=state_manager,
-        store=store if isinstance(store, _KernelThreadStore) or store is None else ThreadStore(store=store),
+        store=store,
     )
     processor.process_message(
         "conn_1", {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"clientInfo": {"name": "test"}}}
@@ -38,8 +36,8 @@ def _initialized_processor(
     return processor, transport, router, state_manager
 
 
-def test_thread_list_returns_active_threads(surface) -> None:
-    processor, transport, _router, _state_manager = _initialized_processor(store=surface.store)
+def test_thread_list_returns_active_threads(surface, thread_store) -> None:
+    processor, transport, _router, _state_manager = _initialized_processor(store=thread_store(surface.store))
     processor.process_message(
         "conn_1", {"jsonrpc": "2.0", "id": 1, "method": "thread/start", "params": {"inputId": "thread_1", "agentKey": "default"}}
     )
@@ -56,8 +54,8 @@ def test_thread_list_returns_active_threads(surface) -> None:
     assert list_response["result"]["threads"][0]["status"] == "idle"
 
 
-def test_thread_archive_hides_thread_and_emits_notification(surface) -> None:
-    processor, transport, _router, _state_manager = _initialized_processor(store=surface.store)
+def test_thread_archive_hides_thread_and_emits_notification(surface, thread_store) -> None:
+    processor, transport, _router, _state_manager = _initialized_processor(store=thread_store(surface.store))
     processor.process_message(
         "conn_1", {"jsonrpc": "2.0", "id": 1, "method": "thread/start", "params": {"inputId": "thread_1", "agentKey": "default"}}
     )
@@ -95,8 +93,8 @@ def test_thread_archive_hides_thread_and_emits_notification(surface) -> None:
     assert archived_list_response["result"]["threads"][0]["status"] == "archived"
 
 
-def test_thread_archive_returns_not_found_for_missing_thread(surface) -> None:
-    processor, transport, _router, _state_manager = _initialized_processor(store=surface.store)
+def test_thread_archive_returns_not_found_for_missing_thread(surface, thread_store) -> None:
+    processor, transport, _router, _state_manager = _initialized_processor(store=thread_store(surface.store))
     processor.process_message(
         "conn_1", {"jsonrpc": "2.0", "id": 1, "method": "thread/archive", "params": {"threadId": "missing"}}
     )
@@ -110,8 +108,8 @@ def test_thread_archive_returns_not_found_for_missing_thread(surface) -> None:
         transport.receive_outbound(timeout=0.01)
 
 
-def test_turn_start_rejects_archived_thread(surface) -> None:
-    processor, transport, _router, _state_manager = _initialized_processor(store=surface.store)
+def test_turn_start_rejects_archived_thread(surface, thread_store) -> None:
+    processor, transport, _router, _state_manager = _initialized_processor(store=thread_store(surface.store))
     processor.process_message(
         "conn_1", {"jsonrpc": "2.0", "id": 1, "method": "thread/start", "params": {"inputId": "thread_1", "agentKey": "default"}}
     )
@@ -144,8 +142,8 @@ def test_turn_start_rejects_archived_thread(surface) -> None:
     assert response["error"]["code"] == AppServerErrorCode.THREAD_ARCHIVED
 
 
-def test_thread_unsubscribe_preserves_durable_session(surface) -> None:
-    processor, transport, _router, state = _initialized_processor(store=surface.store)
+def test_thread_unsubscribe_preserves_durable_session(surface, thread_store) -> None:
+    processor, transport, _router, state = _initialized_processor(store=thread_store(surface.store))
     processor.process_message("conn_1", {"jsonrpc": "2.0", "id": 1, "method": "thread/start", "params": {"inputId": "thread_1"}})
     transport.receive_outbound(timeout=1)
     transport.receive_outbound(timeout=1)
@@ -161,12 +159,12 @@ def test_thread_unsubscribe_preserves_durable_session(surface) -> None:
 
 @pytest.mark.parametrize("subscribe", [True, False])
 @pytest.mark.parametrize("reopen", [True, False])
-def test_thread_resume_retains_explicit_host_close(surface, subscribe, reopen) -> None:
-    store = ThreadStore(surface.store)
+def test_thread_resume_retains_explicit_host_close(surface, subscribe, reopen, thread_store) -> None:
+    store = thread_store(surface.store)
     store.create_thread_receipt(input_id="thread_1", agent_key="default")
     store.kernel.control("thread_1", "close", "host-close")
     if reopen:
-        store = ThreadStore(surface.store)
+        store = thread_store(surface.store)
     processor, transport, _router, state = _initialized_processor(store=store)
     processor.process_message(
         "conn_1",
@@ -181,8 +179,8 @@ def test_thread_resume_retains_explicit_host_close(surface, subscribe, reopen) -
     assert surface.store.read_state("thread_1")[0].closed
 
 
-def test_thread_archive_notifies_only_requester_without_subscribing_it() -> None:
-    processor, first, router, state_manager = _initialized_processor()
+def test_thread_archive_notifies_only_requester_without_subscribing_it(thread_store) -> None:
+    processor, first, router, state_manager = _initialized_processor(store=thread_store())
     second = ChannelTransport(connection_id="conn_2")
     router.register_transport(second)
     processor.process_message(
@@ -210,8 +208,8 @@ def test_thread_archive_notifies_only_requester_without_subscribing_it() -> None
     assert state_manager.subscribers("thread_1") == {"conn_1"}
 
 
-def test_active_turn_state_is_persisted_through_processor_owned_state_manager() -> None:
-    store = ThreadStore()
+def test_active_turn_state_is_persisted_through_processor_owned_state_manager(thread_store) -> None:
+    store = thread_store()
     state_manager = ThreadStateManager()
     MessageProcessor(router=OutgoingRouter(), store=store, state_manager=state_manager)
     thread = store.read_thread(store.create_thread_receipt(input_id="thread_1", agent_key="default")["threadId"]).thread

@@ -38,7 +38,6 @@ from vv_agent.app_server.host import AgentResolutionRequest, AppServerHost, Defa
 from vv_agent.app_server.item_mapper import map_run_event
 from vv_agent.app_server.schema import _schema_bundle, typescript_schema_bundle
 from vv_agent.app_server.thread_state import ThreadStateManager
-from vv_agent.app_server.thread_store import ThreadStore
 from vv_agent.events import (
     ToolCallPlannedEvent,
 )
@@ -48,7 +47,6 @@ from vv_agent.session.app_server import _KernelThreadStore
 from vv_agent.session.content_store import LocalKeyProvider
 from vv_agent.session.projection import hydrate_record_payload, hydration_for_session_store
 from vv_agent.session.sqlite import SQLiteStore
-from vv_agent.session.store import SessionStore
 from vv_agent.session.timing import SystemClock
 from vv_agent.types import (
     LLMResponse,
@@ -231,22 +229,21 @@ class _ContractHost(DefaultAppServerHost):
 def _initialized_processor(
     *,
     host: AppServerHost | None = None,
-    store: SessionStore | _KernelThreadStore | None = None,
+    store: _KernelThreadStore,
     state_manager: ThreadStateManager | None = None,
 ) -> tuple[MessageProcessor, ChannelTransport, _KernelThreadStore, ThreadStateManager]:
     transport = ChannelTransport(connection_id="conn_1")
     router = OutgoingRouter()
     router.register_transport(transport)
     resolved_state = state_manager or ThreadStateManager()
-    resolved_store = store if isinstance(store, _KernelThreadStore) else ThreadStore(store)
-    processor = MessageProcessor(router=router, host=host, store=resolved_store, state_manager=resolved_state)
+    processor = MessageProcessor(router=router, host=host, store=store, state_manager=resolved_state)
     processor.process_message(
         "conn_1",
         {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"clientInfo": {"name": "contract-test"}}},
     )
     assert transport.receive_outbound(timeout=1)["id"] == 0
     processor.process_message("conn_1", {"jsonrpc": "2.0", "method": "initialized"})
-    return processor, transport, resolved_store, resolved_state
+    return processor, transport, store, resolved_state
 
 
 def _response(transport: ChannelTransport, request_id: int) -> dict[str, Any]:
@@ -288,7 +285,7 @@ def test_shared_fixture_enforces_json_rpc_version_and_request_ids() -> None:
     assert error.id.to_wire() is None
 
 
-def test_shared_fixture_requires_object_input_items(surface) -> None:
+def test_shared_fixture_requires_object_input_items(surface, thread_store) -> None:
     contract = _observable_contract()["input"]
     valid = contract["valid"]
     assert (
@@ -296,7 +293,7 @@ def test_shared_fixture_requires_object_input_items(surface) -> None:
         == valid
     )
 
-    processor, transport, store, _state = _initialized_processor(store=surface.store)
+    processor, transport, store, _state = _initialized_processor(store=thread_store(surface.store))
     thread = store.read_thread(store.create_thread_receipt(input_id="thread_1", agent_key="default")["threadId"]).thread
     for request_id, invalid_item in enumerate(contract["invalid"], start=1):
         processor.process_message(
@@ -322,9 +319,9 @@ def test_shared_fixture_live_and_replay_item_payloads_match_in_epoch_seconds():
         assert contract["timestamps"]["eventMillis"] / 1000 == contract["timestamps"]["eventSeconds"]
 
 
-def test_shared_fixture_thread_start_order_and_nullability(surface) -> None:
+def test_shared_fixture_thread_start_order_and_nullability(surface, thread_store) -> None:
     contract = _observable_contract()
-    processor, transport, _store, _state = _initialized_processor(store=surface.store)
+    processor, transport, _store, _state = _initialized_processor(store=thread_store(surface.store))
     processor.process_message(
         "conn_1",
         {"jsonrpc": "2.0", "id": 1, "method": "thread/start", "params": {"inputId": "thread_1"}},
@@ -337,11 +334,11 @@ def test_shared_fixture_thread_start_order_and_nullability(surface) -> None:
     assert response["result"]["cwd"] == contract["nullability"]["threadStartResponse"]["cwd"]
 
 
-def test_shared_fixture_turn_start_and_terminal_order(surface) -> None:
+def test_shared_fixture_turn_start_and_terminal_order(surface, thread_store) -> None:
     contract = _observable_contract()
     provider = ScriptedModelProvider.new("test", "m", [LLMResponse("done")])
     host = DefaultAppServerHost(agent=Agent("default", "Work.", model="m"), run_config=RunConfig(model_provider=provider))
-    processor, transport, store, state = _initialized_processor(host=host, store=surface.store)
+    processor, transport, store, state = _initialized_processor(host=host, store=thread_store(surface.store))
     thread = store.read_thread(store.create_thread_receipt(input_id="thread_1", agent_key="default")["threadId"]).thread
     state.subscribe(thread.thread_id, "conn_1")
     processor.process_message(
@@ -418,7 +415,7 @@ def test_budget_exhaustion_projects_typed_usage_to_turn_and_store():
         assert retained["budgetExhaustion"] == payload["budgetExhaustion"]
 
 
-def test_shared_fixture_snapshot_nullability_and_restart_recovery(tmp_path):
+def test_shared_fixture_snapshot_nullability_and_restart_recovery(tmp_path, thread_store):
     with SQLiteStore.standalone(str(tmp_path / "threads.sqlite")) as store:
         store.install_schema()
         store.configure_input_admission(allow_unsigned=True)
@@ -432,7 +429,7 @@ def test_shared_fixture_snapshot_nullability_and_restart_recovery(tmp_path):
             _messages,
         ):
             before = server.store.read_thread("thread_1")
-            reopened = ThreadStore(store).read_thread("thread_1")
+            reopened = thread_store(store).read_thread("thread_1")
             assert reopened == before
             assert reopened.thread.status == "user_wait"
             assert reopened.thread.cwd is None
@@ -441,9 +438,9 @@ def test_shared_fixture_snapshot_nullability_and_restart_recovery(tmp_path):
             assert reopened.turns[0].run_id == reopened.turns[0].turn_id
 
 
-def test_shared_fixture_connection_can_reinitialize_after_disconnect() -> None:
+def test_shared_fixture_connection_can_reinitialize_after_disconnect(thread_store) -> None:
     contract = _observable_contract()
-    processor, _transport, _store, _state = _initialized_processor()
+    processor, _transport, _store, _state = _initialized_processor(store=thread_store())
     processor._router.unregister_transport("conn_1")
     replacement = ChannelTransport(connection_id="conn_1")
     processor._router.register_transport(replacement)
@@ -548,9 +545,11 @@ def test_model_list_forwards_optional_filters_and_emits_canonical_superset(surfa
     }
 
 
-def test_thread_resume_read_and_list_options_are_applied() -> None:
+def test_thread_resume_read_and_list_options_are_applied(thread_store) -> None:
     config = RunConfig(model_provider=ScriptedModelProvider.new("scripted", "m", [LLMResponse("done")]))
-    processor, transport, store, state = _initialized_processor(host=DefaultAppServerHost(run_config=config))
+    processor, transport, store, state = _initialized_processor(
+        store=thread_store(), host=DefaultAppServerHost(run_config=config)
+    )
     active_1 = store.read_thread(store.create_thread_receipt(input_id="thread_1", agent_key="a")["threadId"]).thread
     archived_1 = store.read_thread(store.create_thread_receipt(input_id="thread_2", agent_key="b")["threadId"]).thread
     active_2 = store.read_thread(store.create_thread_receipt(input_id="thread_3", agent_key="c")["threadId"]).thread
@@ -600,9 +599,9 @@ def test_thread_resume_read_and_list_options_are_applied() -> None:
     ]
 
 
-def test_turn_metadata_is_per_turn_and_does_not_mutate_host_config():
+def test_turn_metadata_is_per_turn_and_does_not_mutate_host_config(thread_store):
     host = _ContractHost()
-    processor, transport, store, state = _initialized_processor(host=host)
+    processor, transport, store, state = _initialized_processor(store=thread_store(), host=host)
     thread = store.read_thread(
         store.create_thread_receipt(input_id="thread_1", agent_key="default", metadata={"thread": "base", "shared": "thread"})[
             "threadId"
@@ -642,8 +641,8 @@ def test_turn_metadata_is_per_turn_and_does_not_mutate_host_config():
         store.kernel.close()
 
 
-def test_active_turn_and_missing_required_params_are_rejected() -> None:
-    processor, transport, store, state = _initialized_processor()
+def test_active_turn_and_missing_required_params_are_rejected(thread_store) -> None:
+    processor, transport, store, state = _initialized_processor(store=thread_store())
     thread = store.read_thread(store.create_thread_receipt(input_id="thread_1", agent_key="default")["threadId"]).thread
     state.set_active_turn(thread_id=thread.thread_id, turn_id="turn_active", handle=object())
     processor.process_message(
