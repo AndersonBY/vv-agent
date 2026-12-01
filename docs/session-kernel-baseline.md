@@ -166,6 +166,12 @@ A12 comparison measures a code change, but both sides must carry complete
 fingerprints. The comparison runs only when protocol, ledger signer, semantic workload,
 sample counts, cold mode, and PostgreSQL server/config match.
 
+The benchmark reads the stored records once before sampling `warm_fold`. Each
+sample measures authorized content hydration and the logical fold.
+The comparator requires
+`warm_fold.semantics=authorized_hydration_and_fold_from_stored_records` on both
+results. Regenerate earlier baselines to include the hydration cost.
+
 The comparator reads standard timing objects only and separately reports
 diagnostic values such as `postgres_restart_ms`. It does not compare the
 `warm_drive` timing twice through an alias. By default it rejects a higher

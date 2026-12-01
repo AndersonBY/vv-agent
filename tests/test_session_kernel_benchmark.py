@@ -5,6 +5,7 @@ from unittest.mock import patch
 import pytest
 
 from scripts import session_kernel_benchmark as benchmark
+from vv_agent.session.sqlite import SQLiteStore
 
 
 def test_help_exposes_reproducible_a12_controls(capsys):
@@ -26,6 +27,43 @@ def test_a12_uses_complete_history_for_every_turn():
     assert len(message["content"].encode()) == content_chars
     assert logical_bytes == len(benchmark.canonical_json_bytes(message))
     assert logical_bytes == target
+
+
+def test_a12_warm_fold_reads_before_timing_and_hydrates_each_sample(tmp_path):
+    database = str(tmp_path / "warm-fold.sqlite")
+    with SQLiteStore.standalone(database) as raw:
+        raw.install_schema()
+        store = benchmark.wrap_fixture_store(raw, benchmark.fixture_key_provider_for_store(raw))
+        benchmark.create_fixture_session(store, "s")
+        turn = benchmark.turn_record(store, database)
+        message = {"role": "assistant", "content": "encrypted history"}
+        payload = turn.payload
+        payload["definition"]["task"]["initial_messages"] = [message]
+        turn = benchmark.make_record_before_publication("turn_started", session_id="s", turn_id="t", payload=payload)
+        benchmark.append_fixture_records(store, "s", [turn], commit_id="history")
+        _, rows, _ = store.read_state("s")
+        assert b"encrypted history" not in rows[-1].record.encode()
+
+        with (
+            patch.object(benchmark, "read_state", wraps=benchmark.read_state) as read,
+            patch.object(benchmark, "hydrate_and_fold_records", wraps=benchmark.hydrate_and_fold_records) as hydrate,
+        ):
+
+            def check_samples(replay, samples):
+                read.assert_called_once_with(store, "s")
+                hydrate.assert_not_called()
+                for sample in range(1, samples + 1):
+                    [initial_message] = replay().turns["t"].start.task().initial_messages
+                    assert initial_message.to_dict() == message
+                    assert hydrate.call_count == sample
+                read.assert_called_once_with(store, "s")
+                return benchmark.timing([1.0] * samples)
+
+            with patch.object(benchmark, "measure", side_effect=check_samples):
+                measured = benchmark._measure_a12_warm_fold(store, 2)
+
+    assert measured["n"] == 2
+    assert measured["semantics"] == "authorized_hydration_and_fold_from_stored_records"
 
 
 def test_legacy_selector_does_not_silently_add_other_categories():
@@ -115,7 +153,7 @@ def _payload(
         "timings": {
             "warm_cached_read": _timing(append_ms),
             "warm_uncached_read": _timing(append_ms),
-            "warm_fold": _timing(append_ms),
+            "warm_fold": _timing(append_ms) | {"semantics": benchmark._A12_WARM_FOLD_SEMANTICS},
             "warm_append": _timing(append_ms),
             "warm_drive": _timing(append_ms),
         },
@@ -143,8 +181,26 @@ def test_baseline_comparison_reports_workload_timing_and_reuse_regressions():
 
     assert not comparison["passed"]
     assert not comparison["time_checks"]["warm_append"]["median_not_greater"]
+    assert not comparison["time_checks"]["warm_fold"]["median_not_greater"]
     assert not comparison["message_reuse"]["current_not_lower"]
     assert "timing regression: warm_append" in comparison["failures"]
+
+
+@pytest.mark.parametrize("legacy_semantics", [None, "fold_pre_hydrated_records"])
+def test_comparator_rejects_legacy_warm_fold_measurement(legacy_semantics):
+    baseline = _payload(revision="baseline")
+    warm_fold = baseline["timings"]["warm_fold"]
+    if legacy_semantics is None:
+        del warm_fold["semantics"]
+    else:
+        warm_fold["semantics"] = legacy_semantics
+
+    comparison = benchmark.compare_a12_baseline(_payload(), baseline, 1.0)
+
+    assert not comparison["passed"]
+    assert not comparison["checks"]["comparable_warm_fold_semantics"]
+    assert comparison["time_checks"] == {}
+    assert "incomparable warm fold timing semantics" in comparison["failures"]
 
 
 def test_nested_baseline_keeps_outer_revision_and_excludes_cold_diagnostics():
@@ -163,18 +219,18 @@ def test_nested_baseline_keeps_outer_revision_and_excludes_cold_diagnostics():
         payload["timings"]["cold_drive"] = _timing(30.0)
         payload["timings"]["postgres_restart_ms"] = [100.0, 110.0]
         payload["timings"]["warm_drive_ms"] = 30.0
-    nested = {
-        "revision": "nested-should-not-win",
-        "workload": baseline.pop("workload"),
-        "timings": baseline.pop("timings"),
-        "bytes_and_reuse": baseline.pop("bytes_and_reuse"),
-    }
-    baseline["a12"] = nested
+        payload["a12"] = {
+            "revision": "nested-should-not-win",
+            "workload": payload.pop("workload"),
+            "timings": payload.pop("timings"),
+            "bytes_and_reuse": payload.pop("bytes_and_reuse"),
+        }
 
     comparison = benchmark.compare_a12_baseline(current, baseline, 1.0)
 
     assert comparison["passed"]
     assert comparison["baseline_revision"] == "baseline"
+    assert comparison["checks"]["timing:warm_fold"]
     assert "postgres_restart_ms" not in comparison["time_checks"]
     assert "warm_drive_ms" not in comparison["time_checks"]
     assert comparison["diagnostics"]["postgres_restart_ms"] == {

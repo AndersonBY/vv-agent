@@ -52,13 +52,15 @@ from tests.support.s1_fixture_values import (  # noqa: E402
     push_fixture_input,
     read_fixture_state,
 )
+from vv_agent.kernel._boundary_hydration import hydrate_and_fold_records  # noqa: E402
 from vv_agent.kernel._canonical_json import canonical_json_bytes  # noqa: E402
 from vv_agent.kernel._content_publication import make_record_before_publication  # noqa: E402
 from vv_agent.session.kernel import _Scope, drive, read_state  # noqa: E402
 from vv_agent.session.ledger import Ed25519LedgerSigner  # noqa: E402
 from vv_agent.session.postgres import PostgresStore  # noqa: E402
+from vv_agent.session.projection import hydration_for_session_store  # noqa: E402
 from vv_agent.session.records import InboxItem, SessionSpec  # noqa: E402
-from vv_agent.session.reducer import fold  # noqa: E402
+from vv_agent.session.reducer import _fold_factory_for, fold  # noqa: E402
 from vv_agent.session.store import LeaseLost, WorkCursor  # noqa: E402
 from vv_agent.types import LLMResponse  # noqa: E402
 
@@ -66,6 +68,7 @@ DEFAULT_SIZES = [100, 1000, 5000, 20000]
 DEFAULT_SESSIONS = [1000, 10000]
 MIB = 1024 * 1024
 _BENCHMARK_PROTOCOL = "S1"
+_A12_WARM_FOLD_SEMANTICS = "authorized_hydration_and_fold_from_stored_records"
 _A12_WARM_TIMING_LIMIT_MS = 60_000.0
 _A12_COLD_TIMING_LIMIT_MS = 120_000.0
 _A12_STANDARD_TIMINGS = frozenset(
@@ -339,23 +342,18 @@ def seed_a12(store, database: str, turns: int, target_bytes_per_turn: int) -> di
     state, hydrated, _ = read_fixture_state(store, "s")
     assert state.active_turn_id is not None and state.phase == "active"
     assert sum(row.record.kind == "turn_ended" for row in hydrated) == turns
-    _, raw_rows, _ = store.read_state("s")
-    logical = tuple(row.record for row in raw_rows)
     base_head = store.read("s").head_seq
     reset_row = store.connection.execute(
         "SELECT head_seq,terminal_seq,level,handler_version,required_capabilities,active_turn_id,"
         "next_drive_ms,drive_retry_at_ms,phase FROM sk_session WHERE session_id='s'"
     ).fetchone()
     assert reset_row is not None
-    consumed = tuple(InboxItem(**row.payload["input"]) for row in logical if row.kind == "input_applied")
     return {
         "setup_ms": (time.perf_counter() - started_at) * 1000,
         "active_turn_id": state.active_turn_id,
         "base_head": base_head,
         "reset_state": reset_row,
-        "logical": logical,
-        "consumed": consumed,
-        "logical_records": len(logical),
+        "logical_records": len(hydrated),
         "logical_history_bytes_per_turn": logical_message_bytes,
         "logical_history_bytes_total": logical_message_bytes * turns,
         "message_plaintext_bytes": len(canonical_json_bytes(message)),
@@ -430,6 +428,19 @@ def restart_postgres(pg_ctl: Path, pgdata: Path, pglog: Path) -> float:
     return (time.perf_counter() - begin) * 1000
 
 
+def _measure_a12_warm_fold(store, samples: int) -> dict[str, Any]:
+    _, stored_records, _ = read_state(store, "s")
+
+    def replay():
+        return hydrate_and_fold_records(
+            stored_records,
+            _fold_factory_for(store),
+            hydration_for_session_store(store, "s"),
+        ).state
+
+    return measure(replay, samples) | {"semantics": _A12_WARM_FOLD_SEMANTICS}
+
+
 def benchmark_a12(
     store,
     database: str,
@@ -447,8 +458,6 @@ def benchmark_a12(
     seeded = seed_a12(store, database, turns, target_bytes_per_turn)
     base_head = seeded["base_head"]
     reset_state = seeded["reset_state"]
-    logical = seeded["logical"]
-    consumed = seeded["consumed"]
     storage = collect_database_metrics(store.connection)
     security = fixture_security(store.connection)
 
@@ -461,7 +470,8 @@ def benchmark_a12(
         duration, _ = elapsed(lambda: read_state(store, "s"))
         warm_uncached_values.append(duration)
     warm_uncached_read = timing(warm_uncached_values)
-    warm_fold = measure(lambda: fold(logical, consumed_inputs=consumed), samples)
+    with _open_store(database) as fold_store:
+        warm_fold = _measure_a12_warm_fold(fold_store, samples)
 
     lease = store.acquire("s", owner="a12-append", ttl_ms=600000)
     assert lease is not None
@@ -892,11 +902,13 @@ def _comparison_identity(payload: dict[str, Any]) -> dict[str, Any]:
     root = payload.get("a12", payload)
     workload = workload_signature(root.get("workload", {}))
     security = root.get("fixture_security", {})
+    warm_fold = root.get("timings", {}).get("warm_fold")
     cold_mode = payload.get("cold_mode", root.get("cold_mode"))
     cold_samples = payload.get("cold_samples", root.get("cold_samples", 0))
     return {
         "protocol": workload.get("protocol"),
         "ledger_signer": security.get("ledger_signer") if isinstance(security, dict) else None,
+        "warm_fold_semantics": warm_fold.get("semantics") if isinstance(warm_fold, dict) else None,
         "workload": workload,
         "warm_samples": payload.get("samples", root.get("samples")),
         "cold_mode": cold_mode,
@@ -918,6 +930,7 @@ def _timing_diagnostics(current: dict[str, Any], baseline: dict[str, Any]) -> di
 def compare_a12_baseline(current: dict[str, Any], baseline: dict[str, Any], tolerance: float) -> dict[str, Any]:
     checks: dict[str, bool] = {}
     failures: list[str] = []
+    current_root = current.get("a12", current)
     baseline_root = baseline.get("a12", baseline)
     current_identity = _comparison_identity(current)
     baseline_identity = _comparison_identity(baseline)
@@ -926,6 +939,9 @@ def compare_a12_baseline(current: dict[str, Any], baseline: dict[str, Any], tole
     )
     checks["comparable_workload"] = current_identity["workload"] == baseline_identity["workload"]
     checks["comparable_ledger_signer"] = current_identity["ledger_signer"] == baseline_identity["ledger_signer"]
+    checks["comparable_warm_fold_semantics"] = (
+        current_identity["warm_fold_semantics"] == baseline_identity["warm_fold_semantics"] == _A12_WARM_FOLD_SEMANTICS
+    )
     checks["comparable_warm_samples"] = current_identity["warm_samples"] == baseline_identity["warm_samples"]
     checks["comparable_cold_mode"] = (
         current_identity["cold_mode"] is not None and current_identity["cold_mode"] == baseline_identity["cold_mode"]
@@ -940,6 +956,7 @@ def compare_a12_baseline(current: dict[str, Any], baseline: dict[str, Any], tole
     mismatch_labels = (
         ("comparable_protocol", "protocol"),
         ("comparable_ledger_signer", "ledger signer"),
+        ("comparable_warm_fold_semantics", "warm fold timing semantics"),
         ("comparable_workload", "workload"),
         ("comparable_warm_samples", "warm sample count"),
         ("comparable_cold_mode", "cold mode"),
@@ -950,7 +967,7 @@ def compare_a12_baseline(current: dict[str, Any], baseline: dict[str, Any], tole
     for check, label in mismatch_labels:
         if not checks[check]:
             failures.append(f"incomparable {label}")
-    diagnostics = _timing_diagnostics(current.get("timings", {}), baseline_root.get("timings", {}))
+    diagnostics = _timing_diagnostics(current_root.get("timings", {}), baseline_root.get("timings", {}))
     comparison_summary = {
         "baseline_revision": baseline.get("revision", baseline_root.get("revision")),
         "current_revision": current.get("revision"),
@@ -974,7 +991,7 @@ def compare_a12_baseline(current: dict[str, Any], baseline: dict[str, Any], tole
     for name, baseline_timing in baseline_root.get("timings", {}).items():
         if name not in _A12_STANDARD_TIMINGS:
             continue
-        current_timing = current.get("timings", {}).get(name)
+        current_timing = current_root.get("timings", {}).get(name)
         baseline_median = _timing_value(baseline_timing, "median_ms")
         current_median = _timing_value(current_timing, "median_ms")
         baseline_max = _timing_value(baseline_timing, "max_ms")
@@ -1014,7 +1031,7 @@ def compare_a12_baseline(current: dict[str, Any], baseline: dict[str, Any], tole
         return value
 
     baseline_storage = baseline_root.get("bytes_and_reuse", {})
-    current_storage = current.get("bytes_and_reuse", {})
+    current_storage = current_root.get("bytes_and_reuse", {})
     for label, path in paths.items():
         baseline_value = dig(baseline_storage, path)
         if not isinstance(baseline_value, int):
