@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -40,6 +41,7 @@ from vv_agent.session.export import export_session
 from vv_agent.session.records import InboxItem, SessionSpec, digest
 from vv_agent.session.sqlite import SQLiteContentStore, SQLiteStore
 
+from .conftest import open_store
 from .helpers import item, record
 
 TENANT = "default"
@@ -270,6 +272,45 @@ def test_export_session_builds_complete_verified_skeleton(tmp_path, key_provider
     assert raw_lines == [canonical_json_bytes(value) + b"\n" for value in [header, *lines]]
     assert lines[-1] == manifest
     ExportDocument.from_dict(header, lines).verify(head, signer, expected_head=(head.final_seq, head.chain_digest))
+
+
+def test_signed_export_captures_pending_inputs_while_another_connection_pushes(
+    store, database, key_provider: LocalKeyProvider, monkeypatch
+) -> None:
+    signer = Signer()
+    store.configure_input_admission(signer)
+    _create(store, key_provider)
+    push_fixture_input(store, SESSION, item("first"))
+
+    with open_store(database) as writer:
+        writer.configure_input_admission(signer)
+        wrap_fixture_store(writer, key_provider)
+        if isinstance(database, Path):
+            writer._rows("PRAGMA busy_timeout=100")
+            locked = sqlite3.OperationalError
+        else:
+            from psycopg.errors import LockNotAvailable
+
+            writer._rows("SET lock_timeout='100ms'")
+            locked = LockNotAvailable
+        snapshot = store._snapshot_inbox
+
+        def read_with_competing_writer(session_id, **kwargs):
+            with pytest.raises(locked, match="lock"):
+                push_fixture_input(writer, SESSION, item("second"))
+            return snapshot(session_id, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "_snapshot_inbox", read_with_competing_writer)
+            first = export_session(store, SESSION)
+        push_fixture_input(writer, SESSION, item("second"))
+        second = export_session(store, SESSION)
+
+    for document, ids in ((first, ["first"]), (second, ["first", "second"])):
+        document.verify(_head(document, signer.key_id), signer)
+        pending = [line.value for line in document.lines if line.kind is ExportLineKind.INBOX]
+        assert [line["input"]["input_id"] for line in pending] == ids
+        assert all(line["consumed_seq"] is None for line in pending)
 
 
 def test_empty_inbox_hash_only_export_is_explicitly_unsigned(tmp_path, key_provider: LocalKeyProvider) -> None:
