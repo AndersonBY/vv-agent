@@ -234,9 +234,10 @@ VV_AGENT_RUN_LIVE_TESTS=1 uv run pytest -m live
 - Scripted smoke processes and examples use temporary workspaces.
 - When you run a fixture generator, write its output under `/tmp`, never into
   the vendored snapshot.
-- PostgreSQL tests connect through a local Unix socket or
-  `VV_AGENT_TEST_POSTGRES_DSN`. They create disposable databases and drop them
-  afterwards. Without either, the PostgreSQL cases are skipped.
+- PostgreSQL tests create disposable databases and drop them afterwards.
+  Set `VV_AGENT_TEST_POSTGRES_DSN` to select the admin database. An invalid
+  explicit DSN fails setup. With the variable unset, tests using the shared
+  fixture try local discovery and skip when PostgreSQL is unavailable.
 
 ### Bounded-result fixture ownership
 

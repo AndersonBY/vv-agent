@@ -1,4 +1,3 @@
-import os
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
@@ -66,19 +65,6 @@ def pytest_generate_tests(metafunc):
     else:
         backends = ["postgres", "sqlite"]
     metafunc.parametrize("store_backend", backends)
-
-
-@pytest.fixture(scope="session")
-def postgres_admin_dsn():
-    psycopg = pytest.importorskip("psycopg", reason="PostgreSQL tests need the postgres extra; central CI runs them")
-    configured = os.environ.get("VV_AGENT_TEST_POSTGRES_DSN")
-    for dsn in ([configured] if configured else []) + ["dbname=postgres"]:
-        try:
-            with psycopg.connect(dsn, autocommit=True, connect_timeout=3):
-                return dsn
-        except psycopg.OperationalError:
-            continue
-    pytest.skip("No PostgreSQL via VV_AGENT_TEST_POSTGRES_DSN or local unix socket; central CI runs these tests")
 
 
 @pytest.fixture
