@@ -16,6 +16,7 @@ from typing import Any, Literal
 from vv_agent.kernel._canonical_json import canonical_json_bytes, canonical_json_sha256
 from vv_agent.kernel._content import (
     _EXACT_KEY_ID_PREFIX,
+    SESSION_ATTRIBUTES,
     ContentCleanupUnavailable,
     ContentUnavailable,
     ForgetTombstone,
@@ -23,7 +24,7 @@ from vv_agent.kernel._content import (
     TombstoneState,
     _ExactKeyIntent,
 )
-from vv_agent.kernel._content_runtime import _root_store, _verify_content_binding, content_runtime_binding_for
+from vv_agent.kernel._content_runtime import _root_store, _verify_content_binding, content_runtime_binding_for, read_record_json
 from vv_agent.kernel._content_sql import CoreSQLContentStore
 from vv_agent.kernel._external_content import _journal_key_access, _PostgresObjectContent
 from vv_agent.kernel._postgres import PostgresStore
@@ -797,6 +798,149 @@ class SessionDeletionStore:
             verifier=authority.verifier,
             allow_unsigned=authority.allow_unsigned,
         )
+        return self._finish_forget(scoped, tenant_id, session_id, session_ids, authority)
+
+    def forget_expired_sessions(
+        self,
+        tenant_id: str,
+        *,
+        retention_days: int,
+        actor: Principal,
+        authorize: SessionResourceAuthorization,
+        limit: int = 100,
+        after: str | None = None,
+    ) -> tuple[tuple[DeletionReceipt, ...], str | None]:
+        """Run one host-scheduled page of signed retention for one tenant."""
+        if type(retention_days) is not int or retention_days <= 0:
+            raise ValueError("retention days must be a positive number of whole days")
+        if type(limit) is not int or not 0 < limit <= 100:
+            raise ValueError("retention page size must be between 1 and 100")
+        if not isinstance(actor, Principal) or actor.subject_kind != "service" or actor.tenant_id != tenant_id:
+            raise PermissionError("retention requires a tenant-bound service principal")
+        if not callable(authorize):
+            raise PermissionError("retention requires a host authorization policy")
+        scoped = self._scoped(tenant_id)
+        authority = self._authority(scoped)
+        if scoped._ledger_integrity_mode() != "signed" or authority.allow_unsigned:
+            raise DeletionSignerUnavailable("retention requires signed ledger admission and deletion")
+        root = _root_store(scoped)
+        binding = content_runtime_binding_for(scoped)
+        installation = root._object_installation() if isinstance(root, (SQLiteStore, PostgresStore)) else None
+        if binding is None or binding._object_content is not None or installation is None or installation[1] is not None:
+            raise ContentCleanupUnavailable("retention requires installed inline SQL content")
+        cutoff = max(-1, scoped._now() - retention_days * 86_400_000)
+        actor_bytes = canonical_json_bytes(actor.to_dict(), "retention actor")
+        candidates = scoped._rows(
+            """
+            SELECT s.session_id FROM sk_session s
+            WHERE s.tenant_id=%s AND (%s OR s.session_id>%s) AND s.parent_session_id IS NULL
+              AND ((s.deletion_state='live' AND s.created_ms<=%s AND s.phase IN ('idle','closed'))
+                OR (s.deletion_state='forgetting' AND EXISTS (
+                    SELECT 1 FROM sk_tombstone t WHERE t.tenant_id=s.tenant_id AND t.session_id=s.session_id
+                        AND t.scope_root_session_id=s.session_id AND t.actor=%s AND t.state='pending'
+                )))
+            ORDER BY s.session_id LIMIT %s
+            """,
+            (tenant_id, after is None, after or "", cutoff, actor_bytes, limit),
+        )
+        receipts = []
+        lock = f"{scoped.lock_clause} SKIP LOCKED" if scoped.lock_clause else ""
+        for (session_id,) in candidates:
+            if authorize(actor, session_id, "forget") is not True:
+                continue
+            with scoped._transaction() as owns_commit:
+                if not owns_commit:
+                    raise RuntimeError("retention requires a store-owned deletion fence transaction")
+                rows = scoped._rows(
+                    f"SELECT deletion_state FROM sk_session WHERE tenant_id=%s AND session_id=%s{lock}",
+                    (tenant_id, session_id),
+                )
+                if rows == [("live",)]:
+                    if not self._retention_eligible(scoped, session_id, cutoff):
+                        continue
+                    session_ids = scoped.begin_forget(
+                        session_id, actor, bound_signer=authority.bound, verifier=authority.verifier, allow_unsigned=False
+                    )
+                    if scoped._rows(
+                        "UPDATE sk_session_key SET state='destroying' WHERE tenant_id=%s AND session_id=%s "
+                        "AND state='active' RETURNING session_id",
+                        (tenant_id, session_id),
+                    ) != [(session_id,)]:
+                        raise Conflict("retention lost its active session key")
+                elif rows == [("forgetting",)]:
+                    tombstone = scoped._tombstone(session_id, for_update=True)
+                    if tombstone is None or tombstone.actor != actor or tombstone.scope_root_session_id != session_id:
+                        continue
+                    session_ids = (session_id,)
+                else:
+                    continue
+            receipts.append(self._finish_forget(scoped, tenant_id, session_id, session_ids, authority))
+        return tuple(receipts), candidates[-1][0] if len(candidates) == limit else None
+
+    @staticmethod
+    def _retention_eligible(scoped: SQLStore, session_id: str, cutoff: int) -> bool:
+        # Inbox admission, child creation, consumer acknowledgement and lease acquisition all lock this session.
+        args = (scoped.tenant_id, session_id)
+        rows = scoped._rows(
+            """
+            SELECT s.session_id FROM sk_session s
+            WHERE s.tenant_id=%s AND s.session_id=%s AND s.parent_session_id IS NULL
+              AND s.lease_owner IS NULL AND s.active_turn_id IS NULL AND s.next_drive_ms IS NULL
+              AND s.phase IN ('idle','closed') AND s.created_ms<=%s
+              AND NOT EXISTS (SELECT 1 FROM sk_session c WHERE c.tenant_id=s.tenant_id AND c.parent_session_id=s.session_id)
+              AND NOT EXISTS (SELECT 1 FROM sk_consumer c WHERE c.tenant_id=s.tenant_id AND c.session_id=s.session_id
+                  AND c.last_seq<>s.head_seq)
+              AND NOT EXISTS (SELECT 1 FROM sk_commit c WHERE c.tenant_id=s.tenant_id AND c.session_id=s.session_id
+                  AND c.created_ms>%s)
+              AND NOT EXISTS (SELECT 1 FROM sk_inbox i WHERE i.tenant_id=s.tenant_id AND i.session_id=s.session_id
+                  AND (i.consumed_seq IS NULL OR i.received_ms>%s))
+            """,
+            (*args, cutoff, cutoff, cutoff),
+        )
+        if not rows:
+            return False
+        # A writer may lock the key before admitting its SQL records. Skip a busy key to avoid reversing lock order.
+        key = scoped._rows(
+            "SELECT key_id FROM sk_session_key WHERE tenant_id=%s AND session_id=%s AND state='active'"
+            + (scoped.lock_clause + " SKIP LOCKED" if scoped.lock_clause else ""),
+            args,
+        )
+        if (
+            not key
+            or key[0][0].startswith(_EXACT_KEY_ID_PREFIX)
+            or scoped._rows(
+                "SELECT 1 FROM sk_content WHERE tenant_id=%s AND session_id=%s "
+                "AND (object_locator IS NOT NULL OR pin_until_ms>%s) LIMIT 1",
+                (*args, scoped._now()),
+            )
+        ):
+            return False
+        state, records, _ = scoped.read_state(session_id)
+        if (
+            state.phase not in {"idle", "closed"}
+            or state.next_drive_ms is not None
+            or any(attempt.state != "completed" for op in state.operations.values() for attempt in op.attempts.values())
+        ):
+            return False
+        attributes = read_record_json(
+            scoped,
+            tenant_id=scoped.tenant_id,
+            session_id=session_id,
+            record_seq=records[0].seq,
+            ref=records[0].record._payload["attributes"],
+            slot=SESSION_ATTRIBUTES,
+        )
+        # Fork preparation has no durable source pin. Keep sessions that the App Server can use as a fork source.
+        return isinstance(attributes, dict) and "app_server" not in attributes
+
+    def _finish_forget(
+        self,
+        scoped: SQLStore,
+        tenant_id: str,
+        session_id: str,
+        session_ids: tuple[str, ...],
+        authority: _Authority,
+    ) -> DeletionReceipt:
         tombstones = self._verify_scope_evidence(
             scoped,
             tenant_id,

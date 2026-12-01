@@ -123,15 +123,32 @@ An exact expected head can establish suffix completeness for one session;
 without it the JSON result reports `suffix_completeness: false`.
 
 `SessionDeletionStore` provides explicit, fenced forget and purge operations
-with cascading tombstones and key/content destruction, but the runtime does not
-schedule retention or expose an implicit public deletion operation. Callers
-must provide an authorized actor and a signer unless they deliberately accept
-the documented `allow_unsigned` hash-only mode. Provider copies, host tables,
-logs and backups outside the store remain separate retention domains. A SQL row
-backed by an external object locator is not
-considered deleted until the host attaches an idempotent object cleaner and that
-cleaner succeeds. Missing capability and unknown or failed remote outcomes stop
-the deletion with the session still fenced and retryable.
+with cascading tombstones and key/content destruction. Manual callers must
+provide an authorized actor and a signer or explicitly select hash-only mode.
+Provider copies, host tables, logs and backups outside the store remain separate
+retention domains. A SQL row backed by an external object locator requires a
+successful idempotent object cleaner before deletion can complete. Missing
+capability and unknown or failed remote outcomes leave deletion fenced and
+retryable.
+
+For automatic inline SQL retention, the host scheduler calls
+`SessionDeletionStore.forget_expired_sessions` with each enrolled tenant's
+positive `retention_days`, a stable service Principal dedicated to retention,
+and a per-session `authorize(actor, session_id, "forget")` policy. Enroll only
+sessions with no independently managed host references or in-flight content
+copies. The host is responsible for keeping that enrollment valid through
+deletion. A signed ledger is required. Follow the returned `after` cursor until
+it is `None`, including pages that return no receipts. Each call examines at
+most `limit` candidates, up to 100. Start each new sweep at the first page.
+
+The store rechecks inactivity from creation, committed work and received input
+under the deletion lock. It skips held leases, active or parked work, unresolved
+attempts, pending inputs, unacknowledged consumers and any sessions in a parent
+or child relationship. The current entry point also excludes App Server fork
+sources and external object installations. Content staging pins also defer
+retention. PostgreSQL candidates with a busy session or content key are left
+for a later sweep. If key destruction fails after the signed fence commits,
+retry the page with the same Principal to complete the original tombstone.
 
 The S1 upgrade boundary remains strict. There are no decoders for pre-S1
 versions, no import tool and no in-place migration on this branch. The new
