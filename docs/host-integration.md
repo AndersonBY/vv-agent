@@ -826,6 +826,12 @@ skeleton. Hydration is an explicit include-content operation: call
 from an already verified session snapshot. Missing content raises
 `ContentUnavailable`; an unavailable or destroyed key raises `KeyUnavailable`.
 The skeleton path must not call either read or hydration.
+
+On a registered PostgreSQL/RustFS primary, `export_session` captures ledger
+and inbox metadata in a store-owned read-only snapshot. An include-content
+export fetches only references selected from that snapshot and rechecks the
+live session and active key before returning.
+
 For Contract 42.0.0 sessions, configure the SDK store with
 `configure_reader(level=4)` before reading a forgotten skeleton or exporting.
 An include-content export reads the counting evidence through its original

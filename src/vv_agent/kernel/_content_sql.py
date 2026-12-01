@@ -1343,6 +1343,29 @@ class CoreSQLContentStore:
         tenant_id = _text(tenant_id, "tenant_id")
         session_id = _text(session_id, "session_id")
         self._require_transaction()
+        return self._content_export_lines(tenant_id, session_id, refs, self)
+
+    def _export_content_lines_from_frame(
+        self, tenant_id: str, session_id: str, refs: tuple[ContentExportRef, ...]
+    ) -> tuple[ExportLine, ...]:
+        if not isinstance(self._object_content, _PostgresObjectContent) or not self._object_content.root_model_turns:
+            raise ContentUnavailable("content export requires the registered PostgreSQL object runtime")
+        with self._read_frame(
+            tenant_id,
+            session_id,
+            record_seqs=(ref.record_seq for ref in refs if ref.record_seq is not None),
+            input_ids=(ref.input_id for ref in refs if ref.input_id is not None),
+            validate_each_read=False,
+        ) as frame:
+            return self._content_export_lines(tenant_id, session_id, refs, frame)
+
+    def _content_export_lines(
+        self,
+        tenant_id: str,
+        session_id: str,
+        refs: Iterable[ContentExportRef],
+        reader: CoreSQLContentStore | _ContentReadFrame,
+    ) -> tuple[ExportLine, ...]:
         requested: list[ContentExportRef] = []
         seen: dict[tuple[int | None, str | None, str, ContentRef], tuple[Any, ...]] = {}
         by_content_id: dict[str, ContentRef] = {}
@@ -1364,7 +1387,7 @@ class CoreSQLContentStore:
 
         lines: list[ExportLine] = []
         for request in requested:
-            self._export_content_ref(tenant_id, session_id, request, seen=set(), lines=lines)
+            self._export_content_ref(tenant_id, session_id, request, reader=reader, seen=set(), lines=lines)
         return tuple(lines)
 
     def _export_content_ref(
@@ -1373,6 +1396,7 @@ class CoreSQLContentStore:
         session_id: str,
         request: ContentExportRef,
         *,
+        reader: CoreSQLContentStore | _ContentReadFrame,
         seen: set[tuple[int | None, str | None, str, ContentRef]],
         lines: list[ExportLine],
     ) -> None:
@@ -1380,7 +1404,7 @@ class CoreSQLContentStore:
         if identity in seen:
             return
         seen.add(identity)
-        self.assert_link(
+        reader.assert_link(
             tenant_id,
             session_id,
             request.ref,
@@ -1388,7 +1412,7 @@ class CoreSQLContentStore:
             record_seq=request.record_seq,
             input_id=request.input_id,
         )
-        plaintext = self.get(tenant_id, session_id, request.ref)
+        plaintext = reader.get(tenant_id, session_id, request.ref)
         try:
             decoded_value = json.loads(plaintext)
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -1430,6 +1454,7 @@ class CoreSQLContentStore:
                     slot=slot,
                     ref=nested_ref,
                 ),
+                reader=reader,
                 seen=seen,
                 lines=lines,
             )

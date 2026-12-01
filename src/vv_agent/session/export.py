@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from typing import Any
 
 from vv_agent.kernel._content import (
+    ContentUnavailable,
     ExportContentMode,
     ExportDocument,
     ExportHeader,
@@ -13,11 +16,15 @@ from vv_agent.kernel._content import (
     ExportLineKind,
     ExportModeMismatch,
     InvalidExport,
+    KeyProvider,
     Principal,
     SessionHead,
     TombstoneState,
     _declared_content_slots,
 )
+from vv_agent.kernel._content_runtime import content_runtime_binding_for
+from vv_agent.kernel._external_content import _PostgresObjectContent
+from vv_agent.kernel._postgres import PostgresStore
 from vv_agent.kernel._sql import LedgerIntegrityError, SessionNotLive, _require_expected_head
 from vv_agent.session._authorization import SessionResourceAuthorization, authorize_session_resource_access
 from vv_agent.session.content_store import ContentExportRef
@@ -53,6 +60,24 @@ def _content_export_refs(records: tuple[Any, ...], inputs: tuple[Any, ...]) -> t
                 )
             )
     return tuple(refs)
+
+
+@contextmanager
+def _registered_export_snapshot(store: Any, objects: _PostgresObjectContent, provider: KeyProvider) -> Iterator[None]:
+    from psycopg.pq import TransactionStatus
+
+    from .surfaces import _read_snapshot, _tenant_bound_sql_store
+
+    concrete = _tenant_bound_sql_store(store)
+    if not isinstance(concrete, PostgresStore) or concrete.credential_tenant_id != store.tenant_id:
+        raise ContentUnavailable("PostgreSQL object export requires its registered tenant connection")
+    with concrete._connection_lock:
+        if concrete.connection.info.transaction_status != TransactionStatus.IDLE:
+            raise ContentUnavailable("PostgreSQL object export requires a store-owned snapshot")
+        with _read_snapshot(store):
+            objects.check_activation(concrete, provider)
+            yield
+            objects.check_activation(concrete, provider)
 
 
 def export_session(
@@ -109,8 +134,17 @@ def export_session(
     if any(not callable(getattr(store, name, None)) for name in required):
         raise TypeError("export_session requires a tenant-bound SQL session store")
 
-    with store.atomic():
-        row = store._lock(session_id)
+    binding = content_runtime_binding_for(store)
+    objects = None if binding is None else binding._object_content
+    registered = isinstance(objects, _PostgresObjectContent) and objects.root_model_turns
+    with ExitStack() as snapshot:
+        if registered:
+            assert binding is not None and isinstance(objects, _PostgresObjectContent)
+            snapshot.enter_context(_registered_export_snapshot(store, objects, binding.key_provider))
+            row = store._session_row(session_id)
+        else:
+            snapshot.enter_context(store.atomic())
+            row = store._lock(session_id)
         head_seq, inbox_seq = row[:2]
         _require_expected_head(
             expected_head,
@@ -210,15 +244,21 @@ def export_session(
         if mode is ExportContentMode.INCLUDE_CONTENT:
             refs = _content_export_refs(stored_records, inboxes)
             if refs:
+                if registered:
+                    # Fetch only the verified owners and check their current lifecycle after decryption.
+                    snapshot.close()
                 if content_store is None:
                     from .content_runtime import durable_content_store
 
                     content_store = durable_content_store(store)
-                export_content = getattr(content_store, "export_content_lines", None)
+                method = "_export_content_lines_from_frame" if registered else "export_content_lines"
+                export_content = getattr(content_store, method, None)
                 if not callable(export_content):
                     raise TypeError("include-content export requires a durable content store")
                 content_connection = getattr(getattr(content_store, "_backend", None), "connection", None)
                 store_connection = getattr(store, "connection", None)
+                if registered and content_connection is not store_connection:
+                    raise TypeError("include-content content store must share the registered export SQL connection")
                 if content_connection is not None and store_connection is not None and content_connection is not store_connection:
                     raise TypeError("include-content content store must share the export SQL transaction")
                 content_lines = tuple(export_content(tenant_id, session_id, refs))
