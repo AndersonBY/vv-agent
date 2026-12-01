@@ -84,7 +84,12 @@ jobs:
         run: TMPDIR=/tmp uv run pytest -k 'not simulation_smoke'
 
       - name: Run simulation smoke
-        run: TMPDIR=/dev/shm timeout 60s uv run pytest tests/sim -k smoke -q -s
+        env:
+          TMPDIR: /dev/shm
+          VV_AGENT_SIM_SEEDS: "1000"
+          VV_AGENT_SIM_WORKERS: "20"
+          VV_AGENT_SIM_TIMING: report
+        run: timeout --kill-after=10s 300s uv run --no-sync pytest tests/sim -k simulation_smoke -q -s
 
       - name: Verify formatting
         run: uv run ruff format --check .
