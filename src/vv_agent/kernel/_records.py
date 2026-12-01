@@ -18,6 +18,7 @@ from vv_agent.kernel._record_codec import RecordError, _load, validate
 from vv_agent.kernel._record_schema import (
     BOUNDARY_DATA,
     CONTENT_REF,
+    CONTEXT_COMPACTED_LEVEL_4,
     INBOX_ITEM_SCHEMA,
     INPUT_PAYLOADS,
     INPUT_SCHEMA,
@@ -33,6 +34,7 @@ from vv_agent.kernel._record_schema import (
     RECORD_SCHEMA,
     RECORD_SCHEMA_LEVEL_2,
     RECORD_SCHEMA_LEVEL_3,
+    RECORD_SCHEMA_LEVEL_4,
     SEED_POLICIES,
     SESSION_CREATED_LEVEL_2,
     TURN_STARTED_LEVEL_3,
@@ -623,7 +625,7 @@ class Record:
         object.__setattr__(self, "_message_cache_id", id(messages))
 
     def _validate(self, value: dict[str, Any], messages: _MessageCache | None = None) -> dict[str, bytes]:
-        level_schemas = {1: RECORD_SCHEMA, 2: RECORD_SCHEMA_LEVEL_2, 3: RECORD_SCHEMA_LEVEL_3}
+        level_schemas = {1: RECORD_SCHEMA, 2: RECORD_SCHEMA_LEVEL_2, 3: RECORD_SCHEMA_LEVEL_3, 4: RECORD_SCHEMA_LEVEL_4}
         try:
             level_schema = level_schemas[self.feature_level]
         except KeyError as exc:
@@ -637,6 +639,8 @@ class Record:
                 "op_planned": OP_PLANNED_LEVEL_3,
                 "op_prepared": OP_PREPARED_LEVEL_3,
             }[self.kind]
+        elif self.feature_level == 4:
+            payload_schema = CONTEXT_COMPACTED_LEVEL_4
         else:
             payload_schema = PAYLOADS[self.kind]
         validate(self.payload, payload_schema, canonical=False)
@@ -772,13 +776,15 @@ def make_record(
 ) -> Record:
     if kind not in PAYLOADS:
         raise RecordError("unknown record kind")
-    if feature_level not in {1, 2, 3}:
+    if feature_level not in {1, 2, 3, 4}:
         raise RecordError("unsupported record feature level")
     payload = copy_json(payload)
     if feature_level == 2 and kind != "session_created":
         raise RecordError("record feature level 2 is limited to session_created")
     if feature_level == 3 and kind not in {"turn_started", "op_planned", "op_prepared"}:
         raise RecordError("record feature level 3 is limited to turn_started, op_planned and op_prepared")
+    if feature_level == 4 and kind != "context_compacted":
+        raise RecordError("record feature level 4 is limited to context_compacted")
     if bootstrap is not None:
         if feature_level != 2 or kind != "session_created":
             raise RecordError("bootstrap is limited to level-2 session_created records")
@@ -804,6 +810,8 @@ def make_record(
             "op_planned": OP_PLANNED_LEVEL_3,
             "op_prepared": OP_PREPARED_LEVEL_3,
         }[kind]
+    elif feature_level == 4:
+        payload_schema = CONTEXT_COMPACTED_LEVEL_4
     else:
         payload_schema = PAYLOADS[kind]
     validate(payload, payload_schema, canonical=False)

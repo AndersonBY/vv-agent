@@ -23,6 +23,7 @@ from ._content import KeyUnavailable as BackendKeyUnavailable
 from ._content_publication import (
     _MISSING,
     _REFERENCE_DIGESTS,
+    COUNTING_EVIDENCE,
     PROVIDER_LOOKUP,
     NestedContentSlot,
     _content_slot_specs,
@@ -549,6 +550,8 @@ def logical_owner_links(records: Iterable[StoredRecord]) -> Iterator[tuple[str, 
         owner = f"record:{stored.seq}"
         for _path, slot, value in _payload_slots(record.kind, record._payload):
             yield from checked_ref(owner, slot, value)
+        if record.feature_level == 4:
+            yield from checked_ref(owner, COUNTING_EVIDENCE, record._payload[COUNTING_EVIDENCE])
         if record.kind != "input_applied":
             continue
         item = InboxItem(**record._payload["input"])
@@ -917,8 +920,22 @@ def hydrate_and_fold_records(
     if len(bodies) != len(sources):
         raise ValueError("record body count does not match source record count")
     current = base_fold.fork() if base_fold is not None else fold_factory()
-    with logical_inputs(logical_items):
-        state = current.extend(fold_records, consumed_inputs=logical_items.values(), bodies=bodies)
+    evidence = {}
+    for row in sources:
+        if row.record.feature_level != 4:
+            continue
+        if hydration is None or row.record.session_id != hydration.session_id:
+            raise MissingContentLink("compaction counting evidence requires its original session content reader")
+        ref = ContentRef.from_dict(row.record._payload[COUNTING_EVIDENCE])
+        evidence[row.record.record_id] = hydration.read(f"record:{row.seq}", COUNTING_EVIDENCE, ref)
+    if evidence:
+        from ._compaction_counting import _with_counting_receipts
+
+        with logical_inputs(logical_items), _with_counting_receipts(evidence):
+            state = current.extend(fold_records, consumed_inputs=logical_items.values(), bodies=bodies)
+    else:
+        with logical_inputs(logical_items):
+            state = current.extend(fold_records, consumed_inputs=logical_items.values(), bodies=bodies)
 
     if raw_applied_inputs:
         raw_by_id = {row.record.record_id: row.record for row in sources if row.record.kind == "input_applied"}

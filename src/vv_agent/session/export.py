@@ -96,6 +96,7 @@ def export_session(
         "configure_input_admission",
         "_input_admission_policy",
         "_lock",
+        "_require_reader_row",
         "_one",
         "_rows",
         "_stored",
@@ -121,6 +122,7 @@ def export_session(
         deletion_state = row[7]
         if deletion_state not in {"live", "forgotten"}:
             raise SessionNotLive("session is not stable for export")
+        store._require_reader_row(row)
         tombstone = store._tombstone(session_id)
         if deletion_state == "forgotten":
             if tombstone is None or tombstone.state is not TombstoneState.COMPLETE:

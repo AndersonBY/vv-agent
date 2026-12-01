@@ -236,10 +236,15 @@ def drive_core(
                 raise typed_failure
             raise LeaseLost("runtime heartbeat lost ownership") from scope.heartbeat_error
         driver = binding.make_driver(store, session_id, runtime, scope)
+        draft_handoff = getattr(driver, "_draft_handoff_after_turn", None)
         while not scope.lost:
             _set_key_unavailable(runtime, False)
             try:
-                if not driver.step():
+                progressed = driver.step()
+                # Consuming an input can restore the bootstrap route without ending a turn.
+                if callable(draft_handoff) and draft_handoff():
+                    break
+                if not progressed:
                     key_unavailable = _consume_key_unavailable(runtime)
                     with ExitStack() as latch:
                         if key_unavailable:

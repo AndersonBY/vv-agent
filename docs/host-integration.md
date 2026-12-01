@@ -144,6 +144,27 @@ needed by configured sub-agents. Persisted bootstrap and input requirements are
 checks against that declaration; they never add capabilities to a worker's
 support set.
 
+For the Contract 41.1.0 draft with inline SQL content, opt in with
+`SessionDriver(..., worker_level=4)`. A managed worker derives the exact
+tokenizer capability from the trusted agent configuration and verified local
+tokenizer. The database owner enables level-4 writes separately through the S1
+write ceiling. When both are enabled, ordinary root turn submissions with a
+stable model configuration receive a level-4 counting bound. Existing or
+queued model selections keep a new submission on the prior counting path. A
+pending or active level-4 route keeps its binding until the turn finishes.
+An ordinary input from a gateway without a trusted counting registration keeps
+its own lower bound, even while another turn has a level-4 route.
+Workers configured at level 4 can replay a completed receipt without its
+tokenizer and run a later turn that has lower requirements. The active route
+still requires its original tokenizer. Level 4 does not enable W3 execution.
+After a managed worker restarts, `driver.start(sid, agent, config, None)`
+reattaches to the active turn or the next ready or already-applied input. It
+matches the verified route's handler and capabilities against the trusted host
+configuration before projecting retained content. A level-4 counting route also
+requires the matching local tokenizer, while a lower-level follow-up can use
+retained level-4 history without one. The regular lease claim uses the original
+input and turn identity.
+
 There are two supported worker integrations, and both may build callbacks that
 write host rows in the drive transaction:
 
@@ -747,6 +768,7 @@ Ed25519 PEMs.
 
 An explicitly selected forgotten session also verifies its complete tombstone
 without loading a content key.
+The Contract 41.1.0 draft CLI reads level-4 ledgers with public keys alone.
 
 ```bash
 vv-agent ledger verify --sqlite ./sessions.sqlite --session SESSION_ID \
@@ -800,6 +822,10 @@ skeleton. Hydration is an explicit include-content operation: call
 from an already verified session snapshot. Missing content raises
 `ContentUnavailable`; an unavailable or destroyed key raises `KeyUnavailable`.
 The skeleton path must not call either read or hydration.
+For Contract 41.1.0 draft sessions, configure the SDK store with
+`configure_reader(level=4)` before reading a forgotten skeleton or exporting.
+An include-content export reads the counting evidence through its original
+record link. A skeleton export retains the reference.
 
 The development `LocalKeyProvider` persists active and destroyed key identity in
 a local SQLite state file. Configure its location with the provider's

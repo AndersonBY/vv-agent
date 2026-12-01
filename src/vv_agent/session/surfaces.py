@@ -15,6 +15,7 @@ from typing import Any, cast
 from uuid import uuid4
 from weakref import WeakKeyDictionary, WeakValueDictionary
 
+from vv_agent._token_counting import _draft_message_counting_binding
 from vv_agent.agent import Agent
 from vv_agent.approval import ApprovalDecision
 from vv_agent.config import ResolvedModelConfig
@@ -26,6 +27,7 @@ from vv_agent.events import (
     ReasoningDeltaEvent,
     RunEvent,
 )
+from vv_agent.kernel._compaction_counting import _tokenizer_capability
 from vv_agent.kernel._content import (
     INPUT_ACTOR_ATTRIBUTES,
     SESSION_PRINCIPAL_ATTRIBUTES,
@@ -59,6 +61,7 @@ from vv_agent.kernel._sql import (
     UnsupportedWorkerCapabilities,
     _Prefix,
     _RoutingCache,
+    _supports_worker_level,
     _TenantSQLStore,
 )
 from vv_agent.kernel._sqlite import SQLiteStore as CoreSQLiteStore
@@ -98,17 +101,18 @@ from .projection import (
     project_records,
 )
 from .records import InboxItem, SessionSpec
-from .reducer import _fold_factory_for
+from .reducer import ExecutionState, _fold_factory_for
 from .result import project_result
 from .runtime import (
     Runtime,
     _resolve_static_model_config,
+    _resolved_model_binding,
     static_model_selection_requirements,
     static_session_requirements,
     static_worker_supports,
 )
 from .sqlite import SQLiteStore
-from .store import Conflict, Lease, LeaseLost, SessionStore
+from .store import Conflict, Lease, LeaseLost, SessionStore, StoredRecord
 from .timing import SystemClock
 from .tracing import deliver_spans
 from .worker import LocalWorker, WorkerSupport
@@ -156,6 +160,16 @@ def _verified_routing_cache(
     row = sql_store._lock(sid)
     sql_store._require_live_row(row)
     return sql_store._require_routing_cache(sid, row), ceiling
+
+
+def _without_retained_counting(requirements: SessionRequirements, *, route_level: int) -> SessionRequirements:
+    if requirements.level != 4:
+        return requirements
+    return replace(
+        requirements,
+        level=2 if route_level == 4 else route_level,
+        capabilities=tuple(tag for tag in requirements.capabilities if not tag.startswith("tokenizer:")),
+    )
 
 
 def _merge_registration_requirements(
@@ -276,6 +290,7 @@ class _RuntimeRegistration:
     requirements: SessionRequirements
     observer: Callable[[RunEvent], None] | None
     armed: bool = False
+    counting_capability: str | None = None
 
 
 @dataclass(slots=True)
@@ -672,7 +687,7 @@ class SessionDriver:
             raise TypeError("open_store must be callable or None")
         if isinstance(worker_level, bool) or not isinstance(worker_level, int) or worker_level < 1:
             raise ValueError("worker_level must be a positive integer")
-        if worker_level > MAX_WORKER_FEATURE_LEVEL:
+        if not _supports_worker_level(worker_level):
             raise UnsupportedFeatureLevel(
                 f"worker feature level {worker_level} exceeds supported level {MAX_WORKER_FEATURE_LEVEL}"
             )
@@ -682,6 +697,8 @@ class SessionDriver:
         normalized_capabilities = tuple(sorted(set(capabilities)))
         if any(not isinstance(value, str) or not value for value in normalized_capabilities):
             raise ValueError("capabilities must contain non-empty strings")
+        if worker_level == 4 and any(value.startswith("tokenizer:") for value in normalized_capabilities):
+            raise ValueError("SessionDriver derives tokenizer capabilities from its trusted model configuration")
         self.model_resolver = model_resolver
         self.runtime_factory = runtime_factory
         self.open_store = open_store
@@ -869,7 +886,7 @@ class SessionDriver:
         if requirements.level > level:
             raise UnsupportedFeatureLevel(f"session feature level {requirements.level} exceeds worker feature level {level}")
         if requirements.level >= 2 and requirements.handler_version not in {None, handler_version}:
-            raise Conflict("session bootstrap handler_version does not match RunHandle")
+            raise Conflict("session requirements handler_version does not match RunHandle")
         missing = set(requirements.capabilities).difference(capabilities)
         if missing:
             raise UnsupportedWorkerCapabilities(
@@ -884,15 +901,16 @@ class SessionDriver:
     ) -> None:
         """Bind a session's complete static support to this worker before claims."""
 
-        if level > MAX_WORKER_FEATURE_LEVEL:
+        if not _supports_worker_level(level):
             raise UnsupportedFeatureLevel(f"worker feature level {level} exceeds supported level {MAX_WORKER_FEATURE_LEVEL}")
         current = self._worker.support
-        if level >= 2 and self._owns_store and isinstance(self._root_store, CoreSQLiteStore):
+        legacy_level = min(level, MAX_WORKER_FEATURE_LEVEL)
+        if legacy_level >= 2 and self._owns_store and isinstance(self._root_store, CoreSQLiteStore):
             write_level = self._root_store.max_feature_level
-            if write_level < level:
+            if write_level < legacy_level:
                 self._root_store._rows(
                     "UPDATE sk_settings SET write_level=? WHERE singleton=1",
-                    (level,),
+                    (legacy_level,),
                 )
         # Registrations are local trusted declarations. A running worker may
         # widen its support monotonically for a later session, but persisted
@@ -923,6 +941,17 @@ class SessionDriver:
         self._ensure_static_worker_support(level=level, capabilities=capabilities)
         self._next_session_requirements = requirements
 
+    def _counting_capability(self, agent: Agent, config: RunConfig, resolved: ResolvedModelConfig | None = None) -> str | None:
+        if self._worker.support.level != 4:
+            return None
+        if resolved is None:
+            resolved = _resolve_static_model_config(agent, config)
+        try:
+            binding = _draft_message_counting_binding(_resolved_model_binding(resolved))
+        except ValueError:
+            return None
+        return _tokenizer_capability(binding)
+
     def _static_registration(
         self,
         sid: str,
@@ -932,6 +961,8 @@ class SessionDriver:
         *,
         handler_version: str,
         armed: bool = False,
+        resume_requirements: SessionRequirements | None = None,
+        snapshot: tuple[ExecutionState, tuple[StoredRecord, ...], int] | None = None,
     ) -> _RuntimeRegistration:
         """Build the immutable worker input from trusted declarations only."""
 
@@ -942,7 +973,9 @@ class SessionDriver:
             config,
             extra_capabilities=self.capabilities,
         )
-        supports = tuple(sorted(set(supports) | set(self._worker.support.capabilities)))
+        counting_capability = self._counting_capability(agent, config)
+        if counting_capability is not None:
+            supports = (*supports, counting_capability)
         worker_level = max(
             self._worker.support.level,
             _static_worker_requirement_level(
@@ -952,12 +985,26 @@ class SessionDriver:
                 extra_capabilities=self.capabilities,
             ),
         )
-        self._require_session_support(
-            requirements,
-            level=worker_level,
-            handler_version=handler_version,
-            capabilities=supports,
-        )
+        if resume_requirements is not None:
+            self._require_session_support(
+                resume_requirements,
+                level=worker_level,
+                handler_version=handler_version,
+                capabilities=supports,
+            )
+        supports = tuple(sorted(set(supports) | set(self._worker.support.capabilities)))
+        if resume_requirements is None:
+            self._require_session_support(
+                requirements,
+                level=worker_level,
+                handler_version=handler_version,
+                capabilities=supports,
+            )
+        if snapshot is not None and snapshot[0].turns and config.shared_state is None:
+            prior = project_result(self.store, sid, next(reversed(snapshot[0].turns)), snapshot=snapshot)
+            config = replace(config, shared_state=prior.raw_result.shared_state)
+        if task is not None and config.shared_state is not None:
+            task = replace(task, initial_shared_state=dict(config.shared_state))
         self._ensure_static_worker_support(
             level=worker_level,
             capabilities=supports,
@@ -972,6 +1019,7 @@ class SessionDriver:
             requirements=requirements,
             observer=config.stream,
             armed=armed,
+            counting_capability=counting_capability,
         )
 
     def _runtime_for_session(
@@ -1026,6 +1074,9 @@ class SessionDriver:
             runtime.config,
             extra_capabilities=self.capabilities,
         )
+        counting_capability = self._counting_capability(runtime.agent, runtime.config, runtime.resolved)
+        if counting_capability is not None:
+            supports = (*supports, counting_capability)
         supports = tuple(sorted(set(supports) | set(self._worker.support.capabilities)))
         worker_level = max(
             self._worker.support.level,
@@ -1050,6 +1101,7 @@ class SessionDriver:
             requirements=requirements,
             observer=runtime.config.stream,
             armed=armed,
+            counting_capability=counting_capability,
         )
         self._runtimes[sid] = registration
         return registration
@@ -2566,6 +2618,23 @@ class SessionDriver:
     def _heartbeat_store(self):
         return self.store.heartbeat_store()
 
+    def _draft_resume_snapshot(self, sid: str) -> tuple[_RoutingCache, tuple[ExecutionState, tuple[StoredRecord, ...], int]]:
+        """Capture execution routing and the projection prefix at the same locked cut."""
+        if not self._execution_capable:
+            raise Conflict("this SessionDriver cannot resume execution")
+        sql = cast(Any, self.store)
+        with self.store.atomic():
+            row = sql._require_live(sid, for_update=True)
+            sql._require_reader_row(row)
+            prefix = sql._prefix(sid, row, require_worker=False)
+            state = prefix.reducer.snapshot()
+            if state.closed or state.archived:
+                raise RuntimeError("session is closed or archived")
+            if sql._draft_worker_rejects_w3(prefix):
+                raise UnsupportedFeatureLevel("draft compaction counting worker cannot resume a W3 session")
+            routing = sql._require_routing_cache(sid, row, prefix=prefix)
+            return routing, (state, prefix.records, prefix.inbox_seq)
+
     def start(
         self,
         sid: str,
@@ -2635,16 +2704,8 @@ class SessionDriver:
         selected_handler = self._handler_version(handler_version)
         if content is not None and existing_registration is not None and not existing_registration.armed:
             raise Conflict("session already has an active RunHandle")
-        if state.turns and config.shared_state is None:
-            prior = project_result(
-                self.store,
-                sid,
-                next(reversed(state.turns)),
-                snapshot=(state, source_records, inbox_seq),
-            )
-            config = replace(config, shared_state=prior.raw_result.shared_state)
-        if task is not None and config.shared_state is not None:
-            task = replace(task, initial_shared_state=dict(config.shared_state))
+        draft_resume = content is None and self._worker.support.level == 4
+        has_resume_work = False
         if content is not None:
             if state.active_turn_id is not None or any(
                 entry.item.kind in {"user", "follow_up"} for entry in self.store.peek_inbox(sid)
@@ -2652,6 +2713,13 @@ class SessionDriver:
                 raise Conflict("session already has an active RunHandle or pending input")
             identity = input_id or uuid4().hex
             tid = f"{sid}/turn/{identity}"
+        elif draft_resume:
+            identity = None
+            routing, _ = self._draft_resume_snapshot(sid)
+            has_resume_work = routing.active_turn_id is not None or routing.next_input_id is not None
+            tid = routing.active_turn_id or (
+                f"{sid}/turn/{routing.next_input_id}" if routing.next_input_id else next(reversed(state.turns), "")
+            )
         else:
             identity = None
             queued = next(
@@ -2689,6 +2757,7 @@ class SessionDriver:
                         config,
                         task,
                         handler_version=selected_handler,
+                        snapshot=(state, source_records, inbox_seq),
                     )
                 )
 
@@ -2704,6 +2773,23 @@ class SessionDriver:
 
             else:
                 submission = None
+                if has_resume_work:
+
+                    def submission() -> None:
+                        routing, snapshot = self._draft_resume_snapshot(sid)
+                        if sid not in self._runtimes:
+                            registration = self._static_registration(
+                                sid,
+                                agent,
+                                config,
+                                task,
+                                handler_version=selected_handler,
+                                armed=True,
+                                resume_requirements=routing.requirements,
+                                snapshot=snapshot,
+                            )
+                            self._runtimes.setdefault(sid, registration)
+
             handle = RunHandle(self, sid, tid, None, consumer, handler_version=selected_handler)
             handle._pending_submission = submission
             handle._runtime_reservation = registration
@@ -2783,9 +2869,11 @@ class SessionDriver:
         registration: _RuntimeRegistration | None = None,
         ceiling: int | None = None,
     ) -> InboxItem:
-        """Attach the contract-41 requirement for one level-2 logical input."""
+        """Attach the trusted routing requirements for one logical input."""
 
-        if item.kind not in {"user", "follow_up", "model_selection"} or item.feature_level == 2:
+        if item.kind not in {"user", "follow_up", "model_selection"} or (
+            item.feature_level == 2 and item.kind != "model_selection"
+        ):
             return item
         if registration is None:
             registration = self._registration_for_cursor(sid)
@@ -2793,8 +2881,23 @@ class SessionDriver:
         route_level = routing.route_level
         if route_level is None:
             raise LedgerIntegrityError("verified routing cache has no route level")
-        registration_is_level_two = registration is not None and registration.requirements.level >= 2
-        if route_level < 2 and item.kind != "model_selection" and not (registration_is_level_two and ceiling >= 2):
+        if item.kind == "model_selection" and route_level == 4:
+            raise Conflict("model selection requires the retained counting turn to finish")
+        if item.feature_level == 2:
+            return item
+        counting_capability = (
+            registration.counting_capability
+            if ceiling >= 4
+            and registration is not None
+            and registration.session_id == sid
+            and not routing.has_model_selection
+            and item.kind != "model_selection"
+            else None
+        )
+        needs_bound = registration is not None and (
+            registration.requirements.level >= 2 or routing.requirements.level == 4 or counting_capability is not None
+        )
+        if route_level < 2 and item.kind != "model_selection" and not (needs_bound and ceiling >= 2):
             return item
         if route_level < 2 and item.kind == "model_selection" and (ceiling < 2 or routing.requirements.handler_version is None):
             raise UnsupportedFeatureLevel("model selection requires a level-2 session route with a bound handler")
@@ -2806,18 +2909,22 @@ class SessionDriver:
             raise Conflict("registered runtime handler does not match the current route")
         static_requirements = None
         if registration is not None:
+            extra_capabilities = self.capabilities if counting_capability is None else (*self.capabilities, counting_capability)
             static_requirements = static_session_requirements(
                 registration.agent,
                 registration.config,
                 registration.resolved,
-                level=2,
+                level=2 if counting_capability is None else 4,
                 handler_version=registration.handler_version,
-                extra_capabilities=self.capabilities,
+                extra_capabilities=extra_capabilities,
             )
         else:
             static_requirements = _session_requirements(self.store, sid)
+            static_requirements = _without_retained_counting(static_requirements, route_level=static_requirements.level)
+        # Only the input's trusted registration can add counting to its explicit bound.
+        route_requirements = _without_retained_counting(routing.requirements, route_level=route_level)
         session_requirements = _merge_registration_requirements(
-            routing.requirements,
+            route_requirements,
             registration,
             static_requirements=static_requirements,
         )
