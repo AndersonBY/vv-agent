@@ -145,7 +145,9 @@ def _content_mac(data_key: bytes, tenant_id: str, session_id: str, plaintext: by
         },
         "content MAC framing",
     )
-    return hmac.digest(data_key, framing + b"\0" + plaintext, hashlib.sha256).hex()
+    mac = hmac.new(data_key, framing + b"\0", hashlib.sha256)
+    mac.update(plaintext)
+    return mac.hexdigest()
 
 
 def _command_digest_framing(

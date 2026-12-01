@@ -18,6 +18,7 @@ import pytest
 from vv_agent.kernel import _content as content
 from vv_agent.kernel import _content_store as content_store_contract
 from vv_agent.kernel._canonical_json import canonical_json_bytes
+from vv_agent.kernel._content_sql import _content_mac
 from vv_agent.kernel._records import InboxItem, SessionSpec
 from vv_agent.session import content_store
 from vv_agent.session.content_reader import DurableContentReader, record_owner
@@ -91,6 +92,17 @@ def _count(store: Any, table: str, tenant_id: str = TENANT, session_id: str = SE
         f"SELECT COUNT(*) FROM {table} WHERE tenant_id=%s AND session_id=%s",
         (tenant_id, session_id),
     )[0]
+
+
+@pytest.mark.parametrize(
+    ("plaintext", "expected"),
+    [
+        (b"", "1d00a990ac945e552e58ee6597433b402362162a50052b81638e163df16f91e0"),
+        (b"\x00\xff" * (512 * 1024), "a23b432f1755e2e6312abeb8f16aa5127609d4d7b83e697ff2c704e61f93ae3d"),
+    ],
+)
+def test_content_mac_retains_framing_and_plaintext_bytes(plaintext: bytes, expected: str) -> None:
+    assert _content_mac(MASTER_KEY, "租户", "会话", plaintext) == expected
 
 
 def test_sqlite_file_round_trip_survives_reopen_and_rejects_other_owner(tmp_path: Path) -> None:
