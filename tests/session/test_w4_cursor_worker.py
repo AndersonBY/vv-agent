@@ -907,6 +907,14 @@ def test_status_wait_held_steer_does_not_starve_background_child(tmp_path: Path,
             ],
         )
 
+    def finish_after_child_delivery(request):
+        # The status tool can observe a terminal child before the worker
+        # delivers its notification. A late notification needs another cycle.
+        assert any(
+            isinstance(message.content, str) and message.content.startswith("Child completed: ") for message in request.messages
+        )
+        return LLMResponse("parent observed child")
+
     provider = routed(
         [
             LLMResponse(
@@ -925,6 +933,7 @@ def test_status_wait_held_steer_does_not_starve_background_child(tmp_path: Path,
             ),
             status_step,
             LLMResponse("parent observed child"),
+            finish_after_child_delivery,
         ],
         [LLMResponse("", [ToolCall("wait", "background_child", {})]), LLMResponse("child done")],
     )

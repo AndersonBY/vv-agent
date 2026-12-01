@@ -51,6 +51,27 @@ def test_real_driver_recovery(sim_database, scenario):
             assert raw_retry._payload["idempotency_key"] == operation.attempts[1].plan.payload["idempotency_key"]
 
 
+def test_postgres_observer_keeps_its_own_statement_timeout(sim_database):
+    if not isinstance(sim_database, str):
+        pytest.skip("PostgreSQL uses a separate timeout for observer proof reads")
+    settings = "SELECT current_setting('statement_timeout'),current_setting('lock_timeout')"
+    with SimWorld(sim_database, seed=17) as world:
+        world.create()
+        observer = world.connection("observer")
+        worker = world.connection("worker/timeout-check")
+        assert observer._one(settings) == ("1s", "10ms")
+        assert worker._one(settings) == ("100ms", "10ms")
+
+        lease = worker.acquire("s", owner="timeout-check", ttl_ms=15_000)
+        assert lease is not None
+        with worker._bound_append(lease):
+            assert worker._one(settings) != ("100ms", "10ms")
+            assert observer._one(settings) == ("1s", "10ms")
+            world.check_ledger("s")
+        assert "I9" in world.covered
+        assert worker._one(settings) == ("100ms", "10ms")
+
+
 def test_future_input_postgres_wait_uses_bounded_budget(sim_database):
     if not isinstance(sim_database, str):
         pytest.skip("PostgreSQL keeps the production wall clock")

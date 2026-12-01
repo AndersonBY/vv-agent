@@ -357,7 +357,9 @@ class SimWorld:
                 allow_unsigned=self.ledger_signer is None,
             )
             if not isinstance(raw_store, SQLiteStore) and self.postgres_runtime_ready:
-                self._set_postgres_runtime_timeouts(raw_store)
+                # Ledger and replay observations run outside the participant retry loop.
+                statement_timeout = "1s" if participant == "observer" else "100ms"
+                self._set_postgres_runtime_timeouts(raw_store, statement_timeout=statement_timeout)
             elif not isinstance(raw_store, SQLiteStore):
                 raw_store._rows("SELECT set_config('lock_timeout','0',false),set_config('statement_timeout','0',false)")
             store = wrap_fixture_store(raw_store, self.content_provider, cipher=self.content_cipher)
@@ -500,8 +502,11 @@ class SimWorld:
         )
 
     @staticmethod
-    def _set_postgres_runtime_timeouts(store):
-        store._rows("SELECT set_config('lock_timeout','10ms',false),set_config('statement_timeout','100ms',false)")
+    def _set_postgres_runtime_timeouts(store, *, statement_timeout="100ms"):
+        store._rows(
+            "SELECT set_config('lock_timeout','10ms',false),set_config('statement_timeout',%s,false)",
+            (statement_timeout,),
+        )
 
     def install_write_observer(self):
         """Per-world patch restored by ExitStack; no production files are changed."""

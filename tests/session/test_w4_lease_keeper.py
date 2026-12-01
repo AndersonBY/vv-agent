@@ -753,6 +753,42 @@ def test_close_rejects_inflight_renewal_that_does_not_stop(tmp_path, monkeypatch
     heartbeat.close()
 
 
+def test_sqlite_heartbeat_retains_committed_renewal_after_wall_clock_moves_back(tmp_path):
+    wall_ms = 10_000
+
+    class Clock(SystemClock):
+        def now_ms(self):
+            return wall_ms
+
+    clock = Clock()
+    path = tmp_path / "wall-clock.sqlite"
+    with open_store(path, clock=clock) as writer:
+        writer.install_schema()
+        create_sessions(writer, "s")
+        lease = acquire_fixture_lease(writer, "s", owner="owner", ttl_ms=4_000)
+        assert lease is not None
+        heartbeat = _LeaseHeartbeat(lease, writer.heartbeat_store, 4_000, 0.04, clock=clock)
+        with writer.heartbeat_store() as renewal:
+            wall_ms = 10_100
+            first = heartbeat.poll(renewal)
+            wall_ms = 10_050
+            after_clock_step = heartbeat.poll(renewal)
+            assert after_clock_step.db_now_ms < first.db_now_ms
+            assert after_clock_step.lease.expires_at_ms < first.lease.expires_at_ms
+            assert writer.lease_status("s")[2] == 4_000
+
+            wall_ms = 10_150
+            heartbeat.heartbeat_once(renewal)
+            assert heartbeat.lease.expires_at_ms == 14_150
+            assert heartbeat.latest_poll is not None and heartbeat.latest_poll.db_now_ms == wall_ms
+
+            assert writer.release(heartbeat.lease)
+            successor = acquire_fixture_lease(writer, "s", owner="successor", ttl_ms=4_000)
+            assert successor is not None and successor.epoch > heartbeat.lease.epoch
+            with pytest.raises(LeaseLost, match="expired or fenced"):
+                heartbeat.heartbeat_once(renewal)
+
+
 def test_latest_poll_is_one_snapshot_and_controls_cannot_cancel_new_token():
     class Clock:
         def now_ms(self):
