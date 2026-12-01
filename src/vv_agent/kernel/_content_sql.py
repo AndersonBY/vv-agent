@@ -295,6 +295,28 @@ def _read_ciphertext(
     return inline
 
 
+def _decrypt_verified_content(
+    cipher: ContentCipher,
+    data_key: bytes,
+    tenant_id: str,
+    session_id: str,
+    ref: ContentRef,
+    nonce: bytes,
+    ciphertext: bytes,
+) -> bytes:
+    plaintext = cipher.decrypt(
+        data_key,
+        nonce,
+        ciphertext,
+        _content_aad(tenant_id, session_id, ref.content_id, ref.key_id, ref.mac, ref.size, ref.labels),
+    )
+    if len(plaintext) != ref.size:
+        raise ContentIntegrityError("content size does not match its reference")
+    if not hmac.compare_digest(_content_mac(data_key, tenant_id, session_id, plaintext), ref.mac):
+        raise ContentIntegrityError("content failed HMAC authentication")
+    return plaintext
+
+
 class _SessionKeyMissing(ContentUnavailable):
     pass
 
@@ -546,25 +568,7 @@ class _ContentReadFrame:
             if not isinstance(data_key, bytes) or len(data_key) != _DATA_KEY_BYTES:
                 raise KeyUnavailable("session data key has an invalid size")
             self._data_key = data_key
-        plaintext = self._cipher.decrypt(
-            self._data_key,
-            nonce,
-            encrypted,
-            _content_aad(
-                tenant_id,
-                session_id,
-                ref.content_id,
-                ref.key_id,
-                ref.mac,
-                ref.size,
-                ref.labels,
-            ),
-        )
-        if len(plaintext) != ref.size:
-            raise ContentIntegrityError("content size does not match its reference")
-        actual_mac = _content_mac(self._data_key, tenant_id, session_id, plaintext)
-        if not hmac.compare_digest(actual_mac, ref.mac):
-            raise ContentIntegrityError("content failed HMAC authentication")
+        plaintext = _decrypt_verified_content(self._cipher, self._data_key, tenant_id, session_id, ref, nonce, encrypted)
         if not self._validate_each_read:
             return self._cache_plaintext(
                 ref,
@@ -1262,25 +1266,7 @@ class CoreSQLContentStore:
                 self._object_content, tenant_id, session_id, ref, nonce, ciphertext, locator, budget=budget
             )
         data_key = self._unwrap(tenant_id, session_id, key)
-        plaintext = self._cipher.decrypt(
-            data_key,
-            nonce,
-            encrypted,
-            _content_aad(
-                tenant_id,
-                session_id,
-                stored.content_id,
-                stored.key_id,
-                stored.mac,
-                stored.size,
-                stored.labels,
-            ),
-        )
-        if len(plaintext) != ref.size:
-            raise ContentIntegrityError("content size does not match its reference")
-        actual_mac = _content_mac(data_key, tenant_id, session_id, plaintext)
-        if not hmac.compare_digest(actual_mac, ref.mac):
-            raise ContentIntegrityError("content failed HMAC authentication")
+        plaintext = _decrypt_verified_content(self._cipher, data_key, tenant_id, session_id, stored, nonce, encrypted)
         with self._read_snapshot():
             current = self._bound_content(tenant_id, session_id, ref)
             if current != binding:

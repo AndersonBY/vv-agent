@@ -233,6 +233,12 @@ def _verify_journal_definition(connection: Connection[Any], identity: JournalIde
 
 
 def _restore_journal_digest(connection: Connection[Any], *, identity: JournalIdentity, tenant_id: str) -> str:
+    return _restore_journal_snapshot(connection, identity=identity, tenant_id=tenant_id)[0]
+
+
+def _restore_journal_snapshot(
+    connection: Connection[Any], *, identity: JournalIdentity, tenant_id: str
+) -> tuple[str, tuple[Allocation, ...]]:
     """Read one dedicated journal snapshot for a host already holding its restore fence."""
     from psycopg import Error
     from psycopg.pq import TransactionStatus
@@ -289,7 +295,7 @@ def _restore_journal_digest(connection: Connection[Any], *, identity: JournalIde
                 f'SELECT {_KEY_COLUMNS} FROM {_KEY_TABLE} ORDER BY provider_instance_id COLLATE "C",key_id COLLATE "C"',
             )
             # Pins are signed 64-bit SQL integers and can exceed the canonical JSON safe integer range.
-            return canonical_json_sha256(
+            digest = canonical_json_sha256(
                 [
                     "vv-agent/S1/postgres-restore-journal/v1",
                     _VERSION,
@@ -300,8 +306,25 @@ def _restore_journal_digest(connection: Connection[Any], *, identity: JournalIde
                     [(*owner, state, str(pin), evidence) for *owner, state, pin, evidence in key_intents],
                 ]
             )
+            return digest, _allocations_from_rows(identity, allocations)
     except (Error, ValueError):
         raise ContentUnavailable("restore journal evidence is unavailable") from None
+
+
+def _allocations_from_rows(identity: JournalIdentity, rows: list[tuple[Any, ...]]) -> tuple[Allocation, ...]:
+    return tuple(
+        Allocation(
+            identity.journal_id,
+            allocation_id,
+            state,
+            pin,
+            AllocationOwner(*owner) if owner[0] is not None else None,
+            etag,
+            delete_confirmed,
+            put_confirmed,
+        )
+        for allocation_id, state, pin, etag, delete_confirmed, put_confirmed, *owner in rows
+    )
 
 
 def _install_role(connection: Connection[Any], login: str, role: JournalRole, identity: JournalIdentity) -> None:
@@ -527,19 +550,7 @@ class PostgresAllocationJournal:
             raise ContentUnavailable(f"allocation journal is unavailable ({state})") from None
 
     def _allocations(self, rows: list[tuple[Any, ...]]) -> tuple[Allocation, ...]:
-        return tuple(
-            Allocation(
-                self._identity.journal_id,
-                allocation_id,
-                state,
-                pin,
-                AllocationOwner(*owner) if owner[0] is not None else None,
-                etag,
-                delete_confirmed,
-                put_confirmed,
-            )
-            for allocation_id, state, pin, etag, delete_confirmed, put_confirmed, *owner in rows
-        )
+        return _allocations_from_rows(self._identity, rows)
 
     def _get(self, connection: Connection[Any], allocation_id: bytes, *, lock: bool = False) -> Allocation | None:
         suffix = " FOR UPDATE" if lock else ""

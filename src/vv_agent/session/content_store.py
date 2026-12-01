@@ -13,7 +13,7 @@ import os
 import secrets
 import sqlite3
 from collections.abc import Iterator
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import RLock
@@ -21,8 +21,9 @@ from threading import RLock
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from vv_agent.kernel._canonical_json import canonical_json_bytes
+from vv_agent.kernel._canonical_json import canonical_json_bytes, canonical_json_sha256, validate_sha256
 from vv_agent.kernel._content import (
+    _EXACT_KEY_ID,
     _EXACT_KEY_ID_PREFIX,
     ContentBindingMismatch,
     ContentIntegrityError,
@@ -52,6 +53,47 @@ _DATA_KEY_BYTES = 32
 _NONCE_BYTES = 12
 _KEY_WRAP_PREFIX = b"vv-agent/S1/key-wrap/v1\0"
 _KEY_STATE_ENV = "VV_AGENT_LOCAL_KEY_STATE"
+
+
+def _restore_provider_digest(state_path: Path, *, provider_instance_id: str) -> str:
+    """Read the full state of a dedicated development provider under the host restore fence."""
+    try:
+        with closing(sqlite3.connect(state_path.absolute().as_uri() + "?mode=ro", uri=True, timeout=1.0)) as connection:
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN")
+            if connection.execute("SELECT singleton,instance_id FROM local_exact_key_state").fetchall() != [
+                (1, provider_instance_id)
+            ]:
+                raise ContentUnavailable("restore provider instance does not match")
+            [(singleton, fingerprint)] = connection.execute(
+                "SELECT singleton,master_fingerprint FROM local_content_key_state"
+            ).fetchall()
+            if singleton != 1 or connection.execute("SELECT 1 FROM local_content_keys LIMIT 1").fetchone() is not None:
+                raise ContentUnavailable("restore requires a dedicated exact-key provider")
+
+            inventory = []
+            for key_id, binding, evidence_id in connection.execute(
+                "SELECT key_id,binding,evidence_id FROM local_exact_keys ORDER BY key_id COLLATE BINARY"
+            ):
+                if (
+                    not isinstance(key_id, str)
+                    or _EXACT_KEY_ID.fullmatch(key_id) is None
+                    or not isinstance(binding, bytes)
+                    or len(binding) != _DATA_KEY_BYTES
+                    or (evidence_id is not None and (not isinstance(evidence_id, str) or not evidence_id.strip()))
+                ):
+                    raise ContentUnavailable("restore provider inventory is invalid")
+                inventory.append((key_id, binding.hex(), evidence_id))
+            return canonical_json_sha256(
+                [
+                    "vv-agent/S1/local-restore-provider/v1",
+                    validate_sha256(provider_instance_id, "provider instance"),
+                    validate_sha256(fingerprint, "provider master fingerprint"),
+                    inventory,
+                ]
+            )
+    except (sqlite3.Error, ValueError):
+        raise ContentUnavailable("restore provider evidence is unavailable") from None
 
 
 def _key_wrap_aad(tenant_id: str, session_id: str, key_id: str, *, provider_instance_id: str | None = None) -> bytes:

@@ -15,6 +15,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from vv_agent.kernel._content import (
     ContentCleanupUnavailable,
+    ContentIntegrityError,
     ContentRef,
     ContentUnavailable,
     KeyDestroyOutcome,
@@ -33,13 +34,14 @@ from vv_agent.session._postgres_allocation_journal import (
     PostgresAllocationJournal,
     PostgresObjectJournal,
     _restore_journal_digest,
+    _restore_journal_snapshot,
 )
 from vv_agent.session._restore_generation import _RestoreEvidence, _RestoreGenerationRegister, _RestoreManifest
 from vv_agent.session._s3_transport import _S3TransportTimeout
 from vv_agent.session.content_runtime import SESSION_WORKSPACE, ContentRuntimeUnavailable
-from vv_agent.session.content_store import LocalKeyProvider
+from vv_agent.session.content_store import LocalKeyProvider, _restore_provider_digest
 from vv_agent.session.deletion import SessionDeletionStore
-from vv_agent.session.ledger import Ed25519LedgerSigner
+from vv_agent.session.ledger import Ed25519LedgerSigner, Ed25519LedgerVerifier
 from vv_agent.session.postgres import PostgresContentStore, PostgresStore
 from vv_agent.session.records import InboxItem
 from vv_agent.session.s3_content import CiphertextTemporarilyUnavailable, S3ProcessTransport
@@ -218,7 +220,9 @@ def object_primary(database, postgres_admin_dsn, rustfs, tmp_path, request):
                     manifest = replace(manifest, signature=signing_key.sign(manifest.signing_bytes()))
                     register.seal(manifest)
                     generation = (register, register.activate(manifest, target_id=target_id, observed=evidence))
-                    request.getfixturevalue("publication_authority").update(path=path, generation=generation)
+                    request.getfixturevalue("publication_authority").update(
+                        path=path, generation=generation, signing_key=signing_key, journal_dsn=journal_dsn
+                    )
                     with (
                         PostgresStore.schema_admin_standalone(database) as other_owner,
                         pytest.raises(ContentUnavailable, match="does not identify this publication target"),
@@ -479,12 +483,17 @@ def test_postgres_s3_activation_rejects_provider_snapshot_with_current_signed_he
             assert provider._verify_exact_retirement(intent.intent) is None
             with closing(sqlite3.connect(snapshot_path)) as snapshot:
                 provider._state_connection().backup(snapshot)
+            provider_id = objects.provider_instance_id
+            before_retirement = _restore_provider_digest(provider._state_path, provider_instance_id=provider_id)
 
             # An acknowledged provider retirement can precede journal confirmation.
             retired = provider._retire_exact_key(intent.intent)
             assert retired.evidence_id is not None
             assert provider._verify_exact_retirement(intent.intent) == retired.evidence_id
             assert store.verify_ledger("root", expected_head=expected_head) == expected_head
+            assert objects.journal.key_intents_for_admission(TENANT, "root", "root", "session/create") == (intent,)
+            assert _restore_provider_digest(snapshot_path, provider_instance_id=provider_id) == before_retirement
+            assert _restore_provider_digest(provider._state_path, provider_instance_id=provider_id) != before_retirement
             with pytest.raises(KeyUnavailable):
                 driver.read_record_content("root", 1, workspace, slot=SESSION_WORKSPACE)
             before = inspector.list_objects_v2(Bucket=bucket)["Contents"]
@@ -504,6 +513,143 @@ def test_postgres_s3_activation_rejects_provider_snapshot_with_current_signed_he
 def _pending_publication(path):
     with closing(sqlite3.connect(path)) as authority:
         return authority.execute("SELECT pending FROM restore_generation").fetchone()[0]
+
+
+@pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
+def test_sealed_postgres_backup_requires_current_storage_evidence(
+    object_primary, publication_authority, postgres_admin_dsn, monkeypatch
+):
+    import psycopg
+    from psycopg import sql
+    from psycopg.conninfo import make_conninfo
+
+    owner, dsn, foreign_dsn, provider, objects, transport, _, _ = object_primary
+    register, active = publication_authority["generation"]
+    signing_key = publication_authority["signing_key"]
+    ledger_key = Ed25519PrivateKey.generate()
+    input_key = Ed25519PrivateKey.generate()
+    deletion_key = Ed25519PrivateKey.generate()
+    ledger_public = {"retained-ledger": ledger_key.public_key()}
+    input_public = {"input-ledger": input_key.public_key()}
+    deletion_public = {"deletion-ledger": deletion_key.public_key()}
+    verifier = Ed25519LedgerVerifier({**ledger_public, **input_public, **deletion_public})
+    open_store = partial(PostgresStore.s3_tenant_standalone, objects=objects, key_provider=provider)
+    ticket = None
+
+    def check_fence():
+        if ticket is None:
+            register._require_active(active, scope=(objects.journal.identity.database_id, TENANT), target_id=active.target_id)
+        else:
+            assert register.seal_ticket() == ticket
+
+    def observe_objects(primary, allocations):
+        return PostgresStore._restore_object_digest(
+            primary,
+            objects=objects,
+            provider=provider,
+            allocations=allocations,
+            deadline_ns=monotonic_ns() + 20_000_000_000,
+            check_fence=check_fence,
+        )
+
+    def observe(candidate_dsn):
+        with (
+            psycopg.connect(candidate_dsn, autocommit=True) as primary,
+            psycopg.connect(publication_authority["journal_dsn"], autocommit=True) as journal,
+        ):
+            journal_digest, allocations = _restore_journal_snapshot(journal, identity=objects.journal.identity, tenant_id=TENANT)
+            return _RestoreEvidence(
+                primary=PostgresStore._restore_primary_digest(primary, objects=objects, verifier=verifier),
+                journal=journal_digest,
+                provider=_restore_provider_digest(provider._state_path, provider_instance_id=objects.provider_instance_id),
+                objects=observe_objects(primary, allocations),
+            )
+
+    with open_store(dsn) as store, closing(SessionDriver(store=store)) as driver:
+        store.configure_input_admission(Ed25519LedgerSigner("retained-ledger", ledger_key))
+        driver.create("retained", "/retained")
+        stale = observe(dsn)
+        store.configure_input_admission(Ed25519LedgerSigner("input-ledger", input_key, retired_keys=ledger_public))
+        assert not driver.push("retained", InboxItem("durable", "user", {"content": "retained after backup"})).replayed
+        (retained_input,) = store.peek_inbox("retained")
+        ref = ContentRef.from_dict(retained_input.item.payload["content"])
+        assert driver.read_input_content("retained", "durable", ref) == "retained after backup"
+        driver.create("purged", "/purged")
+        actor = Principal.from_dict(store.read("purged").records[0].record.payload["principal"])
+        store.configure_input_admission(
+            Ed25519LedgerSigner("deletion-ledger", deletion_key, retired_keys={**ledger_public, **input_public})
+        )
+        deletion = SessionDeletionStore(store, PostgresContentStore(store, provider))
+        assert deletion.purge_session(TENANT, "purged", actor=actor).authenticity == "signed"
+        assert not store._rows("SELECT 1 FROM sk_session WHERE session_id='purged'")
+
+    ticket = register.drain(active)
+    current = observe(dsn)
+    with (
+        psycopg.connect(dsn, autocommit=True) as primary,
+        psycopg.connect(publication_authority["journal_dsn"], autocommit=True) as journal,
+    ):
+        for incomplete_keys in ({**ledger_public, **deletion_public}, {**ledger_public, **input_public}):
+            with pytest.raises(ContentUnavailable, match="primary evidence could not be verified"):
+                PostgresStore._restore_primary_digest(primary, objects=objects, verifier=Ed25519LedgerVerifier(incomplete_keys))
+        with primary.transaction(), pytest.raises(ContentUnavailable, match="idle tenant connection"):
+            PostgresStore._restore_primary_digest(primary, objects=objects, verifier=verifier)
+        _, allocations = _restore_journal_snapshot(journal, identity=objects.journal.identity, tenant_id=TENANT)
+        with pytest.raises(ContentUnavailable, match="independent owner evidence"):
+            observe_objects(primary, allocations[1:])
+        with pytest.raises(ContentUnavailable, match="unconfirmed object"):
+            observe_objects(primary, (replace(allocations[0], put_confirmed=False), *allocations[1:]))
+
+        execute = transport.execute
+
+        def fault_read(request, *, lost, **kwargs):
+            reply = execute(request, **kwargs)
+            if request.operation == "get_object":
+                if lost:
+                    raise _S3TransportTimeout(may_have_dispatched=True)
+                assert reply.body
+                reply = replace(reply, body=bytes([reply.body[0] ^ 1]) + reply.body[1:])
+            return reply
+
+        with monkeypatch.context() as patch:
+            for lost, error in ((True, CiphertextTemporarilyUnavailable), (False, ContentIntegrityError)):
+                patch.setattr(transport, "execute", partial(fault_read, lost=lost))
+                with pytest.raises(error):
+                    observe_objects(primary, allocations)
+    with (
+        psycopg.connect(foreign_dsn, autocommit=True) as foreign,
+        pytest.raises(ContentUnavailable, match="primary evidence could not be verified"),
+    ):
+        PostgresStore._restore_primary_digest(foreign, objects=objects, verifier=verifier)
+
+    source_database = owner.connection.info.dbname
+    owner.connection.close()
+    backup = f"vvsk_backup_{uuid4().hex}"
+    backup_admin = make_conninfo(postgres_admin_dsn, dbname=backup)
+    backup_tenant = make_conninfo(dsn, dbname=backup)
+    with psycopg.connect(postgres_admin_dsn, autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE DATABASE {} TEMPLATE {}").format(sql.Identifier(backup), sql.Identifier(source_database)))
+        try:
+            with PostgresStore.schema_admin_standalone(backup_admin) as candidate:
+                observed = observe(backup_tenant)
+                assert observed == current
+                assert register.seal_ticket() == ticket
+                target_id = candidate._s3_publication_target_id()
+                manifest = _RestoreManifest(objects.journal.identity.database_id, TENANT, ticket, target_id, current, b"")
+                manifest = replace(manifest, signature=signing_key.sign(manifest.signing_bytes()))
+                register.seal(manifest)
+                for component in ("primary", "journal", "provider", "objects"):
+                    with pytest.raises(ContentUnavailable, match="component evidence"):
+                        register.activate(
+                            manifest, target_id=target_id, observed=replace(observed, **{component: getattr(stale, component)})
+                        )
+                with pytest.raises(ContentUnavailable, match="target or component evidence"):
+                    register.activate(manifest, target_id=active.target_id, observed=observed)
+                assert register.activate(manifest, target_id=target_id, observed=observed).generation > active.generation
+                with pytest.raises(ContentUnavailable, match="original current primary"), open_store(backup_tenant):
+                    pytest.fail("evidence for a backup granted its tenant the original live activation")
+        finally:
+            admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(backup)))
 
 
 @pytest.mark.parametrize("object_primary", ["retirement"], indirect=True)

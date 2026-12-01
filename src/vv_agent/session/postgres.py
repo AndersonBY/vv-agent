@@ -5,16 +5,33 @@ from __future__ import annotations
 import secrets
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from hashlib import sha256
 from os import getpid
 from time import monotonic_ns
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, LiteralString
 
-from vv_agent.kernel._canonical_json import canonical_json_sha256
-from vv_agent.kernel._content import ContentUnavailable, KeyProvider
+from vv_agent.kernel._canonical_json import canonical_json_bytes, canonical_json_sha256
+from vv_agent.kernel._content import (
+    ContentLifecycleError,
+    ContentUnavailable,
+    KeyProvider,
+    SessionHead,
+    TombstoneState,
+    WrappedDataKey,
+)
+from vv_agent.kernel._content_sql import _content_columns_prefixed, _content_from_row, _decrypt_verified_content, _key_from_row
+from vv_agent.kernel._content_store import ContentState, SessionKeyState
 from vv_agent.kernel._external_content import _PostgresObjectContent
 from vv_agent.kernel._postgres import CLOCK as CLOCK
 from vv_agent.kernel._postgres import DDL as DDL
-from vv_agent.kernel._postgres import UNBOUND_INTERNAL_BINDING, CorePostgresContentStore, RuntimeBinding, _read_runtime_binding
+from vv_agent.kernel._postgres import (
+    SCHEMA_FINGERPRINT,
+    SESSION_TABLES,
+    UNBOUND_INTERNAL_BINDING,
+    CorePostgresContentStore,
+    RuntimeBinding,
+    _read_runtime_binding,
+)
 from vv_agent.kernel._postgres import PostgresStore as CorePostgresStore
 from vv_agent.kernel._postgres import _connection_conninfo as _connection_conninfo
 from vv_agent.kernel._sql import LedgerIntegrityError, _level
@@ -24,7 +41,7 @@ from ._s3_transport import _S3Transport
 from ._sqlite_allocation_issuer import _SQLiteAllocationIssuer
 from .content_store import AESGCMCipher, LocalKeyProvider
 from .reducer import Fold
-from .s3_content import S3CiphertextStore, _allocation_root
+from .s3_content import _LOCATOR_VERSION, S3CiphertextStore, _allocation_root
 from .sql import SQLSessionTx, SQLStore
 
 if TYPE_CHECKING:
@@ -32,11 +49,26 @@ if TYPE_CHECKING:
 
     from psycopg import Connection
 
+    from vv_agent.kernel._allocation_journal import Allocation
+    from vv_agent.kernel._sql import LedgerSigner
+
     from ._postgres_allocation_journal import PostgresObjectJournal
     from ._restore_generation import _RestoreActivation, _RestoreGenerationRegister
 
 
 _SETTINGS_LOCK_VIEW = "vv_settings_ceiling"
+_RESTORE_PRIMARY_ORDER: dict[str, LiteralString] = {
+    "sk_checkpoint": ",seq",
+    "sk_commit": ',commit_id COLLATE "C"',
+    "sk_consumer": ',consumer COLLATE "C"',
+    "sk_content": ',content_id COLLATE "C"',
+    "sk_content_link": ',record_seq,input_id COLLATE "C",slot COLLATE "C"',
+    "sk_inbox": ",input_seq",
+    "sk_record": ",seq",
+    "sk_session": "",
+    "sk_session_key": "",
+    "sk_tombstone": "",
+}
 
 
 class PostgresStore(CorePostgresStore, SQLStore):
@@ -166,6 +198,172 @@ class PostgresStore(CorePostgresStore, SQLStore):
                     recovery,
                 ]
             )
+
+    @classmethod
+    @contextmanager
+    def _restore_snapshot(cls, connection: Connection[Any], objects: _PostgresObjectContent) -> Iterator[PostgresStore]:
+        from psycopg.pq import TransactionStatus
+
+        if connection.info.transaction_status != TransactionStatus.IDLE:
+            raise ContentUnavailable("restore evidence requires an idle tenant connection")
+        tenant_id = objects.journal.tenant_id
+        with connection.transaction():
+            connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            connection.execute("SET LOCAL row_security = on")
+            store = cls(connection, tenant_id=tenant_id)
+            connection.execute("SELECT set_config('vv.tenant_id',%s,true)", (tenant_id,))
+            store._verify_object_journal(objects.journal, objects._binding_digest())
+            yield store
+
+    @classmethod
+    def _restore_primary_digest(
+        cls, connection: Connection[Any], *, objects: _PostgresObjectContent, verifier: LedgerSigner
+    ) -> str:
+        """Verify one authenticated tenant snapshot while the host holds the restore fence."""
+        from psycopg import Error, sql
+        from psycopg.rows import tuple_row
+
+        tenant_id = objects.journal.tenant_id
+        try:
+            with cls._restore_snapshot(connection, objects) as store:
+                store.configure_input_admission(verifier)
+
+                sessions = dict(store._rows("SELECT session_id,deletion_state FROM sk_session WHERE tenant_id=%s", (tenant_id,)))
+                if store._rows(
+                    "SELECT 1 FROM sk_inbox i JOIN sk_session s USING(tenant_id,session_id) "
+                    "WHERE i.tenant_id=%s AND i.input_seq>s.inbox_seq LIMIT 1",
+                    (tenant_id,),
+                ):
+                    raise ContentUnavailable("restore primary inbox exceeds its signed admission inventory")
+                heads = {session_id: store.verify_ledger(session_id) for session_id in sessions}
+                for (session_id,) in store._rows("SELECT session_id FROM sk_tombstone WHERE tenant_id=%s", (tenant_id,)):
+                    tombstone = store._tombstone(session_id)
+                    if (
+                        tombstone is None
+                        or tombstone.state is not TombstoneState.COMPLETE
+                        or sessions.get(session_id) not in {None, "forgotten"}
+                    ):
+                        raise ContentUnavailable("restore primary deletion evidence is incomplete")
+                    final_seq, chain_digest = heads.get(session_id, (tombstone.final_seq, tombstone.chain_digest))
+                    head = SessionHead(tenant_id, session_id, final_seq, chain_digest, tombstone.key_id)
+                    tombstone.verify(head, verifier)
+
+                settings = store._one("SELECT storage_major,write_level,database_id,object_journal_binding FROM sk_settings")
+                table_digests = {}
+                for table in sorted(SESSION_TABLES):
+                    order = _RESTORE_PRIMARY_ORDER[table]
+                    query = sql.SQL('SELECT * FROM {} WHERE tenant_id=%s ORDER BY session_id COLLATE "C"{}').format(
+                        sql.Identifier(table), sql.SQL(order)
+                    )
+                    digest = sha256()
+                    with connection.cursor("vv_restore_primary", row_factory=tuple_row) as cursor:
+                        cursor.execute(query, (tenant_id,))
+                        for row in cursor:
+                            # SQL integers can exceed the safe integer range of canonical JSON.
+                            values = [
+                                value.hex() if isinstance(value, bytes) else str(value) if type(value) is int else value
+                                for value in row
+                            ]
+                            digest.update(canonical_json_bytes(values) + b"\n")
+                    table_digests[table] = digest.hexdigest()
+                return canonical_json_sha256(
+                    ["vv-agent/S1/postgres-restore-primary/v1", SCHEMA_FINGERPRINT, tenant_id, settings, table_digests]
+                )
+        except (Error, ContentLifecycleError, TypeError, ValueError):
+            raise ContentUnavailable("restore primary evidence could not be verified") from None
+
+    @classmethod
+    def _restore_object_digest(
+        cls,
+        connection: Connection[Any],
+        *,
+        objects: _PostgresObjectContent,
+        provider: LocalKeyProvider,
+        allocations: tuple[Allocation, ...],
+        deadline_ns: int,
+        check_fence: Callable[[], None],
+    ) -> str:
+        """Authenticate the exact confirmed inventory under the caller's exclusive restore fence."""
+        storage = objects.objects
+        if not isinstance(storage, S3CiphertextStore) or storage._issuer is None:
+            raise ContentUnavailable("restore objects require a policy-managed S3 allocation issuer")
+        journal = objects.journal.identity
+        tenant_id = objects.journal.tenant_id
+        if not storage._uses_journal(objects.journal) or any(
+            entry.journal_id != journal.journal_id or entry.owner is None or entry.owner.tenant_id != tenant_id
+            for entry in allocations
+        ):
+            raise ContentUnavailable("restore objects require the complete confirmed tenant journal")
+        check_fence()
+        with provider._try_exact_key_state():
+            if provider._exact_key_provider_instance_id() != objects.provider_instance_id:
+                raise ContentUnavailable("restore objects require their exact key provider")
+        call_deadline = storage._transport_deadline(deadline_ns, monotonic_ns)
+        storage._require_unversioned(call_deadline)
+        issuer_digest = storage._issuer._restore_inventory_digest(allocations, deadline_ns=call_deadline)
+        expected = {_LOCATOR_VERSION + entry.allocation_id: entry.owner for entry in allocations}
+        with cls._restore_snapshot(connection, objects) as store:
+            rows = store._rows(
+                f"SELECT c.session_id,{_content_columns_prefixed('c')},"
+                "k.key_id,k.provider_id,k.wrapped_key,k.state,s.deletion_state,"
+                "EXISTS(SELECT 1 FROM sk_content_link l WHERE (l.tenant_id,l.session_id,l.content_id)="
+                "(c.tenant_id,c.session_id,c.content_id)) "
+                "FROM sk_content c LEFT JOIN sk_session s USING(tenant_id,session_id) "
+                "LEFT JOIN sk_session_key k USING(tenant_id,session_id) WHERE c.tenant_id=%s",
+                (tenant_id,),
+            )
+
+        cipher = AESGCMCipher()
+        bodies = []
+        for session_id, *content_and_key, lifecycle, linked in rows:
+            ref, state, nonce, inline, locator = _content_from_row(tuple(content_and_key[:-4]))
+            owner = expected.pop(locator, None) if locator is not None else None
+            if (
+                owner is None
+                or (owner.session_id, owner.content_id, owner.provider_instance_id, owner.key_id)
+                != (session_id, ref.content_id, objects.provider_instance_id, ref.key_id)
+                or lifecycle != "live"
+                or state is not ContentState.LIVE
+                or inline is not None
+                or not linked
+                or locator is None
+            ):
+                raise ContentUnavailable("restore object inventory does not match the live primary locators")
+            key = _key_from_row(tenant_id, session_id, tuple(content_and_key[-4:]))
+            if (key.provider_id, key.state, key.key_id) != (provider.provider_id, SessionKeyState.ACTIVE, ref.key_id):
+                raise ContentUnavailable("restore object key envelope does not match its primary locator")
+            encrypted = objects.get(
+                tenant_id,
+                session_id,
+                ref.content_id,
+                ref.key_id,
+                locator,
+                size=ref.size,
+                budget=(deadline_ns, monotonic_ns, check_fence),
+            )
+            with provider._try_exact_key_state():
+                key_bytes = provider.unwrap(
+                    tenant_id, session_id, WrappedDataKey(tenant_id, session_id, key.key_id, key.wrapped_key)
+                )
+            _decrypt_verified_content(cipher, key_bytes, tenant_id, session_id, ref, nonce, encrypted)
+            bodies.append((locator.hex(), sha256(encrypted).hexdigest()))
+        if expected:
+            raise ContentUnavailable("restore object inventory has unexpected journal placements")
+        check_fence()
+        if monotonic_ns() >= deadline_ns:
+            raise ContentUnavailable("restore object evidence deadline expired")
+        return canonical_json_sha256(
+            [
+                "vv-agent/S1/postgres-restore-objects/v1",
+                tenant_id,
+                journal.database_id,
+                journal.journal_id,
+                journal.namespace,
+                storage._storage_identity,
+                issuer_digest,
+                sorted(bodies),
+            ]
+        )
 
     def provision_s3_content(
         self,

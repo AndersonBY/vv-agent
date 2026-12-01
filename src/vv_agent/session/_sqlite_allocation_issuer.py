@@ -13,7 +13,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from vv_agent.kernel._allocation_journal import Allocation, AllocationOwner, JournalIdentity
-from vv_agent.kernel._canonical_json import canonical_json_bytes
+from vv_agent.kernel._canonical_json import canonical_json_bytes, canonical_json_sha256
 from vv_agent.kernel._content import ContentUnavailable
 
 from ._s3_allocation_policy import _S3AllocationPolicy
@@ -265,6 +265,50 @@ class _SQLiteAllocationIssuer:
                 raise ContentUnavailable("external allocation inventory has unconfirmed write retirement")
             policy.require(self._object_key(address) if state == "open" else None, deadline_ns=deadline_ns)
             return frozenset(row[0] for row in recorded if row[-1] == 1)
+
+    def _restore_inventory_digest(self, allocations: tuple[Allocation, ...], *, deadline_ns: int) -> str:
+        """Compare all live owner receipts under the host's separate restore fence."""
+        policy = self._policy
+        if policy is None:
+            raise ContentUnavailable("restore requires an independent allocation inventory")
+        with self._transaction() as connection:
+            address, stage = connection.execute("SELECT high_water,send_stage FROM issuer").fetchone()
+            if self._stable_policy_state(connection) != "closed" or stage != 2:
+                raise ContentUnavailable("restore allocation policy has an unsettled grant")
+            issued = set()
+            for entry in allocations:
+                if (
+                    entry.owner is None
+                    or not entry.put_confirmed
+                    or entry.state != "bound"
+                    or entry.delete_confirmed
+                    or not self._allocation_id(1) <= entry.allocation_id <= self._allocation_id(address)
+                ):
+                    raise ContentUnavailable("restore allocation inventory contains an unconfirmed object")
+                issued.add((entry.allocation_id, *_owner_digests(entry.owner), 1, 0))
+            recorded = set(
+                connection.execute(
+                    "SELECT allocation_id,session_scope,admission_scope,owner_digest,put_confirmed,absence_confirmed "
+                    "FROM allocation_owner"
+                )
+            )
+            if len(issued) != len(allocations) or recorded != issued:
+                raise ContentUnavailable("restore allocation inventory does not match its independent owner evidence")
+            erasures = connection.execute("SELECT scope,operation,key_id,evidence_id FROM scoped_erasure ORDER BY scope")
+            digest = canonical_json_sha256(
+                [
+                    "vv-agent/S1/s3-restore-issuer/v1",
+                    self.identity,
+                    str(address),
+                    [
+                        [allocation_id.hex(), session.hex(), admission.hex(), owner.hex()]
+                        for allocation_id, session, admission, owner, _, _ in sorted(recorded)
+                    ],
+                    [(scope.hex(), operation.hex(), key_id, evidence_id) for scope, operation, key_id, evidence_id in erasures],
+                ]
+            )
+            policy.require(None, deadline_ns=deadline_ns)
+        return digest
 
     def close_confirmed_grant(self, allocation_id: bytes, *, deadline_ns: int) -> None:
         if self._policy is None:

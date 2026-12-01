@@ -9,12 +9,13 @@ from multiprocessing import get_context
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
-from vv_agent.kernel._content import ContentUnavailable
+from vv_agent.kernel._content import ContentUnavailable, _ExactKeyIntent
 from vv_agent.session._restore_generation import (
     _RestoreEvidence,
     _RestoreGenerationRegister,
     _RestoreManifest,
 )
+from vv_agent.session.content_store import LocalKeyProvider, _restore_provider_digest
 
 _SCOPE = {"installation_id": "fixture-installation", "tenant_id": "fixture-tenant"}
 _EVIDENCE = _RestoreEvidence(*(sha256(component).hexdigest() for component in (b"primary", b"journal", b"provider", b"objects")))
@@ -72,6 +73,45 @@ def test_restore_generation_binds_scope_signer_target_and_all_evidence(generatio
         _activate(unavailable, manifest)
     assert not path.with_name("missing.sqlite").exists()
     assert _activate(_register(path, public_bytes), manifest).generation == 2
+
+
+def test_sealed_generation_requires_current_provider_inventory(generation, tmp_path):
+    _, _, register, signing_key, manifest = generation
+    current = tmp_path / "provider.sqlite"
+    older = tmp_path / "provider-backup.sqlite"
+    with closing(LocalKeyProvider(b"k" * 32, state_path=current)) as provider:
+        instance = provider._provision_exact_key_lifecycle()
+        intent = _ExactKeyIntent("s1-exact-key-" + "a" * 64, instance, _SCOPE["tenant_id"], "root", "root", "session/create")
+        provider._allocate_exact_key(intent)
+        with closing(sqlite3.connect(older)) as snapshot:
+            provider._state_connection().backup(snapshot)
+        old_digest = _restore_provider_digest(older, provider_instance_id=instance)
+        assert _restore_provider_digest(current, provider_instance_id=instance) == old_digest
+
+        provider._retire_exact_key(intent)
+        evidence = replace(_EVIDENCE, provider=_restore_provider_digest(current, provider_instance_id=instance))
+        assert _restore_provider_digest(older, provider_instance_id=instance) == old_digest != evidence.provider
+
+    manifest = _sign(replace(manifest, evidence=evidence), signing_key)
+    register.seal(manifest)
+    with pytest.raises(ContentUnavailable, match="component evidence"):
+        register.activate(manifest, target_id=manifest.target_id, observed=replace(evidence, provider=old_digest))
+    assert register.activate(manifest, target_id=manifest.target_id, observed=evidence).generation == 2
+
+
+def test_restore_provider_requires_available_dedicated_state(tmp_path):
+    current = tmp_path / "provider.sqlite"
+    with closing(LocalKeyProvider(b"k" * 32, state_path=current)) as provider:
+        instance = provider._provision_exact_key_lifecycle()
+        missing = tmp_path / "missing.sqlite"
+        with pytest.raises(ContentUnavailable, match="evidence is unavailable"):
+            _restore_provider_digest(missing, provider_instance_id=instance)
+        assert not missing.exists()
+        with pytest.raises(ContentUnavailable, match="instance does not match"):
+            _restore_provider_digest(current, provider_instance_id="f" * 64)
+        provider.generate_data_key("another-tenant", "root")
+        with pytest.raises(ContentUnavailable, match="dedicated exact-key provider"):
+            _restore_provider_digest(current, provider_instance_id=instance)
 
 
 def _race_activation(path, public_bytes, manifest, ready, start, queue):
