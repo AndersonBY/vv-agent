@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pytest
 
+from vv_agent import Runner
 from vv_agent.app_server.thread_store import ThreadStore
 from vv_agent.session.surfaces import SessionDriver
 
@@ -23,6 +24,16 @@ def thread_store(request):
         return threads
 
     return create
+
+
+@pytest.fixture
+def start_run(request):
+    def start(*args, **kwargs):
+        handle = Runner.start(*args, **kwargs)
+        request.addfinalizer(handle.close)
+        return handle
+
+    return start
 
 
 @pytest.fixture

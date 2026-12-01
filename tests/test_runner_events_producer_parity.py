@@ -269,7 +269,7 @@ def test_real_runner_events_match_cross_language_producer_fixture(tmp_path: Path
     assert all(e.session_id == "tools" for e in result.events)
 
 
-def test_typed_stream_observer_failure_cannot_suppress_run_handle_journal(tmp_path: Path) -> None:
+def test_typed_stream_observer_failure_cannot_suppress_run_handle_journal(tmp_path: Path, start_run) -> None:
     observer_calls = []
 
     def observer(event):
@@ -277,7 +277,7 @@ def test_typed_stream_observer_failure_cannot_suppress_run_handle_journal(tmp_pa
         if event.type == "assistant_delta":
             raise RuntimeError("typed observer failed")
 
-    handle = Runner.start(
+    handle = start_run(
         Agent("runner-agent", "Answer.", model="golden-model"),
         "go",
         run_config=RunConfig(workspace=tmp_path, model_provider=_provider("golden-model", StreamingGoldenLLM()), stream=observer),

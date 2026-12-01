@@ -15,15 +15,21 @@ from vv_agent.interactive import AgentSessionEventGapError, AgentSessionEventStr
 from vv_agent.types import LLMResponse
 
 
-def _session(tmp_path: Path, provider=None):
-    return create_agent_session(
-        agent=Agent("inline", "Answer."),
-        options=AgentSessionOptions(
-            model_provider=provider or ScriptedModelProvider.from_callback("test", "m", lambda request: LLMResponse("done")),
-            workspace=tmp_path,
-        ),
-        session_id="interactive-lifecycle",
-    )
+@pytest.fixture
+def create_session(request, tmp_path: Path):
+    def create(provider=None):
+        session = create_agent_session(
+            agent=Agent("inline", "Answer."),
+            options=AgentSessionOptions(
+                model_provider=provider or ScriptedModelProvider.from_callback("test", "m", lambda request: LLMResponse("done")),
+                workspace=tmp_path,
+            ),
+            session_id="interactive-lifecycle",
+        )
+        request.addfinalizer(session.driver.close)
+        return session
+
+    return create
 
 
 def _background_started_event(session_id: str) -> DiagnosticEvent:
@@ -40,8 +46,8 @@ def _background_started_event(session_id: str) -> DiagnosticEvent:
     )
 
 
-def test_pull_subscribers_are_independent_and_report_bounded_gaps(tmp_path: Path) -> None:
-    session = _session(tmp_path)
+def test_pull_subscribers_are_independent_and_report_bounded_gaps(create_session) -> None:
+    session = create_session()
     fast = session.subscribe(capacity=2)
     slow = session.subscribe(capacity=2)
 
@@ -62,10 +68,10 @@ def test_pull_subscribers_are_independent_and_report_bounded_gaps(tmp_path: Path
 
 
 def test_callback_failure_isolated_from_other_listeners_and_pull_subscribers(
-    tmp_path: Path,
+    create_session,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    session = _session(tmp_path)
+    session = create_session()
     pulled = session.subscribe(capacity=4)
     received: list[str] = []
 
@@ -108,7 +114,7 @@ class _BackgroundManager:
         )
 
 
-def test_background_completion_emits_idle_notification_for_host_resume(monkeypatch, tmp_path: Path) -> None:
+def test_background_completion_emits_idle_notification_for_host_resume(monkeypatch, create_session) -> None:
     manager = _BackgroundManager()
     monkeypatch.setattr(interactive_module, "background_session_manager", manager)
     prompts: list[str] = []
@@ -117,7 +123,7 @@ def test_background_completion_emits_idle_notification_for_host_resume(monkeypat
         prompts.append(next(m.content for m in reversed(request.messages) if m.role == "user"))
         return LLMResponse("done")
 
-    session = _session(tmp_path, ScriptedModelProvider.from_callback("test", "m", respond))
+    session = create_session(ScriptedModelProvider.from_callback("test", "m", respond))
     events: list[tuple[str, dict[str, Any]]] = []
     session.subscribe(lambda event, payload: events.append((event, payload)))
     session._session_event_handler(_background_started_event("bg_contract"))
@@ -139,7 +145,7 @@ def test_background_completion_emits_idle_notification_for_host_resume(monkeypat
     assert session.state().pending_steering == 0
 
 
-def test_close_aborts_active_handle_closes_stream_and_rejects_new_work(tmp_path):
+def test_close_aborts_active_handle_closes_stream_and_rejects_new_work(create_session):
     active, release = threading.Event(), threading.Event()
 
     def respond(request):
@@ -147,7 +153,7 @@ def test_close_aborts_active_handle_closes_stream_and_rejects_new_work(tmp_path)
         release.wait(2)
         return LLMResponse("late answer")
 
-    session = _session(tmp_path, ScriptedModelProvider.from_callback("test", "m", respond))
+    session = create_session(ScriptedModelProvider.from_callback("test", "m", respond))
     stream = session.subscribe(capacity=128)
     outcomes = []
     worker = threading.Thread(target=lambda: outcomes.append(session.prompt("run", auto_follow_up=False)))
@@ -175,13 +181,12 @@ def test_close_aborts_active_handle_closes_stream_and_rejects_new_work(tmp_path)
     finally:
         release.set()
         worker.join(2)
-        session.driver.close()
 
 
-def test_dropping_session_unsubscribes_background_completion_listener(monkeypatch, tmp_path: Path) -> None:
+def test_dropping_session_unsubscribes_background_completion_listener(monkeypatch, create_session) -> None:
     manager = _BackgroundManager()
     monkeypatch.setattr(interactive_module, "background_session_manager", manager)
-    session = _session(tmp_path)
+    session = create_session()
     session._session_event_handler(_background_started_event("bg_drop"))
     reference = weakref.ref(session)
 

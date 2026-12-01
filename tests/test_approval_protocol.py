@@ -125,7 +125,7 @@ def test_approval_provider_failure_fails_run_without_faking_a_denial() -> None:
     ]
 
 
-def test_approval_request_pauses_tool_until_handle_approves() -> None:
+def test_approval_request_pauses_tool_until_handle_approves(start_run) -> None:
     calls: list[str] = []
 
     @function_tool(needs_approval=True)
@@ -141,7 +141,7 @@ def test_approval_request_pauses_tool_until_handle_approves() -> None:
         ]
     )
 
-    handle = Runner.start(
+    handle = start_run(
         agent,
         "go",
         run_config=RunConfig(
@@ -165,7 +165,7 @@ def test_approval_request_pauses_tool_until_handle_approves() -> None:
     assert calls == ["ran"]
 
 
-def test_function_tool_approval_policy_always_requests_once() -> None:
+def test_function_tool_approval_policy_always_requests_once(start_run) -> None:
     calls: list[str] = []
 
     @function_tool
@@ -181,7 +181,7 @@ def test_function_tool_approval_policy_always_requests_once() -> None:
         ]
     )
 
-    handle = Runner.start(
+    handle = start_run(
         agent,
         "go",
         run_config=RunConfig(
@@ -208,7 +208,7 @@ def test_function_tool_approval_policy_always_requests_once() -> None:
     assert calls == ["ran"]
 
 
-def test_executor_registered_tool_approval_can_be_approved_from_run_handle() -> None:
+def test_executor_registered_tool_approval_can_be_approved_from_run_handle(start_run) -> None:
     calls: list[str] = []
 
     @function_tool(needs_approval=True)
@@ -229,7 +229,7 @@ def test_executor_registered_tool_approval_can_be_approved_from_run_handle() -> 
         ]
     )
 
-    handle = Runner.start(
+    handle = start_run(
         agent,
         "go",
         run_config=RunConfig(
@@ -290,7 +290,7 @@ def test_executor_approval_policy_never_skips_executor_approval() -> None:
     assert result.final_output == "finished"
 
 
-def test_executor_approval_policy_always_requests_executor_approval() -> None:
+def test_executor_approval_policy_always_requests_executor_approval(start_run) -> None:
     calls: list[str] = []
 
     @function_tool
@@ -311,7 +311,7 @@ def test_executor_approval_policy_always_requests_executor_approval() -> None:
         ]
     )
 
-    handle = Runner.start(
+    handle = start_run(
         agent,
         "go",
         run_config=RunConfig(
@@ -369,7 +369,7 @@ def test_approval_denial_returns_tool_error_without_running_tool() -> None:
     assert result.final_output == "finished"
 
 
-def test_approval_timeout_returns_tool_error_without_running_tool():
+def test_approval_timeout_returns_tool_error_without_running_tool(start_run):
     calls = []
 
     @function_tool(needs_approval=True)
@@ -377,7 +377,7 @@ def test_approval_timeout_returns_tool_error_without_running_tool():
         calls.append("ran")
         return "allowed"
 
-    handle = Runner.start(
+    handle = start_run(
         Agent("assistant", "Use tool.", model="test-model", tools=[dangerous]),
         "go",
         run_config=RunConfig(
@@ -399,11 +399,11 @@ def test_approval_timeout_returns_tool_error_without_running_tool():
         handle.approve(request.request_id, ApprovalDecision.allow())
 
 
-def test_approval_rejects_unknown_request_id_without_storing_decision() -> None:
+def test_approval_rejects_unknown_request_id_without_storing_decision(start_run) -> None:
     agent = Agent(name="assistant", instructions="Answer.", model="test-model")
     llm = ScriptedLLM(steps=[_finish_response("done")])
 
-    handle = Runner.start(
+    handle = start_run(
         agent,
         "go",
         run_config=RunConfig(model_provider=FixedModelProvider(llm, _resolved_model())),
@@ -439,7 +439,7 @@ def test_approval_provider_does_not_change_default_no_tool_policy() -> None:
 
 
 @pytest.mark.parametrize("via_token", [False, True])
-def test_cancel_pending_approval_without_running_tool(via_token):
+def test_cancel_pending_approval_without_running_tool(via_token, start_run):
     calls = []
     token = CancellationToken()
 
@@ -448,7 +448,7 @@ def test_cancel_pending_approval_without_running_tool(via_token):
         calls.append("ran")
         return "allowed"
 
-    handle = Runner.start(
+    handle = start_run(
         Agent("assistant", "Use tool.", model="test-model", tools=[dangerous]),
         "go",
         run_config=RunConfig(
@@ -471,7 +471,7 @@ def test_cancel_pending_approval_without_running_tool(via_token):
     assert sum(e.type == "run_cancelled" for e in result.events) == 1
 
 
-def test_cancel_after_approval_is_queued_prevents_tool_side_effect():
+def test_cancel_after_approval_is_queued_prevents_tool_side_effect(start_run):
     calls = []
 
     @function_tool(needs_approval=True)
@@ -479,7 +479,7 @@ def test_cancel_after_approval_is_queued_prevents_tool_side_effect():
         calls.append("ran")
         return "allowed"
 
-    handle = Runner.start(
+    handle = start_run(
         Agent("assistant", "Use tool.", model="test-model", tools=[dangerous]),
         "go",
         run_config=RunConfig(
@@ -499,7 +499,7 @@ def test_cancel_after_approval_is_queued_prevents_tool_side_effect():
 
 
 @pytest.mark.parametrize("should_request", [False, True])
-def test_cancel_during_should_request_prevents_tool_side_effect(should_request):
+def test_cancel_during_should_request_prevents_tool_side_effect(should_request, start_run):
     calls = []
     provider = BlockingShouldRequestApprovalProvider(should_request_result=should_request)
 
@@ -508,7 +508,7 @@ def test_cancel_during_should_request_prevents_tool_side_effect(should_request):
         calls.append("ran")
         return "allowed"
 
-    handle = Runner.start(
+    handle = start_run(
         Agent("assistant", "Use tool.", model="test-model", tools=[dangerous]),
         "go",
         run_config=RunConfig(

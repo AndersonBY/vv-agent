@@ -797,7 +797,7 @@ def test_user_vv_session_metadata_is_rejected(location, tmp_path):
 
 
 @pytest.mark.parametrize("surface_name", ["runner", "interactive", "app_server"])
-def test_lease_recovery_exhaustion_reaches_public_caller(monkeypatch, tmp_path, surface_name):
+def test_lease_recovery_exhaustion_reaches_public_caller(monkeypatch, tmp_path, request, surface_name):
     import vv_agent.session.kernel as kernel_module
     from vv_agent import AgentSessionOptions, InteractiveAgentClient
     from vv_agent.app_server import AppServer, ChannelTransport, DefaultAppServerHost
@@ -820,6 +820,7 @@ def test_lease_recovery_exhaustion_reaches_public_caller(monkeypatch, tmp_path, 
         assert exc.value.attempts == 5
     elif surface_name == "interactive":
         client = InteractiveAgentClient(options=AgentSessionOptions(model_provider=provider, workspace=tmp_path))
+        request.addfinalizer(client.driver.close)
         session = client.create_session(agent=agent)
         with pytest.raises(LeaseRetryExhausted) as exc:
             session.prompt("go")
@@ -827,6 +828,7 @@ def test_lease_recovery_exhaustion_reaches_public_caller(monkeypatch, tmp_path, 
     else:
         transport = ChannelTransport(connection_id="lease")
         server = AppServer(transport=transport, host=DefaultAppServerHost(agent=agent, run_config=config))
+        request.addfinalizer(server.kernel.close)
         for payload in (
             {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"clientInfo": {"name": "lease"}}},
             {"jsonrpc": "2.0", "method": "initialized"},

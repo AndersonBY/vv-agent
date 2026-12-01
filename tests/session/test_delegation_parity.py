@@ -897,7 +897,7 @@ def test_sub_task_status_records_projection_parity(store, database, tmp_path):
 
 @pytest.mark.capability("background-task")
 @pytest.mark.parametrize("cancel", [False, True])
-def test_background_handle_start_poll_wait_cancel_reconstruction(store, database, tmp_path, cancel):
+def test_background_handle_start_poll_wait_cancel_reconstruction(store, database, tmp_path, request, cancel):
     entered, release = Event(), Event()
 
     def blocking(_request):
@@ -909,6 +909,8 @@ def test_background_handle_start_poll_wait_cancel_reconstruction(store, database
     tool = child.as_background_task()
     config = RunConfig(workspace=tmp_path, model_provider=provider([blocking]))
     old_handle = tool.start(Runner, None, {"task_description": "work"}, run_config=config)
+    request.addfinalizer(old_handle._run_handle.close)
+    request.addfinalizer(release.set)
     assert entered.wait(5)
     assert old_handle.poll().status == AgentStatus.RUNNING
     with pytest.raises(TimeoutError):
@@ -1346,7 +1348,7 @@ def test_sub_task_status_message_continuation_and_wait_projection_parity(store, 
 @pytest.mark.capability("agent-as-tool")
 @pytest.mark.capability("create-sub-task")
 @pytest.mark.parametrize("mode", ["configured", "as_tool"])
-def test_blocking_child_user_wait_is_durable_intentional_difference(store, database, tmp_path, mode):
+def test_blocking_child_user_wait_is_durable_intentional_difference(store, database, tmp_path, request, mode):
     @function_tool
     def wait_child() -> ToolExecutionResult:
         return ToolExecutionResult("", "Need input", directive=ToolDirective.WAIT_USER, metadata={"question": "Need input"})
@@ -1371,6 +1373,8 @@ def test_blocking_child_user_wait_is_durable_intentional_difference(store, datab
         "go",
         run_config=RunConfig(workspace=tmp_path, model_provider=provider([call, waiting, LLMResponse("parent done")])),
     )
+    if old._session_driver is not None:
+        request.addfinalizer(old._session_driver.close)
     assert old.status == AgentStatus.WAIT_USER
     assert old.metadata["session_waits"]
     config = RunConfig(
@@ -1395,6 +1399,7 @@ def test_blocking_child_user_wait_is_durable_intentional_difference(store, datab
         handler_versions=worker_support.handler_versions,
         capabilities=worker_support.capabilities,
     )
+    request.addfinalizer(owner.close)
     owner.answer("control", rt, displayed_target(owner, "control"), InteractionAnswer("text", text="supplied input"), "reply")
     drive(store, sid, runtime=rt.child_runtime(store, sid))
     with store.atomic() as tx:

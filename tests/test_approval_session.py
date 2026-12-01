@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from support import FixedModelProvider
 
-from vv_agent import Agent, AgentStatus, ApprovalRequestedEvent, RunConfig, Runner, build_default_registry, function_tool
+from vv_agent import Agent, AgentStatus, ApprovalRequestedEvent, RunConfig, build_default_registry, function_tool
 from vv_agent.approval import ApprovalBroker, ApprovalDecision, ApprovalProvider, ApprovalRequest
 from vv_agent.config import EndpointConfig, EndpointOption, ResolvedModelConfig
 from vv_agent.llm import ScriptedLLM
@@ -67,7 +67,7 @@ def test_broker_only_grants_session_access_for_allow_session() -> None:
     assert broker.session_allowed_tools() == frozenset({"alpha"})
 
 
-def test_allow_session_skips_same_function_tool_but_other_tool_still_requests() -> None:
+def test_allow_session_skips_same_function_tool_but_other_tool_still_requests(start_run) -> None:
     calls: list[str] = []
 
     @function_tool(needs_approval=True)
@@ -95,7 +95,7 @@ def test_allow_session_skips_same_function_tool_but_other_tool_still_requests() 
         ]
     )
 
-    handle = Runner.start(
+    handle = start_run(
         Agent(name="approval", instructions="Call tools.", model="m", tools=[alpha, beta]),
         "go",
         run_config=RunConfig(model_provider=FixedModelProvider(llm, _resolved()), approval_provider=provider),
@@ -114,7 +114,7 @@ def test_allow_session_skips_same_function_tool_but_other_tool_still_requests() 
     assert calls == ["alpha", "alpha", "beta"]
 
 
-def test_allow_session_is_honored_by_executor_orchestrator_path() -> None:
+def test_allow_session_is_honored_by_executor_orchestrator_path(start_run) -> None:
     calls: list[str] = []
 
     @function_tool(needs_approval=True)
@@ -141,7 +141,7 @@ def test_allow_session_is_honored_by_executor_orchestrator_path() -> None:
         ]
     )
 
-    handle = Runner.start(
+    handle = start_run(
         Agent(name="approval", instructions="Call executor.", model="m"),
         "go",
         run_config=RunConfig(
