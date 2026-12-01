@@ -1089,7 +1089,7 @@ class _ContentSessionStoreAdapter:
                 adapter._published_refs.clear()
 
     @contextmanager
-    def _root_publication(self) -> Iterator[SessionTx]:
+    def _root_publication(self, operation: tuple[str, ...] | None = None) -> Iterator[SessionTx]:
         root = self._root
         objects = self._binding._object_content
         if not isinstance(root, PostgresStore) or not isinstance(objects, _PostgresObjectContent):
@@ -1098,12 +1098,23 @@ class _ContentSessionStoreAdapter:
         if not configured or allow_unsigned or signer is None:
             raise ContentRuntimeUnavailable("PostgreSQL object publication requires signed ledger admission")
         clock_ns = objects.clock_ns
+        reserve = objects.reserve_publication
+        reserve_publication = None
+        if reserve is not None:
+            if operation is None:
+                raise ContentRuntimeUnavailable("restore publication requires a root operation identity")
+            operation_id = canonical_json_bytes(operation).decode("utf-8")
+
+            def reserve_publication() -> Callable[[], None]:
+                return reserve(operation_id)
+
         with root._object_publication_atomic(
             objects.journal,
             content_digest=objects._binding_digest(),
             deadline_ns=clock_ns() + 5_000_000_000,
             clock_ns=clock_ns,
             check_activation=lambda: objects.check_activation(root, self._binding.key_provider),
+            reserve_publication=reserve_publication,
         ) as (tx, fence):
             adapter = _ContentSessionTxAdapter(tx, self._binding, check_publication=fence)
             try:
@@ -1137,9 +1148,9 @@ def _uses_sqlite_objects(store: SessionStore) -> bool:
     return binding is not None and isinstance(binding._object_content, _SQLiteObjectContent)
 
 
-def _root_content_publication(store: SessionStore) -> AbstractContextManager[SessionTx]:
+def _root_content_publication(store: SessionStore, operation: tuple[str, ...]) -> AbstractContextManager[SessionTx]:
     if isinstance(store, _ContentSessionStoreAdapter) and _uses_postgres_objects(store):
-        return store._root_publication()
+        return store._root_publication(operation)
     return store.atomic()
 
 

@@ -130,6 +130,21 @@ def test_restore_generation_consumes_a_manifest_once_across_processes(generation
     assert _activate(register, successor).generation > next_ticket.generation
 
 
+def test_restore_generation_settlement_matches_the_reserved_attempt(generation):
+    _, _, register, _, manifest = generation
+    register.seal(manifest)
+    active = _activate(register, manifest)
+    first = register._reserve_publication(active, "same-input")
+    first()
+    current = register._reserve_publication(active, "same-input")
+    with pytest.raises(ContentUnavailable, match="settlement could not be confirmed"):
+        first()
+    with pytest.raises(ContentUnavailable, match="still owns publication"):
+        register.drain(active)
+    current()
+    assert register.drain(active).generation > active.generation
+
+
 def _publish_to_postgres(database, path, public_bytes, active, cut, staged, proceed, committed, settle):
     import psycopg
 

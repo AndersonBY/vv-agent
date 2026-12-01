@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import secrets
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -94,16 +94,17 @@ class _RestoreGenerationRegister:
                   installation_id TEXT NOT NULL, tenant_id TEXT NOT NULL, verifier BLOB NOT NULL,
                   generation INTEGER NOT NULL CHECK(generation>=1 AND generation<9007199254740992),
                   phase TEXT NOT NULL CHECK(phase IN ('drained','sealed','active')),
-                  nonce TEXT NOT NULL, target_id TEXT, manifest BLOB, signature BLOB, pending TEXT,
+                  nonce TEXT NOT NULL, target_id TEXT, manifest BLOB, signature BLOB, pending TEXT, pending_nonce TEXT,
                   CHECK((phase='drained')=(target_id IS NULL)),
                   CHECK((phase='drained')=(manifest IS NULL)),
                   CHECK((manifest IS NULL)=(signature IS NULL)),
-                  CHECK(pending IS NULL OR phase='active')
+                  CHECK(pending IS NULL OR phase='active'),
+                  CHECK((pending IS NULL)=(pending_nonce IS NULL))
                 ) STRICT
                 """
             )
             db.execute(
-                "INSERT INTO restore_generation VALUES(1,?,?,?,1,'drained',?,NULL,NULL,NULL,NULL)",
+                "INSERT INTO restore_generation VALUES(1,?,?,?,1,'drained',?,NULL,NULL,NULL,NULL,NULL)",
                 (*self._scope, self._verifier.public_bytes_raw(), secrets.token_hex(32)),
             )
 
@@ -171,24 +172,44 @@ class _RestoreGenerationRegister:
     @contextmanager
     def publication(self, active: _RestoreActivation, operation_id: str) -> Iterator[None]:
         """Hold durable exclusion through the caller's acknowledged outer commit."""
+        settle = self._reserve_publication(active, operation_id)
+        # An exceptional exit leaves the original operation pending.
+        yield
+        settle()
+
+    def _require_active(self, active: _RestoreActivation, *, scope: tuple[str, str], target_id: str) -> None:
+        if scope != self._scope or target_id != active.target_id:
+            raise ContentUnavailable("restore generation does not identify this publication target")
+        with self._transaction() as db:
+            if db.execute(
+                "SELECT 1 FROM restore_generation WHERE phase='active' AND generation=? AND target_id=? AND nonce=?",
+                active._binding(),
+            ).fetchone() != (1,):
+                raise ContentUnavailable("restore publication generation is no longer active")
+
+    def _reserve_publication(self, active: _RestoreActivation, operation_id: str) -> Callable[[], None]:
+        """Return the settlement callback only after the original operation is durably reserved."""
+        nonce = secrets.token_hex(32)
         with self._transaction() as db:
             admitted = db.execute(
-                "UPDATE restore_generation SET pending=? WHERE phase='active' AND generation=? AND target_id=? "
+                "UPDATE restore_generation SET pending=?,pending_nonce=? WHERE phase='active' AND generation=? AND target_id=? "
                 "AND nonce=? AND pending IS NULL",
-                (_identity(operation_id), *active._binding()),
+                (_identity(operation_id), nonce, *active._binding()),
             )
             if admitted.rowcount != 1:
                 raise ContentUnavailable("restore generation is unavailable for publication")
-        # An exceptional exit leaves the original operation pending.
-        yield
-        with self._transaction() as db:
-            settled = db.execute(
-                "UPDATE restore_generation SET pending=NULL WHERE phase='active' AND generation=? AND target_id=? "
-                "AND nonce=? AND pending=?",
-                (*active._binding(), operation_id),
-            )
-            if settled.rowcount != 1:
-                raise ContentUnavailable("restore publication settlement could not be confirmed")
+
+        def settle() -> None:
+            with self._transaction() as db:
+                settled = db.execute(
+                    "UPDATE restore_generation SET pending=NULL,pending_nonce=NULL WHERE phase='active' AND generation=? "
+                    "AND target_id=? AND nonce=? AND pending=? AND pending_nonce=?",
+                    (*active._binding(), operation_id, nonce),
+                )
+                if settled.rowcount != 1:
+                    raise ContentUnavailable("restore publication settlement could not be confirmed")
+
+        return settle
 
     def drain(self, active: _RestoreActivation) -> _SealTicket:
         """Stop new publication before collecting evidence for another manifest."""

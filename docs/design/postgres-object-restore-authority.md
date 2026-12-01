@@ -85,21 +85,27 @@ target and evidence, then consumes the sealed generation in a committed
 transaction.
 
 Before admitting each write the register durably records its operation ID.
-Place the register context outside the target transaction so it can clear the
-pending operation only after the SQL commit is acknowledged and external
-outcomes have settled. A process or PostgreSQL backend can exit while a commit
-is in flight. The independent pending record survives either outcome and
+Settlement follows an acknowledged SQL commit and confirmed external outcomes.
+A process or PostgreSQL backend can exit while a commit is in flight. The
+independent pending record survives either outcome and
 blocks new publication and draining. A lease timeout or reconnect never clears
 it. Reconciliation needs an authoritative result for the original operation
 and is outside this prototype.
 
-The register serializes cooperating publishers independently of their
-PostgreSQL sessions. Binding this authorization to the live primary transaction
-and enforcing it for every external writer remain prerequisites for a usable
-restore entry point. The primitive checks the signed evidence digests and
-ticket. Complete evidence collection, target attestation and handling of
-writes still in flight at the journal, provider or object backend remain
-responsibilities of the host integration.
+The private opt-in for PostgreSQL S3 provisioning binds this register to the
+authenticated tenant, live schema owner, host process and exact database
+instance. Root creation and immediate user input take and retain the existing
+tenant advisory transaction lock. The SDK records the pending operation before
+any content publication and settles it after an acknowledged synchronous
+outer COMMIT. A savepoint, a PostgreSQL rollback or an unresolved external
+result leaves the operation pending. The active generation is checked again
+before the SQL commit, and draining cannot advance it while work is pending.
+
+This opt-in provisions a fresh isolated primary. Enabling a recovered primary
+still requires complete evidence collection, live target attestation across
+all storage domains, a fence that includes every older external writer, and
+reconciliation of writes whose outcomes are unknown. The runtime checks the
+signed evidence digests against the host's observations under those constraints.
 
 ## Acceptance
 

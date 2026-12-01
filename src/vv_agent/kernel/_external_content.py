@@ -257,6 +257,7 @@ class _ObjectContent[JournalT: _ContentJournal]:
 class _PostgresObjectContent(_ObjectContent[_PostgresContentJournal]):
     check_activation: Callable[[PostgresStore, KeyProvider], None]
     clock_ns: Callable[[], int]
+    reserve_publication: Callable[[str], Callable[[], None]] | None = None
 
 
 @dataclass(frozen=True, slots=True)

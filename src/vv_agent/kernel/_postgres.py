@@ -1014,8 +1014,11 @@ class PostgresStore(SQLStore):
         deadline_ns: int,
         clock_ns: Callable[[], int],
         check_activation: Callable[[], None],
+        reserve_publication: Callable[[], Callable[[], None]] | None = None,
     ) -> Iterator[tuple[SQLSessionTx, Callable[[], None]]]:
         """Own the isolated root producer's transaction and tenant advisory fence."""
+        from psycopg.pq import TransactionStatus
+
         if clock_ns() >= deadline_ns:
             raise KeyUnavailable("external persistence deadline expired")
         if not self._connection_lock.acquire(blocking=False):
@@ -1026,6 +1029,8 @@ class PostgresStore(SQLStore):
             tenant_id = self.credential_tenant_id
             if tenant_id is None or tenant_id != journal.tenant_id or self.tenant_id != tenant_id:
                 raise ContentUnavailable("object publication requires the authenticated journal tenant")
+            settle = None
+            commit_ready = False
             with self._transaction() as owns_commit:
                 if not owns_commit:
                     raise ContentUnavailable("object publication requires a store-owned outer PostgreSQL transaction")
@@ -1050,6 +1055,9 @@ class PostgresStore(SQLStore):
                 lock_id = int.from_bytes(sha256(frame).digest()[:8], "big", signed=True)
                 if self._one("SELECT pg_catalog.pg_try_advisory_xact_lock(%s::bigint)", (lock_id,)) != (True,):
                     raise Conflict("object publication is busy for this tenant")
+                if reserve_publication is not None:
+                    self._rows("SELECT set_config('synchronous_commit','on',true)")
+                    settle = reserve_publication()
                 tx = SQLSessionTx(self, owns_commit=owns_commit)
                 tx._bind_persistence_deadline(deadline_ns, clock_ns)
 
@@ -1062,6 +1070,12 @@ class PostgresStore(SQLStore):
                 check_activation()
                 check_fence()
                 tx._finalize_lease_fence()
+                commit_ready = True
+            if settle is not None:
+                # psycopg may consume its explicit Rollback marker at the transaction boundary.
+                if not commit_ready or self.connection.info.transaction_status != TransactionStatus.IDLE:
+                    raise ContentUnavailable("restore publication outer commit could not be confirmed")
+                settle()
         finally:
             self._connection_lock.release()
 

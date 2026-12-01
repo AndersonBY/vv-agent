@@ -5,6 +5,7 @@ import sqlite3
 from contextlib import closing
 from dataclasses import replace
 from functools import partial
+from hashlib import sha256
 from uuid import uuid4
 
 import pytest
@@ -14,6 +15,7 @@ from vv_agent.kernel._content import ContentCleanupUnavailable, ContentRef, Cont
 from vv_agent.kernel._content_runtime import SessionContentWriter
 from vv_agent.kernel._store import Conflict
 from vv_agent.session._postgres_allocation_journal import JournalRole, PostgresAllocationJournal, PostgresObjectJournal
+from vv_agent.session._restore_generation import _RestoreEvidence, _RestoreGenerationRegister, _RestoreManifest
 from vv_agent.session._s3_transport import _S3TransportTimeout
 from vv_agent.session.content_runtime import SESSION_WORKSPACE, ContentRuntimeUnavailable
 from vv_agent.session.content_store import LocalKeyProvider
@@ -80,7 +82,12 @@ def rustfs():
 
 
 @pytest.fixture
-def object_primary(database, postgres_admin_dsn, rustfs, tmp_path):
+def publication_authority():
+    return {}
+
+
+@pytest.fixture
+def object_primary(database, postgres_admin_dsn, rustfs, tmp_path, request):
     import psycopg
     from psycopg import sql
     from psycopg.conninfo import make_conninfo
@@ -130,7 +137,41 @@ def object_primary(database, postgres_admin_dsn, rustfs, tmp_path):
                     scope=credentials[JournalRole("scope", TENANT)],
                     keys=credentials[JournalRole("key-intent", TENANT)],
                 )
-                objects = owner.provision_s3_content(journal=journal, transport=transport, bucket=bucket, key_provider=provider)
+                generation = None
+                if getattr(request, "param", None) == "generation":
+                    signing_key = Ed25519PrivateKey.generate()
+                    path = tmp_path / "restore-authority.sqlite"
+                    scope = {"installation_id": database_id, "tenant_id": TENANT}
+                    register = _RestoreGenerationRegister(path, verifier=signing_key.public_key(), **scope)
+                    register.provision()
+                    target_id = owner._s3_publication_target_id()
+                    evidence = _RestoreEvidence(
+                        *(
+                            sha256(name).hexdigest()
+                            for name in (b"fixture-pg", b"fixture-journal", b"fixture-provider", b"fixture-object")
+                        )
+                    )
+                    manifest = _RestoreManifest(
+                        **scope, ticket=register.seal_ticket(), target_id=target_id, evidence=evidence, signature=b""
+                    )
+                    manifest = replace(manifest, signature=signing_key.sign(manifest.signing_bytes()))
+                    register.seal(manifest)
+                    generation = (register, register.activate(manifest, target_id=target_id, observed=evidence))
+                    request.getfixturevalue("publication_authority").update(path=path, generation=generation)
+                    with (
+                        PostgresStore.schema_admin_standalone(database) as other_owner,
+                        pytest.raises(ContentUnavailable, match="does not identify this publication target"),
+                    ):
+                        other_owner.provision_s3_content(
+                            journal=journal,
+                            transport=transport,
+                            bucket=bucket,
+                            key_provider=provider,
+                            _restore_generation=generation,
+                        )
+                objects = owner.provision_s3_content(
+                    journal=journal, transport=transport, bucket=bucket, key_provider=provider, _restore_generation=generation
+                )
                 owner.install_tenant_rls(TENANT, tenant_role, password)
                 owner.install_tenant_rls("foreign", foreign_role, password)
                 dsn = make_conninfo(database, user=tenant_role, password=password)
@@ -322,6 +363,131 @@ def test_postgres_s3_activation_rejects_provider_snapshot_with_current_signed_he
                 ):
                     pytest.fail("a stale key-provider snapshot acquired the live PostgreSQL activation")
             assert inspector.list_objects_v2(Bucket=bucket)["Contents"] == before
+
+
+def _pending_publication(path):
+    with closing(sqlite3.connect(path)) as authority:
+        return authority.execute("SELECT pending FROM restore_generation").fetchone()[0]
+
+
+@pytest.mark.parametrize("object_primary", ["generation"], indirect=True)
+def test_registered_postgres_publication_settles_only_after_owning_commit(object_primary, publication_authority, monkeypatch):
+    _, dsn, foreign_dsn, provider, objects, _, inspector, bucket = object_primary
+    register, active = publication_authority["generation"]
+    path = publication_authority["path"]
+    signer = Ed25519LedgerSigner("fixture", Ed25519PrivateKey.generate())
+    open_store = partial(PostgresStore.s3_tenant_standalone, objects=objects, key_provider=provider)
+    with pytest.raises((ContentUnavailable, ValueError)), open_store(foreign_dsn):
+        pytest.fail("a foreign role acquired the registered tenant's publication capability")
+
+    with open_store(dsn) as store, closing(SessionDriver(store=store)) as driver:
+        store.configure_input_admission(signer)
+        driver.create("root", "/fixture")
+        assert store.verify_ledger("root")[0] == 1
+        assert _pending_publication(path) is None
+        push = driver._push_in_transaction
+
+        def stage_in_savepoint(*args, **kwargs):
+            with store.connection.transaction():
+                receipt = push(*args, **kwargs)
+            assert _pending_publication(path) == '["session/input","root","signed"]'
+            with pytest.raises(ContentUnavailable, match="still owns publication"):
+                register.drain(active)
+            return receipt
+
+        monkeypatch.setattr(driver, "_push_in_transaction", stage_in_savepoint)
+        item = InboxItem("signed", "user", {"content": "signed fixture content"})
+        with store.connection.transaction(), pytest.raises(ContentUnavailable, match="store-owned outer"):
+            driver.push("root", item)
+        assert _pending_publication(path) is None
+        assert not driver.push("root", item).replayed
+        assert _pending_publication(path) is None
+        (stored,) = store.peek_inbox("root")
+        ref = ContentRef.from_dict(stored.item.payload["content"])
+        assert driver.read_input_content("root", "signed", ref) == "signed fixture content"
+        before = inspector.list_objects_v2(Bucket=bucket)["Contents"]
+
+        register.drain(active)
+        with pytest.raises(ContentUnavailable, match="generation is no longer active"):
+            driver.push("root", InboxItem("late", "user", {"content": "must stay fenced"}))
+        assert _pending_publication(path) is None
+        assert inspector.list_objects_v2(Bucket=bucket)["Contents"] == before
+
+
+@pytest.mark.parametrize("object_primary", ["generation"], indirect=True)
+@pytest.mark.parametrize("cut", ["lost_ack", "savepoint_then_rollback", "commit_rejected", "owner_exit"])
+def test_registered_postgres_publication_keeps_unconfirmed_operation_pending(
+    object_primary, publication_authority, monkeypatch, cut
+):
+    import psycopg
+
+    owner, dsn, _, provider, objects, transport, inspector, bucket = object_primary
+    register, active = publication_authority["generation"]
+    path = publication_authority["path"]
+    with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
+        store.configure_input_admission(Ed25519LedgerSigner("fixture", Ed25519PrivateKey.generate()))
+        with closing(SessionDriver(store=store)) as driver:
+            driver.create("root", "/fixture")
+            retained = inspector.list_objects_v2(Bucket=bucket)["KeyCount"]
+            item = InboxItem("interrupted", "user", {"content": "staged fixture content"})
+            push = driver._push_in_transaction
+
+            def cut_after_staging(*args, **kwargs):
+                with store.connection.transaction():
+                    receipt = push(*args, **kwargs)
+                if cut == "savepoint_then_rollback":
+                    raise psycopg.Rollback()
+                if cut == "commit_rejected":
+                    store.connection.execute(
+                        "CREATE TEMP TABLE fixture_late_failure (id integer UNIQUE DEFERRABLE INITIALLY DEFERRED) ON COMMIT DROP"
+                    )
+                    store.connection.execute("INSERT INTO fixture_late_failure VALUES (1),(1)")
+                if cut == "owner_exit":
+                    owner.connection.close()
+                return receipt
+
+            expected_error = {
+                "lost_ack": CiphertextTemporarilyUnavailable,
+                "savepoint_then_rollback": ContentUnavailable,
+                "commit_rejected": psycopg.errors.UniqueViolation,
+                "owner_exit": ContentUnavailable,
+            }[cut]
+            if cut == "lost_ack":
+                transport.fail = True
+            else:
+                monkeypatch.setattr(driver, "_push_in_transaction", cut_after_staging)
+            with pytest.raises(expected_error) as rejected:
+                driver.push("root", item)
+            if cut == "savepoint_then_rollback":
+                assert str(rejected.value) == "restore publication outer commit could not be confirmed"
+            assert _pending_publication(path) == '["session/input","root","interrupted"]'
+            assert not store.peek_inbox("root")
+            assert inspector.list_objects_v2(Bucket=bucket)["KeyCount"] > retained
+            with pytest.raises(ContentUnavailable, match="still owns publication"):
+                register.drain(active)
+            if cut != "owner_exit":
+                transport.fail = False
+                with pytest.raises(ContentUnavailable, match="unavailable for publication"):
+                    driver.push("root", item)
+            assert _pending_publication(path) == '["session/input","root","interrupted"]'
+
+
+@pytest.mark.parametrize("object_primary", ["generation"], indirect=True)
+def test_registered_postgres_root_creation_keeps_failed_object_publication_pending(object_primary, publication_authority):
+    _, dsn, _, provider, objects, transport, inspector, bucket = object_primary
+    register, active = publication_authority["generation"]
+    path = publication_authority["path"]
+    with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
+        store.configure_input_admission(Ed25519LedgerSigner("fixture", Ed25519PrivateKey.generate()))
+        with closing(SessionDriver(store=store)) as driver:
+            transport.fail = True
+            with pytest.raises(CiphertextTemporarilyUnavailable):
+                driver.create("unconfirmed-root", "/fixture")
+            assert _pending_publication(path) == '["session/create","unconfirmed-root"]'
+            assert not store._rows("SELECT 1 FROM sk_session WHERE session_id='unconfirmed-root'")
+            assert inspector.list_objects_v2(Bucket=bucket)["KeyCount"] > 0
+            with pytest.raises(ContentUnavailable, match="still owns publication"):
+                register.drain(active)
 
 
 @pytest.mark.parametrize("after_object_write", [False, True])

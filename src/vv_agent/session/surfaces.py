@@ -2481,7 +2481,7 @@ class SessionDriver:
             bootstrap = None
         if _uses_postgres_objects(self.store) and bootstrap is not None:
             raise ContentRuntimeUnavailable("PostgreSQL object creation supports level-one root sessions")
-        with _root_content_publication(self.store) as tx:
+        with _root_content_publication(self.store, ("session/create", sid)) as tx:
             writer = SessionContentWriter.bind(tx, tenant_id=self.tenant_id, session_id=sid)
 
             def session_spec(content: SessionContentWriter) -> SessionSpec:
@@ -2879,7 +2879,7 @@ class SessionDriver:
             item.kind != "user" or item.target_turn_id is not None or item.generation is not None or item.available_ms != 0
         ):
             raise ContentRuntimeUnavailable("PostgreSQL object publication supports immediate root user input")
-        with _root_content_publication(self.store) as tx:
+        with _root_content_publication(self.store, ("session/input", sid, item.input_id)) as tx:
             if _uses_postgres_objects(self.store):
                 cast(Any, self._root_store)._require_object_root_session(sid)
             receipt = self._push_in_transaction(

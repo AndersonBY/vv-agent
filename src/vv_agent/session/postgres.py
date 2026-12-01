@@ -5,9 +5,11 @@ from __future__ import annotations
 import secrets
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from os import getpid
 from time import monotonic_ns
 from typing import TYPE_CHECKING, Any, Literal
 
+from vv_agent.kernel._canonical_json import canonical_json_sha256
 from vv_agent.kernel._content import ContentUnavailable, KeyProvider
 from vv_agent.kernel._external_content import _PostgresObjectContent
 from vv_agent.kernel._postgres import CLOCK as CLOCK
@@ -27,6 +29,7 @@ if TYPE_CHECKING:
     from psycopg import Connection
 
     from ._postgres_allocation_journal import PostgresObjectJournal
+    from ._restore_generation import _RestoreActivation, _RestoreGenerationRegister
 
 
 _SETTINGS_LOCK_VIEW = "vv_settings_ceiling"
@@ -49,6 +52,7 @@ class PostgresStore(CorePostgresStore, SQLStore):
             runtime_binding = _read_runtime_binding(connection, allow_unbound_internal=False)
         super().__init__(connection, fold_factory=fold_factory, runtime_binding=runtime_binding)
         self._conninfo = _connection_conninfo(connection)
+        self._publication_target_nonce: str | None = None
         if self.credential_tenant_id is not None:
             self._tenant_id = self.credential_tenant_id
 
@@ -140,6 +144,25 @@ class PostgresStore(CorePostgresStore, SQLStore):
         with cls._connect(conninfo) as connection:
             yield cls(connection, tenant_id=tenant_id, fold_factory=fold_factory)
 
+    def _s3_publication_target_id(self) -> str:
+        """Name this live schema owner independently of the primary's backup."""
+        with self._connection_lock:
+            if self._publication_target_nonce is None:
+                self._publication_target_nonce = secrets.token_hex(32)
+            database_oid, schema_oid, started, recovery = self._object_primary_epoch()
+            return canonical_json_sha256(
+                [
+                    "vv-agent/S1/postgres-restore-target/v1",
+                    self._publication_target_nonce,
+                    getpid(),
+                    self.connection.info.backend_pid,
+                    database_oid,
+                    schema_oid,
+                    started.isoformat(),
+                    recovery,
+                ]
+            )
+
     def provision_s3_content(
         self,
         *,
@@ -147,18 +170,36 @@ class PostgresStore(CorePostgresStore, SQLStore):
         transport: _S3Transport,
         bucket: str,
         key_provider: LocalKeyProvider,
+        _restore_generation: tuple[_RestoreGenerationRegister, _RestoreActivation] | None = None,
     ) -> _PostgresObjectContent:
         """Pin a fresh development primary and keep its original process as the activation boundary."""
         installation = self._object_installation()
         if installation is None or installation != (journal.identity.database_id, None):
             raise ContentUnavailable("PostgreSQL object provisioning requires its fresh unbound primary")
-        provider_id = key_provider._provision_exact_key_lifecycle()
         epoch = self._object_primary_epoch()
         if epoch[-1] is not False:
             raise ContentUnavailable("PostgreSQL object provisioning requires a writable primary")
 
+        owner_process = getpid()
         owner_pid = self.connection.info.backend_pid
         owner_key = (secrets.randbits(31), secrets.randbits(31))
+        check_generation: Callable[[], None] | None = None
+        reserve_publication: Callable[[str], Callable[[], None]] | None = None
+        if _restore_generation is not None:
+            register, active = _restore_generation
+            scope = (installation[0], journal.tenant_id)
+            target_id = self._s3_publication_target_id()
+
+            def check_generation() -> None:
+                if getpid() != owner_process:
+                    raise ContentUnavailable("restore publication requires its original host process")
+                register._require_active(active, scope=scope, target_id=target_id)
+
+            def reserve_publication(operation_id: str) -> Callable[[], None]:
+                return register._reserve_publication(active, operation_id)
+
+            check_generation()
+        provider_id = key_provider._provision_exact_key_lifecycle()
 
         def check_activation(store: CorePostgresStore, provider: KeyProvider) -> None:
             # A provider snapshot preserves the instance ID.
@@ -170,9 +211,16 @@ class PostgresStore(CorePostgresStore, SQLStore):
                 or not store._object_owner_active(owner_pid, owner_key)
             ):
                 raise ContentUnavailable("PostgreSQL object activation requires the original current primary")
+            if check_generation is not None:
+                check_generation()
 
         objects = _PostgresObjectContent(
-            journal, S3CiphertextStore(transport, bucket=bucket, journal=journal), provider_id, check_activation, monotonic_ns
+            journal,
+            S3CiphertextStore(transport, bucket=bucket, journal=journal),
+            provider_id,
+            check_activation,
+            monotonic_ns,
+            reserve_publication,
         )
         digest = objects.verify_installation(installation[0], key_provider)
         self._provision_object_journal(journal, content_digest=digest, owner_key=owner_key)
