@@ -7,7 +7,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 
 from vv_agent.kernel._content import KeyProvider
-from vv_agent.kernel._sql import SQLSessionTx
+from vv_agent.kernel._sql import SQLSessionTx, _TenantSQLStore
 from vv_agent.kernel._sqlite import DDL as DDL
 from vv_agent.kernel._sqlite import DEFAULT_BUSY_TIMEOUT_MS, DEFAULT_HEARTBEAT_BUSY_TIMEOUT_MS, CoreSQLiteContentStore
 from vv_agent.kernel._sqlite import SQLiteStore as CoreSQLiteStore
@@ -71,7 +71,7 @@ class SQLiteContentStore(CoreSQLiteContentStore):
 
     def __init__(
         self,
-        source: SQLiteStore | SQLSessionTx | sqlite3.Connection,
+        source: SQLiteStore | _TenantSQLStore | SQLSessionTx | sqlite3.Connection,
         key_provider: KeyProvider,
         *,
         provider_id: str | None = None,

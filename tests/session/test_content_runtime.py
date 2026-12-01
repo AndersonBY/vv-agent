@@ -125,7 +125,7 @@ def _command_facts() -> tuple[dict[str, object], EnvironmentCapabilities, dict[s
         network_policy_ref_digest="1" * 64,
         isolation_policy_ref_digest="2" * 64,
     )
-    command = {
+    command: dict[str, object] = {
         "argv": ["printf", "hello"],
         "command_text": None,
         "cwd": "/workspace",

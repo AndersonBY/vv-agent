@@ -41,6 +41,7 @@ from vv_agent.kernel._content_publication import (
     make_record_before_publication,
     publish_record_content,
 )
+from vv_agent.kernel._content_runtime import SessionContentWriter as CoreSessionContentWriter
 from vv_agent.kernel._record_codec import RecordError, validate
 from vv_agent.kernel._record_schema import (
     BOUNDARY_DATA,
@@ -938,7 +939,7 @@ def _create_session(wrapped: Any) -> None:
     with wrapped.atomic() as tx:
         writer = SessionContentWriter.bind(tx, tenant_id=TENANT_ID, session_id=SESSION_ID)
 
-        def spec(content: SessionContentWriter) -> SessionSpec:
+        def spec(content: CoreSessionContentWriter) -> SessionSpec:
             principal_attributes = content.put_json({"attributes": PLAINTEXT["attributes"]})
             principal = Principal(
                 tenant_id=TENANT_ID,

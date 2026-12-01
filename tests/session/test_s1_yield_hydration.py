@@ -16,6 +16,7 @@ from vv_agent.session.kernel import _Driver, drive
 from vv_agent.session.projection import hydrate_record_payload, hydration_for_session_store
 from vv_agent.session.providers import Accepted, Unknown
 from vv_agent.session.records import InboxItem, SessionSpec, record_identity
+from vv_agent.session.sqlite import SQLiteStore
 from vv_agent.session.surfaces import SessionDriver
 from vv_agent.tools.function import function_tool
 from vv_agent.types import LLMResponse, ToolCall, ToolExecutionResult
@@ -164,7 +165,9 @@ def test_provider_yield_callback_and_receipt_use_owner_bound_values(tmp_path: Pa
     workspace = tmp_path / "provider-workspace"
     workspace.mkdir()
     sessions = SessionDriver(tmp_path / "provider.sqlite", content_key_provider=_key_provider())
-    sessions.store.configure_input_admission(allow_unsigned=True)
+    root = sessions._root_store
+    assert isinstance(root, SQLiteStore)
+    root.configure_input_admission(allow_unsigned=True)
     provider = _YieldProvider(provider_evidence)
     try:
         sessions.create(PROVIDER_SESSION, str(workspace), {})
@@ -294,7 +297,9 @@ def test_child_yield_callback_and_receipt_use_owner_bound_completion(tmp_path: P
     workspace = tmp_path / "child-workspace"
     workspace.mkdir()
     sessions = SessionDriver(tmp_path / "child.sqlite", content_key_provider=_key_provider())
-    sessions.store.configure_input_admission(allow_unsigned=True)
+    root = sessions._root_store
+    assert isinstance(root, SQLiteStore)
+    root.configure_input_admission(allow_unsigned=True)
     callback_handles: list[list[dict[str, Any]]] = []
 
     def render(plan, handles, reason):

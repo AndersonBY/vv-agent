@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, ClassVar, cast
+from typing import Any, ClassVar
 
 import pytest
 
@@ -21,6 +21,8 @@ from vv_agent.session.export import export_session
 from vv_agent.session.projection import hydrate_record_payload, hydration_for_session_store
 from vv_agent.types import LLMResponse
 from vv_agent.workspace.resources import ToolResultResourceRef
+
+from .test_s1_b8_entrypoint_regression import Signer
 
 
 def _principal(subject_id: str, tenant_id: str) -> dict[str, Any]:
@@ -533,13 +535,12 @@ def test_a14_export_forget_and_purge_authorization_matrix(store, tmp_path, monke
         assert store._tombstone("source") is None
 
         policy_scoped_calls = scoped_calls
-        for override in ({"signer": cast(Any, object())}, {"allow_unsigned": False}):
+        for overridden_deletion in (
+            SessionDeletionStore(store, content, signer=Signer()),
+            SessionDeletionStore(store, content, allow_unsigned=False),
+        ):
             with pytest.raises(ValueError, match="cannot override a hash-only admission policy"):
-                SessionDeletionStore(store, content, **override).forget_session(
-                    tenant,
-                    "source",
-                    actor=service,
-                )
+                overridden_deletion.forget_session(tenant, "source", actor=service)
         assert scoped_calls == policy_scoped_calls + 2
         assert lock_calls == 0
         assert store._rows(

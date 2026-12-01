@@ -50,11 +50,21 @@ class _ModelSelectionView:
     def sid(self) -> str:
         return "s"
 
+    @property
+    def tenant_id(self) -> str | None:
+        raise AssertionError("model selection must not inspect the tenant")
+
     def hydrated_definition(self, record: Record) -> DefinitionContent:
         raise AssertionError(f"model selection must not hydrate {record.kind}")
 
     def hydrate_record_field(self, record: Record, slot: str, ref: object) -> None:
         raise AssertionError(f"model selection must not hydrate {record.kind}/{slot}")
+
+    def hydrate_plan(self, record: Record) -> Record:
+        raise AssertionError(f"model selection must not hydrate {record.kind}")
+
+    def stored_record(self, record: Record) -> StoredRecord:
+        raise AssertionError(f"model selection must not inspect stored {record.kind}")
 
     def session_attributes(self) -> dict[str, object]:
         raise AssertionError("model selection must not inspect session attributes")

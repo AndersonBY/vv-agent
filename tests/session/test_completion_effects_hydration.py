@@ -1,17 +1,21 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from support.s1_fixture_values import content_ref
 
 from vv_agent.kernel import _driver_outcomes as outcomes
-from vv_agent.kernel._hydration import IntegrityFailure, KeyUnavailable, MissingContentLink
+from vv_agent.kernel._driver import CoreDriver
+from vv_agent.kernel._execution_values import AgentTask
+from vv_agent.kernel._hydration import DefinitionContent, IntegrityFailure, KeyUnavailable, MissingContentLink
+from vv_agent.kernel._prompt_values import PromptBundle, PromptSection
 from vv_agent.kernel._provider_outcomes import Definitive
 from vv_agent.kernel._records import Record
 from vv_agent.kernel._state import Attempt, ExecutionState, Operation, Turn
+
+from .helpers import record as fixture_record
 
 
 def _plan(
@@ -41,7 +45,7 @@ def _plan(
     )
 
 
-class _Driver:
+class _Driver(CoreDriver):
     def __init__(self) -> None:
         self.state = ExecutionState(boundaries={})
         self.hydrate_calls: list[str] = []
@@ -63,7 +67,7 @@ class _Driver:
             number: Attempt(
                 plan if number == plan.attempt else _plan(plan.operation_id, attempt=number),
                 state=state if number == plan.attempt else "completed",
-                dispatch=SimpleNamespace(),  # type: ignore[arg-type]
+                dispatch=fixture_record("op_started", tid=plan.turn_id, oid=plan.operation_id, attempt=number),
                 superseded=superseded if number == plan.attempt else True,
                 wait=wait if number == plan.attempt else None,
             )
@@ -76,7 +80,7 @@ class _Driver:
             selected_attempt=plan.attempt if state == "completed" else None,
         )
         self.state.operations[plan.operation_id] = operation
-        self.state.turns[plan.turn_id] = Turn(start=SimpleNamespace())  # type: ignore[arg-type]
+        self.state.turns[plan.turn_id] = Turn(start=fixture_record("turn_started", tid=plan.turn_id))
         return operation
 
     def add_tool(self, plan: Record, index: int = 0) -> None:
@@ -86,7 +90,7 @@ class _Driver:
         self.state.operations[operation_id] = Operation(
             plan.turn_id,
             "tool",
-            {1: Attempt(tool_plan, state="completed", dispatch=SimpleNamespace())},  # type: ignore[arg-type]
+            {1: Attempt(tool_plan, state="completed", dispatch=fixture_record("op_started", tid=plan.turn_id, oid=operation_id))},
             selected_attempt=1,
         )
 
@@ -100,11 +104,22 @@ class _Driver:
             return replace(record, payload=record._payload | {"request": {"messages": [{"role": "user", "content": "history"}]}})
         return replace(record, payload=record._payload)
 
-    def hydrated_definition(self, _record: Record) -> SimpleNamespace:
+    def hydrated_definition(self, record: Record) -> DefinitionContent:
         self.definition_calls += 1
-        return SimpleNamespace(capabilities={"effect": {"idempotency": "supported"}})
+        return DefinitionContent(
+            agent_name="agent",
+            memory_settings={},
+            child_tools=(),
+            model_binding={},
+            capabilities={"effect": {"idempotency": "supported"}},
+            task=AgentTask("task", "model", PromptBundle((PromptSection(id="test", text="prompt", stable=True),)), "prompt"),
+            tools=(),
+        )
 
-    def record(self, kind: str, _payload: dict[str, Any], plan: Record) -> Record:
+    def record(
+        self, kind: str, payload: dict[str, Any], plan: Record | None = None, *, tid: str | None = None, feature_level: int = 1
+    ) -> Record:
+        assert plan is not None
         return Record(
             record_id=f"record/{kind}/{plan.operation_id}/{plan.attempt}",
             kind=kind,
@@ -112,7 +127,8 @@ class _Driver:
             turn_id=plan.turn_id,
             operation_id=plan.operation_id,
             attempt=plan.attempt,
-            payload={},
+            payload=payload,
+            feature_level=feature_level,
         )
 
 

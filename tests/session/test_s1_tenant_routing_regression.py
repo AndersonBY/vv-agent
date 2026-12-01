@@ -13,6 +13,7 @@ from test_s1_postgres_rls_matrix import _provision_with_settings_lock
 
 from vv_agent import Agent, RunConfig
 from vv_agent.kernel._content import ContentBindingMismatch, ContentLabels
+from vv_agent.kernel._sql import SQLSessionTx, _TenantSQLStore
 from vv_agent.llm.base import LlmRequest
 from vv_agent.model import ScriptedModelProvider
 from vv_agent.session.content_store import LocalKeyProvider
@@ -41,7 +42,9 @@ def _run_driver(driver: SessionDriver, session_id: str, workspace: Path) -> str:
         ),
         "go",
     )
-    return handle.result(timeout=10).final_output
+    output = handle.result(timeout=10).final_output
+    assert isinstance(output, str)
+    return output
 
 
 def test_sqlite_tenant_x_driver_completes_without_reading_tenant_y(tmp_path: Path) -> None:
@@ -90,7 +93,9 @@ def test_sqlite_facade_cannot_destroy_another_tenants_key(
             create_fixture_session(tenant_y, "internal-delete", consumers=())
 
             tenant_x = store.for_tenant(TENANT_X)
+            assert isinstance(tenant_x, _TenantSQLStore)
             with pytest.raises(ContentBindingMismatch, match="another tenant"), tenant_x.atomic() as tx:
+                assert isinstance(tx, SQLSessionTx)
                 SQLiteContentStore(tx, provider).forget_session(TENANT_Y, "cross-tenant")
 
             assert destroyed == []
