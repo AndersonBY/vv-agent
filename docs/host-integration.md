@@ -858,29 +858,26 @@ acknowledgments. The
 exercise pending forget and purge against RustFS under delayed PUT and lost
 DELETE acknowledgment.
 
-A same-key retirement value is a candidate for forget in a restricted
-deployment. It replaces the ciphertext with a constant containing neither
-content nor identity. A conditional PUT installs the value against the
-observed current ETag, or with `If-None-Match: *` when the key is absent. Resolve
-a conflict or a lost PUT reply by reading the current value and its validator.
-Terminal evidence requires the exact constant under a validator that fails
-every earlier reservation's `If-Match`. A strong ETag by itself does not
-identify the bytes or guarantee that two values get different validators. The
-provider must enforce the conditions atomically at commit and keep the target
-unversioned throughout. RustFS 1.0.4 satisfies the tested single-object
-conditions in the [conditional-write integration case](../tests/session/test_sqlite_s3_deletion.py).
+The S3 adapter can conditionally replace an exact owned cleanup claim with a
+constant containing no content or identity. It uses the observed current ETag,
+or `If-None-Match: *` for an absent key, then reads back the exact value under a
+different validator from the original reservation. The read can resolve a
+conflict or a lost PUT reply. The provider must enforce the conditions atomically
+at commit and keep the target unversioned throughout. RustFS 1.0.4 satisfies the
+tested single-object conditions in the
+[conditional-write integration cases](../tests/session/test_sqlite_s3_deletion.py).
 
-The existing anonymous collector uses unconditional DELETE. A historical
-journal can classify a currently bound allocation as anonymous, so the
-collector's old claim could remove a retirement value. An earlier journal may
-also omit an allocation entirely, including a bound PUT after SQL rollback.
-Protecting the value still leaves that inventory gap. A supported deployment
-needs a current scoped inventory established outside the restore set and an
-enforced write policy that preserves retirement values across GC, in-flight
-legacy deletes, bypass routes and restore. A candidate cleanup path may delete
-only an identified reservation with its exact validator and must preserve
-retirement values. Purge still requires removal of the allocation object and
-independent enforcement of write retirement after that removal.
+Anonymous collection currently fails closed before any storage request.
+A historical journal can misclassify a bound allocation as anonymous or omit
+an allocation entirely, including a bound PUT after SQL rollback. Forget
+completion needs current scoped inventory established outside the restore set
+and an enforced write policy that preserves the constant through cleanup,
+in-flight legacy deletes, alternate write routes and restore. The development
+binding checks a copyable installation ID and uses a general S3 transport.
+RustFS 1.0.4 rejects bucket policies with either `s3:if-match` or
+`s3:if-none-match` condition keys. The deletion workflow keeps its pending
+tombstone and allocation claims. Purge requires removal of the allocation
+object and independent enforcement of write retirement after removal.
 
 Restored primaries and their independently held journal and provider state
 require separate currentness evidence before activation. The development

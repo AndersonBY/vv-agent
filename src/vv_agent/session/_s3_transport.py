@@ -133,8 +133,11 @@ def _sdk_request(client: Any, request: _S3Request) -> _S3Reply:
             try:
                 size = request.ciphertext_size
                 assert size is not None
-                if status != 200 or version is not None or reply.get("ContentLength") != size:
+                if status != 200 or version is not None:
                     return _S3Reply(error="integrity")
+                if reply.get("ContentLength") != size:
+                    # Conditional replacement needs the validator without buffering the ciphertext.
+                    return _S3Reply(status=status, etag=reply.get("ETag"), error="integrity")
                 body = stream.read(size + 1)
                 if not isinstance(body, bytes) or len(body) != size:
                     return _S3Reply(error="integrity")

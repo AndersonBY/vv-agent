@@ -6,6 +6,7 @@ import re
 import secrets
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from hashlib import sha256
 from typing import Protocol
 
@@ -25,8 +26,13 @@ from ._s3_transport import _S3ProcessTransport, _S3Reply, _S3Request, _S3Transpo
 _OPERATION_NS = 5_000_000_000
 _LOCATOR_VERSION = b"\x01"
 _MARKER_BYTES = 8
+_RETIRED_VALUE = b"\x00"
 _STRONG_ETAG = re.compile(r'"[\x21\x23-\x2b\x2d-\x7e]+"')
 S3ProcessTransport = _S3ProcessTransport
+
+
+def _valid_etag(etag: str | None) -> bool:
+    return etag is not None and etag != '"*"' and _STRONG_ETAG.fullmatch(etag) is not None
 
 
 class CiphertextTemporarilyUnavailable(KeyUnavailable):
@@ -184,13 +190,7 @@ class S3CiphertextStore:
             authorize=authorize,
         )
         etag = reply.etag
-        if (
-            reply.status != 200
-            or reply.version_id is not None
-            or etag is None
-            or etag == '"*"'
-            or not _STRONG_ETAG.fullmatch(etag)
-        ):
+        if reply.status != 200 or reply.version_id is not None or etag is None or not _valid_etag(etag):
             raise CiphertextTemporarilyUnavailable("external ciphertext marker did not confirm success", may_have_dispatched=True)
         check_fence()
         assert pin_deadline_ns is not None
@@ -276,17 +276,8 @@ class S3CiphertextStore:
         clock_ns: Callable[[], int] = time.monotonic_ns,
     ) -> None:
         """Delete an exact owned claim without completing the journal entry."""
-        if claim.owner is None:
-            # A historical journal can call an allocation anonymous while its current owner still uses this marker.
-            raise ContentCleanupUnavailable("S3 reservation cleanup requires independent current ownership evidence")
         transport_deadline_ns = self._transport_deadline(deadline_ns, clock_ns)
-        check_fence()
-        try:
-            current = self._lookup(claim.allocation_id, owner=claim.owner)
-        except (ContentBindingMismatch, CiphertextTemporarilyUnavailable, ValueError):
-            raise ContentCleanupUnavailable("external ciphertext journal claim is unavailable") from None
-        if claim.state != "reaping" or current != claim:
-            raise ContentCleanupUnavailable("external ciphertext deletion requires an exact cleanup claim")
+        self._require_cleanup_claim(claim, check_fence)
         self._require_unversioned(transport_deadline_ns)
 
         def authorize() -> int:
@@ -306,3 +297,88 @@ class S3CiphertextStore:
         check_fence()
         if time.monotonic_ns() >= transport_deadline_ns or (deadline_ns is not None and clock_ns() >= deadline_ns):
             raise ContentCleanupUnavailable("external ciphertext deletion deadline expired")
+
+    def _require_cleanup_claim(self, claim: Allocation, check_fence: Callable[[], None]) -> None:
+        if claim.owner is None:
+            # A historical journal can call an allocation anonymous while its current owner still uses this marker.
+            raise ContentCleanupUnavailable("S3 reservation cleanup requires independent current ownership evidence")
+        check_fence()
+        try:
+            current = self._lookup(claim.allocation_id, owner=claim.owner)
+        except (ContentBindingMismatch, CiphertextTemporarilyUnavailable, ValueError):
+            raise ContentCleanupUnavailable("external ciphertext journal claim is unavailable") from None
+        if claim.state != "reaping" or current != claim:
+            raise ContentCleanupUnavailable("external ciphertext deletion requires an exact cleanup claim")
+
+    def _replace_claimed_ciphertext(
+        self,
+        claim: Allocation,
+        *,
+        check_fence: Callable[[], None],
+        deadline_ns: int,
+        clock_ns: Callable[[], int],
+    ) -> None:
+        """Compare and replace an owned object with the constant retirement value.
+
+        The caller must fence the current inventory and exclude any write route
+        that can remove or overwrite the retirement value.
+        """
+        transport_deadline_ns = self._transport_deadline(deadline_ns, clock_ns)
+        self._require_cleanup_claim(claim, check_fence)
+        if not _valid_etag(claim.reservation_etag):
+            raise ContentCleanupUnavailable("external ciphertext retirement requires its exact reservation validator")
+        self._require_unversioned(transport_deadline_ns)
+        key = self._key(claim.allocation_id)
+
+        def authorize() -> int:
+            self._require_cleanup_claim(claim, check_fence)
+            return min(transport_deadline_ns, self._transport_deadline(deadline_ns, clock_ns))
+
+        def read_value() -> _S3Reply:
+            try:
+                reply = self._transport.execute(
+                    _S3Request("get_object", self._bucket, key, ciphertext_size=len(_RETIRED_VALUE)),
+                    deadline_ns=transport_deadline_ns,
+                    authorize=authorize,
+                )
+            except _S3TransportError as exc:
+                raise ContentCleanupUnavailable("external ciphertext retirement value is unavailable") from exc
+            if reply.error == "missing":
+                return reply
+            if (
+                reply.status != 200
+                or reply.version_id is not None
+                or reply.delete_marker
+                or not _valid_etag(reply.etag)
+                or reply.error not in {None, "integrity"}
+            ):
+                raise ContentCleanupUnavailable("external ciphertext retirement requires its exact current validator")
+            return reply
+
+        def retired(reply: _S3Reply) -> bool:
+            return reply.error is None and reply.body == _RETIRED_VALUE and reply.etag != claim.reservation_etag
+
+        current = read_value()
+        if not retired(current):
+            if current.body == _RETIRED_VALUE:
+                raise ContentCleanupUnavailable("external ciphertext retirement validator matches the reservation")
+            absent = current.error == "missing"
+            # A lost reply can leave the replacement committed.
+            with suppress(_S3TransportError):
+                self._transport.execute(
+                    _S3Request(
+                        "put_object",
+                        self._bucket,
+                        key,
+                        body=_RETIRED_VALUE,
+                        if_match=None if absent else current.etag,
+                        if_none_match="*" if absent else None,
+                    ),
+                    deadline_ns=transport_deadline_ns,
+                    authorize=authorize,
+                )
+            if not retired(read_value()):
+                raise ContentCleanupUnavailable("external ciphertext retirement value did not confirm success")
+        self._require_cleanup_claim(claim, check_fence)
+        if time.monotonic_ns() >= transport_deadline_ns or clock_ns() >= deadline_ns:
+            raise ContentCleanupUnavailable("external ciphertext retirement deadline expired")

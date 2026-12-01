@@ -35,11 +35,22 @@ class _ObjectRequestCut:
         self.endpoint_url = transport.endpoint_url
         self.delay_ciphertext = False
         self.lose_delete_ack = False
+        self.lose_retirement_ack = False
+        self.lose_retirement_read = False
+        self.retirement_puts = 0
         self.ciphertext = None
         self.after_marker = None
 
     def execute(self, request, *, deadline_ns, authorize=None):
-        if self.delay_ciphertext and request.operation == "put_object" and request.if_match is not None:
+        if self.lose_retirement_read and self.retirement_puts and request.operation == "get_object":
+            self.lose_retirement_read = False
+            raise _S3TransportTimeout(may_have_dispatched=False)
+        if (
+            self.delay_ciphertext
+            and request.operation == "put_object"
+            and request.if_match is not None
+            and request.body != b"\x00"
+        ):
             assert authorize is not None
             authorize()
             self.ciphertext = request
@@ -50,6 +61,11 @@ class _ObjectRequestCut:
         if self.lose_delete_ack and request.operation == "delete_object":
             assert reply.status == 204
             raise _S3TransportTimeout(may_have_dispatched=True)
+        if request.operation == "put_object" and request.body == b"\x00":
+            self.retirement_puts += 1
+            if self.lose_retirement_ack:
+                assert reply.status == 200
+                raise _S3TransportTimeout(may_have_dispatched=True)
         return reply
 
 
@@ -296,3 +312,81 @@ def test_rustfs_unversioned_retirement_value_wins_conditional_write_conflict(obj
 
     deletion = SessionDeletionStore(store, SQLiteContentStore(store, provider))
     _assert_pending(store, deletion, "forget", actor)
+
+
+@pytest.mark.parametrize("remove_marker", [False, True], ids=["reservation", "absent"])
+def test_rustfs_exact_claim_replacement_recovers_lost_put_ack(object_sqlite, tmp_path, remove_marker):
+    store, driver, provider, journal, objects, cut = object_sqlite
+    driver.create("root", "/outside")
+    record = store.read("root", limit=1).records[0].record
+    actor = Principal.from_dict(record.payload["principal"])
+    workspace = ContentRef.from_dict(record.payload["workspace"])
+    content = SQLiteContentStore(store, provider)
+    deletion = SessionDeletionStore(store, content)
+    committed = journal.scoped_allocations("default", ("root",))
+    assert committed
+    backup_path = tmp_path / "historical-primary.sqlite"
+    with closing(sqlite3.connect(store.path)) as source, closing(sqlite3.connect(backup_path)) as backup:
+        source.backup(backup)
+
+    cut.delay_ciphertext = True
+    with pytest.raises(CiphertextTemporarilyUnavailable):
+        driver.push("root", InboxItem("late", "user", {"content": "unconfirmed ciphertext publication"}))
+    delayed = cut.ciphertext
+    assert delayed is not None and delayed.key is not None and delayed.body is not None
+    allocation_id = bytes.fromhex(delayed.key.rsplit("/", 1)[1])
+    orphan = journal.get(allocation_id)
+    assert orphan is not None and orphan.owner is not None
+    assert not store._rows("SELECT 1 FROM sk_content WHERE content_id=%s", (orphan.owner.content_id,))
+    _assert_pending(store, deletion, "forget", actor)
+
+    cut.lose_retirement_ack = True
+    cut.lose_retirement_read = True
+    with store.for_tenant("default").atomic() as tx:
+
+        def check_fence():
+            store._require_content_write_fence(tx)
+
+        assert set(journal.scoped_allocations("default", ("root",))) == {*committed, orphan}
+        claims = tuple(journal.claim_bound(item) for item in (*committed, orphan))
+        assert all(claim is not None for claim in claims)
+        if remove_marker:
+            objects.delete_claimed(claims[-1], check_fence=check_fence)
+        with pytest.raises(ContentCleanupUnavailable, match="retirement value is unavailable"):
+            objects._replace_claimed_ciphertext(
+                claims[0], check_fence=check_fence, deadline_ns=_deadline(), clock_ns=monotonic_ns
+            )
+        assert journal.get(claims[0].allocation_id) == claims[0]
+        assert cut.retirement_puts == 1
+        for claim in claims:
+            objects._replace_claimed_ciphertext(claim, check_fence=check_fence, deadline_ns=_deadline(), clock_ns=monotonic_ns)
+    assert cut.retirement_puts == len(claims)
+
+    cut.transport.close()
+    cut.transport.start()
+    factory = partial(
+        _client, cut.endpoint_url, os.environ["VV_AGENT_TEST_RUSTFS_ACCESS"], os.environ["VV_AGENT_TEST_RUSTFS_SECRET"]
+    )
+    client_error = pytest.importorskip("botocore.exceptions").ClientError
+    with closing(factory()) as client, pytest.raises(client_error) as replay:
+        client.put_object(Bucket=delayed.bucket, Key=delayed.key, Body=delayed.body, IfMatch=delayed.if_match)
+    assert replay.value.response["ResponseMetadata"]["HTTPStatusCode"] == 412
+    with store.for_tenant("default").atomic() as tx:
+        for claim in claims:
+            objects._replace_claimed_ciphertext(
+                claim,
+                check_fence=lambda: store._require_content_write_fence(tx),
+                deadline_ns=_deadline(),
+                clock_ns=monotonic_ns,
+            )
+    assert cut.retirement_puts == len(claims)
+    assert journal.scoped_allocations("default", ("root",)) == tuple(sorted(claims, key=lambda claim: claim.allocation_id))
+    assert not store._rows("SELECT 1 FROM sk_inbox WHERE session_id='root'")
+    _assert_pending(store, deletion, "forget", actor)
+    with pytest.raises(ContentUnavailable):
+        driver.read_record_content("root", 1, workspace, slot=SESSION_WORKSPACE)
+    with SQLiteStore.standalone(str(backup_path)) as restored:
+        old_content = SQLiteContentStore(restored, provider)
+        wrapped_from_backup = old_content._wrapped_key(old_content._session_key("default", "root"))
+        with pytest.raises(KeyUnavailable):
+            provider.unwrap("default", "root", wrapped_from_backup)
