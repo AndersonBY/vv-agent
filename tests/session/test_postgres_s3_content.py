@@ -11,7 +11,17 @@ from uuid import uuid4
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from vv_agent.kernel._content import ContentCleanupUnavailable, ContentRef, ContentUnavailable, KeyUnavailable, Principal
+from vv_agent.kernel._content import (
+    ContentCleanupUnavailable,
+    ContentRef,
+    ContentUnavailable,
+    KeyDestroyOutcome,
+    KeyDestroyStatus,
+    KeyUnavailable,
+    Principal,
+    TombstoneState,
+    WrappedDataKey,
+)
 from vv_agent.kernel._content_runtime import SessionContentWriter
 from vv_agent.kernel._store import Conflict
 from vv_agent.session._postgres_allocation_journal import (
@@ -101,17 +111,16 @@ def object_primary(database, postgres_admin_dsn, rustfs, tmp_path, request):
     journal_db = f"journal_{nonce}"
     tenant_role = f"tenant_{nonce}"
     foreign_role = f"foreign_{nonce}"
-    roles = {
-        f"journal_{index}_{nonce}": role
-        for index, role in enumerate(
-            (
-                JournalRole("anonymous"),
-                JournalRole("binder", TENANT),
-                JournalRole("scope", TENANT),
-                JournalRole("key-intent", TENANT),
-            )
-        )
-    }
+    mode = getattr(request, "param", None)
+    role_bindings = (
+        JournalRole("anonymous"),
+        JournalRole("binder", TENANT),
+        JournalRole("scope", TENANT),
+        JournalRole("key-intent", TENANT),
+    )
+    if mode == "retirement":
+        role_bindings += (JournalRole("cleanup", TENANT),)
+    roles = {f"journal_{index}_{nonce}": role for index, role in enumerate(role_bindings)}
     password = uuid4().hex
     bucket, transport, inspector = rustfs
     with psycopg.connect(postgres_admin_dsn, autocommit=True) as admin:
@@ -141,9 +150,10 @@ def object_primary(database, postgres_admin_dsn, rustfs, tmp_path, request):
                     binder=credentials[JournalRole("binder", TENANT)],
                     scope=credentials[JournalRole("scope", TENANT)],
                     keys=credentials[JournalRole("key-intent", TENANT)],
+                    _cleanup=credentials.get(JournalRole("cleanup", TENANT)),
                 )
                 generation = None
-                if getattr(request, "param", None) == "generation":
+                if mode in {"generation", "retirement"}:
                     signing_key = Ed25519PrivateKey.generate()
                     path = tmp_path / "restore-authority.sqlite"
                     scope = {"installation_id": database_id, "tenant_id": TENANT}
@@ -375,6 +385,112 @@ def test_postgres_s3_activation_rejects_provider_snapshot_with_current_signed_he
 def _pending_publication(path):
     with closing(sqlite3.connect(path)) as authority:
         return authority.execute("SELECT pending FROM restore_generation").fetchone()[0]
+
+
+@pytest.mark.parametrize("object_primary", ["retirement"], indirect=True)
+@pytest.mark.parametrize(
+    ("operation", "cut"), [("forget", "none"), ("purge", "none"), ("forget", "provider_failure"), ("purge", "lost_reply")]
+)
+def test_registered_postgres_retires_only_the_exact_fenced_session_key(
+    object_primary, publication_authority, monkeypatch, operation, cut
+):
+    _, dsn, _, provider, objects, _, inspector, bucket = object_primary
+    register, active = publication_authority["generation"]
+    path = publication_authority["path"]
+    signer = Ed25519LedgerSigner("fixture", Ed25519PrivateKey.generate())
+    session_id = "root"
+    with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
+        store.configure_input_admission(signer)
+        with closing(SessionDriver(store=store)) as driver:
+            driver.create(session_id, "/fixture")
+            driver.create("neighbor", "/neighbor")
+            record = store.read(session_id).records[0].record
+            actor = Principal.from_dict(record.payload["principal"])
+            key_id, wrapped_key = store._one("SELECT key_id,wrapped_key FROM sk_session_key WHERE session_id=%s", (session_id,))
+            old_key = WrappedDataKey(TENANT, session_id, key_id, wrapped_key)
+            neighbor_key = WrappedDataKey(
+                TENANT, "neighbor", *store._one("SELECT key_id,wrapped_key FROM sk_session_key WHERE session_id='neighbor'")
+            )
+            assert len(provider.unwrap(TENANT, session_id, old_key)) == 32
+            before = inspector.list_objects_v2(Bucket=bucket)["Contents"]
+            object_rows = "SELECT content_id,object_locator FROM sk_content WHERE session_id=%s ORDER BY content_id"
+            sql_objects = store._rows(object_rows, (session_id,))
+            assert sql_objects
+            deletion = SessionDeletionStore(store, PostgresContentStore(store, provider))
+            request = deletion.forget_session if operation == "forget" else deletion.purge_session
+            retire = provider._retire_exact_key
+
+            def interrupt_retirement(intent):
+                assert (intent.tenant_id, intent.session_id, intent.key_id) == (TENANT, session_id, key_id)
+                if cut == "lost_reply":
+                    retire(intent)
+                    raise KeyUnavailable("fixture retirement reply lost")
+                return KeyDestroyOutcome(False, KeyDestroyStatus.KEY_UNAVAILABLE, None, "fixture provider unavailable")
+
+            if cut != "none":
+                expected_error = (
+                    pytest.raises(KeyUnavailable, match="fixture retirement reply lost")
+                    if cut == "lost_reply"
+                    else pytest.raises(ContentCleanupUnavailable, match="retirement is unconfirmed")
+                )
+                with monkeypatch.context() as patch:
+                    patch.setattr(provider, "_retire_exact_key", interrupt_retirement)
+                    with expected_error:
+                        request(TENANT, session_id, actor=actor)
+                pending = store._tombstone(session_id)
+                assert pending is not None and pending.state is TombstoneState.PENDING
+                key_intent = objects.journal.get_key_intent(objects.provider_instance_id, key_id)
+                assert key_intent is not None and key_intent.state == "reaping"
+                reserved = _pending_publication(path)
+                assert reserved is not None
+                with pytest.raises(ContentUnavailable, match="still owns publication"):
+                    register.drain(active)
+                with pytest.raises(ContentCleanupUnavailable, match="requires the original pending deletion"):
+                    request(TENANT, session_id, actor=replace(actor, subject_id="other"))
+                with pytest.raises(ContentUnavailable, match="unavailable for publication"):
+                    driver.create("blocked", "/blocked")
+                assert _pending_publication(path) == reserved
+                if cut == "provider_failure":
+                    assert len(provider.unwrap(TENANT, session_id, old_key)) == 32
+                else:
+                    with pytest.raises(KeyUnavailable):
+                        provider.unwrap(TENANT, session_id, old_key)
+
+            for _ in range(2):
+                with pytest.raises(ContentCleanupUnavailable, match="pending terminal storage evidence"):
+                    request(TENANT, session_id, actor=actor)
+                assert _pending_publication(path) is None
+                tombstone = store._tombstone(session_id)
+                assert tombstone is not None and tombstone.state is TombstoneState.PENDING
+                store._verify_tombstone_object(tombstone, signer, allow_unsigned=False)
+                assert store._one("SELECT state FROM sk_session_key WHERE session_id=%s", (session_id,)) == ("destroying",)
+                key_intent = objects.journal.get_key_intent(objects.provider_instance_id, key_id)
+                assert key_intent is not None and key_intent.state == "retired"
+                assert provider._verify_exact_retirement(key_intent.intent) == key_intent.evidence_id
+                with pytest.raises(KeyUnavailable):
+                    provider.unwrap(TENANT, session_id, old_key)
+            assert len(provider.unwrap(TENANT, "neighbor", neighbor_key)) == 32
+            assert store._rows(object_rows, (session_id,)) == sql_objects
+            assert inspector.list_objects_v2(Bucket=bucket)["Contents"] == before
+            register.drain(active)
+
+
+@pytest.mark.parametrize("object_primary", ["retirement"], indirect=True)
+def test_registered_postgres_rejects_key_retirement_without_current_generation(object_primary, publication_authority):
+    _, dsn, _, provider, objects, _, _, _ = object_primary
+    register, active = publication_authority["generation"]
+    with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
+        store.configure_input_admission(Ed25519LedgerSigner("fixture", Ed25519PrivateKey.generate()))
+        with closing(SessionDriver(store=store)) as driver:
+            driver.create("root", "/fixture")
+            actor = Principal.from_dict(store.read("root").records[0].record.payload["principal"])
+            key = WrappedDataKey(TENANT, "root", *store._one("SELECT key_id,wrapped_key FROM sk_session_key"))
+            deletion = SessionDeletionStore(store, PostgresContentStore(store, provider))
+            register.drain(active)
+            with pytest.raises(ContentUnavailable, match="generation is no longer active"):
+                deletion.forget_session(TENANT, "root", actor=actor)
+            assert store._tombstone("root") is None
+            assert len(provider.unwrap(TENANT, "root", key)) == 32
 
 
 @pytest.mark.parametrize("object_primary", ["generation"], indirect=True)

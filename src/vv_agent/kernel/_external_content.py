@@ -99,11 +99,17 @@ class _PostgresContentJournal(_ContentJournal, Protocol):
     @property
     def tenant_id(self) -> str: ...
 
+    @property
+    def _key_retirement_journal(self) -> _KeyRetirementJournal | None: ...
 
-class _SQLiteContentJournal(_ContentJournal, Protocol):
+
+class _KeyRetirementJournal(Protocol):
     def scoped_key_intents(self, tenant_id: str, session_ids: tuple[str, ...]) -> tuple[KeyIntent, ...]: ...
     def claim_key_intent(self, expected: KeyIntent, *, require_expired_pin: bool) -> KeyIntent | None: ...
     def record_key_retirement(self, claim: KeyIntent, outcome: KeyDestroyOutcome) -> KeyIntent | None: ...
+
+
+class _SQLiteContentJournal(_ContentJournal, _KeyRetirementJournal, Protocol):
     def finish_key_intent(self, retired: KeyIntent) -> bool: ...
 
 
@@ -252,12 +258,65 @@ class _ObjectContent[JournalT: _ContentJournal]:
         key = self._key(tenant_id, session_id, key_id).intent
         self.objects._bound_allocation(self._owner(key, content_id), locator)
 
+    def _retire_root_key(
+        self,
+        provider: KeyProvider,
+        tenant_id: str,
+        session_id: str,
+        key_id: str,
+        *,
+        journal: _KeyRetirementJournal,
+        check_fence: Callable[[], None],
+    ) -> KeyIntent:
+        check_fence()
+        if not key_id.startswith(self._key_prefix()):
+            raise ContentCleanupUnavailable("external key retirement requires its matching journal")
+        expected = _ExactKeyIntent(key_id, self.provider_instance_id, tenant_id, session_id, session_id, "session/create")
+        keys = journal.scoped_key_intents(tenant_id, (session_id,))
+        if len(keys) != 1 or keys[0].intent != expected or keys[0].state == "reserved":
+            raise ContentCleanupUnavailable("external key inventory does not match the fenced root")
+        return self._retire(provider, keys[0], journal=journal, check_fence=check_fence)
+
+    @staticmethod
+    def _verify_retired_key(provider: KeyProvider, key: KeyIntent) -> None:
+        verify = getattr(provider, "_verify_exact_retirement", None)
+        if not callable(verify) or verify(key.intent) != key.evidence_id:
+            raise ContentCleanupUnavailable("external key retirement evidence changed")
+
+    def _retire(
+        self, provider: KeyProvider, key: KeyIntent, *, journal: _KeyRetirementJournal, check_fence: Callable[[], None]
+    ) -> KeyIntent:
+        check_fence()
+        if key.state == "retired":
+            self._verify_retired_key(provider, key)
+            check_fence()
+            return key
+        retire = getattr(provider, "_retire_exact_key", None)
+        if not callable(retire):
+            raise ContentCleanupUnavailable("external content requires exact key retirement")
+        claim = journal.claim_key_intent(key, require_expired_pin=False)
+        if claim is None:
+            raise ContentCleanupUnavailable("external key retirement claim changed")
+        check_fence()
+        outcome = retire(claim.intent)
+        check_fence()
+        if not isinstance(outcome, KeyDestroyOutcome) or outcome.status not in {
+            KeyDestroyStatus.DESTROYED,
+            KeyDestroyStatus.ALREADY_DESTROYED,
+        }:
+            raise ContentCleanupUnavailable("external key retirement is unconfirmed")
+        retired = journal.record_key_retirement(claim, outcome)
+        if retired is None:
+            raise ContentCleanupUnavailable("external key retirement record changed")
+        return retired
+
 
 @dataclass(frozen=True, slots=True)
 class _PostgresObjectContent(_ObjectContent[_PostgresContentJournal]):
     check_activation: Callable[[PostgresStore, KeyProvider], None]
     clock_ns: Callable[[], int]
     reserve_publication: Callable[[str], Callable[[], None]] | None = None
+    reserve_key_retirement: Callable[[str, str, str], Callable[[], None]] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -273,7 +332,7 @@ class _SQLiteObjectContent(_ObjectContent[_SQLiteContentJournal]):
         key = self._key(tenant_id, session_id, key_id)
         if (key.intent.admission_root_id, key.intent.admission_id) != (session_id, "session/create"):
             raise ContentCleanupUnavailable("external key does not belong to the rolled-back root creation")
-        retired = self._retire(provider, key, check_fence=check_fence)
+        retired = self._retire(provider, key, journal=self.journal, check_fence=check_fence)
         self._verify_retired_key(provider, retired)
         check_fence()
         # A bound object can still have a late remote request. Keep its intent until object cleanup is terminal.
@@ -282,42 +341,4 @@ class _SQLiteObjectContent(_ObjectContent[_SQLiteContentJournal]):
     def retire_root_key(
         self, provider: KeyProvider, tenant_id: str, session_id: str, key_id: str, *, check_fence: Callable[[], None]
     ) -> None:
-        check_fence()
-        if not key_id.startswith(self._key_prefix()):
-            raise ContentCleanupUnavailable("external key retirement requires its matching journal")
-        expected = _ExactKeyIntent(key_id, self.provider_instance_id, tenant_id, session_id, session_id, "session/create")
-        keys = self.journal.scoped_key_intents(tenant_id, (session_id,))
-        if len(keys) != 1 or keys[0].intent != expected:
-            raise ContentCleanupUnavailable("external key inventory does not match the fenced root")
-        self._retire(provider, keys[0], check_fence=check_fence)
-
-    @staticmethod
-    def _verify_retired_key(provider: KeyProvider, key: KeyIntent) -> None:
-        verify = getattr(provider, "_verify_exact_retirement", None)
-        if not callable(verify) or verify(key.intent) != key.evidence_id:
-            raise ContentCleanupUnavailable("external key retirement evidence changed")
-
-    def _retire(self, provider: KeyProvider, key: KeyIntent, *, check_fence: Callable[[], None]) -> KeyIntent:
-        check_fence()
-        if key.state == "retired":
-            self._verify_retired_key(provider, key)
-            check_fence()
-            return key
-        retire = getattr(provider, "_retire_exact_key", None)
-        if not callable(retire):
-            raise ContentCleanupUnavailable("external content requires exact key retirement")
-        claim = self.journal.claim_key_intent(key, require_expired_pin=False)
-        if claim is None:
-            raise ContentCleanupUnavailable("external key retirement claim changed")
-        check_fence()
-        outcome = retire(claim.intent)
-        check_fence()
-        if not isinstance(outcome, KeyDestroyOutcome) or outcome.status not in {
-            KeyDestroyStatus.DESTROYED,
-            KeyDestroyStatus.ALREADY_DESTROYED,
-        }:
-            raise ContentCleanupUnavailable("external key retirement is unconfirmed")
-        retired = self.journal.record_key_retirement(claim, outcome)
-        if retired is None:
-            raise ContentCleanupUnavailable("external key retirement record changed")
-        return retired
+        self._retire_root_key(provider, tenant_id, session_id, key_id, journal=self.journal, check_fence=check_fence)

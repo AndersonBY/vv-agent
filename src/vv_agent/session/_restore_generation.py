@@ -187,14 +187,23 @@ class _RestoreGenerationRegister:
             ).fetchone() != (1,):
                 raise ContentUnavailable("restore publication generation is no longer active")
 
-    def _reserve_publication(self, active: _RestoreActivation, operation_id: str) -> Callable[[], None]:
+    def _reserve_key_retirement(
+        self, active: _RestoreActivation, session_id: str, key_id: str, tombstone_signature: str
+    ) -> Callable[[], None]:
+        """Resume only the same irrevocable, idempotent retirement under the primary fence."""
+        operation_id = canonical_json_bytes(["session/retire-key", session_id, key_id, tombstone_signature]).decode("utf-8")
+        return self._reserve_publication(active, operation_id, resume_retirement=True)
+
+    def _reserve_publication(
+        self, active: _RestoreActivation, operation_id: str, *, resume_retirement: bool = False
+    ) -> Callable[[], None]:
         """Return the settlement callback only after the original operation is durably reserved."""
         nonce = secrets.token_hex(32)
         with self._transaction() as db:
             admitted = db.execute(
                 "UPDATE restore_generation SET pending=?,pending_nonce=? WHERE phase='active' AND generation=? AND target_id=? "
-                "AND nonce=? AND pending IS NULL",
-                (_identity(operation_id), nonce, *active._binding()),
+                "AND nonce=? AND (pending IS NULL OR (? AND pending=?))",
+                (_identity(operation_id), nonce, *active._binding(), resume_retirement, operation_id),
             )
             if admitted.rowcount != 1:
                 raise ContentUnavailable("restore generation is unavailable for publication")

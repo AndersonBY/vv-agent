@@ -89,8 +89,11 @@ Settlement follows an acknowledged SQL commit and confirmed external outcomes.
 A process or PostgreSQL backend can exit while a commit is in flight. The
 independent pending record survives either outcome and
 blocks new publication and draining. A lease timeout or reconnect never clears
-it. Reconciliation needs an authoritative result for the original operation
-and is outside this prototype.
+it. A live signed root deletion can resume the same exact key retirement under
+the primary's tenant advisory lock. The reservation identifies the original
+signed tombstone and key. Settlement requires matching terminal evidence from
+the original provider and the tenant cleanup journal, followed by synchronous
+SQL commit. Other unresolved operations require independent reconciliation.
 
 The private opt-in for PostgreSQL S3 provisioning binds this register to the
 authenticated tenant, live schema owner, host process and exact database

@@ -936,9 +936,16 @@ key intent even after a confirmed SQL rollback. A retry with the same root ID
 raises `KeyUnavailable` while that intent remains. The publication logins
 cannot retire the key or release the intent. Recovery requires a separate
 cleanup authority, evidence from the current primary that the key has no SQL
-owner, and terminal storage evidence for any bound ciphertext. Authorized
-forget and purge requests retain the SQL deletion fence and pending tombstone
-until storage currentness and terminal deletion evidence become available.
+owner, and terminal storage evidence for any bound ciphertext.
+
+With the private restore-generation activation and a dedicated tenant cleanup
+login supplied as `PostgresObjectJournal(..., _cleanup=...)`, signed forget and
+purge can retire the exact key of a fenced standalone root on the live primary.
+The restore register holds the operation through provider and journal
+confirmation and the synchronous SQL commit. An authorized retry can resume
+the same key and signed pending tombstone under that live generation. The
+tombstone, ciphertext, and allocation ownership remain pending until terminal
+storage evidence becomes available.
 
 ## Model selection
 
