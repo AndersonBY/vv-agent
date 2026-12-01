@@ -15,6 +15,7 @@ from vv_agent.kernel._sql import (
     LedgerIntegrityError,
     _extend_chain_digest,
     _initial_chain_digest,
+    _TenantSQLStore,
 )
 from vv_agent.session.content_store import LocalKeyProvider
 from vv_agent.session.export import export_session
@@ -54,12 +55,14 @@ class Signer:
         return True
 
 
-def _create(store: SessionStore, session_id: str = "s", *, parent: str | None = None, consumers=("events",)) -> None:
+def _create(
+    store: SessionStore, session_id: str = "s", *, parent: str | None = None, consumers=("events",), tenant_id: str = "default"
+) -> None:
     with store.atomic() as tx:
         tx.create(
             SessionSpec(
                 session_id,
-                principal(f"owner/{session_id}") | {"tenant_id": store.tenant_id},
+                principal(f"owner/{session_id}") | {"tenant_id": tenant_id},
                 content_ref(f"workspace/{session_id}"),
                 parent_session_id=parent,
                 parent_operation_id=f"operation/{session_id}" if parent is not None else None,
@@ -174,9 +177,10 @@ def test_projection_delivery_requires_current_connection_policy(tmp_path):
         store = root.for_tenant(root.tenant_id)
         other_tenant = root.for_tenant("other-tenant")
         _create(store)
-        _create(other_tenant)
+        _create(other_tenant, tenant_id="other-tenant")
 
         with _read_snapshot(store):
+            assert isinstance(store, _TenantSQLStore) and isinstance(other_tenant, _TenantSQLStore)
             prefix = store.projection_prefix("s")
             with pytest.raises(LedgerIntegrityError, match="projection prefix belongs to another session"):
                 other_tenant.read_projection_page(prefix, "s")

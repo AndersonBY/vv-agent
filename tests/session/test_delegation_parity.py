@@ -34,7 +34,7 @@ from vv_agent.guardrails import GuardrailResult
 from vv_agent.kernel._canonical_json import canonical_json_bytes
 from vv_agent.kernel._child_store import completion_input
 from vv_agent.kernel._requirements import SessionRequirements, model_capability_tag, normalize_requirements
-from vv_agent.kernel._sql import UnsupportedWorkerCapabilities
+from vv_agent.kernel._sql import SQLStore, UnsupportedWorkerCapabilities
 from vv_agent.llm.base import LLMClient
 from vv_agent.llm.scripted import ScriptedLLM
 from vv_agent.run_config import ToolPolicy
@@ -622,6 +622,7 @@ def test_sync_runner_child_delivery_and_driver_close(tmp_path, monkeypatch, cut)
         _, parent_records, _ = store.read_state(parent_sid)
         child_state, child_records, _ = store.read_state(child_sid)
         concrete = surfaces._tenant_bound_sql_store(store)
+        assert isinstance(concrete, SQLStore)
         cursor = concrete._one(
             "SELECT last_seq FROM sk_consumer WHERE tenant_id=%s AND session_id=%s AND consumer='child_delivery'",
             (driver.tenant_id, child_sid),
