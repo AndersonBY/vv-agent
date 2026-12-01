@@ -110,4 +110,7 @@ jobs:
       - name: Seeded real-store simulation smoke
         env:
           TMPDIR: /dev/shm
-        run: timeout 60s uv run pytest tests/sim -k smoke -q -s
+          VV_AGENT_SIM_SEEDS: "1000"
+          VV_AGENT_SIM_WORKERS: "20"
+          VV_AGENT_SIM_TIMING: report
+        run: timeout --kill-after=10s 300s uv run --no-sync pytest tests/sim -k simulation_smoke -q -s

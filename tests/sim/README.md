@@ -31,18 +31,19 @@ From the repository root:
 uv run python scripts/session_simulation.py --seeds 5 --workers 2
 uv run python scripts/session_simulation.py --seed 17 --seeds 1 --scenario accepted_lost
 uv run pytest tests/sim/test_simulation.py tests/sim/test_mutations.py -k sqlite
-TMPDIR=/dev/shm VV_AGENT_SIM_WORKERS=20 uv run --no-sync pytest tests/sim -k simulation_smoke -q -s
+TMPDIR=/dev/shm VV_AGENT_SIM_SEEDS=1000 VV_AGENT_SIM_WORKERS=20 uv run --no-sync pytest tests/sim -k simulation_smoke -q -s
 uv run pytest tests/sim/test_import_boundary.py -q -s
 ```
 
-The unqualified CLI and smoke gate run 1,000 seeds. The smoke gate asserts at
-least 1,000 seeds per minute. The fixed prototype snapshot passed this smoke
-requirement on the hardware documented below. Use
-explicit small counts for local development. `VV_AGENT_SIM_WORKERS` selects smoke workers;
-CLI uses `--workers`. On Linux and WSL, SQLite uses a warmed `fork` pool when the parent
-has no live worker threads or SQLite connections. Other platforms, PostgreSQL, and unsafe
-parents use `spawn`. The formal performance gate uses 20 workers on the reference host.
-`--workers 1` runs serially.
+The unqualified CLI and full smoke gate run 1,000 seeds. The full smoke gate
+requires every registered scenario and invariants I1–I11. Local timing defaults to
+`VV_AGENT_SIM_TIMING=enforce`, which requires 1,000 seeds to finish in under 60 seconds.
+Use 20 workers on the reference host. For a development sample, use
+`VV_AGENT_SIM_SEEDS` below 1,000 or pass `--seeds` to the CLI.
+`VV_AGENT_SIM_WORKERS` selects smoke workers. The CLI uses `--workers` and
+`--workers 1` runs serially. On Linux and WSL, SQLite uses a warmed `fork` pool
+when the parent has no live worker threads or SQLite connections. Other
+platforms, PostgreSQL, and unsafe parents use `spawn`.
 
 The smoke gate uses `TMPDIR=/dev/shm` so its real SQLite files and WAL live in
 tmpfs. The coordinator keeps at most `2 * workers` futures in flight, consumes
@@ -52,12 +53,18 @@ The database is still a real file, with native WAL/FULL settings, separate
 participant connections and every oracle enabled. RAM-backed files survive
 worker-process exits but are not evidence of host-power-loss durability. Keep
 regular-filesystem directed process/transaction tests and PostgreSQL acceptance
-separate; do not export `TMPDIR` for the full suite. Full remote checks split into:
+separate.
 
 ```bash
 uv run pytest -k "not simulation_smoke"
-TMPDIR=/dev/shm VV_AGENT_SIM_WORKERS=20 timeout 60s uv run --no-sync pytest tests/sim -k simulation_smoke -q -s
+TMPDIR=/dev/shm VV_AGENT_SIM_SEEDS=1000 VV_AGENT_SIM_WORKERS=20 \
+  timeout 90s uv run --no-sync pytest tests/sim -k simulation_smoke -q -s
 ```
+
+The GitHub Actions conformance and release jobs use `VV_AGENT_SIM_TIMING=report` for exactly
+1,000 seeds with 20 workers. The step summary records campaign time and the
+command has a 300-second watchdog. Campaign errors or missing coverage fail the
+step.
 
 Independent seeds use standard-library processes with a guarded, warmed `fork` start
 method on Linux and a `spawn` fallback elsewhere. Each world stays single-threaded.

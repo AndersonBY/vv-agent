@@ -70,12 +70,13 @@ uv run ty check
 ```
 
 Before you report a broad change as complete, run the full checks remotely.
-Keep correctness tests on their regular temporary filesystem and run the Linux
-simulator performance gate separately. Live tests are skipped by default:
+Keep correctness tests on their regular temporary filesystem and run the local
+Linux simulator performance gate separately. Live tests are skipped by default.
 
 ```bash
 uv run pytest -k "not simulation_smoke"
-TMPDIR=/dev/shm timeout 60s uv run pytest tests/sim -k smoke -q -s
+TMPDIR=/dev/shm VV_AGENT_SIM_TIMING=enforce VV_AGENT_SIM_SEEDS=1000 VV_AGENT_SIM_WORKERS=20 \
+  timeout 90s uv run --no-sync pytest tests/sim -k simulation_smoke -q -s
 ```
 
 ### Deterministic session simulation
@@ -89,18 +90,21 @@ uv run python scripts/session_simulation.py --seeds 5 --workers 2
 uv run pytest tests/sim/test_mutations.py -k sqlite -q
 ```
 
-The PR smoke gate runs 1,000 independent SQLite-file seeds within 60 seconds,
-including process startup, tokenizer initialization and process shutdown. Each
-world uses one thread. On Linux and WSL, the selected implementation uses a
-warmed `fork` pool when the parent is single-threaded and has no open SQLite
-connection. It falls back to `spawn` elsewhere and keeps at most `2 * workers`
-jobs in flight. The CI smoke step alone sets `TMPDIR=/dev/shm`.
+The full smoke gate runs 1,000 independent SQLite-file seeds with 20 workers
+and requires all registered scenarios and invariants I1–I11. Local acceptance
+requires campaign time below 60 seconds, including process startup, tokenizer
+initialization and process shutdown. GitHub Actions conformance and release jobs
+use `VV_AGENT_SIM_TIMING=report`, record elapsed time in the step summary and
+allow up to 300 seconds for the smoke command. Each world uses one thread.
+On Linux and WSL, the simulator uses a warmed `fork` pool when the parent is
+single-threaded and has no open SQLite connection. It falls back to `spawn`
+elsewhere and keeps at most `2 * workers` jobs in flight.
 These are real SQLite files on a RAM-backed filesystem, with WAL, FULL
 synchronous mode and every invariant check retained. This evidence covers SQL
 transactions and worker-process recovery; it does not prove durability through
 host power loss.
 
-Do not export that setting for the full suite. Keep disk-directed process and
+Keep `TMPDIR=/dev/shm` scoped to the smoke command. Run disk-directed process and
 transaction tests on regular paths and retain PostgreSQL acceptance through a
 disposable database over TCP with password authentication. Reports record the
 actual temporary directory, filesystem type (or null when unavailable), and
