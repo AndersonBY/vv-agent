@@ -641,7 +641,6 @@ class PostgresStore(SQLStore):
         "WHERE required.value NOT IN (SELECT jsonb_array_elements_text(%s::jsonb)))"
     )
     clock_sql = CLOCK
-    _initial_object_pin: bool | None = None
 
     def __init__(
         self,
@@ -664,14 +663,10 @@ class PostgresStore(SQLStore):
         self._runtime_binding = binding
         if _schema_status(connection) == "invalid":
             raise ValueError("unsupported PostgreSQL session schema version")
-        installation = self._object_installation() if binding.mode != "unbound-internal" else None
-        self._initial_object_pin = installation is not None and installation[1] is not None
 
     @property
     def _object_content_pinned(self) -> bool:
-        if self._initial_object_pin is not None:
-            return self._initial_object_pin
-        # Host subclasses may supply their own connection without calling this constructor.
+        # An empty primary may be provisioned after the host store was opened.
         installation = self._object_installation()
         return installation is not None and installation[1] is not None
 
@@ -713,11 +708,15 @@ class PostgresStore(SQLStore):
     def _runnable_lock_clause(self) -> str:
         return " FOR NO KEY UPDATE OF s SKIP LOCKED" if self.runtime_mode == "worker" else ""
 
-    def _require_claim_capable(self) -> None:
-        # Trusted unbound-internal connections retain local schema/admin test
-        # compatibility; production tenant and shared-gateway bindings cannot claim.
-        if self.runtime_mode not in {"worker", "unbound-internal"}:
-            raise PermissionError("PostgreSQL drive leases can only be claimed by a worker binding")
+    def _require_claim_capable(self, *, direct: bool = False) -> None:
+        # A tenant login may drive a named session within its credential scope.
+        mode = self.runtime_mode
+        if mode not in {"worker", "unbound-internal"} and not (direct and mode == "tenant"):
+            raise PermissionError(
+                "PostgreSQL drive leases can only be claimed by a worker binding"
+                if not direct
+                else "PostgreSQL direct lease acquisition requires a worker or tenant binding"
+            )
         if self._object_content_pinned:
             raise ContentUnavailable("PostgreSQL object worker activation is unavailable")
 

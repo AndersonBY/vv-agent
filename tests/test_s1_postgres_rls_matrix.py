@@ -417,6 +417,43 @@ def test_runtime_ceiling_waits_for_in_flight_operator_raise(rls_database) -> Non
 
 
 @pytest.mark.postgres
+def test_postgres_lease_entry_points_respect_runtime_roles(rls_database, key_provider: LocalKeyProvider) -> None:
+    _provision_with_settings_lock(rls_database)
+    with _open_tenant(rls_database, TENANT_A) as tenant:
+        wrapped = wrap_fixture_store(tenant, key_provider)
+        create_fixture_session(wrapped, SHARED, consumers=())
+        push_fixture_input(wrapped, SHARED, item("queued"))
+
+        with pytest.raises(PermissionError, match="worker binding"):
+            tenant.claim_runnable(owner="tenant", ttl_ms=60_000)
+        lease = tenant.acquire(SHARED, owner="tenant", ttl_ms=60_000)
+        assert lease is not None
+        assert tenant.release(lease)
+
+    gateway_dsn = _dsn(rls_database, rls_database.gateway_role, rls_database.gateway_password)
+    with PostgresStore.shared_gateway_standalone(gateway_dsn) as gateway:
+        gateway.configure_input_admission(allow_unsigned=True)
+        view = gateway.for_tenant(TENANT_A)
+        assert [work.session_id for work in view.list_runnable()] == [SHARED]
+        with pytest.raises(PermissionError, match="worker or tenant binding"):
+            view.acquire(SHARED, owner="gateway", ttl_ms=60_000)
+        with pytest.raises(PermissionError, match="worker binding"):
+            view.claim_runnable(owner="gateway", ttl_ms=60_000)
+        assert view.lease_status(SHARED)[1:] == (lease.epoch, 0)
+
+    worker_dsn = _dsn(rls_database, rls_database.worker_role, rls_database.worker_password)
+    with PostgresStore.worker_standalone(worker_dsn) as worker:
+        worker.configure_input_admission(allow_unsigned=True)
+        view = worker.for_tenant(TENANT_A)
+        picked = view.acquire(SHARED, owner="worker", ttl_ms=60_000)
+        assert picked is not None and picked.epoch == lease.epoch + 1
+        assert view.release(picked)
+        (claimed,) = worker.claim_runnable(owner="worker", ttl_ms=60_000)
+        assert claimed.lease is not None and claimed.lease.epoch == picked.epoch + 1
+        assert view.release(claimed.lease)
+
+
+@pytest.mark.postgres
 def test_tenant_store_content_and_export_method_matrix(rls_database, key_provider: LocalKeyProvider) -> None:
     _provision_with_settings_lock(rls_database)
     refs_a, refs_b = _seed_pair(rls_database, key_provider)

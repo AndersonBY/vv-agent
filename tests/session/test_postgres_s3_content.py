@@ -148,6 +148,11 @@ def test_signed_postgres_s3_root_publication_retained_read_and_failure_guards(ob
     owner, dsn, foreign_dsn, provider, objects, transport, inspector, bucket = object_primary
     journal = objects.journal
     signer = Ed25519LedgerSigner("fixture", Ed25519PrivateKey.generate())
+    owner.configure_input_admission(signer)
+    with pytest.raises(ContentUnavailable, match="fenced root publication"), owner.atomic():
+        pytest.fail("the open schema owner retained its pre-provisioning write mode")
+    with pytest.raises(ContentUnavailable, match="worker activation"):
+        owner.claim_runnable(owner="owner", ttl_ms=60_000)
     host_clock = objects.clock_ns
     clock: int | None = None
     objects = replace(objects, clock_ns=lambda: host_clock() if clock is None else clock)
@@ -176,6 +181,9 @@ def test_signed_postgres_s3_root_publication_retained_read_and_failure_guards(ob
             assert driver.push("root", item).replayed
             assert store._rows("SELECT DISTINCT ciphertext IS NULL,octet_length(object_locator) FROM sk_content") == [(True, 33)]
             assert driver.read_record_content("root", 1, workspace, slot=SESSION_WORKSPACE) == "/fixture"
+            with pytest.raises(ContentUnavailable, match="worker activation"):
+                store.acquire("root", owner="tenant", ttl_ms=60_000)
+            assert store.lease_status("root")[1:] == (0, 0)
             with pytest.raises(ContentRuntimeUnavailable, match="immediate root user"):
                 driver.push("root", InboxItem("unsupported", "user", {"content": "later"}, available_ms=1))
             with pytest.raises(ContentRuntimeUnavailable, match="fenced root publication"), driver.store.atomic():

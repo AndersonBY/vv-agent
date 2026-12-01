@@ -523,7 +523,7 @@ class SQLStore:
 
         return self.heartbeat_store
 
-    def _require_claim_capable(self) -> None:
+    def _require_claim_capable(self, *, direct: bool = False) -> None:
         """Reject store bindings that must not own worker leases."""
 
     def for_tenant(self, tenant_id: str) -> SessionStore:
@@ -2349,6 +2349,7 @@ class SQLStore:
         self._require_configured_ledger("lease acquisition")
         _identity(owner)
         _positive(ttl_ms, "ttl_ms")
+        self._require_claim_capable(direct=True)
         with self._transaction():
             row = self._lock(session_id)
             self._require_live_row(row)

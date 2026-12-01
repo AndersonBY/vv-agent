@@ -31,6 +31,11 @@ result.
 | Worker login | Explicit cross-tenant maintenance and execution | Cross-tenant policy; rejected by tenant startup |
 | Shared gateway login | Explicit weaker application trust mode | Context-scoped rows, but credentials can impersonate served tenants |
 
+Workers can claim runnable work and acquire a lease for a named session. A
+tenant login can acquire a lease for a named session within its own tenant.
+Shared-gateway logins can inspect runnable work through an explicit tenant
+view. Lease acquisition through either entry point rejects external object mode.
+
 Tenant policies require all of these values on reads and writes:
 
 ```sql
