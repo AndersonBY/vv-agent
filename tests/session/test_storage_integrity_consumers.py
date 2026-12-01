@@ -18,9 +18,11 @@ from vv_agent.kernel._sql import (
 )
 from vv_agent.session.content_store import LocalKeyProvider
 from vv_agent.session.export import export_session
+from vv_agent.session.ledger import Ed25519LedgerSigner
 from vv_agent.session.records import SessionSpec
 from vv_agent.session.sqlite import SQLiteStore
-from vv_agent.session.surfaces import SessionDriver
+from vv_agent.session.store import SessionStore
+from vv_agent.session.surfaces import SessionDriver, _read_snapshot
 
 from .helpers import content_ref, item, principal, record
 
@@ -52,12 +54,12 @@ class Signer:
         return True
 
 
-def _create(store: SQLiteStore, session_id: str = "s", *, parent: str | None = None, consumers=("events",)) -> None:
+def _create(store: SessionStore, session_id: str = "s", *, parent: str | None = None, consumers=("events",)) -> None:
     with store.atomic() as tx:
         tx.create(
             SessionSpec(
                 session_id,
-                principal(f"owner/{session_id}"),
+                principal(f"owner/{session_id}") | {"tenant_id": store.tenant_id},
                 content_ref(f"workspace/{session_id}"),
                 parent_session_id=parent,
                 parent_operation_id=f"operation/{session_id}" if parent is not None else None,
@@ -141,6 +143,76 @@ def _append_turn(store: SQLiteStore) -> None:
                 record("op_completed", sid="s"),
             ),
         )
+
+
+def test_snapshot_read_revalidates_after_verifier_rotation(tmp_path):
+    old_key = Ed25519PrivateKey.generate()
+    new_key = Ed25519PrivateKey.generate()
+    with SQLiteStore.standalone(str(tmp_path / "rotation.sqlite")) as root:
+        root.install_schema()
+        root.configure_input_admission(Ed25519LedgerSigner("old", old_key))
+        store = root.for_tenant(root.tenant_id)
+        _create(store)
+        with store.atomic() as tx:
+            tx.push("s", item("pending"))
+
+        with _read_snapshot(store):
+            assert store.read("s").head_seq == 1
+            root.configure_input_admission(Ed25519LedgerSigner("new", new_key, retired_keys={"old": old_key.public_key()}))
+            assert store.read("s").inbox_seq == 1
+            root.configure_input_admission(Ed25519LedgerSigner("new", new_key))
+            with pytest.raises(LedgerIntegrityError, match="checkpoint signature"):
+                store.read("s")
+
+
+def test_projection_delivery_requires_current_connection_policy(tmp_path):
+    old_key = Ed25519PrivateKey.generate()
+    new_key = Ed25519PrivateKey.generate()
+    with SQLiteStore.standalone(str(tmp_path / "projection-rotation.sqlite")) as root:
+        root.install_schema()
+        root.configure_input_admission(Ed25519LedgerSigner("old", old_key))
+        store = root.for_tenant(root.tenant_id)
+        other_tenant = root.for_tenant("other-tenant")
+        _create(store)
+        _create(other_tenant)
+
+        with _read_snapshot(store):
+            prefix = store.projection_prefix("s")
+            with pytest.raises(LedgerIntegrityError, match="projection prefix belongs to another session"):
+                other_tenant.read_projection_page(prefix, "s")
+            root.configure_input_admission(Ed25519LedgerSigner("new", new_key, retired_keys={"old": old_key.public_key()}))
+            with pytest.raises(LedgerIntegrityError, match="ledger read policy changed"):
+                store.read_projection_page(prefix, "s")
+            with pytest.raises(LedgerIntegrityError, match="ledger read policy changed"):
+                store.projection_context("s", prefix.records, prefix=prefix)
+
+            refreshed = store.projection_prefix("s")
+            assert store.read_projection_page(refreshed, "s").records == prefix.records
+            assert store.projection_context("s", refreshed.records, prefix=refreshed) == prefix.records
+
+
+def test_tenant_view_does_not_inherit_open_snapshot_cache(tmp_path, monkeypatch):
+    signer = Signer()
+    verify = signer.verify
+    verified = []
+
+    def count_verify(key_id, message, signature):
+        verified.append(key_id)
+        return verify(key_id, message, signature)
+
+    monkeypatch.setattr(signer, "verify", count_verify)
+    with SQLiteStore.standalone(str(tmp_path / "tenant-view.sqlite")) as root:
+        root.install_schema()
+        root.configure_input_admission(signer)
+        _create(root)
+        with _read_snapshot(root):
+            root.read("s")
+            store = root.for_tenant(root.tenant_id)
+
+        verified.clear()
+        store.read("s")
+        store.read("s")
+        assert verified == [signer.key_id, signer.key_id]
 
 
 def test_consumers_and_projection_reject_rehashed_usage_record(tmp_path):

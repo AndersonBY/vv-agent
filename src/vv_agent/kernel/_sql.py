@@ -352,6 +352,7 @@ class _Prefix:
     stored_inputs: tuple[StoredInput, ...] = ()
     inbox_seq: int = 0
     chains: tuple[str, ...] = ()
+    read_policy_token: object | None = field(default=None, kw_only=True, repr=False)
     _projection_indexes: _ProjectionIndexes | None = field(default=None, init=False, repr=False)
 
     def projection_indexes(self) -> _ProjectionIndexes:
@@ -433,6 +434,7 @@ class SQLStore:
 
     def __init__(self, *, fold_factory: Callable[[], Fold]):
         self.fold_factory = fold_factory
+        self._read_policy_token = object()
         self._transaction_state = _TransactionState()
         self._commit_parse_cache: dict[tuple[bytes, bytes], _CommitPayload] = {}
         self._stored_input_body_cache: dict[tuple[str, str, int], bytes] = {}
@@ -471,7 +473,13 @@ class SQLStore:
         """Set the local S1 reader format level without declaring execution support."""
 
         root = self._root_store or self
-        root._reader_level = _level(level, "reader level")
+        with root._connection_lock:
+            root._set_reader_level(_level(level, "reader level"))
+
+    def _set_reader_level(self, level: int) -> None:
+        if self._reader_level != level:
+            self._reader_level = level
+            self._read_policy_token = object()
 
     def configure_worker(
         self,
@@ -491,14 +499,16 @@ class SQLStore:
             raise UnsupportedFeatureLevel(
                 f"worker feature level {worker_level} exceeds supported level {MAX_WORKER_FEATURE_LEVEL}"
             )
-        root._worker_supports = WorkerSupports(
+        supports = WorkerSupports(
             max_level=worker_level,
             handler_versions=handler_versions,
             capabilities=capabilities,
         )
-        root._reader_level = max(root._reader_level, worker_level)
-        if self._root_store is None:
-            root._all_tenants = bool(all_tenants)
+        with root._connection_lock:
+            root._worker_supports = supports
+            root._set_reader_level(max(root._reader_level, worker_level))
+            if self._root_store is None:
+                root._all_tenants = bool(all_tenants)
 
     def _runnable_lock_clause(self) -> str:
         return ""
@@ -525,6 +535,9 @@ class SQLStore:
         scoped._tenant_id = tenant_id
         scoped._fold_cache = None
         scoped._previous_prefix = None
+        # A new tenant view does not own the read snapshot that created it.
+        scoped._read_snapshot_active = False
+        scoped._read_snapshot_prefix = None
         scoped._commit_parse_cache = {}
         scoped._stored_input_body_cache = {}
         scoped._stored_input_digest_cache = {}
@@ -602,9 +615,11 @@ class SQLStore:
         ):
             raise TypeError("ledger signer must provide bind_key() and verify()")
         root = self._root_store or self
-        root._input_admission_configured = True
-        root._input_admission_allow_unsigned = allow_unsigned
-        root._input_admission_signer = signer
+        with root._connection_lock:
+            root._input_admission_configured = True
+            root._input_admission_allow_unsigned = allow_unsigned
+            root._input_admission_signer = signer
+            root._read_policy_token = object()
 
     def _input_admission_policy(self) -> tuple[bool, bool, LedgerSigner | None]:
         root = self._root_store or self
@@ -1863,6 +1878,7 @@ class SQLStore:
             self._require_worker_accepts_row(row)
         if head == 0:
             raise LedgerIntegrityError("log sequence gap")
+        read_policy_token = (self._root_store or self)._read_policy_token
         transaction_state = getattr(self, "_transaction_state", None)
         if transaction_state is not None and transaction_state.depth:
             self._read_snapshot_prefix = None
@@ -1870,6 +1886,7 @@ class SQLStore:
         if (
             getattr(self, "_read_snapshot_active", False)
             and snapshot_prefix is not None
+            and snapshot_prefix.read_policy_token is read_policy_token
             and snapshot_prefix.tenant_id == self.tenant_id
             and snapshot_prefix.session_id == session_id
             and snapshot_prefix.head_seq == head
@@ -1879,6 +1896,7 @@ class SQLStore:
             for stored in snapshot_prefix.stored_inputs:
                 self._require_reader_level(stored.item.feature_level)
             self._verify_level_cache(snapshot_prefix.records, snapshot_prefix.stored_inputs, cached_level)
+            self._require_prefix_policy(snapshot_prefix)
             return snapshot_prefix
         cold_reducer = self.fold_factory() if self._cached_prefix(session_id) is None else None
         parsed_records: dict[int, Record] = {}
@@ -1925,12 +1943,9 @@ class SQLStore:
                 stored_inputs,
                 row[1],
                 chains,
+                read_policy_token=read_policy_token,
             )
-            self._verify_level_cache(cached.records, cached.stored_inputs, cached_level)
-            self._retain_prefix(cached)
-            if getattr(self, "_read_snapshot_active", False):
-                self._read_snapshot_prefix = cached
-            return cached
+            return self._retain_verified_prefix(cached, cached_level)
         records, bodies = [], []
         reducer = cached.reducer.fork() if cached else cold_reducer or self.fold_factory()
         head_digest = chains[-1]
@@ -1964,8 +1979,17 @@ class SQLStore:
             stored_inputs,
             row[1],
             chains,
+            read_policy_token=read_policy_token,
         )
+        return self._retain_verified_prefix(prefix, cached_level)
+
+    def _require_prefix_policy(self, prefix: _Prefix) -> None:
+        if prefix.read_policy_token is not (self._root_store or self)._read_policy_token:
+            raise LedgerIntegrityError("ledger read policy changed since prefix capture")
+
+    def _retain_verified_prefix(self, prefix: _Prefix, cached_level: int) -> _Prefix:
         self._verify_level_cache(prefix.records, prefix.stored_inputs, cached_level)
+        self._require_prefix_policy(prefix)
         self._retain_prefix(prefix)
         if getattr(self, "_read_snapshot_active", False):
             self._read_snapshot_prefix = prefix
@@ -2178,6 +2202,7 @@ class SQLStore:
             raise LedgerIntegrityError("projection prefix does not match the captured head")
         if prefix.head_digest != self._chain_anchor(session_id, prefix.head_seq):
             raise LedgerIntegrityError("projection prefix chain no longer matches the stored head")
+        self._require_prefix_policy(prefix)
 
     def read_projection_page(
         self,

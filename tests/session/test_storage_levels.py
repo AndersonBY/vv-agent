@@ -4,6 +4,7 @@ from vv_agent.kernel._content import Principal
 from vv_agent.kernel._sql import LedgerIntegrityError, UnsupportedFeatureLevel
 from vv_agent.session.export import export_session
 from vv_agent.session.records import InboxItem, SessionSpec
+from vv_agent.session.surfaces import _read_snapshot
 
 from .conftest import open_store
 from .helpers import content_ref, item, principal, record
@@ -205,6 +206,29 @@ def test_incompatible_executor_skips_drive_while_projection_uses_reader_level(st
     high = store.acquire("s", owner="new", ttl_ms=10_000)
     assert high is not None
     store.release(high)
+
+
+def test_projection_rechecks_reader_level_inside_snapshot(store):
+    set_write_level(store, 2)
+    create(store)
+    store.configure_worker(level=2)
+    lease = acquire(store)
+    append(store, lease, [level_two_turn()], "level-two")
+    store.release(lease)
+
+    with _read_snapshot(store):
+        prefix = store.projection_prefix("s")
+        store.configure_reader(level=1)
+        with pytest.raises(UnsupportedFeatureLevel, match="exceeds reader feature level 1"):
+            store.read("s")
+        with pytest.raises(UnsupportedFeatureLevel, match="exceeds reader feature level 1"):
+            store.read_projection_page(prefix, "s")
+
+        store.configure_worker(level=2)
+        with pytest.raises(LedgerIntegrityError, match="ledger read policy changed"):
+            store.read_projection_page(prefix, "s")
+        fresh = store.projection_prefix("s")
+        assert store.read_projection_page(fresh, "s").records == prefix.records
 
 
 def test_projection_ack_rechecks_level_inside_transaction(store):
