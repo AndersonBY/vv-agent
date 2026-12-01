@@ -35,7 +35,7 @@ from ._requirements import (
     normalize_requirements,
 )
 from ._sql import stored_input_proof
-from ._state import Attempt, queued_input_starts_turn
+from ._state import Attempt, queued_input_starts_turn, queued_turn_inputs
 from ._store import Conflict
 from ._summary_requests import compaction_request
 from ._token_count import _StopIterationTransport
@@ -78,6 +78,11 @@ class CommitInput:
 
 
 @dataclass(frozen=True, slots=True)
+class DraftCountingBinding:
+    model_binding: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
 class PublishTurnStarted:
     input_id: str
     tid: str
@@ -87,6 +92,7 @@ class PublishTurnStarted:
     generation: int
     admission_definition_digest: str | None = None
     requirements: dict[str, Any] | None = None
+    tokenizer_binding: dict[str, str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1312,11 +1318,8 @@ def _validate_actual_requirements(bound, actual) -> None:
 
 
 def start_turn(self: CoreDriver) -> Generator[object, Any, bool]:
-    inputs = sorted(self.state.applied_inputs.items(), key=lambda pair: pair[1]._payload["input"]["kind"] == "follow_up")
     attributes = self.session_attributes()
-    for input_id, applied in inputs:
-        if input_id in self.state.admitted_inputs or not queued_input_starts_turn(applied):
-            continue
+    for input_id, applied in queued_turn_inputs(self.state):
         item = applied._payload["input"]
         tid = item["target_turn_id"] or f"{self.sid}/turn/{input_id}"
         retained_content = item["payload"]["content"]
@@ -1386,12 +1389,21 @@ def start_turn(self: CoreDriver) -> Generator[object, Any, bool]:
                 raise Conflict("child admission definition digest mismatch")
             stored_definition = _hydratable_definition(admitted_definition)
         actual_requirements = None
+        tokenizer_binding = None
         if bound is not None:
             actual_requirements = definition_requirements(
                 stored_definition,
                 handler_version=handler_version,
                 level=max(2, bound.level),
             )
+            if bound.level == 4:
+                from ._compaction_counting import _tokenizer_capability
+
+                tokenizer_binding = yield DraftCountingBinding(stored_definition["model_binding"])
+                actual_requirements = replace(
+                    actual_requirements,
+                    capabilities=tuple(sorted((*actual_requirements.capabilities, _tokenizer_capability(tokenizer_binding)))),
+                )
             _validate_actual_requirements(bound, actual_requirements)
         yield PublishTurnStarted(
             input_id=input_id,
@@ -1402,6 +1414,7 @@ def start_turn(self: CoreDriver) -> Generator[object, Any, bool]:
             generation=item["generation"] or 0,
             admission_definition_digest=admission_digest,
             requirements=actual_requirements.to_dict() if actual_requirements is not None else None,
+            tokenizer_binding=tokenizer_binding,
         )
         yield InputSetting.RESET_TOKEN
         return True

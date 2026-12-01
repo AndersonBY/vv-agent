@@ -596,6 +596,24 @@ class CoreDriver:
                         )
                         commit_records = list(publication.records)
                         declarations = publication.links
+                counting = tid is not None and self.state.turns[tid].start._payload["requirements"]["level"] == 4
+                counting_records = (
+                    [record for record in commit_records if record.kind == "context_compacted"]
+                    if counting and new_records
+                    else []
+                )
+                if counting_records:
+                    from ._compaction_counting import _capture_draft_counting
+
+                    stage_counting = getattr(tx, "_stage_counting_evidence", None)
+                    if not callable(stage_counting) or content_writer is None:
+                        raise Conflict("draft compaction counting requires a fenced SQL content transaction")
+                    with _capture_draft_counting(content_writer.tenant_id, counting_records):
+                        with phase("logical_preflight"):
+                            self._logical_preflight(new_records, commit_records, base_fold=_logical_base)
+                        commit_records = [
+                            stage_counting(record) if record.kind == "context_compacted" else record for record in commit_records
+                        ]
                 with phase("before_commit"):
                     self._hook("before_commit", commit_records[-1] if commit_records else None)
                 # SQL append evaluates the guard after encoding and immutable
@@ -613,7 +631,7 @@ class CoreDriver:
                         expected_inbox_seq=self.watermark if guarded else None,
                         expected_head=self._expected_head,
                     )
-                if new_records:
+                if new_records and not counting_records:
                     with phase("logical_preflight"):
                         self._logical_preflight(new_records, commit_records, base_fold=_logical_base)
                 links = resolve_record_content_links(declarations, receipt.record_sequences)

@@ -177,6 +177,10 @@ class _Host:
             )
         if isinstance(request, CommitRecords):
             return driver.commit(request.records, guarded=True)
+        if isinstance(request, inputs.DraftCountingBinding):
+            from vv_agent._token_counting import _draft_message_counting_binding
+
+            return _draft_message_counting_binding(request.model_binding)
         if isinstance(request, inputs.PublishTurnStarted):
 
             def prepare_turn_started(tx):
@@ -195,6 +199,7 @@ class _Host:
                     "budget": content.budget.to_dict(),
                     "binding": None,
                     "generation": request.generation,
+                    "tokenizer_binding": request.tokenizer_binding,
                 }
                 if request.requirements is not None:
                     payload["requirements"] = request.requirements

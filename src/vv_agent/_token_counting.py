@@ -3,15 +3,21 @@ from __future__ import annotations
 import json
 import logging
 from collections import OrderedDict
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from functools import lru_cache
 from hashlib import sha256
-from importlib.metadata import PackageNotFoundError, version
+from importlib.metadata import PackageNotFoundError, distribution, version
+from io import StringIO
+from pathlib import Path
 from threading import Lock
 from typing import Any, cast
+from unicodedata import unidata_version
 
+from vv_agent.kernel._canonical_json import canonical_json_bytes
 from vv_agent.kernel._compaction_threshold import _coerce_positive_int
-from vv_agent.kernel._token_count import TokenCount, _StopIterationTransport
+from vv_agent.kernel._requirements import model_capability_tag
+from vv_agent.kernel._token_count import _drain_counts as _drain_counts
 
 logger = logging.getLogger("vv_agent.memory.token_utils")
 
@@ -44,6 +50,79 @@ _PROVIDER_LOCAL_FALLBACKS = (
     (("moonshot", "kimi", "gemini", "stepfun", "glm"), "cl100k_base"),
     (("claude",), "o200k_base"),
 )
+
+
+@dataclass(frozen=True, slots=True)
+class _TokenizerAsset:
+    data: bytes
+
+    def open(self, mode: str, encoding: str) -> StringIO:
+        # DeepSeek 0.3.0 loads its vocabulary through Path.open.
+        return StringIO(self.data.decode(encoding))
+
+
+@dataclass(frozen=True, slots=True)
+class _LocalTokenizer:
+    encode: Callable[[str], list[int]]
+    implementation_id: str
+    asset_identity: str
+    normalization_id: str
+
+    def binding(self, model_identity: str) -> dict[str, str]:
+        return {
+            "model_identity": model_identity,
+            "counting_method": "tokenizer",
+            "implementation_id": self.implementation_id,
+            "asset_identity": self.asset_identity,
+            "normalization_id": self.normalization_id,
+        }
+
+    def count_messages(self, messages: list[dict[str, Any]]) -> int:
+        from vv_llm.chat_clients import utils
+
+        # The formatter embeds serialized tool-call objects in text.
+        messages = json.loads(canonical_json_bytes(messages))
+        texts, images = _message_token_parts(messages, native_multimodal=True, process_image=False)
+        text = "\n".join(texts)
+        return (len(self.encode(text)) if text else 0) + images * utils.calculate_image_tokens(2048, 2048, "deepseek")
+
+
+@lru_cache(maxsize=1)
+def _replayable_deepseek_tokenizer() -> _LocalTokenizer | None:
+    """Load one verified implementation from the exact bytes named by its binding."""
+    try:
+        dependency = distribution("deepseek-tokenizer")
+        if (version("vv-llm"), dependency.version) != ("0.10.8", "0.3.0"):
+            return None
+        asset = Path(str(dependency.locate_file("deepseek_tokenizer/tokenizer.json"))).read_bytes()
+        asset_hash = sha256(asset).hexdigest()
+        if asset_hash != "8f9f37ca37fdc4f5fd36d5cf4d3b0e8392edb4e894fd10cc0d70b4957c8633cf":
+            return None
+        from deepseek_tokenizer.py_tokenizer import PurePythonTokenizer
+
+        tokenizer = PurePythonTokenizer(cast(Any, _TokenizerAsset(asset)))
+    except (ImportError, OSError, ValueError):
+        return None
+    return _LocalTokenizer(
+        tokenizer.encode,
+        f"deepseek-tokenizer/0.3.0/unicode-{unidata_version}",
+        f"sha256:{asset_hash}",
+        "vv-agent/openai-message-count-v1/vv-llm-0.10.8",
+    )
+
+
+def _draft_message_counting_binding(model_binding: Mapping[str, Any]) -> dict[str, str]:
+    tokenizer = _replayable_deepseek_tokenizer() if model_binding["model"].startswith("deepseek") else None
+    if tokenizer is None:
+        raise ValueError("worker cannot reproduce the frozen tokenizer binding")
+    return tokenizer.binding(model_capability_tag(model_binding))
+
+
+def _bound_message_counter(binding: dict[str, str], model_binding: Mapping[str, Any]) -> Callable[[list[dict[str, Any]]], int]:
+    tokenizer = _replayable_deepseek_tokenizer() if model_binding["model"].startswith("deepseek") else None
+    if tokenizer is None or tokenizer.binding(model_capability_tag(model_binding)) != binding:
+        raise ValueError("worker cannot reproduce the frozen tokenizer binding")
+    return tokenizer.count_messages
 
 
 def _cached_token_data(text: str, identity: tuple[Any, ...], calculate: Callable[[], tuple[int, int]]) -> tuple[int, int]:
@@ -116,11 +195,15 @@ def _count_local_text(text: str, model: str) -> int:
     return utils.get_token_counts(text, model, use_token_server_first=False)
 
 
-def _message_token_parts(messages: list[dict[str, Any]], *, native_multimodal: bool) -> tuple[list[str], int]:
+def _message_token_parts(
+    messages: list[dict[str, Any]], *, native_multimodal: bool, process_image: bool = True
+) -> tuple[list[str], int]:
     from vv_llm.chat_clients import utils
     from vv_llm.types.enums import BackendType
 
-    formatted = utils.format_messages(cast(Any, messages), backend=BackendType.OpenAI, native_multimodal=native_multimodal)
+    formatted = utils.format_messages(
+        cast(Any, messages), backend=BackendType.OpenAI, native_multimodal=native_multimodal, process_image=process_image
+    )
     texts = []
     images = 0
     for message in formatted:
@@ -319,18 +402,3 @@ def _estimate_characters(text: str) -> tuple[int, int]:
         1 for char in text if "\u4e00" <= char <= "\u9fff" or "\u3000" <= char <= "\u303f" or "\uff00" <= char <= "\uffef"
     )
     return cjk_chars, len(text) - cjk_chars
-
-
-def _drain_counts[T](steps: Generator[TokenCount, int, T], counter: Callable[[TokenCount], int]) -> T:
-    count = None
-    try:
-        while True:
-            try:
-                request = next(steps) if count is None else steps.send(count)
-            except StopIteration as done:
-                return done.value
-            except _StopIterationTransport as transport:
-                raise transport.original from transport.original.__cause__
-            count = counter(request)
-    finally:
-        steps.close()

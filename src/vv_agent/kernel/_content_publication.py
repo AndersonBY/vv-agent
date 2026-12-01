@@ -40,6 +40,8 @@ PROVIDER_HANDLE_EVIDENCE = "provider.handle.evidence"
 PROVIDER_HANDLE_QUERY_REF = "provider.handle.query_ref"
 PROVIDER_HANDLE_CANCEL_REF = "provider.handle.cancel_ref"
 PROVIDER_LOOKUP = "provider_lookup"
+# Opened only by logical replay, outside the ordinary hydrated payload inventory.
+COUNTING_EVIDENCE = "counting_evidence"
 
 
 @dataclass(frozen=True, slots=True)
