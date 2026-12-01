@@ -53,6 +53,7 @@ from vv_agent.session.deletion import (
     SessionDeletionStore,
 )
 from vv_agent.session.memory import save_projection, session_memory
+from vv_agent.session.postgres import PostgresContentStore, PostgresStore
 from vv_agent.session.records import digest
 from vv_agent.session.sqlite import SQLiteContentStore, SQLiteStore
 from vv_agent.workspace.local import LocalWorkspaceBackend
@@ -104,7 +105,7 @@ class Signer:
 
 
 def _principal(
-    store: SQLiteStore,
+    store: SQLStore,
     session_id: str,
     tenant_id: str = TENANT,
     subject_id: str = "service/deleter",
@@ -131,12 +132,12 @@ def _sqlite(
         yield store, signer
 
 
-def _fixture_store(store: SQLiteStore, provider: LocalKeyProvider) -> SessionStore:
+def _fixture_store(store: SQLStore, provider: LocalKeyProvider) -> SessionStore:
     return wrap_fixture_store(store.for_tenant(TENANT), provider)
 
 
 def _create_session(
-    store: SQLiteStore,
+    store: SQLStore,
     provider: LocalKeyProvider,
     session_id: str,
     *,
@@ -164,11 +165,11 @@ def _create_session(
 
 
 def _publish_content(
-    store: SQLiteStore,
+    store: SQLiteStore | PostgresStore,
     provider: LocalKeyProvider,
     session_id: str,
-) -> tuple[SQLiteContentStore, ContentRef]:
-    adapter = SQLiteContentStore(store, provider)
+) -> tuple[SQLiteContentStore | PostgresContentStore, ContentRef]:
+    adapter = PostgresContentStore(store, provider) if isinstance(store, PostgresStore) else SQLiteContentStore(store, provider)
     with store.for_tenant(TENANT).atomic() as tx:
         ref = adapter.put(
             TENANT,
@@ -181,7 +182,7 @@ def _publish_content(
     return adapter, ref
 
 
-def _pending_input(store: SQLiteStore, provider: LocalKeyProvider, session_id: str) -> None:
+def _pending_input(store: SQLStore, provider: LocalKeyProvider, session_id: str) -> None:
     push_fixture_input(
         _fixture_store(store, provider),
         session_id,
@@ -844,22 +845,27 @@ def test_forget_cascades_tombstones_and_content_over_the_entire_scope(
             deletion.verify_tombstones(TENANT, "other")
 
 
+@pytest.mark.persistent_store
 def test_purge_cascades_child_first_and_retains_only_verifiable_tombstones(
-    tmp_path,
+    database,
     key_provider: LocalKeyProvider,
 ) -> None:
-    path = tmp_path / "purge.sqlite"
-    with _sqlite(path, key_provider) as (store, signer):
-        assert signer is not None
+    with open_store(database, allow_unsigned=False) as store:
+        store.install_schema()
+        signer = Signer()
+        store.configure_input_admission(signer)
         _create_session(store, key_provider, "root")
         _create_session(store, key_provider, "child", parent="root")
         _create_session(store, key_provider, "grandchild", parent="child")
         _pending_input(store, key_provider, "child")
+        assert [row.item.input_id for row in store.for_tenant(TENANT).peek_inbox("child")] == ["pending-input"]
         adapter, ref = _publish_content(store, key_provider, "grandchild")
+        assert adapter.get(TENANT, "grandchild", ref) == b"secret:grandchild"
         deletion = SessionDeletionStore(store, adapter, signer=signer)
         actor = _principal(store, "root")
         receipt = deletion.purge_session(TENANT, "root", actor=actor)
-        assert set(receipt.session_ids) == {"root", "child", "grandchild"}
+        assert receipt.session_ids == ("grandchild", "child", "root")
+        assert receipt.authenticity is DeletionAuthenticity.SIGNED
         tombstones = deletion.verify_tombstones(TENANT, "root")
         assert {item.session_id for item in tombstones} == {"root", "child", "grandchild"}
         assert all(item.state is TombstoneState.COMPLETE for item in tombstones)
@@ -878,6 +884,7 @@ def test_purge_cascades_child_first_and_retains_only_verifiable_tombstones(
 
         repeated = deletion.purge_session(TENANT, "root", actor=actor)
         assert set(repeated.session_ids) == {"root", "child", "grandchild"}
+        assert deletion.verify_tombstones(TENANT, "root") == tombstones
         signature = store._one("SELECT signature FROM sk_tombstone WHERE session_id='child'")[0]
         store._rows(
             "UPDATE sk_tombstone SET signature=%s WHERE tenant_id=%s AND session_id='child'",
