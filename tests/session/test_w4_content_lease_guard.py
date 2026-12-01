@@ -54,14 +54,29 @@ def test_content_tx_slow_encode_appends_with_renewed_lease_and_budget(store, dat
     )
     rt.heartbeat_store = store.heartbeat_store
     entered, renewed, release = Event(), Event(), Event()
+    append = SQLSessionTx.append
     encode = Record.encode
     heartbeat_confirmed = kernel._Scope.heartbeat_confirmed
     bound_append = PostgresStore._bound_append
+    target_store = store._root
+    target_record: Record | None = None
     renewals = []
     budgets = []
 
+    def observed_append(self, session_id, *, records, **kwargs):
+        nonlocal target_record
+        if self.store is not target_store or session_id != "s":
+            return append(self, session_id, records=records, **kwargs)
+        # Only this append's turn start should trigger the encoding barrier.
+        target_record = next((record for record in records if record.kind == "turn_started"), None)
+        try:
+            return append(self, session_id, records=records, **kwargs)
+        finally:
+            target_record = None
+
     def slow_encode(self):
-        if self.kind == "turn_started" and not entered.is_set():
+        if self is target_record and not entered.is_set():
+            assert self._body is None
             entered.set()
             assert release.wait(10), "slow encode was not released"
         return encode(self)
@@ -77,16 +92,19 @@ def test_content_tx_slow_encode_appends_with_renewed_lease_and_budget(store, dat
 
     @contextmanager
     def observed_bound(self, lease):
+        observe = self is target_store and target_record is not None and not budgets
         with bound_append(self, lease):
-            lock_ms, statement_ms = self._one(
-                "SELECT "
-                "EXTRACT(EPOCH FROM current_setting('lock_timeout')::interval) * 1000, "
-                "EXTRACT(EPOCH FROM current_setting('statement_timeout')::interval) * 1000"
-            )
-            if entered.is_set() and not budgets:
+            if observe:
+                assert entered.is_set()
+                lock_ms, statement_ms = self._one(
+                    "SELECT "
+                    "EXTRACT(EPOCH FROM current_setting('lock_timeout')::interval) * 1000, "
+                    "EXTRACT(EPOCH FROM current_setting('statement_timeout')::interval) * 1000"
+                )
                 budgets.append((lease, float(lock_ms), float(statement_ms)))
             yield
 
+    monkeypatch.setattr(SQLSessionTx, "append", observed_append)
     monkeypatch.setattr(Record, "encode", slow_encode)
     monkeypatch.setattr(kernel._Scope, "heartbeat_confirmed", observed_confirmation)
     monkeypatch.setattr(PostgresStore, "_bound_append", observed_bound)
