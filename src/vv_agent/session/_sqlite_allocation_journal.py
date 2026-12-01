@@ -350,20 +350,22 @@ class SQLiteAllocationJournal:
             )
             return tuple(self._allocation(row) for row in rows)
 
-    def scoped_allocations(self, tenant_id: str, session_ids: tuple[str, ...]) -> tuple[Allocation, ...]:
+    def scoped_allocations(
+        self, tenant_id: str, session_ids: tuple[str, ...], *, owned_only: bool = False
+    ) -> tuple[Allocation, ...]:
         """Read exact bindings by target or trusted admission session under the caller's fence."""
         _require_text(tenant_id, *session_ids)
         with self._transaction() as connection:
-            return self._scoped_allocations(connection, tenant_id, session_ids)
+            return self._scoped_allocations(connection, tenant_id, session_ids, owned_only=owned_only)
 
     def _scoped_allocations(
-        self, connection: sqlite3.Connection, tenant_id: str, session_ids: tuple[str, ...]
+        self, connection: sqlite3.Connection, tenant_id: str, session_ids: tuple[str, ...], *, owned_only: bool = False
     ) -> tuple[Allocation, ...]:
         rows = connection.execute(
             f"SELECT {_ALLOCATION_COLUMNS} FROM allocation "
             "WHERE tenant_id=?1 AND (session_id IN (SELECT value FROM json_each(?2)) OR "
-            "admission_session_id IN (SELECT value FROM json_each(?2))) ORDER BY allocation_id",
-            (tenant_id, json.dumps(session_ids)),
+            "(NOT ?3 AND admission_session_id IN (SELECT value FROM json_each(?2)))) ORDER BY allocation_id",
+            (tenant_id, json.dumps(session_ids), owned_only),
         )
         return tuple(self._allocation(row) for row in rows)
 
@@ -371,7 +373,7 @@ class SQLiteAllocationJournal:
         if any(entry.state != "reaping" or not entry.delete_confirmed or not entry.put_confirmed for entry in confirmed):
             raise ContentCleanupUnavailable("external allocation release requires terminal exact claims")
         with self._transaction(write=True) as connection:
-            current = self._scoped_allocations(connection, intent.tenant_id, (intent.session_id,))
+            current = self._scoped_allocations(connection, intent.tenant_id, (intent.session_id,), owned_only=True)
             key = self._get_key_intent(connection, intent.provider_instance_id, intent.key_id)
             if not current and key is None and not confirmed:
                 return
@@ -492,14 +494,16 @@ class SQLiteAllocationJournal:
             )
             return tuple(self._key_intent(row) for row in rows)
 
-    def scoped_key_intents(self, tenant_id: str, session_ids: tuple[str, ...]) -> tuple[KeyIntent, ...]:
+    def scoped_key_intents(
+        self, tenant_id: str, session_ids: tuple[str, ...], *, owned_only: bool = False
+    ) -> tuple[KeyIntent, ...]:
         _require_text(tenant_id, *session_ids)
         with self._transaction() as connection:
             rows = connection.execute(
                 f"SELECT {_KEY_INTENT_COLUMNS} FROM key_intent "
                 "WHERE tenant_id=?1 AND (session_id IN (SELECT value FROM json_each(?2)) OR "
-                "admission_root_id IN (SELECT value FROM json_each(?2))) ORDER BY provider_instance_id,key_id",
-                (tenant_id, json.dumps(session_ids)),
+                "(NOT ?3 AND admission_root_id IN (SELECT value FROM json_each(?2)))) ORDER BY provider_instance_id,key_id",
+                (tenant_id, json.dumps(session_ids), owned_only),
             )
             return tuple(self._key_intent(row) for row in rows)
 

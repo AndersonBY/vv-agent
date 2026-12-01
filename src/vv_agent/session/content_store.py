@@ -379,14 +379,16 @@ class LocalKeyProvider:
             )
         return KeyDestroyOutcome(True, KeyDestroyStatus.DESTROYED, evidence_id)
 
-    def _verify_exact_retirement(self, intent: _ExactKeyIntent) -> str | None:
-        """Read existing terminal evidence without creating a provider record."""
+    def _verify_exact_retirement(self, intent: _ExactKeyIntent, *, require_owned: bool = False) -> str | None:
+        """Read existing terminal evidence and optionally require the current exact owner."""
         with self._available_state_connection() as connection:
             binding = self._exact_key_binding(connection, intent)
             row = connection.execute(
                 "SELECT binding,evidence_id FROM local_exact_keys WHERE key_id=?", (intent.key_id,)
             ).fetchone()
         if row is None or not hmac.compare_digest(row[0], binding):
+            if require_owned:
+                raise ContentBindingMismatch("exact key owner is missing or does not match")
             return None
         return row[1]
 

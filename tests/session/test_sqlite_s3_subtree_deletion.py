@@ -1,0 +1,169 @@
+"""Signed manual deletion scopes on a registered SQLite/RustFS primary."""
+
+from __future__ import annotations
+
+import pytest
+
+from vv_agent import Agent, RunConfig, ScriptedModelProvider
+from vv_agent.kernel._content import (
+    ContentCleanupUnavailable,
+    ContentRef,
+    KeyUnavailable,
+    Principal,
+    TombstoneState,
+    WrappedDataKey,
+)
+from vv_agent.kernel._content_runtime import content_runtime_binding_for
+from vv_agent.model import ScriptStep
+from vv_agent.session._s3_transport import _S3Request
+from vv_agent.session._sqlite_allocation_journal import SQLiteAllocationJournal
+from vv_agent.session.content_runtime import CHILD_RESULT, SESSION_WORKSPACE
+from vv_agent.session.deletion import SessionDeletionStore
+from vv_agent.session.records import InboxItem
+from vv_agent.session.s3_content import CiphertextTemporarilyUnavailable, S3CiphertextStore
+from vv_agent.session.sqlite import SQLiteContentStore
+from vv_agent.types import AgentStatus, LLMResponse, ToolCall
+
+from .test_sqlite_s3_allocation_policy import enrolled_bucket as enrolled_bucket
+
+TENANT = "default"
+ROOT = "parent"
+
+
+def _family(store, driver, *, siblings=False):
+    worker = Agent("worker", "Return the child result.", model="m")
+    parent = Agent("parent", "Delegate and complete.", model="m", tools=[worker.as_tool()])
+    steps: list[ScriptStep] = [
+        LLMResponse("", [ToolCall("first-call", "worker", {"task_description": "first child"})]),
+        LLMResponse("first"),
+    ]
+    if siblings:
+        steps += [
+            LLMResponse("", [ToolCall("second-call", "worker", {"task_description": "second child"})]),
+            LLMResponse("second"),
+        ]
+    steps.append(LLMResponse("finished"))
+    model = ScriptedModelProvider.from_steps("scripted", "m", steps)
+    with store.atomic():
+        store._rows("UPDATE sk_settings SET write_level=2 WHERE singleton=1")
+    driver.create(ROOT, "/parent")
+    driver.create("neighbor", "/available")
+    result = driver.start(ROOT, parent, RunConfig(model_provider=model), "go", input_id="go").result(timeout=90)
+    assert result.status is AgentStatus.COMPLETED and result.final_output == "finished"
+    ids = tuple(
+        row[0] for row in store._rows("SELECT session_id FROM sk_session WHERE parent_session_id=%s ORDER BY session_id", (ROOT,))
+    )
+    assert len(ids) == (2 if siblings else 1)
+    return ids
+
+
+def _erase_fixture(store):
+    binding = content_runtime_binding_for(store)
+    assert binding is not None and binding._object_content is not None
+    storage = binding._object_content.objects
+    assert isinstance(storage, S3CiphertextStore) and storage._issuer is not None
+    deletion = SessionDeletionStore(store, SQLiteContentStore(store, binding.key_provider))
+    return binding.key_provider, storage, deletion
+
+
+def _wrapped(store, sid):
+    return WrappedDataKey(TENANT, sid, *store._one("SELECT key_id,wrapped_key FROM sk_session_key WHERE session_id=%s", (sid,)))
+
+
+def _actor(store, sid):
+    return Principal.from_dict(store.read(sid, limit=1).records[0].record._payload["principal"])
+
+
+@pytest.mark.parametrize("operation", ["forget", "purge"])
+def test_registered_rustfs_erases_the_signed_subtree_after_lost_delete_reply(enrolled_bucket, operation):
+    open_store, _, journal_path, _ = enrolled_bucket
+    with open_store(provision=True) as (store, driver, _, _):
+        (child,) = _family(store, driver)
+        actor = _actor(store, ROOT)
+        keys = {sid: _wrapped(store, sid) for sid in (child, ROOT, "neighbor")}
+        inventory = SQLiteAllocationJournal.open(journal_path).scoped_allocations(TENANT, (ROOT, child))
+        assert inventory and {entry.owner.session_id for entry in inventory if entry.owner} == {ROOT, child}
+
+    with open_store(lose="delete") as (store, _, _, _):
+        provider, _, deletion = _erase_fixture(store)
+        erase = getattr(deletion, f"{operation}_session")
+        with pytest.raises(ContentCleanupUnavailable, match="pending terminal storage evidence"):
+            erase(TENANT, ROOT, actor=actor)
+        original = {sid: store._tombstone(sid) for sid in (child, ROOT)}
+        assert all(t is not None and t.state is TombstoneState.PENDING for t in original.values())
+        with pytest.raises(KeyUnavailable):
+            provider.unwrap(TENANT, child, keys[child])
+        assert len(provider.unwrap(TENANT, ROOT, keys[ROOT])) == 32
+
+    with open_store() as (store, driver, _, _):
+        provider, storage, deletion = _erase_fixture(store)
+        erase = getattr(deletion, f"{operation}_session")
+        receipt = erase(TENANT, ROOT, actor=actor)
+        assert set(receipt.session_ids) == {ROOT, child}
+        assert set(erase(TENANT, ROOT, actor=actor).session_ids) == {ROOT, child}
+        for sid in (ROOT, child):
+            terminal = store._tombstone(sid)
+            assert terminal is not None and terminal.state is TombstoneState.COMPLETE
+            assert original[sid] is not None and terminal.signature == original[sid].signature
+            assert terminal.scope_root_session_id == ROOT
+            with pytest.raises(KeyUnavailable):
+                provider.unwrap(TENANT, sid, keys[sid])
+            if operation == "forget":
+                assert deletion.read_skeleton(TENANT, sid).records
+            else:
+                assert not store._rows("SELECT 1 FROM sk_session WHERE session_id=%s", (sid,))
+        assert len(provider.unwrap(TENANT, "neighbor", keys["neighbor"])) == 32
+        journal = SQLiteAllocationJournal.open(journal_path)
+        assert not journal.scoped_allocations(TENANT, (ROOT, child))
+        assert not journal.scoped_key_intents(TENANT, (ROOT, child))
+        for entry in inventory:
+            request = _S3Request("get_object", storage._bucket, storage._key(entry.allocation_id), ciphertext_size=1)
+            assert storage._transport.execute(request, deadline_ns=store.clock.monotonic_ns() + 5_000_000_000).error == "missing"
+        ref = ContentRef.from_dict(store.read("neighbor", limit=1).records[0].record._payload["workspace"])
+        assert driver.read_record_content("neighbor", 1, ref, slot=SESSION_WORKSPACE) == "/available"
+
+
+def test_registered_rustfs_unconfirmed_sibling_blocks_every_key_retirement(enrolled_bucket):
+    open_store, _, journal_path, _ = enrolled_bucket
+    with open_store(provision=True) as (store, driver, _, _):
+        early, late = _family(store, driver, siblings=True)
+        ids = (early, late, ROOT)
+        keys = {sid: _wrapped(store, sid) for sid in ids}
+        actor = _actor(store, ROOT)
+    with open_store(lose="ciphertext") as (_, driver, _, _), pytest.raises(CiphertextTemporarilyUnavailable):
+        driver.push(late, InboxItem("late-put", "user", {"content": "unknown ciphertext publication"}))
+    with open_store() as (store, _, _, _):
+        provider, _, deletion = _erase_fixture(store)
+        with pytest.raises(ContentCleanupUnavailable, match="pending terminal storage evidence") as pending:
+            deletion.forget_session(TENANT, ROOT, actor=actor)
+        assert "unconfirmed write retirement" in str(pending.value.__cause__)
+        for sid in ids:
+            tombstone = store._tombstone(sid)
+            assert tombstone is not None and tombstone.state is TombstoneState.PENDING
+            assert len(provider.unwrap(TENANT, sid, keys[sid])) == 32
+        journal = SQLiteAllocationJournal.open(journal_path)
+        assert any(not entry.put_confirmed for entry in journal.scoped_allocations(TENANT, (late,), owned_only=True))
+        assert all(key.state == "allocating" for key in journal.scoped_key_intents(TENANT, ids))
+
+
+def test_registered_rustfs_child_forget_preserves_parent_owned_result_and_later_purge(enrolled_bucket):
+    open_store, _, journal_path, _ = enrolled_bucket
+    with open_store(provision=True) as (store, driver, _, _):
+        (child,) = _family(store, driver)
+        parent_actor, child_actor = _actor(store, ROOT), _actor(store, child)
+        parent_key = _wrapped(store, ROOT)
+        (delivery,) = [
+            record._payload["input"]
+            for record in store.read_state(ROOT)[0].applied_inputs.values()
+            if record._payload["input"]["kind"] == "child_result"
+        ]
+        provider, _, deletion = _erase_fixture(store)
+        assert deletion.forget_session(TENANT, child, actor=child_actor).session_ids == (child,)
+        assert len(provider.unwrap(TENANT, ROOT, parent_key)) == 32
+        assert driver.read_input_content(ROOT, delivery["input_id"], delivery["payload"]["result"], slot=CHILD_RESULT) == "first"
+        journal = SQLiteAllocationJournal.open(journal_path)
+        assert not journal.scoped_allocations(TENANT, (child,))
+        assert all(
+            entry.owner is not None and entry.owner.session_id == ROOT for entry in journal.scoped_allocations(TENANT, (ROOT,))
+        )
+        assert set(deletion.purge_session(TENANT, ROOT, actor=parent_actor).session_ids) == {ROOT, child}

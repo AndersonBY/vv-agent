@@ -17,6 +17,7 @@ from vv_agent.kernel._content import (
     ContentIntegrityError,
     ContentUnavailable,
     KeyUnavailable,
+    _ExactKeyIntent,
 )
 from vv_agent.kernel._external_content import _ObjectCallBudget
 
@@ -101,10 +102,7 @@ class S3CiphertextStore:
 
     def _verify_retired_inventory(
         self,
-        tenant_id: str,
-        session_id: str,
-        key_id: str,
-        provider_instance_id: str,
+        intent: _ExactKeyIntent,
         sql_locators: list[tuple[str, bytes]],
         *,
         deadline_ns: int,
@@ -113,8 +111,9 @@ class S3CiphertextStore:
         issuer, journal = self._issuer, self._journal
         if issuer is None or not issuer.policy_managed or not isinstance(journal, SQLiteAllocationJournal):
             raise ContentUnavailable("external allocation inventory requires its SQLite journal")
+        tenant_id, session_id = intent.tenant_id, intent.session_id
         issuer.recover_open_confirmation(journal, deadline_ns=self._transport_deadline(deadline_ns, clock_ns))
-        allocations = journal.scoped_allocations(tenant_id, (session_id,))
+        allocations = journal.scoped_allocations(tenant_id, (session_id,), owned_only=True)
         if any(
             entry.owner is None
             or (
@@ -125,7 +124,7 @@ class S3CiphertextStore:
                 entry.owner.provider_instance_id,
                 entry.owner.key_id,
             )
-            != (tenant_id, session_id, session_id, "session/create", provider_instance_id, key_id)
+            != (tenant_id, session_id, intent.admission_root_id, intent.admission_id, intent.provider_instance_id, intent.key_id)
             for entry in allocations
         ):
             raise ContentUnavailable("external allocation inventory has an inconsistent key owner")
@@ -135,7 +134,7 @@ class S3CiphertextStore:
         if not set(sql_locators).issubset(journal_locators):
             raise ContentUnavailable("external allocation inventory is missing a primary locator")
         issuer.require_retired_inventory(
-            tenant_id, session_id, allocations, deadline_ns=self._transport_deadline(deadline_ns, clock_ns)
+            tenant_id, session_id, allocations, deadline_ns=self._transport_deadline(deadline_ns, clock_ns), owned_only=True
         )
         return allocations
 

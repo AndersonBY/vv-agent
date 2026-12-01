@@ -369,29 +369,42 @@ class _SQLiteAllocationIssuer:
             connection.execute("UPDATE issuer SET send_stage=send_stage+1")
 
     def require_retired_inventory(
-        self, tenant_id: str, session_id: str, allocations: tuple[Allocation, ...], *, deadline_ns: int
+        self,
+        tenant_id: str,
+        session_id: str | tuple[str, ...],
+        allocations: tuple[Allocation, ...],
+        *,
+        deadline_ns: int,
+        owned_only: bool = False,
+        released_journal: tuple[str, ...] = (),
     ) -> frozenset[bytes]:
+        """Compare independent owners, omitting only terminal rows after verified journal release."""
         policy = self._policy
         if policy is None:
             raise ContentUnavailable("external content requires an independent allocation inventory")
-        scope = _scope_digest(tenant_id, session_id)
+        sessions = (session_id,) if isinstance(session_id, str) else session_id
+        released = {_scope_digest(tenant_id, sid) for sid in released_journal}
         with self._transaction() as connection:
             state = self._stable_policy_state(connection)
             (address,) = connection.execute("SELECT high_water FROM issuer").fetchone()
-            recorded = set(
-                connection.execute(
-                    "SELECT allocation_id,session_scope,admission_scope,owner_digest,put_confirmed,absence_confirmed "
-                    "FROM allocation_owner "
-                    "WHERE session_scope=? OR admission_scope=?",
-                    (scope, scope),
+            recorded = set()
+            for sid in sessions:
+                scope = _scope_digest(tenant_id, sid)
+                recorded.update(
+                    connection.execute(
+                        "SELECT allocation_id,session_scope,admission_scope,owner_digest,put_confirmed,absence_confirmed "
+                        "FROM allocation_owner "
+                        "WHERE session_scope=? OR (NOT ? AND admission_scope=?)",
+                        (scope, owned_only, scope),
+                    )
                 )
-            )
             supplied = {
                 (entry.allocation_id, *_owner_digests(entry.owner), int(entry.put_confirmed))
                 for entry in allocations
                 if entry.owner is not None
             }
-            if len(supplied) != len(allocations) or supplied != {row[:-1] for row in recorded}:
+            remaining = {row[:-1] for row in recorded if row[1] not in released or not row[-1]}
+            if len(supplied) != len(allocations) or supplied != remaining:
                 raise ContentUnavailable("external allocation inventory does not match its independent owner evidence")
             limit = self._allocation_id(address)
             if any(
@@ -532,16 +545,18 @@ class _SQLiteAllocationIssuer:
         with self._transaction() as connection:
             return self._scope_erasure(connection, scope, operation)
 
-    def record_erasure(self, tenant_id: str, session_id: str, operation: bytes, *, key_id: str, evidence_id: str) -> None:
+    def record_erasure(
+        self, tenant_id: str, session_id: str, operation: bytes, *, key_id: str, evidence_id: str, owned_only: bool = False
+    ) -> None:
         scope = _scope_digest(tenant_id, session_id)
         with self._transaction() as connection:
             observed = self._scope_erasure(connection, scope, operation)
             if observed is None:
                 if (
                     connection.execute(
-                        "SELECT 1 FROM allocation_owner WHERE (session_scope=? OR admission_scope=?) "
+                        "SELECT 1 FROM allocation_owner WHERE (session_scope=? OR (NOT ? AND admission_scope=?)) "
                         "AND absence_confirmed=0 LIMIT 1",
-                        (scope, scope),
+                        (scope, owned_only, scope),
                     ).fetchone()
                     is not None
                 ):
@@ -585,15 +600,16 @@ class _SQLiteAllocationIssuer:
         with self._transaction() as connection:
             if self._scope_erasure(connection, scope, operation) is None:
                 raise ContentUnavailable("external allocation retirement has no terminal storage proof")
-            connection.execute("DELETE FROM allocation_owner WHERE session_scope=? OR admission_scope=?", (scope, scope))
+            connection.execute("DELETE FROM allocation_owner WHERE session_scope=?", (scope,))
             connection.execute("DELETE FROM scoped_erasure WHERE scope=?", (scope,))
 
-    def has_scope(self, tenant_id: str, session_id: str) -> bool:
+    def has_scope(self, tenant_id: str, session_id: str, *, owned_only: bool = False) -> bool:
         scope = _scope_digest(tenant_id, session_id)
         with self._transaction() as connection:
             return (
                 connection.execute(
-                    "SELECT 1 FROM allocation_owner WHERE session_scope=? OR admission_scope=? LIMIT 1", (scope, scope)
+                    "SELECT 1 FROM allocation_owner WHERE session_scope=? OR (NOT ? AND admission_scope=?) LIMIT 1",
+                    (scope, owned_only, scope),
                 ).fetchone()
                 is not None
             )

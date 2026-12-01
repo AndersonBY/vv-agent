@@ -11,9 +11,9 @@ from base64 import b64decode
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
-from hashlib import sha256
 from typing import Any, Literal
 
+from vv_agent.kernel._allocation_journal import Allocation, KeyIntent
 from vv_agent.kernel._canonical_json import canonical_json_bytes, canonical_json_sha256
 from vv_agent.kernel._content import (
     _EXACT_KEY_ID_PREFIX,
@@ -26,10 +26,16 @@ from vv_agent.kernel._content import (
 )
 from vv_agent.kernel._content_runtime import _root_store, _verify_content_binding, content_runtime_binding_for
 from vv_agent.kernel._content_sql import CoreSQLContentStore
-from vv_agent.kernel._external_content import _journal_key_access, _PostgresObjectContent, _SQLiteObjectContent
+from vv_agent.kernel._external_content import (
+    _child_admission_id,
+    _journal_key_access,
+    _PostgresObjectContent,
+    _SQLiteObjectContent,
+)
 from vv_agent.kernel._postgres import PostgresStore, _ObjectPublicationBusy
 from vv_agent.kernel._sql import LedgerIntegrityError, LedgerSigner, SessionNotLive, SQLStore
 from vv_agent.kernel._sqlite import SQLiteStore
+from vv_agent.kernel._state import _child_admission_plan_id
 from vv_agent.kernel._store import (
     SESSION_DELETION_INVENTORY,
     Conflict,
@@ -160,6 +166,18 @@ class SessionDeletionStore:
                 raise TypeError("deletion store requires a concrete SQL session store")
             scoped = bound
         return scoped
+
+    @staticmethod
+    def _require_sqlite_erasure_authority(scoped: SQLStore, authority: _Authority) -> None:
+        binding = content_runtime_binding_for(scoped)
+        objects = binding._object_content if binding is not None else None
+        if (
+            authority.allow_unsigned
+            and isinstance(objects, _SQLiteObjectContent)
+            and isinstance(objects.objects, S3CiphertextStore)
+            and objects.objects._has_retirement_inventory
+        ):
+            raise DeletionSignerUnavailable("registered SQLite object deletion requires signed tombstones")
 
     @staticmethod
     def _validate_scope_ids(root_session_id: str, session_ids: tuple[str, ...]) -> None:
@@ -341,16 +359,182 @@ class SessionDeletionStore:
             for table, count in counts.items():
                 if count:
                     raise LedgerIntegrityError(f"complete deletion tombstone outlived {table} content")
+        intents = self._preflight_sqlite_erasure(scoped, tenant_id, tombstones, authority) if pending else {}
         for tombstone in pending:
-            outcome = self._erase_pending_external_content(scoped, tenant_id, tombstone, signed=not authority.allow_unsigned)
+            outcome = self._erase_pending_external_content(
+                scoped, tenant_id, tombstone, signed=not authority.allow_unsigned, intent=intents.get(tombstone.session_id)
+            )
             if outcome == "pending":
                 raise ContentCleanupUnavailable("external ciphertext erasure is pending terminal storage evidence")
             if outcome == "inline":
                 with scoped.atomic() as tx:
                     self._content_store._for_deletion(tx).forget_session(tenant_id, tombstone.session_id)
 
+    @staticmethod
+    def _sqlite_signed_admission(scoped: SQLStore, session_id: str) -> tuple[str, str]:
+        tenant_id = scoped.tenant_id
+        parent, operation = scoped._one(
+            "SELECT parent_session_id,parent_operation_id FROM sk_session WHERE tenant_id=%s AND session_id=%s",
+            (tenant_id, session_id),
+        )
+        prefix = scoped._prefix(session_id, scoped._lock(session_id), require_worker=False)
+        created = prefix.records[0].record
+        if created.kind != "session_created" or (
+            created._payload["parent_session_id"],
+            created._payload["parent_operation_id"],
+        ) != (parent, operation):
+            raise LedgerIntegrityError("external deletion ownership does not match the signed creation")
+        if parent is None:
+            return session_id, "session/create"
+        parent_prefix = scoped._prefix(parent, scoped._lock(parent), require_worker=False)
+        plan_id = _child_admission_plan_id(parent_prefix.reducer.snapshot(), session_id, operation)
+        if plan_id is None:
+            raise ContentCleanupUnavailable("external child deletion requires one signed parent admission")
+        return parent, _child_admission_id(plan_id)
+
+    def _preflight_sqlite_erasure(
+        self,
+        scoped: SQLStore,
+        tenant_id: str,
+        tombstones: tuple[ForgetTombstone, ...],
+        authority: _Authority,
+    ) -> dict[str, _ExactKeyIntent]:
+        """Prove every member while the enrolled primary is locked, before retiring any key."""
+        binding = content_runtime_binding_for(scoped)
+        objects = binding._object_content if binding is not None else None
+        if binding is None or not isinstance(objects, _SQLiteObjectContent):
+            return {}
+        storage = objects.objects
+        if not isinstance(storage, S3CiphertextStore) or not storage._has_retirement_inventory:
+            return {}
+        issuer, journal, provider, root = storage._issuer, objects.journal, binding.key_provider, _root_store(scoped)
+        if (
+            issuer is None
+            or not isinstance(root, SDKSQLiteStore)
+            or root._current_issuer is not issuer
+            or not isinstance(journal, SQLiteAllocationJournal)
+            or not isinstance(provider, LocalKeyProvider)
+            or authority.allow_unsigned
+        ):
+            raise ContentCleanupUnavailable("external erasure requires a signed active SQLite primary")
+        ids = tuple(tombstone.session_id for tombstone in tombstones)
+        pending = tuple(tombstone for tombstone in tombstones if tombstone.state is TombstoneState.PENDING)
+        scope_root = pending[0].scope_root_session_id
+        if any(tombstone.scope_root_session_id != scope_root for tombstone in pending):
+            raise ContentCleanupUnavailable("external deletion has more than one pending subtree fence")
+        intents: dict[str, _ExactKeyIntent] = {}
+        with scoped.atomic() as tx:
+            root._require_content_write_fence(tx)
+            scope = scoped._deletion_scope(scope_root)
+            if set(ids) != {row.session_id for row in scope} or any(row.deletion_state == "live" for row in scope):
+                raise ContentCleanupUnavailable("external deletion scope changed before erasure")
+            if any(scoped._tombstone(t.session_id, for_update=True) != t for t in tombstones):
+                raise ContentCleanupUnavailable("external deletion tombstones changed before erasure")
+            _verify_content_binding(root, binding)
+            deadline = root.clock.monotonic_ns() + 5_000_000_000
+            transport_deadline = storage._transport_deadline(deadline, root.clock.monotonic_ns)
+            allocations_by_session: dict[str, list[Allocation]] = {sid: [] for sid in ids}
+            keys_by_session: dict[str, list[KeyIntent]] = {sid: [] for sid in ids}
+            try:
+                storage._require_unversioned(transport_deadline)
+                issuer.recover_open_confirmation(journal, deadline_ns=transport_deadline)
+                allocations = journal.scoped_allocations(tenant_id, ids)
+                for allocation in allocations:
+                    if allocation.owner is None or allocation.owner.session_id not in allocations_by_session:
+                        raise ContentCleanupUnavailable("external deletion scope has an unsettled admission outside the subtree")
+                    allocations_by_session[allocation.owner.session_id].append(allocation)
+                for key in journal.scoped_key_intents(tenant_id, ids):
+                    if key.intent.session_id not in keys_by_session:
+                        raise ContentCleanupUnavailable("external deletion scope has an unsettled key outside the subtree")
+                    keys_by_session[key.intent.session_id].append(key)
+                released = []
+                for tombstone in tombstones:
+                    session_id = tombstone.session_id
+                    args = (tenant_id, session_id)
+                    admission_root, admission_id = self._sqlite_signed_admission(scoped, session_id)
+                    allocations_for_member = allocations_by_session[session_id]
+                    intents_for_member = keys_by_session[session_id]
+                    operation = _erasure_id(tombstone.scope_root_session_id, tombstone.signature)
+                    evidence = issuer.erasure_evidence(tenant_id, session_id, operation)
+                    keys = scoped._rows(
+                        "SELECT key_id,provider_id FROM sk_session_key WHERE tenant_id=%s AND session_id=%s", args
+                    )
+                    sql_content = scoped._rows(
+                        "SELECT content_id,key_id,object_locator FROM sk_content WHERE tenant_id=%s AND session_id=%s", args
+                    )
+                    if not keys and not evidence:
+                        if sql_content or allocations_for_member or intents_for_member:
+                            raise ContentCleanupUnavailable("external deletion member is missing its key and retirement evidence")
+                        continue
+                    if keys and not keys[0][0].startswith(_EXACT_KEY_ID_PREFIX):
+                        if (
+                            len(ids) != 1
+                            or evidence
+                            or allocations_for_member
+                            or intents_for_member
+                            or any(row[2] is not None for row in sql_content)
+                        ):
+                            raise ContentCleanupUnavailable("external deletion scope has mixed inline and object ownership")
+                        continue
+                    if tombstone.state is TombstoneState.COMPLETE or (not keys and sql_content):
+                        raise ContentCleanupUnavailable("erased external deletion member retained primary content")
+                    key_id = keys[0][0] if keys else evidence[0] if evidence else ""
+                    intent = _ExactKeyIntent(
+                        key_id, objects.provider_instance_id, tenant_id, session_id, admission_root, admission_id
+                    )
+                    if (
+                        not key_id.startswith(objects._key_prefix())
+                        or (keys and keys[0][1] != provider.provider_id)
+                        or (evidence is not None and evidence[0] != key_id)
+                    ):
+                        raise ContentCleanupUnavailable("external deletion key binding does not match its primary")
+                    retired = provider._verify_exact_retirement(intent, require_owned=True)
+                    if evidence is not None and retired != evidence[1]:
+                        raise ContentCleanupUnavailable("external deletion key evidence does not match its signed retirement")
+                    if intents_for_member:
+                        if len(intents_for_member) != 1 or intents_for_member[0].intent != intent:
+                            raise ContentCleanupUnavailable("external deletion key inventory does not match its signed admission")
+                        key = intents_for_member[0]
+                        if (
+                            key.state == "reserved"
+                            or (key.state == "allocating" and retired is not None)
+                            or (key.state == "retired" and (retired is None or key.evidence_id != retired))
+                        ):
+                            raise ContentCleanupUnavailable("external deletion key and provider retirement are inconsistent")
+                    elif keys or not evidence or allocations_for_member:
+                        raise ContentCleanupUnavailable("external deletion key is missing its exact journal intent")
+                    else:
+                        released.append(session_id)
+                    locators = set()
+                    for allocation in allocations_for_member:
+                        if allocation.owner is None or allocation.owner != objects._owner(intent, allocation.owner.content_id):
+                            raise ContentCleanupUnavailable("external deletion object is outside its signed key ownership")
+                        locators.add((allocation.owner.content_id, key_id, _LOCATOR_VERSION + allocation.allocation_id))
+                    if not set(sql_content).issubset(locators):
+                        raise ContentCleanupUnavailable(
+                            "external deletion content locator does not match its signed key ownership"
+                        )
+                    intents[session_id] = intent
+                issuer.require_retired_inventory(
+                    tenant_id,
+                    ids,
+                    allocations,
+                    deadline_ns=storage._transport_deadline(root.clock.monotonic_ns() + 5_000_000_000, root.clock.monotonic_ns),
+                    released_journal=tuple(released),
+                )
+                root._require_content_write_fence(tx)
+            except (ContentUnavailable, ContentCleanupUnavailable) as exc:
+                raise ContentCleanupUnavailable("external ciphertext erasure is pending terminal storage evidence") from exc
+        return intents
+
     def _erase_pending_external_content(
-        self, scoped: SQLStore, tenant_id: str, tombstone: ForgetTombstone, *, signed: bool
+        self,
+        scoped: SQLStore,
+        tenant_id: str,
+        tombstone: ForgetTombstone,
+        *,
+        signed: bool,
+        intent: _ExactKeyIntent | None,
     ) -> Literal["inline", "pending", "erased"]:
         binding = content_runtime_binding_for(scoped)
         if binding is None or binding._object_content is None:
@@ -372,12 +556,12 @@ class SessionDeletionStore:
         session_id = tombstone.session_id
         clock = root.clock.monotonic_ns
         args = (tenant_id, session_id)
-        operation = (
-            sha256(canonical_json_bytes([tombstone.scope_root_session_id, tombstone.signature])).digest() if signed else None
-        )
+        operation = _erasure_id(tombstone.scope_root_session_id, tombstone.signature) if signed else None
         evidence = None
         inventory_error = None
         with scoped.atomic() as tx:
+            if issuer is not None and scoped._tombstone(session_id, for_update=True) != tombstone:
+                raise ContentCleanupUnavailable("external deletion tombstone changed after subtree preflight")
             rows = scoped._rows(
                 "SELECT k.key_id,s.parent_session_id,s.deletion_state FROM sk_session_key k "
                 "JOIN sk_session s ON s.tenant_id=k.tenant_id AND s.session_id=k.session_id "
@@ -392,12 +576,12 @@ class SessionDeletionStore:
             if row is None:
                 if evidence is None:
                     if issuer is not None and (
-                        issuer.has_scope(tenant_id, session_id)
+                        issuer.has_scope(tenant_id, session_id, owned_only=True)
                         or (
                             isinstance(journal, SQLiteAllocationJournal)
                             and (
-                                journal.scoped_allocations(tenant_id, (session_id,))
-                                or journal.scoped_key_intents(tenant_id, (session_id,))
+                                journal.scoped_allocations(tenant_id, (session_id,), owned_only=True)
+                                or journal.scoped_key_intents(tenant_id, (session_id,), owned_only=True)
                             )
                         )
                     ):
@@ -405,7 +589,7 @@ class SessionDeletionStore:
                     return "inline"
             else:
                 key_id, parent, state = row
-                if parent is not None or state not in {"forgetting", "purging"}:
+                if (parent is not None and intent is None) or state not in {"forgetting", "purging"}:
                     raise ContentCleanupUnavailable("external key retirement requires a fenced root")
                 tx._bind_persistence_deadline(clock() + 5_000_000_000, clock)
                 with tx._external_call_budget(reserve_ns=250_000_000) as (deadline, deadline_clock):
@@ -416,16 +600,29 @@ class SessionDeletionStore:
 
                     check_fence()
                     _verify_content_binding(root, binding)
-                    retired = objects.retire_root_key(
-                        binding.key_provider, tenant_id, session_id, key_id, check_fence=check_fence
-                    )
+                    if issuer is None:
+                        retired = objects.retire_root_key(
+                            binding.key_provider, tenant_id, session_id, key_id, check_fence=check_fence
+                        )
+                    else:
+                        assert isinstance(journal, SQLiteAllocationJournal)
+                        keys = journal.scoped_key_intents(tenant_id, (session_id,), owned_only=True)
+                        if (
+                            intent is None
+                            or intent.key_id != key_id
+                            or len(keys) != 1
+                            or keys[0].intent != intent
+                            or keys[0].state == "reserved"
+                        ):
+                            raise ContentCleanupUnavailable("external deletion key inventory changed after subtree preflight")
+                        retired = objects._retire(binding.key_provider, keys[0], journal=journal, check_fence=check_fence)
                     scoped._rows(
                         "UPDATE sk_session_key SET state='destroying' WHERE tenant_id=%s AND session_id=%s AND key_id=%s",
                         (*args, key_id),
                     )
                     if issuer is None or operation is None:
                         return "pending"
-                    assert isinstance(adapter, S3CiphertextStore) and retired.evidence_id is not None
+                    assert isinstance(adapter, S3CiphertextStore) and retired.evidence_id is not None and intent is not None
                     try:
                         objects._verify_retired_key(binding.key_provider, retired)
                         locators = scoped._rows(
@@ -434,10 +631,7 @@ class SessionDeletionStore:
                             args,
                         )
                         allocations = adapter._verify_retired_inventory(
-                            tenant_id,
-                            session_id,
-                            key_id,
-                            objects.provider_instance_id,
+                            intent,
                             locators,
                             deadline_ns=deadline,
                             clock_ns=deadline_clock,
@@ -448,7 +642,9 @@ class SessionDeletionStore:
                             deadline_ns=deadline,
                             clock_ns=deadline_clock,
                         )
-                        issuer.record_erasure(tenant_id, session_id, operation, key_id=key_id, evidence_id=retired.evidence_id)
+                        issuer.record_erasure(
+                            tenant_id, session_id, operation, key_id=key_id, evidence_id=retired.evidence_id, owned_only=True
+                        )
                         evidence = (key_id, retired.evidence_id)
                     except (ContentUnavailable, ContentCleanupUnavailable) as exc:
                         inventory_error = exc
@@ -463,25 +659,25 @@ class SessionDeletionStore:
         assert issuer is not None and operation is not None and evidence is not None
         assert isinstance(journal, SQLiteAllocationJournal) and isinstance(adapter, S3CiphertextStore)
         key_id, evidence_id = evidence
-        intent = _ExactKeyIntent(key_id, objects.provider_instance_id, tenant_id, session_id, session_id, "session/create")
+        if intent is None or intent.key_id != key_id:
+            raise ContentCleanupUnavailable("external deletion evidence does not match the preflight key")
         with scoped.atomic() as tx:
             root._require_content_write_fence(tx)
+            if scoped._tombstone(session_id, for_update=True) != tombstone:
+                raise ContentCleanupUnavailable("external deletion tombstone changed before settlement")
             self._verify_content_erased(scoped, tenant_id, (session_id,))
             if issuer.erasure_evidence(tenant_id, session_id, operation) != evidence:
                 raise ContentCleanupUnavailable("external allocation retirement evidence changed")
             provider = binding.key_provider
             if not isinstance(provider, LocalKeyProvider) or provider._verify_exact_retirement(intent) != evidence_id:
                 raise ContentCleanupUnavailable("external allocation key retirement evidence changed")
-            confirmed = journal.scoped_allocations(tenant_id, (session_id,))
-            keys = journal.scoped_key_intents(tenant_id, (session_id,))
+            confirmed = journal.scoped_allocations(tenant_id, (session_id,), owned_only=True)
+            keys = journal.scoped_key_intents(tenant_id, (session_id,), owned_only=True)
             if keys and (len(keys) != 1 or keys[0].intent != intent):
                 raise ContentCleanupUnavailable("external allocation retirement key inventory changed")
             if confirmed:
                 adapter._verify_retired_inventory(
-                    tenant_id,
-                    session_id,
-                    key_id,
-                    objects.provider_instance_id,
+                    intent,
                     [],
                     deadline_ns=clock() + 5_000_000_000,
                     clock_ns=clock,
@@ -814,6 +1010,7 @@ class SessionDeletionStore:
         )
         scoped = self._scoped(tenant_id)
         authority = self._authority(scoped)
+        self._require_sqlite_erasure_authority(scoped, authority)
         registered = self._delete_registered_postgres_root(scoped, tenant_id, session_id, actor, authority, "forget")
         if registered is not None:
             return registered
@@ -1118,6 +1315,7 @@ class SessionDeletionStore:
         )
         scoped = self._scoped(tenant_id)
         authority = self._authority(scoped)
+        self._require_sqlite_erasure_authority(scoped, authority)
         registered = self._delete_registered_postgres_root(scoped, tenant_id, session_id, actor, authority, "purge")
         if registered is not None:
             return registered
