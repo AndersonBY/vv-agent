@@ -112,7 +112,7 @@ def enrolled_bucket(tmp_path, monkeypatch):
                         raise _S3TransportTimeout(may_have_dispatched=True)
                     return reply
 
-                publisher.execute = observe_grant
+                monkeypatch.setattr(publisher, "execute", observe_grant)
                 with SQLiteStore.s3_standalone(
                     str(tmp_path / "primary.sqlite"),
                     journal_path=journal_path,
