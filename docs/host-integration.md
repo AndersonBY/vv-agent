@@ -836,6 +836,46 @@ process restarts. Losing it fails reads closed because wrapped keys no longer
 have active lifecycle state. It is still a development provider, not a
 production KMS.
 
+For ordinary SQL content, `vv-agent[aliyun-kms]` also provides
+`AliyunKmsKeyProvider` in `vv_agent.session.content_store`. Provision a distinct
+[Generic Secret](https://www.alibabacloud.com/help/en/kms/key-management-service/developer-reference/api-kms-2016-01-20-createsecret)
+per session under a customer-managed symmetric key in the same KMS instance.
+Use a never-reused opaque name, a random 32-character hexadecimal version,
+and a text value containing a Base64-encoded random 32-byte wrapping key.
+Keep the enrollment map outside primary SQL and supply it from trusted host
+configuration when constructing the provider.
+
+```python
+provider = AliyunKmsKeyProvider(
+    kms_config,
+    account_id=kms_account_id,
+    region_id=kms_region,
+    instance_id=kms_instance_id,
+    encryption_key_id=customer_cmk_id,
+    secrets_by_session={(tenant_id, session_id): (secret_name, version_id)},
+)
+driver = SessionDriver(store=store, content_key_provider=provider)
+```
+
+Enroll session IDs before creation. Keep the secrets immutable, disable
+rotation, and give the runtime credentials access only to the enrolled
+namespace. Preserve the same enrollment across worker restart. SQL stores a
+wrapped data key, and backups of SQL contain no secret value. Hosting must
+exclude recoverable copies of the KMS Secret values from the restore domain.
+Use a synchronous host worker. Content writes share the owning SQL
+transaction's existing persistence deadline or establish one on the first
+remote key request, with 250 ms reserved for SQL commit.
+
+The adapter uses
+[force deletion without recovery](https://www.alibabacloud.com/help/en/kms/key-management-service/developer-reference/api-kms-2016-01-20-deletesecret)
+against the enrolled name and requires both a matching acknowledgment and
+an absence check for completion. If an acknowledgment is lost, verify the
+exact successful force deletion in the host's KMS audit evidence and retry
+with `retirement_evidence={content_key_id: delete_request_id}` on a replacement
+provider. A missing Secret alone leaves the tombstone pending. This
+configuration covers ordinary SQL through the SDK content writer. The S3
+allocation journal requires a separate exact-key lifecycle.
+
 `SessionDeletionStore` fences a root and all descendants before deleting their
 keys, content and SQL rows. Forget retains the reference-form ledger skeleton and
 one complete tombstone per session; purge removes the registered session tables
