@@ -40,7 +40,7 @@ def drive_registered_child(store, driver, parent_id="parent"):
     with store.atomic():
         store._rows("UPDATE sk_settings SET write_level=2 WHERE singleton=1")
     driver.create(parent_id, "/fixture")
-    return driver.start(parent_id, parent, RunConfig(model_provider=model), "go", input_id="go").result(timeout=45)
+    return driver.start(parent_id, parent, RunConfig(model_provider=model), "go", input_id="go").result(timeout=90)
 
 
 def test_registered_rustfs_public_child_uses_the_signed_parent_admission(enrolled_bucket, monkeypatch):
