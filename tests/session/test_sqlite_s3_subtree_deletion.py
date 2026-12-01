@@ -74,8 +74,18 @@ def _actor(store, sid):
     return Principal.from_dict(store.read(sid, limit=1).records[0].record._payload["principal"])
 
 
+def _resume_erasure(erase, sid, actor):
+    for _ in range(12):
+        try:
+            return erase(TENANT, sid, actor=actor)
+        except KeyUnavailable as exc:
+            if str(exc) != "external persistence deadline expired":
+                raise
+    pytest.fail("erasure did not converge across its bounded persistence windows")
+
+
 @pytest.mark.parametrize("operation", ["forget", "purge"])
-def test_registered_rustfs_erases_the_signed_subtree_after_lost_delete_reply(enrolled_bucket, operation):
+def test_registered_rustfs_erases_the_signed_subtree_after_lost_delete_reply(enrolled_bucket, operation, monkeypatch):
     open_store, _, journal_path, _ = enrolled_bucket
     with open_store(provision=True) as (store, driver, _, _):
         (child,) = _family(store, driver)
@@ -98,7 +108,22 @@ def test_registered_rustfs_erases_the_signed_subtree_after_lost_delete_reply(enr
     with open_store() as (store, driver, _, _):
         provider, storage, deletion = _erase_fixture(store)
         erase = getattr(deletion, f"{operation}_session")
-        receipt = erase(TENANT, ROOT, actor=actor)
+        if operation == "forget":
+            issuer = storage._issuer
+            assert issuer is not None
+
+            def lose_owner_release(tenant_id, session_id, _operation):
+                assert (tenant_id, session_id) == (TENANT, child)
+                raise ContentCleanupUnavailable("fixture lost child owner release")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(issuer, "release_erased_scope", lose_owner_release)
+                with pytest.raises(ContentCleanupUnavailable, match="lost child owner release"):
+                    _resume_erasure(erase, ROOT, actor)
+            assert issuer.has_scope(TENANT, child, owned_only=True)
+            assert not SQLiteAllocationJournal.open(journal_path).scoped_allocations(TENANT, (child,), owned_only=True)
+            assert len(provider.unwrap(TENANT, ROOT, keys[ROOT])) == 32
+        receipt = _resume_erasure(erase, ROOT, actor)
         assert set(receipt.session_ids) == {ROOT, child}
         assert set(erase(TENANT, ROOT, actor=actor).session_ids) == {ROOT, child}
         for sid in (ROOT, child):
@@ -158,7 +183,7 @@ def test_registered_rustfs_child_forget_preserves_parent_owned_result_and_later_
             if record._payload["input"]["kind"] == "child_result"
         ]
         provider, _, deletion = _erase_fixture(store)
-        assert deletion.forget_session(TENANT, child, actor=child_actor).session_ids == (child,)
+        assert _resume_erasure(deletion.forget_session, child, child_actor).session_ids == (child,)
         assert len(provider.unwrap(TENANT, ROOT, parent_key)) == 32
         assert driver.read_input_content(ROOT, delivery["input_id"], delivery["payload"]["result"], slot=CHILD_RESULT) == "first"
         journal = SQLiteAllocationJournal.open(journal_path)
@@ -166,4 +191,4 @@ def test_registered_rustfs_child_forget_preserves_parent_owned_result_and_later_
         assert all(
             entry.owner is not None and entry.owner.session_id == ROOT for entry in journal.scoped_allocations(TENANT, (ROOT,))
         )
-        assert set(deletion.purge_session(TENANT, ROOT, actor=parent_actor).session_ids) == {ROOT, child}
+        assert set(_resume_erasure(deletion.purge_session, ROOT, parent_actor).session_ids) == {ROOT, child}
