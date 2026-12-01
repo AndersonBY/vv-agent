@@ -236,7 +236,7 @@ def drive_core(
                 raise typed_failure
             raise LeaseLost("runtime heartbeat lost ownership") from scope.heartbeat_error
         driver = binding.make_driver(store, session_id, runtime, scope)
-        draft_handoff = getattr(driver, "_draft_handoff_after_turn", None)
+        stop_after_turn = (lambda: True) if one_turn else getattr(driver, "_draft_handoff_after_turn", None)
         while not scope.lost:
             _set_key_unavailable(runtime, False)
             try:
@@ -257,11 +257,7 @@ def drive_core(
                         else:
                             store.defer_idle_drive(latch.enter_context(scope.committing()), poll_ms=runtime.poll_ms)
                     break
-                if (
-                    (one_turn or callable(draft_handoff))
-                    and driver.records[-1].record.kind == "turn_ended"
-                    and (one_turn or draft_handoff())
-                ):
+                if callable(stop_after_turn) and driver.records[-1].record.kind == "turn_ended" and stop_after_turn():
                     break
             except SequenceConflict:
                 continue
