@@ -123,17 +123,15 @@ def test_simulation_smoke(monkeypatch):
     timing = os.environ.get("VV_AGENT_SIM_TIMING", "enforce")
     assert timing in {"enforce", "report"}, f"invalid simulation timing mode: {timing!r}"
     count = int(os.environ.get("VV_AGENT_SIM_SEEDS", "1000"))
-    assert 0 < count <= 1000, "simulation smoke requires 1 to 1000 seeds"
+    assert count > 0, "simulation smoke requires a positive seed count"
+    workers = int(os.environ.get("VV_AGENT_SIM_WORKERS", str(20 if timing == "report" else DEFAULT_WORKERS)))
     summary_path = None
     if timing == "report":
         assert os.environ.get("GITHUB_ACTIONS") == "true", "simulation timing report requires GitHub Actions"
         summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
         assert summary_path, "simulation timing report requires GITHUB_STEP_SUMMARY"
         assert count == 1000, "simulation timing report requires exactly 1000 seeds"
-
-    workers = int(os.environ.get("VV_AGENT_SIM_WORKERS", "20" if count == 1000 else str(DEFAULT_WORKERS)))
-    if count == 1000:
-        assert workers == 20, "simulation smoke requires 20 workers"
+        assert workers == 20, "simulation timing report requires 20 workers"
     if os.environ.get("TMPDIR") is None and Path("/dev/shm").is_dir():
         monkeypatch.setenv("TMPDIR", "/dev/shm")
         monkeypatch.setattr(tempfile, "tempdir", None)
@@ -146,9 +144,6 @@ def test_simulation_smoke(monkeypatch):
     assert result["seeds"] == sum(scenarios.values()) == count, f"simulation smoke did not complete exactly {count} seeds"
     if count < 1000:
         return
-    assert result["workers"] == result["environment"]["postgres_worker_plan"]["effective_workers"] == 20, (
-        "simulation smoke requires 20 effective workers"
-    )
     assert set(scenarios) == set(SCENARIOS) and all(count > 0 for count in scenarios.values()), (
         "incomplete simulation scenario coverage"
     )
@@ -157,8 +152,11 @@ def test_simulation_smoke(monkeypatch):
     assert math.isfinite(elapsed) and elapsed > 0, "invalid simulation elapsed time"
 
     if summary_path is None:
-        assert elapsed < 60, "W1 throughput acceptance remains unmet"
+        assert elapsed < count * 0.06, "W1 throughput acceptance remains unmet"
     else:
+        assert result["workers"] == result["environment"]["postgres_worker_plan"]["effective_workers"] == 20, (
+            "simulation timing report requires 20 effective workers"
+        )
         with Path(summary_path).open("a", encoding="utf-8") as summary:
             summary.write(
                 f"### Seeded SQLite simulation\n\n"
@@ -247,9 +245,19 @@ def test_simulation_smoke_report_rejects_incorrect_campaign(
     assert not actions_campaign_summary.exists()
 
 
-def test_simulation_smoke_report_refuses_reduced_workload(monkeypatch, mocked_campaign, actions_campaign_summary):
-    monkeypatch.setenv("VV_AGENT_SIM_SEEDS", "100")
-    with pytest.raises(AssertionError, match="requires exactly 1000 seeds"):
+@pytest.mark.parametrize(
+    ("name", "value", "message"),
+    [
+        ("VV_AGENT_SIM_SEEDS", "100", "requires exactly 1000 seeds"),
+        ("VV_AGENT_SIM_SEEDS", "1001", "requires exactly 1000 seeds"),
+        ("VV_AGENT_SIM_WORKERS", "4", "requires 20 workers"),
+    ],
+)
+def test_simulation_smoke_report_refuses_altered_workload(
+    monkeypatch, mocked_campaign, actions_campaign_summary, name, value, message
+):
+    monkeypatch.setenv(name, value)
+    with pytest.raises(AssertionError, match=message):
         test_simulation_smoke(monkeypatch)
     mocked_campaign.assert_not_called()
 
@@ -261,6 +269,24 @@ def test_simulation_smoke_enforce_allows_developer_sample(monkeypatch, mocked_ca
     mocked_campaign.return_value.update(seeds=1, scenarios={SCENARIOS[0]: 1}, covered=["I1"])
     test_simulation_smoke(monkeypatch)
     mocked_campaign.assert_called_once_with(backend="sqlite", seeds=1, workers=1)
+
+
+@pytest.mark.parametrize("count", [1000, 2000])
+def test_simulation_smoke_enforce_allows_custom_full_workloads(monkeypatch, mocked_campaign, count):
+    monkeypatch.setenv("VV_AGENT_SIM_SEEDS", str(count))
+    monkeypatch.setenv("VV_AGENT_SIM_WORKERS", "4")
+    result = mocked_campaign.return_value
+    result["seeds"] = count
+    result["workers"] = 4
+    result["environment"]["postgres_worker_plan"]["effective_workers"] = 4
+    result["scenarios"][SCENARIOS[0]] += count - 1000
+    result["elapsed_seconds"] = count * 0.06
+    with pytest.raises(AssertionError, match="W1 throughput"):
+        test_simulation_smoke(monkeypatch)
+    result["elapsed_seconds"] -= 0.01
+    test_simulation_smoke(monkeypatch)
+    assert mocked_campaign.call_count == 2
+    mocked_campaign.assert_called_with(backend="sqlite", seeds=count, workers=4)
 
 
 def test_factory_not_ready_seed_zero_executes_real_core_on_sqlite(tmp_path, monkeypatch):
@@ -578,14 +604,17 @@ def test_seed_parse_cache_preserves_results_scope_and_mutable_isolation(sim_data
         assert second_fold._message_cache_id == id(second_messages)
         assert inbox is not inbox_repeated
         assert inbox.payload is not inbox_repeated.payload
-        assert inbox.actor is not inbox_repeated.actor
+        actor, repeated_actor = inbox.actor, inbox_repeated.actor
+        assert actor is not None
+        assert repeated_actor is not None
+        assert actor is not repeated_actor
 
         original_digest = second_fold._payload["definition_digest"]
         original_content = inbox_repeated.payload["content"]
-        original_actor = dict(inbox_repeated.actor)
+        original_actor = dict(repeated_actor)
         first_fold._payload["definition_digest"] = "polluted"
         inbox.payload["content"] = "polluted"
-        inbox.actor.clear()
+        actor.clear()
         assert second_fold._payload["definition_digest"] == original_digest
         assert repeated._payload["definition_digest"] == original_digest
         assert inbox_repeated.payload["content"] == original_content
