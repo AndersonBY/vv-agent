@@ -372,10 +372,10 @@ class PostgresStore(CorePostgresStore, SQLStore):
                 raise ContentUnavailable("restore journal exact key has an inconsistent owner")
             if entry.state == "retired" and provider_receipts.get(intent.key_id) == (intent, entry.evidence_id):
                 continue
-            if admissions.get(intent.session_id) != (intent.admission_root_id, intent.admission_id):
-                raise ContentUnavailable("restore exact key does not match its signed admission")
             if entry.state != "allocating" or intent.key_id in provider_receipts or intent.session_id in erasures:
                 raise ContentUnavailable("restore journal exact key retirement is unresolved")
+            if admissions.get(intent.session_id) != (intent.admission_root_id, intent.admission_id):
+                raise ContentUnavailable("restore exact key does not match its signed admission")
             live_keys.add((intent.session_id, intent.key_id, provider.provider_id, SessionKeyState.ACTIVE.value))
             provider_receipts[intent.key_id] = (intent, None)
         if live_keys != set(sql_keys):
