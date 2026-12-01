@@ -11,6 +11,7 @@ from contextlib import closing, contextmanager
 from dataclasses import astuple
 from hashlib import sha256
 from pathlib import Path
+from threading import RLock
 
 from vv_agent.kernel._allocation_journal import Allocation, AllocationOwner, JournalIdentity
 from vv_agent.kernel._canonical_json import canonical_json_bytes, canonical_json_sha256
@@ -43,6 +44,12 @@ _OWNERSHIP_SCHEMA = (
     "CREATE INDEX allocation_owner_session ON allocation_owner(session_scope)",
     "CREATE INDEX allocation_owner_admission ON allocation_owner(admission_scope)",
 )
+_PRIMARY_SCHEMA = """CREATE TABLE current_primary (
+    singleton INTEGER PRIMARY KEY CHECK (singleton=1),
+    target TEXT NOT NULL,
+    current_digest BLOB NOT NULL CHECK (length(current_digest)=32),
+    prepared_digest BLOB CHECK (length(prepared_digest)=32)
+) STRICT"""
 _ERASURE_SCHEMA = """CREATE TABLE scoped_erasure (
     scope BLOB PRIMARY KEY NOT NULL CHECK (length(scope)=32),
     operation BLOB NOT NULL CHECK (length(operation)=32),
@@ -78,6 +85,7 @@ class _SQLiteAllocationIssuer:
         *,
         provision: bool = False,
         policy: _S3AllocationPolicy | None = None,
+        sqlite_primary: bool = False,
     ) -> None:
         self._path = path.absolute()
         self._binding = canonical_json_bytes([journal.journal_id, journal.database_id, journal.namespace, *storage])
@@ -86,6 +94,11 @@ class _SQLiteAllocationIssuer:
         self._policy = policy
         self._live_file: tuple[int, int] | None = None
         self._schema = {_SCHEMA} if policy is None else {_SCHEMA, _POLICY_SCHEMA, _ERASURE_SCHEMA, *_OWNERSHIP_SCHEMA}
+        if sqlite_primary:
+            self._schema.add(_PRIMARY_SCHEMA)
+        self._active_primary: str | None = None
+        self._active_file: tuple[int, int] | None = None
+        self._primary_transactions = RLock()
         if provision:
             if policy is not None:
                 policy.require_fresh_bucket()
@@ -99,6 +112,8 @@ class _SQLiteAllocationIssuer:
                 connection.execute("INSERT INTO issuer VALUES (1,?, ?,0,2)", (self._identity, self._binding))
                 if policy is not None:
                     connection.execute(_POLICY_SCHEMA)
+                    if sqlite_primary:
+                        connection.execute(_PRIMARY_SCHEMA)
                     connection.execute(_ERASURE_SCHEMA)
                     connection.execute("INSERT INTO policy VALUES (1,'closing')")
                     for statement in _OWNERSHIP_SCHEMA:
@@ -133,6 +148,75 @@ class _SQLiteAllocationIssuer:
         except OSError as exc:
             raise ContentUnavailable("allocation issuer is unavailable") from exc
         self._live_file = (info.st_dev, info.st_ino)
+
+    @staticmethod
+    def _primary_target(path: Path) -> str:
+        canonical = path.resolve(strict=True)
+        file = canonical.stat()
+        return canonical_json_bytes([str(canonical), str(file.st_dev), str(file.st_ino)]).decode()
+
+    @contextmanager
+    def activate_primary(self, path: Path, digest: bytes, *, provision: bool) -> Iterator[None]:
+        """Hold the issuer's exclusive live target through all primary transactions."""
+        if self._policy is None:
+            yield
+            return
+        try:
+            import fcntl
+
+            descriptor = os.open(self._path, os.O_RDONLY | os.O_NOFOLLOW)
+        except (ImportError, OSError) as exc:
+            raise ContentUnavailable("external content current primary activation is unavailable") from exc
+        try:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                target = self._primary_target(path)
+            except OSError as exc:
+                raise ContentUnavailable("external content current primary activation is unavailable") from exc
+            with self._transaction() as connection:
+                if provision:
+                    connection.execute("INSERT INTO current_primary VALUES (1,?,?,NULL)", (target, digest))
+                else:
+                    self._require_primary(connection, target, digest)
+            self._active_primary = target
+            file = os.fstat(descriptor)
+            self._active_file = (file.st_dev, file.st_ino)
+            yield
+        finally:
+            with self._primary_transactions:
+                self._active_file = None
+                self._active_primary = None
+                os.close(descriptor)
+
+    @staticmethod
+    def _require_primary(connection: sqlite3.Connection, target: str, digest: bytes) -> None:
+        row = connection.execute("SELECT target,current_digest,prepared_digest FROM current_primary").fetchone()
+        if row == (target, digest, None):
+            return
+        if row is not None and row[0] == target and row[2] == digest:
+            connection.execute("UPDATE current_primary SET current_digest=?,prepared_digest=NULL", (digest,))
+            return
+        raise ContentUnavailable("external content current primary checkpoint does not match")
+
+    def verify_primary(self, path: Path, digest: bytes) -> None:
+        with self._transaction() as connection:
+            target = self._primary_target(path)
+            file = self._path.stat()
+            if self._active_primary != target or self._active_file != (file.st_dev, file.st_ino):
+                raise ContentUnavailable("external content current primary activation is unavailable")
+            self._require_primary(connection, target, digest)
+
+    def prepare_primary(self, previous: bytes, candidate: bytes) -> None:
+        with self._transaction() as connection:
+            if (
+                connection.execute(
+                    "UPDATE current_primary SET prepared_digest=? "
+                    "WHERE target=? AND current_digest=? AND prepared_digest IS NULL",
+                    (candidate, self._active_primary, previous),
+                ).rowcount
+                != 1
+            ):
+                raise ContentUnavailable("external content current primary could not prepare its checkpoint")
 
     def _allocation_id(self, address: int) -> bytes:
         return self._identity + address.to_bytes(8, "big")
@@ -393,6 +477,24 @@ class _SQLiteAllocationIssuer:
             )
             if not {(allocation_id, *_owner_digests(owner)) for allocation_id, owner in locators}.issubset(confirmed):
                 raise ContentUnavailable("primary locators do not match the issuer's proven erasure scope")
+
+    def release_erased_scope(self, tenant_id: str, session_id: str, operation: bytes) -> None:
+        scope = _scope_digest(tenant_id, session_id)
+        with self._transaction() as connection:
+            if self._scope_erasure(connection, scope, operation) is None:
+                raise ContentUnavailable("external allocation retirement has no terminal storage proof")
+            connection.execute("DELETE FROM allocation_owner WHERE session_scope=? OR admission_scope=?", (scope, scope))
+            connection.execute("DELETE FROM scoped_erasure WHERE scope=?", (scope,))
+
+    def has_scope(self, tenant_id: str, session_id: str) -> bool:
+        scope = _scope_digest(tenant_id, session_id)
+        with self._transaction() as connection:
+            return (
+                connection.execute(
+                    "SELECT 1 FROM allocation_owner WHERE session_scope=? OR admission_scope=? LIMIT 1", (scope, scope)
+                ).fetchone()
+                is not None
+            )
 
     def erase_retired_object(self, allocation_id: bytes, *, deadline_ns: int) -> None:
         assert self._policy is not None

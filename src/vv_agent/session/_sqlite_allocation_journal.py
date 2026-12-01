@@ -354,13 +354,37 @@ class SQLiteAllocationJournal:
         """Read exact bindings by target or trusted admission session under the caller's fence."""
         _require_text(tenant_id, *session_ids)
         with self._transaction() as connection:
-            rows = connection.execute(
-                f"SELECT {_ALLOCATION_COLUMNS} FROM allocation "
-                "WHERE tenant_id=?1 AND (session_id IN (SELECT value FROM json_each(?2)) OR "
-                "admission_session_id IN (SELECT value FROM json_each(?2))) ORDER BY allocation_id",
-                (tenant_id, json.dumps(session_ids)),
+            return self._scoped_allocations(connection, tenant_id, session_ids)
+
+    def _scoped_allocations(
+        self, connection: sqlite3.Connection, tenant_id: str, session_ids: tuple[str, ...]
+    ) -> tuple[Allocation, ...]:
+        rows = connection.execute(
+            f"SELECT {_ALLOCATION_COLUMNS} FROM allocation "
+            "WHERE tenant_id=?1 AND (session_id IN (SELECT value FROM json_each(?2)) OR "
+            "admission_session_id IN (SELECT value FROM json_each(?2))) ORDER BY allocation_id",
+            (tenant_id, json.dumps(session_ids)),
+        )
+        return tuple(self._allocation(row) for row in rows)
+
+    def release_confirmed_scope(self, intent: _ExactKeyIntent, evidence_id: str, confirmed: tuple[Allocation, ...]) -> None:
+        if any(entry.state != "reaping" or not entry.delete_confirmed or not entry.put_confirmed for entry in confirmed):
+            raise ContentCleanupUnavailable("external allocation release requires terminal exact claims")
+        with self._transaction(write=True) as connection:
+            current = self._scoped_allocations(connection, intent.tenant_id, (intent.session_id,))
+            key = self._get_key_intent(connection, intent.provider_instance_id, intent.key_id)
+            if not current and key is None and not confirmed:
+                return
+            if (
+                current != confirmed
+                or key is None
+                or (key.intent, key.state, key.evidence_id) != (intent, "retired", evidence_id)
+            ):
+                raise ContentCleanupUnavailable("external allocation release scope changed")
+            connection.executemany("DELETE FROM allocation WHERE allocation_id=?", [(entry.allocation_id,) for entry in current])
+            connection.execute(
+                "DELETE FROM key_intent WHERE provider_instance_id=? AND key_id=?", (intent.provider_instance_id, intent.key_id)
             )
-            return tuple(self._allocation(row) for row in rows)
 
     def claim_anonymous(self, allocation_id: bytes) -> Allocation | None:
         _require_id(allocation_id)

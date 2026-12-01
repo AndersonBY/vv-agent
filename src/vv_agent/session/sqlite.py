@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
+from hashlib import sha256
 from pathlib import Path
 
 from vv_agent.kernel._content import ContentCleanupUnavailable, ContentUnavailable, KeyProvider
@@ -34,6 +35,7 @@ class SQLiteStore(CoreSQLiteStore, SQLStore):
         busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
         heartbeat_busy_timeout_ms: int = DEFAULT_HEARTBEAT_BUSY_TIMEOUT_MS,
     ):
+        self._current_issuer: _SQLiteAllocationIssuer | None = None
         super().__init__(
             path,
             fold_factory=Fold,
@@ -41,6 +43,33 @@ class SQLiteStore(CoreSQLiteStore, SQLStore):
             busy_timeout_ms=busy_timeout_ms,
             heartbeat_busy_timeout_ms=heartbeat_busy_timeout_ms,
         )
+
+    def _primary_digest(self) -> bytes:
+        return sha256(self.connection.serialize()).digest()
+
+    @contextmanager
+    def _transaction(self) -> Iterator[bool]:
+        issuer = self._current_issuer
+        if issuer is None:
+            with super()._transaction() as outer:
+                yield outer
+            return
+        path = Path(self.path)
+        prepared = False
+        with self._connection_lock, issuer._primary_transactions:
+            with super()._transaction() as outer:
+                if outer:
+                    previous = self._primary_digest()
+                    issuer.verify_primary(path, previous)
+                    changes = self.connection.total_changes
+                yield outer
+                if outer and self.connection.total_changes != changes:
+                    candidate = self._primary_digest()
+                    if candidate != previous:
+                        issuer.prepare_primary(previous, candidate)
+                        prepared = True
+            if prepared:
+                issuer.verify_primary(path, self._primary_digest())
 
     @classmethod
     @contextmanager
@@ -62,15 +91,33 @@ class SQLiteStore(CoreSQLiteStore, SQLStore):
         ) as store:
             yield store
 
-    def _heartbeat_connection(self):
-        return self._inherit_runtime_configuration(
+    @contextmanager
+    def _configured_connection(self, *, busy_timeout_ms: int) -> Iterator[SQLiteStore]:
+        with self._inherit_runtime_configuration(
             SQLiteStore.standalone(
                 self.path,
                 clock=self.clock,
-                busy_timeout_ms=self.heartbeat_busy_timeout_ms,
+                busy_timeout_ms=busy_timeout_ms,
                 heartbeat_busy_timeout_ms=self.heartbeat_busy_timeout_ms,
             )
-        )
+        ) as store:
+            assert isinstance(store, SQLiteStore)
+            store._current_issuer = self._current_issuer
+            yield store
+
+    def _heartbeat_connection(self):
+        return self._configured_connection(busy_timeout_ms=self.heartbeat_busy_timeout_ms)
+
+    def drive_store_factory(self):
+        if self._current_issuer is None:
+            return super().drive_store_factory()
+
+        @contextmanager
+        def open_store():
+            with self._configured_connection(busy_timeout_ms=self.busy_timeout_ms) as store:
+                yield store if self.claims_all_tenants else store.for_tenant(self.tenant_id)
+
+        return open_store
 
     @classmethod
     @contextmanager
@@ -127,6 +174,7 @@ class SQLiteStore(CoreSQLiteStore, SQLStore):
                     policy=(
                         None if allocation_policy_transport is None else _S3AllocationPolicy(allocation_policy_transport, bucket)
                     ),
+                    sqlite_primary=allocation_policy_transport is not None,
                 )
             objects = _SQLiteObjectContent(
                 journal,
@@ -136,8 +184,14 @@ class SQLiteStore(CoreSQLiteStore, SQLStore):
             )
             if provision:
                 store._provision_object_content(lambda database_id: objects.verify_installation(database_id, key_provider))
-            bind_content_runtime(store, key_provider=key_provider, cipher=AESGCMCipher(), _object_content=objects)
-            yield store
+            if issuer is not None and issuer.policy_managed:
+                with issuer.activate_primary(Path(path), store._primary_digest(), provision=provision):
+                    store._current_issuer = issuer
+                    bind_content_runtime(store, key_provider=key_provider, cipher=AESGCMCipher(), _object_content=objects)
+                    yield store
+            else:
+                bind_content_runtime(store, key_provider=key_provider, cipher=AESGCMCipher(), _object_content=objects)
+                yield store
 
     def collect_unbound_s3_reservations(self, *, limit: int = 8, after: tuple[int, bytes] = (0, b"")) -> tuple[int, bytes] | None:
         """Reject cleanup until current ownership can be verified independently."""

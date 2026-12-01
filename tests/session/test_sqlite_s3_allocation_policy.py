@@ -6,6 +6,7 @@ import sqlite3
 from collections import Counter
 from contextlib import closing, contextmanager
 from functools import partial
+from pathlib import Path
 from time import monotonic_ns
 from uuid import uuid4
 
@@ -14,7 +15,9 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from vv_agent.kernel._content import ContentCleanupUnavailable, ContentRef, ContentUnavailable, Principal
 from vv_agent.kernel._content_runtime import SessionContentWriter, content_runtime_binding_for
-from vv_agent.session._s3_transport import _S3TransportTimeout
+from vv_agent.kernel._sql import SessionNotLive
+from vv_agent.session._s3_transport import _S3Request, _S3TransportTimeout
+from vv_agent.session._sqlite_allocation_issuer import _SQLiteAllocationIssuer
 from vv_agent.session._sqlite_allocation_journal import SQLiteAllocationJournal
 from vv_agent.session.content_runtime import SESSION_WORKSPACE
 from vv_agent.session.content_store import LocalKeyProvider
@@ -37,6 +40,10 @@ class _ObservePolicy:
 
     def execute(self, request, *, deadline_ns, authorize=None):
         reply = self.transport.execute(request, deadline_ns=deadline_ns, authorize=authorize)
+        if request.operation == "delete_object" and self.lose == "delete":
+            assert reply.status == 204
+            self.lose = None
+            raise _S3TransportTimeout(may_have_dispatched=True)
         if request.operation == "put_bucket_policy":
             assert reply.status == 204
             (rule,) = json.loads(request.body)["Statement"]
@@ -225,12 +232,45 @@ def test_rustfs_rotation_preserves_the_exact_unconfirmed_ciphertext(enrolled_buc
         assert journal.get(unconfirmed.allocation_id) == unconfirmed
 
 
-def test_rustfs_current_inventory_includes_acknowledged_primary_rollback(enrolled_bucket, tmp_path, monkeypatch):
-    open_store, _, journal_path, _ = enrolled_bucket
+def test_current_primary_reopens_after_lost_checkpoint_settlement(enrolled_bucket, monkeypatch):
+    open_store, issuer_path, _, _ = enrolled_bucket
+    with open_store(provision=True) as (store, driver, _, _):
+        driver.create("root", "/outside")
+        earlier_primary = store._primary_digest()
+        with pytest.raises(ContentUnavailable, match="activation is unavailable"), open_store():
+            pytest.fail("the live primary acquired a second activation")
+        verify = _SQLiteAllocationIssuer.verify_primary
+
+        def lose_settlement(issuer, path, digest):
+            with closing(sqlite3.connect(issuer_path)) as authority:
+                (prepared,) = authority.execute("SELECT prepared_digest FROM current_primary").fetchone()
+            if prepared == digest:
+                raise ContentUnavailable("cut after primary commit")
+            verify(issuer, path, digest)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(_SQLiteAllocationIssuer, "verify_primary", lose_settlement)
+            with pytest.raises(ContentUnavailable, match="cut after primary commit"):
+                driver.push("root", InboxItem("stored", "user", {"content": "confirmed SQL commit"}))
+        assert tuple(entry.item.input_id for entry in store.peek_inbox("root")) == ("stored",)
+    with open_store() as (reopened, restarted, _, _):
+        assert tuple(entry.item.input_id for entry in reopened.peek_inbox("root")) == ("stored",)
+        assert reopened._current_issuer is not None
+        with pytest.raises(ContentUnavailable, match="checkpoint does not match"):
+            reopened._current_issuer.verify_primary(Path(reopened.path), earlier_primary)
+        restarted.push("root", InboxItem("later", "user", {"content": "continued after restart"}))
+        with closing(sqlite3.connect(issuer_path)) as authority:
+            assert authority.execute("SELECT prepared_digest FROM current_primary").fetchone() == (None,)
+
+
+@pytest.mark.parametrize("operation", ["forget", "purge"])
+def test_rustfs_terminal_erasure_includes_acknowledged_primary_rollback(enrolled_bucket, tmp_path, monkeypatch, operation):
+    open_store, issuer_path, journal_path, _ = enrolled_bucket
     journal_snapshot = tmp_path / "earlier-journal.sqlite"
     journal_snapshot.touch(mode=0o600)
     with open_store(provision=True) as (store, driver, _, _):
         driver.create("root", "/outside")
+        driver.create("neighbor", "/available")
         with closing(sqlite3.connect(journal_path)) as source, closing(sqlite3.connect(journal_snapshot)) as target:
             source.backup(target)
         link = SessionContentWriter.link_input
@@ -249,7 +289,7 @@ def test_rustfs_current_inventory_includes_acknowledged_primary_rollback(enrolle
     current = SQLiteAllocationJournal.open(journal_path).scoped_allocations("default", ("root",))
     (rolled_back,) = set(current) - set(earlier)
     assert rolled_back.owner is not None and rolled_back.put_confirmed
-    with open_store() as (store, _, _, _):
+    with open_store(lose="delete") as (store, _, _, _):
         assert not store._rows("SELECT 1 FROM sk_content WHERE content_id=%s", (rolled_back.owner.content_id,))
         binding = content_runtime_binding_for(store)
         assert binding is not None and binding._object_content is not None
@@ -262,6 +302,64 @@ def test_rustfs_current_inventory_includes_acknowledged_primary_rollback(enrolle
         root = store.read("root", limit=1).records[0].record
         actor = Principal.from_dict(root.payload["principal"])
         deletion = SessionDeletionStore(store, SQLiteContentStore(store, binding.key_provider))
+        erase = getattr(deletion, f"{operation}_session")
         with pytest.raises(ContentCleanupUnavailable, match="pending terminal storage evidence") as pending:
-            deletion.forget_session("default", "root", actor=actor)
-        assert pending.value.__cause__ is None
+            erase("default", "root", actor=actor)
+        assert pending.value.__cause__ is not None
+        first = store._tombstone("root")
+        assert first is not None and first.state.value == "pending"
+        assert len(SQLiteAllocationJournal.open(journal_path).scoped_allocations("default", ("root",))) == len(current)
+
+    with open_store() as (store, _, _, _):
+        binding = content_runtime_binding_for(store)
+        assert binding is not None and binding._object_content is not None
+        objects = binding._object_content.objects
+        assert isinstance(objects, S3CiphertextStore) and objects._issuer is not None
+        deletion = SessionDeletionStore(store, SQLiteContentStore(store, binding.key_provider))
+        erase = getattr(deletion, f"{operation}_session")
+
+        def lose_owner_release(*args, **kwargs):
+            raise ContentCleanupUnavailable("cut after journal release")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(objects._issuer, "release_erased_scope", lose_owner_release)
+            with pytest.raises(ContentCleanupUnavailable, match="after journal release"):
+                erase("default", "root", actor=actor)
+        assert store._tombstone("root") == first
+        assert not store._rows("SELECT 1 FROM sk_session_key WHERE session_id='root'")
+        assert not SQLiteAllocationJournal.open(journal_path).scoped_allocations("default", ("root",))
+        assert objects._issuer.has_scope("default", "root")
+
+    with open_store() as (store, driver, _, _):
+        binding = content_runtime_binding_for(store)
+        assert binding is not None and binding._object_content is not None
+        objects = binding._object_content.objects
+        assert isinstance(objects, S3CiphertextStore) and objects._issuer is not None
+        deletion = SessionDeletionStore(store, SQLiteContentStore(store, binding.key_provider))
+        erase = getattr(deletion, f"{operation}_session")
+        receipt = erase("default", "root", actor=actor)
+        assert receipt == erase("default", "root", actor=actor)
+        completed = store._tombstone("root")
+        assert completed is not None and completed.state.value == "complete" and completed.signature == first.signature
+        _, bucket, prefix = objects._storage_identity
+        for allocation in current:
+            request = _S3Request("get_object", bucket, prefix + allocation.allocation_id.hex(), ciphertext_size=1)
+            assert objects._transport.execute(request, deadline_ns=monotonic_ns() + 5_000_000_000).error == "missing"
+        journal = SQLiteAllocationJournal.open(journal_path)
+        assert not journal.scoped_allocations("default", ("root",))
+        assert not journal.scoped_key_intents("default", ("root",))
+        assert not objects._issuer.has_scope("default", "root")
+        with closing(sqlite3.connect(issuer_path)) as authority:
+            assert authority.execute("SELECT count(*) FROM scoped_erasure").fetchone() == (0,)
+        if operation == "forget":
+            assert deletion.read_skeleton("default", "root").records
+        else:
+            assert not store._rows("SELECT 1 FROM sk_session WHERE session_id='root'")
+        with pytest.raises((SessionNotLive, ContentUnavailable), match=r"cannot be reused|fenced for deletion"):
+            driver.create("root", "/outside")
+        neighbor = store.read("neighbor", limit=1).records[0].record
+        workspace = ContentRef.from_dict(neighbor.payload["workspace"])
+        assert driver.read_record_content("neighbor", 1, workspace, slot=SESSION_WORKSPACE) == "/available"
+        driver.push("neighbor", InboxItem("next", "user", {"content": "new content"}))
+        issued = journal.scoped_allocations("default", ("neighbor",))
+        assert max(item.allocation_id for item in issued) > max(item.allocation_id for item in current)

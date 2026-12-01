@@ -931,8 +931,9 @@ credentials and an endpoint that excludes intermediary retries. Keep the
 credentials and transport private to the trusted publisher. For a dedicated
 single-node unversioned RustFS bucket, also pass `allocation_policy_transport` using a
 separate `S3ProcessTransport` on the same endpoint. Give that authority
-exclusive access to bucket policy updates and access to bucket policy and
-versioning reads. Use a fresh dedicated bucket with no existing policy.
+exclusive access to bucket policy updates and access to bucket policy reads,
+versioning reads, and exact object reads and deletes. Use a fresh dedicated
+bucket with no existing policy.
 Ordinary publisher credentials need only object PUT/read and bucket inspection
 for the dedicated target. Keep all publication inside the issuer and keep
 versioning disabled.
@@ -956,12 +957,27 @@ checks that each scoped PUT was confirmed and its address was retired under
 the acknowledged policy state. Initialize the policy profile with a fresh
 issuer file so its inventory covers the entire publication history.
 
+The profile enrolls one current POSIX-local primary under a process-lifetime
+exclusive lock on the independent issuer. The issuer binds the exact primary
+file and its full SQLite image digest. Each changing write prepares a digest
+before SQL commit and settles it after commit. Reopening a prepared write
+requires the exact prepared image. Host backup and maintenance processes must
+keep the issuer outside candidate restores and avoid writing directly to the
+enrolled primary. The image check is intended for small installations. A
+different target, rolled-back image, or ambiguous checkpoint rejects
+activation. This enrollment covers the original live installation.
+
 Rotating an acknowledged grant prevents fresh authorization at its former
 address. An already dispatched, unconfirmed PUT still needs storage-commit
 evidence. A lost ciphertext acknowledgment retains its exact journal allocation
-even after a later grant closes the older address. SQLite forget and purge remain
-pending until terminal storage evidence and independently current inventory are
-available. See the
+even after a later grant closes the older address. Under a verified signed
+deletion fence, the runtime checks the complete inventory and its retired
+addresses, then verifies exact key retirement and physical object absence.
+The original pending operation can retry a missing DELETE acknowledgment by
+checking the retired address. It commits primary content and key removal,
+releases the settled journal claims and key intent, then releases the issuer
+owner evidence before completing forget or purge. Hash-only deletion and
+unconfirmed storage outcomes remain pending. See the
 [issuer integration cases](../tests/session/test_sqlite_s3_deletion.py) and
 [RustFS policy integration cases](../tests/session/test_sqlite_s3_allocation_policy.py).
 
@@ -1003,7 +1019,7 @@ allocation whose provider reply was lost requires independent evidence before
 recovery.
 
 An authorized forget or purge fences the session and retires its exact key.
-The tombstone and object inventory stay pending until terminal storage evidence
+Without the dedicated terminal policy profile, the tombstone and object inventory stay pending until terminal storage evidence
 is available. The SQL fence blocks new ledger publication and the exact key
 retirement prevents decryption. A PUT already dispatched to storage can still
 complete after both steps. An acknowledged DELETE and a subsequent missing
