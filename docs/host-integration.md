@@ -1188,6 +1188,15 @@ owner rows after the primary's synchronous commit. The tombstone is
 `COMPLETE` only after the required physical absence evidence. Successive
 requests use the same signed actor for this private profile.
 
+On that active primary, `PostgresStore.collect_s3_orphan(tenant_id, allocation_id)`
+processes one expired allocation for a live root. It verifies both PUT
+acknowledgments, the closed write grant and the absence of a matching current
+SQL content row under the tenant publication fence. Keep the exact allocation
+ID until the call completes. An unconfirmed deletion or inventory release
+keeps the generation pending for a retry of that allocation. Unknown publication
+stays reserved under its original operation. The live root's key and other
+allocations remain available.
+
 ## Model selection
 
 A user can switch the model for the next cycle while a session runs. The host
