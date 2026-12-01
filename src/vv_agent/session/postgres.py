@@ -5,16 +5,24 @@ from __future__ import annotations
 import secrets
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from hashlib import sha256
 from os import getpid
 from time import monotonic_ns
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, LiteralString
 
-from vv_agent.kernel._canonical_json import canonical_json_sha256
-from vv_agent.kernel._content import ContentUnavailable, KeyProvider
+from vv_agent.kernel._canonical_json import canonical_json_bytes, canonical_json_sha256
+from vv_agent.kernel._content import ContentLifecycleError, ContentUnavailable, KeyProvider, SessionHead, TombstoneState
 from vv_agent.kernel._external_content import _PostgresObjectContent
 from vv_agent.kernel._postgres import CLOCK as CLOCK
 from vv_agent.kernel._postgres import DDL as DDL
-from vv_agent.kernel._postgres import UNBOUND_INTERNAL_BINDING, CorePostgresContentStore, RuntimeBinding, _read_runtime_binding
+from vv_agent.kernel._postgres import (
+    SCHEMA_FINGERPRINT,
+    SESSION_TABLES,
+    UNBOUND_INTERNAL_BINDING,
+    CorePostgresContentStore,
+    RuntimeBinding,
+    _read_runtime_binding,
+)
 from vv_agent.kernel._postgres import PostgresStore as CorePostgresStore
 from vv_agent.kernel._postgres import _connection_conninfo as _connection_conninfo
 from vv_agent.kernel._sql import LedgerIntegrityError, _level
@@ -32,11 +40,25 @@ if TYPE_CHECKING:
 
     from psycopg import Connection
 
+    from vv_agent.kernel._sql import LedgerSigner
+
     from ._postgres_allocation_journal import PostgresObjectJournal
     from ._restore_generation import _RestoreActivation, _RestoreGenerationRegister
 
 
 _SETTINGS_LOCK_VIEW = "vv_settings_ceiling"
+_RESTORE_PRIMARY_ORDER: dict[str, LiteralString] = {
+    "sk_checkpoint": ",seq",
+    "sk_commit": ',commit_id COLLATE "C"',
+    "sk_consumer": ',consumer COLLATE "C"',
+    "sk_content": ',content_id COLLATE "C"',
+    "sk_content_link": ',record_seq,input_id COLLATE "C",slot COLLATE "C"',
+    "sk_inbox": ",input_seq",
+    "sk_record": ",seq",
+    "sk_session": "",
+    "sk_session_key": "",
+    "sk_tombstone": "",
+}
 
 
 class PostgresStore(CorePostgresStore, SQLStore):
@@ -166,6 +188,71 @@ class PostgresStore(CorePostgresStore, SQLStore):
                     recovery,
                 ]
             )
+
+    @classmethod
+    def _restore_primary_digest(
+        cls, connection: Connection[Any], *, objects: _PostgresObjectContent, verifier: LedgerSigner
+    ) -> str:
+        """Verify one authenticated tenant snapshot while the host holds the restore fence."""
+        from psycopg import Error, sql
+        from psycopg.pq import TransactionStatus
+        from psycopg.rows import tuple_row
+
+        if connection.info.transaction_status != TransactionStatus.IDLE:
+            raise ContentUnavailable("restore primary evidence requires an idle tenant connection")
+        tenant_id = objects.journal.tenant_id
+        try:
+            with connection.transaction():
+                connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                connection.execute("SET LOCAL row_security = on")
+                store = cls(connection, tenant_id=tenant_id)
+                connection.execute("SELECT set_config('vv.tenant_id',%s,true)", (tenant_id,))
+                store._verify_object_journal(objects.journal, objects._binding_digest())
+                store.configure_input_admission(verifier)
+
+                sessions = dict(store._rows("SELECT session_id,deletion_state FROM sk_session WHERE tenant_id=%s", (tenant_id,)))
+                if store._rows(
+                    "SELECT 1 FROM sk_inbox i JOIN sk_session s USING(tenant_id,session_id) "
+                    "WHERE i.tenant_id=%s AND i.input_seq>s.inbox_seq LIMIT 1",
+                    (tenant_id,),
+                ):
+                    raise ContentUnavailable("restore primary inbox exceeds its signed admission inventory")
+                heads = {session_id: store.verify_ledger(session_id) for session_id in sessions}
+                for (session_id,) in store._rows("SELECT session_id FROM sk_tombstone WHERE tenant_id=%s", (tenant_id,)):
+                    tombstone = store._tombstone(session_id)
+                    if (
+                        tombstone is None
+                        or tombstone.state is not TombstoneState.COMPLETE
+                        or sessions.get(session_id) not in {None, "forgotten"}
+                    ):
+                        raise ContentUnavailable("restore primary deletion evidence is incomplete")
+                    final_seq, chain_digest = heads.get(session_id, (tombstone.final_seq, tombstone.chain_digest))
+                    head = SessionHead(tenant_id, session_id, final_seq, chain_digest, tombstone.key_id)
+                    tombstone.verify(head, verifier)
+
+                settings = store._one("SELECT storage_major,write_level,database_id,object_journal_binding FROM sk_settings")
+                table_digests = {}
+                for table in sorted(SESSION_TABLES):
+                    order = _RESTORE_PRIMARY_ORDER[table]
+                    query = sql.SQL('SELECT * FROM {} WHERE tenant_id=%s ORDER BY session_id COLLATE "C"{}').format(
+                        sql.Identifier(table), sql.SQL(order)
+                    )
+                    digest = sha256()
+                    with connection.cursor("vv_restore_primary", row_factory=tuple_row) as cursor:
+                        cursor.execute(query, (tenant_id,))
+                        for row in cursor:
+                            # SQL integers can exceed the safe integer range of canonical JSON.
+                            values = [
+                                value.hex() if isinstance(value, bytes) else str(value) if type(value) is int else value
+                                for value in row
+                            ]
+                            digest.update(canonical_json_bytes(values) + b"\n")
+                    table_digests[table] = digest.hexdigest()
+                return canonical_json_sha256(
+                    ["vv-agent/S1/postgres-restore-primary/v1", SCHEMA_FINGERPRINT, tenant_id, settings, table_digests]
+                )
+        except (Error, ContentLifecycleError, TypeError, ValueError):
+            raise ContentUnavailable("restore primary evidence could not be verified") from None
 
     def provision_s3_content(
         self,

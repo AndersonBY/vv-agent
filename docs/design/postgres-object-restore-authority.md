@@ -141,6 +141,15 @@ owner bindings and terminal receipts. Exact-key owner bindings are opaque to
 this collector. The host supplies a dedicated provider and must match journal
 retirements to their exact provider evidence before sealing.
 
+The private PostgreSQL primary collector uses a verified tenant connection to
+collect one read-only repeatable-read snapshot. It checks the pinned S1 object
+binding and authenticates retained session ledgers, inbox admissions and
+complete tombstones, including those that outlive a purged session. Its digest
+covers the tenant's full S1 SQL inventory, including key envelopes, content
+locators and links. The digest excludes the physical identity of the live
+target. The sealed generation still needs independent host target identity and
+verified object evidence under exclusion for external writers.
+
 ## Acceptance
 
 - Independently advance only the journal after a lost object acknowledgement
