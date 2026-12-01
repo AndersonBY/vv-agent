@@ -1,11 +1,17 @@
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
-from vv_agent.session.content_runtime import SessionContentWriter
+from vv_agent import Agent, Message, RunConfig, ScriptedModelProvider
+from vv_agent.kernel._content import ContentLabels, ContentUnavailable
+from vv_agent.session.content_runtime import SessionContentWriter, durable_content_store
 from vv_agent.session.content_store import LocalKeyProvider
+from vv_agent.session.postgres import PostgresStore
+from vv_agent.session.projection import hydrate_record_payload, hydration_for_session_store
 from vv_agent.session.sqlite import SQLiteStore
 from vv_agent.session.surfaces import SessionDriver
+from vv_agent.types import LLMResponse
 
 MASTER_KEY = b"n" * 32
 SESSION = "nested-slots"
@@ -53,6 +59,73 @@ def test_creation_links_seed_and_child_admission_nested_slots(tmp_path: Path) ->
             "session.attributes.child_admission.definition.task.initial_messages[0]",
             "session.attributes.child_admission.definition.task.metadata.vv_session.input_messages[0]",
         } <= set(_links(store))
+
+
+@pytest.mark.persistent_store
+def test_consumed_inbox_and_gc_preserve_repeated_nested_messages(store: SQLiteStore | PostgresStore, tmp_path: Path) -> None:
+    repeated = Message("user", "repeated seed message").to_dict()
+    prompt = "new inbox message"
+    with (
+        closing(LocalKeyProvider(MASTER_KEY, state_path=tmp_path / "keys.sqlite3")) as provider,
+        closing(SessionDriver(store=store, content_key_provider=provider)) as driver,
+    ):
+        driver.create(SESSION, str(tmp_path), {"seed": {"messages": [repeated, repeated], "shared_state": {}}})
+        config = RunConfig(
+            workspace=tmp_path,
+            model_provider=ScriptedModelProvider.from_steps("test", "m", [LLMResponse("complete")]),
+        )
+        handle = driver.start(SESSION, Agent("test", "Answer the prompt."), config, prompt, input_id="turn-input")
+        assert handle.result(timeout=30).final_output == "complete"
+
+        records = store.read(SESSION).records
+        assert store.peek_inbox(SESSION) == ()
+        (applied,) = [row for row in records if row.record.kind == "input_applied"]
+        assert applied.record.payload["input"]["input_id"] == "turn-input"
+        (planned,) = [row for row in records if row.record.kind == "op_planned"]
+
+        contents = durable_content_store(store)
+        with store.atomic():
+            orphan = contents.put("default", SESSION, b"staging pin control", ContentLabels())
+            assert contents.collect_garbage("default", SESSION) == 0
+        assert contents.get("default", SESSION, orphan) == b"staging pin control"
+
+        with store.atomic():
+            store._rows(
+                "UPDATE sk_content SET pin_until_ms=%s WHERE tenant_id=%s AND session_id=%s AND content_id=%s",
+                (store._now() - 1, "default", SESSION, orphan.content_id),
+            )
+            assert contents.collect_garbage("default", SESSION) == 1
+            assert contents.collect_garbage("default", SESSION) == 0
+        with pytest.raises(ContentUnavailable):
+            contents.get("default", SESSION, orphan)
+
+        hydration = hydration_for_session_store(store, SESSION)
+        seed = hydrate_record_payload(records[0], hydration)["attributes"]["seed"]["messages"]
+        messages = hydrate_record_payload(planned, hydration)["request"]["messages"]
+        assert seed == [repeated, repeated]
+        assert [message for message in messages if message["role"] == "user"] == [
+            repeated,
+            repeated,
+            Message("user", prompt).to_dict(),
+        ]
+        seed_links = {link.slot: link.ref for link in contents.read_links("default", SESSION, record_seq=records[0].seq)}
+        request_links = {link.slot: link.ref for link in contents.read_links("default", SESSION, record_seq=planned.seq)}
+        repeated_ref = seed_links["session.attributes.seed.messages[0]"]
+        assert seed_links["session.attributes.seed.messages[1]"] == repeated_ref
+        assert all(
+            request_links[f"request.messages[{index}]"] == repeated_ref
+            for index, message in enumerate(messages)
+            if message == repeated
+        )
+        repeated_links = store._rows(
+            "SELECT slot,input_id FROM sk_content_link WHERE tenant_id=%s AND session_id=%s AND content_id=%s",
+            ("default", SESSION, repeated_ref.content_id),
+        )
+        assert all(
+            input_id is None
+            and slot.startswith(("session.attributes.seed.messages[", "definition.task.initial_messages[", "request.messages["))
+            for slot, input_id in repeated_links
+        )
 
 
 def test_record_links_keep_provider_slots(tmp_path: Path) -> None:
