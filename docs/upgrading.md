@@ -9,7 +9,7 @@ rest. The temporary file exists only for the driver lifetime. An explicit
 
 ## Session data and upgrades
 
-The unreleased 0.36 line introduces the S1 store boundary. S1 records and inbox
+Python 0.40.0 introduces the S1 store boundary. Released 0.36.0 uses the pre-S1 format. S1 records and inbox
 items use `schema_version: "S1"`. The SQLite schema uses
 `PRAGMA user_version` 4 and `sk_settings.storage_major='S1'`. The initial
 database write level is 1; operations may raise it later to enable additive
