@@ -24,7 +24,7 @@ from vv_agent.runtime.hooks import BeforeMemoryCompactEvent
 from vv_agent.session import _driver_recovery
 from vv_agent.session.kernel import _Driver as SessionDriver
 from vv_agent.session.kernel import drive
-from vv_agent.session.projection import hydrate_record_payload, hydration_for_session_store
+from vv_agent.session.projection import hydrate_record_payload, hydration_for_session_store, project_records
 from vv_agent.session.records import InboxItem, digest
 from vv_agent.session.runtime import Runtime
 from vv_agent.types import LLMResponse, ToolCall
@@ -79,16 +79,25 @@ def _park_approval(database, effects: list[str]):
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("dependency", ["plain", "old-host-history-hook", "micro"])
+@pytest.mark.parametrize("dependency", ["plain", "memory-noop", "old-host-history-hook", "micro"])
 def test_closed_receipt_projection_matches_full_recovery_on_one_signed_prefix(database, store_backend, monkeypatch, dependency):
     del store_backend
     assert isinstance(database, str)
     authored = []
+    provider_calls = []
+    terminal_calls = []
 
     class HistoryHook:
         def before_memory_compact(self, event: BeforeMemoryCompactEvent):
             authored.append([message.to_dict() for message in event.messages])
             return event.messages
+
+    class MemoryObserver:
+        def before_compact(self, event):
+            provider_calls.append(event.type)
+
+        def after_compact(self, event):
+            provider_calls.append(event.type)
 
     create_runtime = benchmark._benchmark_runtime
     turn_record = benchmark.turn_record
@@ -97,6 +106,9 @@ def test_closed_receipt_projection_matches_full_recovery_on_one_signed_prefix(da
         runtime = create_runtime(*args, **kwargs)
         if dependency == "old-host-history-hook":
             runtime.hooks.hooks.append(HistoryHook())
+        elif dependency == "memory-noop":
+            runtime.config = replace(runtime.config, memory_providers=[MemoryObserver()])
+            runtime.memory_manager = MemoryManager(compact_threshold=1, keep_recent_messages=100)
         elif dependency == "micro":
             runtime.config = replace(runtime.config, workspace_backend=MemoryWorkspaceBackend())
             runtime.memory_manager = MemoryManager(
@@ -105,6 +117,13 @@ def test_closed_receipt_projection_matches_full_recovery_on_one_signed_prefix(da
                 microcompaction_policy=MicrocompactionPolicy(keep_recent_cycles=1),
             )
         return runtime
+
+    def resume_runtime(*args, **kwargs):
+        def hook(point, record):
+            if point == "before_turn_end":
+                terminal_calls.append(record.kind)
+
+        return author_runtime(*args, **kwargs, hook=hook)
 
     def archived_tool_history(store, database, tid, text):
         turn = turn_record(store, database, tid, text)
@@ -125,9 +144,18 @@ def test_closed_receipt_projection_matches_full_recovery_on_one_signed_prefix(da
         dependencies = [r for r in active if r.kind in {"boundary_recorded", "context_compacted"} and r._payload["source_digest"]]
         assert [r.kind for r in dependencies] == {
             "plain": [],
+            "memory-noop": [],
             "old-host-history-hook": ["boundary_recorded"],
             "micro": ["context_compacted"],
         }[dependency]
+        if dependency == "memory-noop":
+            markers = [
+                row for row in prefix if row.record.turn_id == seed["active_turn_id"] and row.record.kind == "boundary_recorded"
+            ]
+            assert [row.record._payload["stage"] for row in markers] == ["memory_started", "memory_completed"]
+            event = hydrate_record_payload(markers[-1], hydration_for_session_store(store, SID))["data"]["event"]
+            assert event["mode"] == "none" and event["changed"] is False
+            assert provider_calls == ["memory_compact_started", "memory_compact_completed"]
         if dependency == "old-host-history-hook":
             assert len(authored) == 1 and dependencies[0]._payload["stage"] == "before_memory"
         if dependency == "micro":
@@ -138,6 +166,7 @@ def test_closed_receipt_projection_matches_full_recovery_on_one_signed_prefix(da
     select_archive = SessionDriver._archived_receipt_prefix
     logical_view = SessionDriver._logical_view
     completed = []
+    notifications = []
     for use_scope in (False, True):
         selected = []
 
@@ -159,7 +188,9 @@ def test_closed_receipt_projection_matches_full_recovery_on_one_signed_prefix(da
         with monkeypatch.context() as patches, benchmark._open_store(database) as store:
             patches.setattr(SessionDriver, "_archived_receipt_prefix", select)
             patches.setattr(SessionDriver, "_logical_view", check_materialized)
-            if dependency == "micro":
+            if dependency == "memory-noop":
+                patches.setattr(benchmark, "_benchmark_runtime", resume_runtime)
+            elif dependency == "micro":
                 patches.setattr(benchmark, "_benchmark_runtime", author_runtime)
             benchmark._drive_only(store, database)
             state, rows, _ = store.read_state(SID)
@@ -168,8 +199,18 @@ def test_closed_receipt_projection_matches_full_recovery_on_one_signed_prefix(da
             assert [row.record.kind for row in rows[captured_head[0] :]] == ["usage_observed", "turn_ended"]
             assert store.verify_ledger(SID)[0] == captured_head[0] + 2
             completed.append(hydrate_record_payload(rows[-1], hydration_for_session_store(store, SID)))
+            if dependency == "memory-noop":
+                notifications.append(
+                    [
+                        event.to_dict()
+                        for event in project_records(rows, hydration=hydration_for_session_store(store, SID))
+                        if event.type.startswith("memory_compact_")
+                    ]
+                )
             expected_archive = (
-                [turn_id for turn_id in seed["turn_ids"] for _ in range(2)] if use_scope and dependency == "plain" else []
+                [turn_id for turn_id in seed["turn_ids"] for _ in range(2)]
+                if use_scope and dependency in {"plain", "memory-noop"}
+                else []
             )
             assert selected == expected_archive
             benchmark.reset_measured_records(store, seed["base_head"], seed["reset_state"])
@@ -177,15 +218,27 @@ def test_closed_receipt_projection_matches_full_recovery_on_one_signed_prefix(da
     assert completed[0] == completed[1]
     assert completed[1]["status"] == "completed", completed[1]
     assert completed[1]["result"] == "retained answer"
+    if dependency == "memory-noop":
+        assert terminal_calls == ["turn_ended", "turn_ended"]
+        assert notifications[0] == notifications[1]
+        assert (
+            [event["type"] for event in notifications[1]]
+            == provider_calls
+            == [
+                "memory_compact_started",
+                "memory_compact_completed",
+            ]
+        )
 
-    if dependency != "plain":
+    if dependency not in {"plain", "memory-noop"}:
         return
+    seq, slot = (2, "definition") if dependency == "plain" else (markers[0].seq, "memory_event")
     with benchmark._open_store(database) as store:
         store._rows(
-            "DELETE FROM sk_content_link WHERE tenant_id=%s AND session_id=%s AND record_seq=2 AND slot='definition'",
-            (store.tenant_id, SID),
+            "DELETE FROM sk_content_link WHERE tenant_id=%s AND session_id=%s AND record_seq=%s AND slot=%s",
+            (store.tenant_id, SID, seq, slot),
         )
-        with pytest.raises(MissingContentLink, match="record:2/definition"):
+        with pytest.raises(MissingContentLink, match=f"record:{seq}/{slot}"):
             benchmark._drive_only(store, database)
         assert store.verify_ledger(SID) == captured_head
 

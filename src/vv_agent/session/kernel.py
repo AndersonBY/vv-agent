@@ -22,6 +22,7 @@ from vv_agent.kernel._boundary_hydration import (
     _session_content_frame,
     declared_content_ref,
     hydrate_and_fold_records,
+    hydrate_session_record_payload,
     logical_owner_links,
     validate_logical_content_frame,
 )
@@ -33,6 +34,7 @@ from vv_agent.kernel._content_publication import _REFERENCE_DIGESTS, COUNTING_EV
 from vv_agent.kernel._content_runtime import _uses_postgres_objects, _uses_sqlite_objects
 from vv_agent.kernel._driver import CoreDriver
 from vv_agent.kernel._driver_planning import ProviderAvailable, _PlanningStopIteration
+from vv_agent.kernel._event_validation import validate_retained_event
 from vv_agent.kernel._execution_values import SubTaskOutcome
 from vv_agent.kernel._hydration import DefinitionContent, HydrationError, reference_digest
 from vv_agent.kernel._record_codec import RecordError
@@ -40,6 +42,7 @@ from vv_agent.kernel._reducer import Fold as CoreFold
 from vv_agent.kernel._reducer import logical_operation_payloads
 from vv_agent.kernel._requirements import normalize_requirements
 from vv_agent.kernel._sql import MAX_WORKER_FEATURE_LEVEL, UnsupportedFeatureLevel
+from vv_agent.kernel._summary_requests import compaction_request
 from vv_agent.kernel._tool_values import ToolExecutionResult
 from vv_agent.tools.base import ToolContext
 from vv_agent.tools.handlers.sub_agents import create_sub_task
@@ -434,12 +437,23 @@ class _Driver(CoreDriver):
             return ()
         deferred_kinds = {"turn_started", "turn_ended", "op_planned", "op_started", "op_completed", "usage_observed"}
         archived = []
+        memory = []
         for row in self.records:
             record = row.record
             if record.turn_id == active:
                 # An active input or boundary can resume work against the cross-turn transcript.
-                if record.kind in {"input_applied", "boundary_recorded", "context_compacted"}:
+                if record.kind in {"input_applied", "context_compacted"}:
                     return ()
+                if record.kind == "boundary_recorded":
+                    p = record._payload
+                    if (
+                        record.feature_level != 1
+                        or p["stage"] not in {"memory_started", "memory_completed"}
+                        or p["source_operation_id"] is not None
+                        or p["source_digest"] is not None
+                    ):
+                        return ()
+                    memory.append(row)
                 continue
             if record.turn_id not in state.turns:
                 continue
@@ -467,6 +481,8 @@ class _Driver(CoreDriver):
             return ()
         if self.hydrated_definition(turn.start).task.no_tool_policy != "finish":
             return ()
+        if memory and not self._independent_memory_observation(hydration, turn.start, attempt.plan, memory):
+            return ()
         # The signed skeleton still binds the archived owners. A transcript or
         # historical projection materializes their contents through its own frame.
         for row in archived:
@@ -476,6 +492,57 @@ class _Driver(CoreDriver):
                     return ()
                 assert_link(hydration.tenant_id, hydration.session_id, owner, slot, ref)
         return tuple(archived)
+
+    def _independent_memory_observation(
+        self, hydration: SessionHydration, start: Record, plan: Record, records: list[StoredRecord]
+    ) -> bool:
+        """Recognize a completed automatic observation that did not rewrite context."""
+        if len(records) != 2:
+            return False
+        started, completed = records
+        begin, end = started.record._payload, completed.record._payload
+        if (
+            begin["stage"] != "memory_started"
+            or end["stage"] != "memory_completed"
+            or begin["boundary_id"] != end["boundary_id"]
+            or not self.stored_record(start).seq < started.seq < completed.seq < self.stored_record(plan).seq
+        ):
+            return False
+
+        input_ids = start._payload["input_ids"]
+        if len(input_ids) != 1:
+            return False
+        applied = self.fold.state.applied_inputs.get(input_ids[0])
+        if applied is None or applied.turn_id is not None:
+            return False
+        source = applied._payload
+        if source["disposition"] != "queued" or source["target_wait_id"] is not None or source["input"]["kind"] != "user":
+            return False
+        item = InboxItem(**hydrate_session_record_payload(self.stored_record(applied), hydration)["input"])
+        if compaction_request(item) is not None:
+            return False
+
+        opened = hydrate_session_record_payload(started, hydration)["data"]["event"]
+        closed = hydrate_session_record_payload(completed, hydration)["data"]["event"]
+        validate_retained_event(opened)
+        validate_retained_event(closed)
+        boundary_id = begin["boundary_id"]
+        return (
+            opened["type"] == "memory_compact_started"
+            and closed["type"] == "memory_compact_completed"
+            and opened["event_id"] == f"sk/memory/{boundary_id}/started"
+            and closed["event_id"] == f"sk/memory/{boundary_id}/completed"
+            and opened["run_id"] == closed["run_id"] == start.turn_id
+            and opened["session_id"] == closed["session_id"] == self.sid
+            and opened.get("cycle_index") is not None
+            and opened["cycle_index"] == closed.get("cycle_index")
+            and opened["trigger"] == "full_threshold"
+            and closed["mode"] == "none"
+            and not closed["changed"]
+            and opened["message_count"] == closed["before_count"] == closed["after_count"]
+            and closed["archived_count"] == closed["reclaimed_tokens"] == closed["artifact_failure_count"] == 0
+            and opened.get("metadata") == closed.get("metadata") == {}
+        )
 
     def _logical_view(self, *, recovering_receipt: bool = False) -> HydratedFoldResult:
         if self._active_logical_fold is not None and len(self._active_logical_fold.history) == len(self.records):
