@@ -205,7 +205,8 @@ class LeaseOwnership[TokenT: CancellationSink]:
             raise LeaseLost("heartbeat lost ownership") from self.heartbeat_error
         if self.stop.is_set():
             raise HeartbeatStopped("heartbeat stopped")
-        lease = self.lease
+        previous = self._confirmed
+        lease = self._initial_lease if previous is None else previous.poll.lease
         safety_deadline = self.safety_deadline if self._confirmed is not None or self._db_anchor_deadline is not None else None
         started = self.clock.monotonic()
         poll = store.renew(lease, ttl_ms=self.ttl_ms)
@@ -229,11 +230,8 @@ class LeaseOwnership[TokenT: CancellationSink]:
             poll,
             started + (poll.lease.expires_at_ms - poll.db_now_ms) / 1000,
         )
-        current = self._confirmed
-        if current is None or (poll.db_now_ms, poll.lease.expires_at_ms) >= (
-            current.poll.db_now_ms,
-            current.poll.lease.expires_at_ms,
-        ):
+        # A committed renewal may return a lower expiry after a database clock step.
+        if self._confirmed is previous:
             self._confirmed = confirmed
             self.heartbeat_error = None
             self.successful_ready = True
