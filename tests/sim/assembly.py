@@ -792,6 +792,7 @@ class SimDriver(CoreDriver):
         *,
         guarded: bool = False,
         prepare: Callable[[Any], list[Record]] | None = None,
+        child_admission: bool = False,
         _logical_base: Fold | None = None,
     ) -> None:
         logical_state = self.state if self.content_reader is not None and self.state is not self.fold.state else None
@@ -812,6 +813,7 @@ class SimDriver(CoreDriver):
                 consumed,
                 guarded=guarded,
                 prepare=prepare_records,
+                child_admission=child_admission,
                 _logical_base=_logical_base,
             )
         except Conflict as exc:

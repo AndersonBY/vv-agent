@@ -996,11 +996,14 @@ def test_postgres_s3_leased_append_waits_for_heartbeat_generation_settlement(obj
         with closing(SessionDriver(store=store)) as driver, closing(SessionDriver(store=contender)) as peer:
             driver.create("root", "/fixture")
             driver.push("root", InboxItem("message", "user", {"content": "go"}))
+            assert isinstance(driver.store, _ContentSessionStoreAdapter)
+            contender_store = peer.store
+            assert isinstance(contender_store, _ContentSessionStoreAdapter)
             lease = driver.store._claim_object_root("root", owner="worker", ttl_ms=60_000)
             assert lease is not None
 
             def append():
-                with peer.store._leased_object_publication(lease, 1, monotonic_ns() + 5_000_000_000, monotonic_ns):
+                with contender_store._leased_object_publication(lease, 1, monotonic_ns() + 5_000_000_000, monotonic_ns):
                     assert _pending_publication(publication_authority["path"]) is None
 
             heartbeat = threads.submit(driver.store.renew, lease, ttl_ms=60_000)
@@ -1828,10 +1831,11 @@ def test_public_postgres_object_fork_reencrypts_and_retains_either_side(object_p
     }
     with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
         store.configure_input_admission(Ed25519LedgerSigner("fork-fixture", Ed25519PrivateKey.generate()))
+        transport = ChannelTransport(connection_id="test", outbound_capacity=1000)
         server = AppServer(
             store=store,
             host=DefaultAppServerHost(agent=agent, run_config=config),
-            transport=ChannelTransport(connection_id="test", outbound_capacity=1000),
+            transport=transport,
         )
         with closing(server.kernel) as driver:
             send(server, "init", "initialize", {"clientInfo": {"name": "test"}})
@@ -1845,7 +1849,7 @@ def test_public_postgres_object_fork_reencrypts_and_retains_either_side(object_p
             deadline = monotonic_ns() + 40_000_000_000
             try:
                 while accepted is None or completed is None:
-                    wire = server.transport.receive_outbound(timeout=max(0, (deadline - monotonic_ns()) / 1e9))
+                    wire = transport.receive_outbound(timeout=max(0, (deadline - monotonic_ns()) / 1e9))
                     if wire.get("id") == "turn-start":
                         assert "result" in wire, wire
                         accepted = wire["result"]

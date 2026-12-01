@@ -323,12 +323,17 @@ def test_registered_postgres_restore_proves_child_ownership_after_subtree_purge(
         def lose_after_fence(*_args):
             raise ContentUnavailable("injected stop after SQL fence")
 
+        def assert_tombstones(expected: TombstoneState) -> None:
+            for sid in ("child", "parent"):
+                tombstone = store._tombstone(sid)
+                assert tombstone is not None and tombstone.state is expected
+
         with monkeypatch.context() as patch:
             patch.setattr(register, "_reserve_subtree_retirement", lose_after_fence)
             with pytest.raises(ContentUnavailable, match="stop after SQL fence"):
                 deletion.forget_session(TENANT, "parent", actor=actor)
         assert _pending_publication(publication_authority["path"]).startswith('["session/deletion-fence","forget","parent",')
-        assert [store._tombstone(sid).state for sid in ("child", "parent")] == [TombstoneState.PENDING] * 2
+        assert_tombstones(TombstoneState.PENDING)
         assert all(provider.unwrap(TENANT, key.session_id, key) for key in owner_keys)
 
         with monkeypatch.context() as patch:
@@ -336,14 +341,14 @@ def test_registered_postgres_restore_proves_child_ownership_after_subtree_purge(
             with pytest.raises(ContentUnavailable, match="provider acknowledgement loss"):
                 deletion.forget_session(TENANT, "parent", actor=actor)
         assert _pending_publication(publication_authority["path"]).startswith('["session/retire-subtree","parent",')
-        assert [store._tombstone(sid).state for sid in ("child", "parent")] == [TombstoneState.PENDING] * 2
+        assert_tombstones(TombstoneState.PENDING)
 
         with monkeypatch.context() as patch:
             patch.setattr(policy, "execute", lose_delete_reply)
             with pytest.raises(ContentUnavailable, match="policy request did not confirm success"):
                 deletion.forget_session(TENANT, "parent", actor=actor)
         assert _pending_publication(publication_authority["path"]).startswith('["session/retire-subtree","parent",')
-        assert [store._tombstone(sid).state for sid in ("child", "parent")] == [TombstoneState.PENDING] * 2
+        assert_tombstones(TombstoneState.PENDING)
         with pytest.raises(KeyUnavailable):
             provider.unwrap(TENANT, "child", child_key)
         with pytest.raises(ContentCleanupUnavailable, match="original signed scope and actor"):
@@ -359,7 +364,7 @@ def test_registered_postgres_restore_proves_child_ownership_after_subtree_purge(
             with pytest.raises(ContentUnavailable, match="rollback before SQL commit"):
                 deletion.forget_session(TENANT, "parent", actor=actor)
         assert not journal.scoped_key_intents(TENANT, ("child", "parent"))
-        assert [store._tombstone(sid).state for sid in ("child", "parent")] == [TombstoneState.PENDING] * 2
+        assert_tombstones(TombstoneState.PENDING)
         assert deletion.forget_session(TENANT, "parent", actor=actor).session_ids == ("child", "parent")
         assert deletion.read_skeleton(TENANT, "child").chain_digest == child_head[1]
         with closing(LocalKeyProvider(b"p" * 32, state_path=provider._state_path)) as restarted_provider:
@@ -379,7 +384,7 @@ def test_registered_postgres_restore_proves_child_ownership_after_subtree_purge(
             with pytest.raises(ContentUnavailable, match="lost settlement after SQL commit"):
                 deletion.purge_session(TENANT, "parent", actor=actor)
         assert not store._rows("SELECT session_id FROM sk_session")
-        assert [store._tombstone(sid).state for sid in ("child", "parent")] == [TombstoneState.COMPLETE] * 2
+        assert_tombstones(TombstoneState.COMPLETE)
         assert _pending_publication(publication_authority["path"]).startswith('["session/retire-subtree","parent",')
         first = deletion.purge_session(TENANT, "parent", actor=actor)
         assert first.session_ids == ("child", "parent")
