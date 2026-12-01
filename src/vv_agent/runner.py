@@ -25,7 +25,7 @@ def _terminal(result: RunResult) -> bool:
     return result.status in {AgentStatus.COMPLETED, AgentStatus.FAILED, AgentStatus.MAX_CYCLES}
 
 
-def _finish_run(handle: RunHandle) -> RunResult:
+def _finish_run(handle: RunHandle, *, drain_background: bool = True) -> RunResult:
     try:
         result = handle.result()
         registration = handle.kernel._runtimes.get(handle.session_id)
@@ -38,8 +38,11 @@ def _finish_run(handle: RunHandle) -> RunResult:
             if failure is not None:
                 raise failure.error
         if _terminal(result):
-            retain_owner = handle.kernel._wait_for_background_work(handle.session_id)
-            if retain_owner:
+            if (
+                drain_background
+                and handle._owns_driver
+                and handle.kernel._wait_for_background_work(handle.session_id, handle.run_id)
+            ):
                 result = handle.result(timeout=0)
             else:
                 handle.close()
@@ -124,9 +127,9 @@ class _SyncEventStream(Iterator[RunEvent]):
             with suppress(StopIteration):
                 self._events.close()
             if self._handle.done():
-                self._result = _finish_run(self._handle)
+                self._result = _finish_run(self._handle, drain_background=False)
             else:
-                self._handle.kernel.close()
+                self._handle.close()
         # Exhaustion and caller disposal are different boundaries. An
         # unobserved waiting result still owns its driver, so an explicit
         # close after exhaustion must release that owner as well.

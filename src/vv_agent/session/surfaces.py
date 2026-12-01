@@ -2139,13 +2139,14 @@ class SessionDriver:
     ) -> tuple[Any, tuple[Any, ...], int, str, bool, BaseException | None]:
         return self._snapshot_from_store(self.store, sid, requested_turn_id)
 
-    def _wait_for_background_work(self, root_session_id: str) -> bool:
-        """Wait for descendants and report whether a paused child owns resumability."""
+    def _wait_for_background_work(self, root_session_id: str, root_turn_id: str) -> bool:
+        """Drain the owned child tree and report whether a paused child needs the driver."""
 
-        retain_owner = False
-        while True:
+        while not self._closed:
             pending = False
+            retain_owner = False
             with self._open_drive_store() as store, _read_snapshot(store):
+                concrete = cast(SQLStore, _tenant_bound_sql_store(store))
                 known_sessions = {root_session_id}
                 discovery_queue = list(known_sessions)
                 while discovery_queue:
@@ -2158,16 +2159,12 @@ class SessionDriver:
                 child_ids = known_sessions - {root_session_id}
 
                 for child_id in sorted(child_ids):
-                    state, _, _ = self._read_observed_state(store, child_id)
+                    state, records, _ = self._read_observed_state(store, child_id)
                     requested_turn_id = state.active_turn_id if state is not None else None
                     if requested_turn_id is None and state is not None and state.turns:
                         requested_turn_id = next(reversed(state.turns))
                     if requested_turn_id is None:
                         pending = True
-                        continue
-                    turn = state.turns.get(requested_turn_id) if state is not None else None
-                    if turn is not None and not turn.ended and (turn.wait or turn.suspended or state.waits):
-                        retain_owner = True
                         continue
                     _, quiescent, error = self._snapshot_status(
                         store,
@@ -2179,11 +2176,28 @@ class SessionDriver:
                         raise error
                     if not quiescent:
                         pending = True
-            if not pending:
+                        continue
+                    turn = state.turns[requested_turn_id]
+                    if not turn.ended:
+                        retain_owner = True
+                        continue
+                    # Delivery and ACK share a transaction. In this snapshot, a
+                    # caught-up child can still have an unapplied parent inbox entry.
+                    cursor = concrete._one(
+                        "SELECT last_seq FROM sk_consumer WHERE tenant_id=%s AND session_id=%s AND consumer='child_delivery'",
+                        (concrete.tenant_id, child_id),
+                    )[0]
+                    if cursor != records[-1].seq:
+                        pending = True
+                if child_ids and not pending:
+                    _, quiescent, error = self._snapshot_status(store, root_session_id, None, root_turn_id)
+                    if error is not None:
+                        raise error
+                    pending = not quiescent
+            if not pending and not self._closed:
                 return retain_owner
-            if self._closed:
-                raise RuntimeError("SessionDriver closed before background work became quiescent")
             sleep(0.05)
+        raise RuntimeError("SessionDriver closed before background work became quiescent")
 
     def _snapshot_from_store(
         self,

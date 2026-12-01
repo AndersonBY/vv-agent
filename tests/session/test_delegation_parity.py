@@ -1,13 +1,15 @@
 """F2d-3 SDK producers versus durable child admission and reconstruction."""
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
 from io import BytesIO
+from pathlib import Path
 from threading import Event
 from time import monotonic, sleep
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from support import FixedModelProvider, ModelMapProvider
@@ -36,6 +38,8 @@ from vv_agent.kernel._sql import UnsupportedWorkerCapabilities
 from vv_agent.llm.base import LLMClient
 from vv_agent.llm.scripted import ScriptedLLM
 from vv_agent.run_config import ToolPolicy
+from vv_agent.runtime.cancellation import CancellationToken
+from vv_agent.session import surfaces
 from vv_agent.session.bindings import MissingHostBinding
 from vv_agent.session.children import child_delivery, child_handles
 from vv_agent.session.events import SessionRunEventStore
@@ -575,6 +579,157 @@ def test_background_status_wait_keeps_public_run_active(store, tmp_path, monkeyp
         assert result.final_output == "parent observed child"
     finally:
         driver.close()
+
+
+@pytest.mark.parametrize("cut", ["child_delivery", "parent_audit", "explicit_stream_close"])
+def test_sync_runner_child_delivery_and_driver_close(tmp_path, monkeypatch, cut):
+    held, release, waiting, closing = Event(), Event(), Event(), Event()
+    observed = []
+    original_project = SessionDriver._project_worker_session
+    original_wait = SessionDriver._wait_for_background_work
+    original_close = SessionDriver.close
+
+    def project(driver, store, child_sid, consumer):
+        state, _, _ = store.read_state(child_sid)
+        if not any(turn.ended for turn in state.turns.values()):
+            return original_project(driver, store, child_sid, consumer)
+        deadline = monotonic() + 5
+        while store.lease_status(child_sid)[2] > 0:
+            assert monotonic() < deadline
+            sleep(0.01)
+        driver._observe_registered_handles(store)
+        if cut == "parent_audit":
+            original_project(driver, store, child_sid, consumer)
+        held.set()
+        assert release.wait(10)
+        if cut != "parent_audit":
+            original_project(driver, store, child_sid, consumer)
+
+    def wait_for_background(driver, parent_sid, turn_id):
+        assert held.wait(10)
+        return original_wait(driver, parent_sid, turn_id)
+
+    def wait_tick(seconds):
+        waiting.set()
+        sleep(seconds)
+
+    def close(driver):
+        closing.set()
+        waiting.set()
+        store = driver.store
+        parent_sid = next(iter(driver._runtimes))
+        child_sid = next(sid for sid in store.list_sessions() if sid != parent_sid)
+        _, parent_records, _ = store.read_state(parent_sid)
+        child_state, child_records, _ = store.read_state(child_sid)
+        concrete = surfaces._tenant_bound_sql_store(store)
+        cursor = concrete._one(
+            "SELECT last_seq FROM sk_consumer WHERE tenant_id=%s AND session_id=%s AND consumer='child_delivery'",
+            (driver.tenant_id, child_sid),
+        )[0]
+        terminal = next(row for row in child_records if row.record.kind == "turn_ended")
+        audit = tuple(
+            row
+            for row in parent_records
+            if row.record.kind == "input_applied" and row.record._payload["input"]["kind"] == "child_result"
+        )
+        hydration = SessionHydration.from_store(store, tenant_id=driver.tenant_id, session_id=parent_sid)
+        observed.append(
+            (
+                next(iter(child_state.turns.values())),
+                terminal,
+                child_records[-1].seq,
+                cursor,
+                hydrate_records(audit, hydration),
+                driver,
+            )
+        )
+        original_close(driver)
+
+    monkeypatch.setattr(SessionDriver, "_project_worker_session", project)
+    monkeypatch.setattr(SessionDriver, "_wait_for_background_work", wait_for_background)
+    monkeypatch.setattr(SessionDriver, "close", close)
+    monkeypatch.setattr(surfaces, "sleep", wait_tick)
+
+    parent = configured()
+    parent.model = "parent"
+    delegate = LLMResponse(
+        "",
+        [
+            ToolCall(
+                "delegate", "create_sub_task", {"agent_id": "worker", "task_description": "work", "wait_for_completion": False}
+            )
+        ],
+    )
+    token = CancellationToken()
+
+    def cancel_parent(_request):
+        token.cancel()
+        return LLMResponse("cancelled")
+
+    config = RunConfig(
+        workspace=tmp_path,
+        model_provider=routed([delegate, cancel_parent], []),
+        cancellation_token=token,
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            if cut == "explicit_stream_close":
+                stream = cast(Any, Runner.stream_sync(parent, "go", run_config=config))
+                assert held.wait(10)
+                assert stream._handle.done()
+                result = pool.submit(stream.close)
+            else:
+                result = pool.submit(Runner.run_sync, parent, "go", run_config=config)
+            assert held.wait(10)
+            assert waiting.wait(10)
+            assert closing.is_set() == (cut == "explicit_stream_close")
+        finally:
+            release.set()
+        final = result.result(timeout=10)
+
+    [(child_turn, terminal, child_head, cursor, audit, driver)] = observed
+    assert child_turn.cancelled and child_turn.ended
+    assert not driver._worker.running
+    assert driver.path is not None and not Path(driver.path).exists()
+    if cut == "explicit_stream_close":
+        return
+    assert final.completion_reason == CompletionReason.CANCELLED
+    assert cursor == child_head
+    [applied] = audit
+    assert applied.record._payload["disposition"] == "noop"
+    assert applied.record._payload["reason"] == "late background completion: audit only"
+    assert applied.record._payload["input"]["payload"]["terminal_seq"] == terminal.seq
+    assert applied.record._payload["input"]["payload"]["terminal_digest"] == terminal.record.digest
+
+
+def test_sync_runner_keeps_waiting_background_child_resumable(tmp_path):
+    @function_tool
+    def wait_child() -> ToolExecutionResult:
+        return ToolExecutionResult("", "Which color?", directive=ToolDirective.WAIT_USER, metadata={"question": "Which color?"})
+
+    parent = configured()
+    parent.model = "parent"
+    parent.tools = [wait_child]
+    delegate = ToolCall(
+        "delegate", "create_sub_task", {"agent_id": "worker", "task_description": "work", "wait_for_completion": False}
+    )
+    ask = ToolCall("ask", "wait_child", {})
+    config = RunConfig(
+        workspace=tmp_path,
+        model_provider=routed([LLMResponse("", [delegate]), LLMResponse("parent done")], [LLMResponse("", [ask])]),
+    )
+
+    result = Runner.run_sync(parent, "go", run_config=config)
+    owner = result._session_driver
+    assert owner is not None
+    try:
+        assert result.final_output == "parent done"
+        [wait] = result.metadata["session_waits"]
+        child = Runner.resume(wait["session_id"], wait["turn_id"])
+        assert child.status == AgentStatus.WAIT_USER
+        assert child._session_driver is owner
+    finally:
+        owner.close()
 
 
 @pytest.mark.capability("agent-as-tool")
