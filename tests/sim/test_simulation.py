@@ -437,6 +437,7 @@ def _run_process_probe(script):
 def test_process_start_method_falls_back_to_spawn_for_open_sqlite_connection():
     _run_process_probe(
         """
+        import gc
         import sqlite3
         import threading
         from unittest.mock import patch
@@ -446,9 +447,13 @@ def test_process_start_method_falls_back_to_spawn_for_open_sqlite_connection():
             assert report._process_start_method("postgres") == "spawn"
             connection = sqlite3.connect(":memory:")
             try:
-                assert report._has_open_sqlite_connections()
+                assert not report._sqlite_handles_allow_fork()
                 assert report._process_start_method("sqlite") == "spawn"
+                gc.freeze()
+                assert report._process_start_method("sqlite") == "spawn"
+                assert gc.get_freeze_count() > 0
             finally:
+                gc.unfreeze()
                 connection.close()
 
             release = threading.Event()
@@ -517,9 +522,9 @@ def test_spawned_or_forked_warmup_has_no_connection_or_thread_side_effect():
         import threading
 
         threads = set(threading.enumerate())
-        assert not report._has_open_sqlite_connections()
+        assert report._sqlite_handles_allow_fork()
         report._warm_fork_worker_runtime()
-        assert not report._has_open_sqlite_connections()
+        assert report._sqlite_handles_allow_fork()
         assert set(threading.enumerate()) == threads
         """
     )
@@ -555,14 +560,12 @@ def test_forked_campaign_freezes_only_worker_heaps():
                 patch.object(gc, "freeze", freeze_worker_heap),
                 patch.object(gc, "unfreeze", side_effect=AssertionError("campaign unfroze the parent heap")),
             ):
-                for already_frozen in (False, True):
-                    if already_frozen:
-                        original_freeze()
-                    parent_frozen_count = gc.get_freeze_count()
-                    result = report.run_campaign(seeds=2, scenario="tools", workers=2)
-                    assert "error" not in result, result
-                    assert result["environment"]["worker_start_method"] == "fork"
-                    assert gc.isenabled()
+                parent_frozen_count = gc.get_freeze_count()
+                result = report.run_campaign(seeds=2, scenario="tools", workers=2)
+                assert "error" not in result, result
+                assert result["environment"]["worker_start_method"] == "fork"
+                assert gc.get_freeze_count() == parent_frozen_count
+                assert gc.isenabled()
 
                 with patch.object(report.ProcessPoolExecutor, "submit", fail_submission):
                     try:

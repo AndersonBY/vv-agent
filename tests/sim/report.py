@@ -113,19 +113,23 @@ def simulation_worker_plan(backend, workers):
     return {"requested_workers": workers, "effective_workers": workers}
 
 
-def _has_open_sqlite_connections():
-    """Detect a live parent SQLite handle before forking a worker pool."""
+def _sqlite_handles_allow_fork():
+    """Require a complete scan of live parent SQLite connections."""
     import sqlite3
 
+    saw_connection_type = False
     for candidate in gc.get_objects():
+        if candidate is sqlite3.Connection:
+            saw_connection_type = True
         if not isinstance(candidate, sqlite3.Connection):
             continue
         try:
             _ = candidate.in_transaction
         except sqlite3.ProgrammingError:
             continue
-        return True
-    return False
+        return False
+    # A frozen connection's type was frozen with it. Neither appears in get_objects().
+    return saw_connection_type
 
 
 def _has_active_worker_threads():
@@ -140,7 +144,7 @@ def _process_start_method(backend):
         backend == "sqlite"
         and "fork" in multiprocessing.get_all_start_methods()
         and not _has_active_worker_threads()
-        and not _has_open_sqlite_connections()
+        and _sqlite_handles_allow_fork()
     ):
         return "fork"
     return "spawn"
