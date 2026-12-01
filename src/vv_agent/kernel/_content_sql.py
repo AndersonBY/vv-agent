@@ -14,8 +14,9 @@ import hmac
 import json
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, nullcontext, suppress
+from copy import copy
 from dataclasses import dataclass, field
-from typing import Any, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, Self, cast, runtime_checkable
 
 from ._canonical_json import canonical_json_bytes, validate_sha256
 from ._content import (
@@ -43,6 +44,9 @@ from ._content_store import (
     SessionKeyState,
 )
 from ._external_content import _ObjectCallBudget, _PostgresObjectContent, _SQLiteObjectContent
+
+if TYPE_CHECKING:
+    from ._sql import SQLSessionTx
 
 _DATA_KEY_BYTES = 32
 _NONCE_BYTES = 12
@@ -685,6 +689,16 @@ class CoreSQLContentStore:
         self._write_memo = write_memo if write_memo is not None else _ContentWriteMemo()
         self._transaction_active = tx._active
         self._tx = tx
+
+    def _for_deletion(self, tx: SQLSessionTx) -> Self:
+        """Use the deletion transaction without mutating the reusable adapter."""
+
+        connection = getattr(self._backend, "connection", None)
+        if connection is None or connection is not getattr(tx.store, "connection", None):
+            raise ContentBindingMismatch("content deletion requires the session transaction's connection")
+        content = copy(self)
+        content.bind_transaction(tx)
+        return content
 
     @contextmanager
     def _key_persistence_budget(self) -> Iterator[None]:
@@ -1816,11 +1830,12 @@ class CoreSQLContentStore:
         if locator_rows and cleaner is None:
             raise ContentCleanupUnavailable("external content object cleanup capability is unavailable; content was not deleted")
 
-        outcome = self._key_provider.destroy(tenant_id, key.key_id)
-        if outcome.status is KeyDestroyStatus.BINDING_MISMATCH:
-            raise ContentBindingMismatch(outcome.reason or "session key binding mismatch")
-        if outcome.status not in {KeyDestroyStatus.DESTROYED, KeyDestroyStatus.ALREADY_DESTROYED}:
-            raise KeyUnavailable(outcome.reason or "session data key is not destroyed")
+        with self._key_persistence_budget():
+            outcome = self._key_provider.destroy(tenant_id, key.key_id)
+            if outcome.status is KeyDestroyStatus.BINDING_MISMATCH:
+                raise ContentBindingMismatch(outcome.reason or "session key binding mismatch")
+            if outcome.status not in {KeyDestroyStatus.DESTROYED, KeyDestroyStatus.ALREADY_DESTROYED}:
+                raise KeyUnavailable(outcome.reason or "session data key is not destroyed")
 
         # Key revocation is confirmed before any content object or row is removed.
         for (locator_value,) in locator_rows:

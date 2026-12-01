@@ -7,10 +7,11 @@ import json
 import secrets
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, suppress
+from copy import copy
 from dataclasses import dataclass
 from hashlib import sha256
 from threading import RLock
-from typing import TYPE_CHECKING, Any, Literal, LiteralString, cast
+from typing import TYPE_CHECKING, Any, Literal, LiteralString, Self, cast
 
 from vv_agent.kernel._allocation_journal import JournalIdentity
 from vv_agent.kernel._canonical_json import canonical_json_bytes, validate_sha256
@@ -1502,3 +1503,13 @@ class CorePostgresContentStore(CoreSQLContentStore):
             cipher,
             provider_id=provider_id,
         )
+
+    def _for_deletion(self, tx: SQLSessionTx) -> Self:
+        content = super()._for_deletion(tx)
+        backend = cast(_PostgresContentBackend, content._backend)
+        tenant = tx.store.tenant_context_id if isinstance(tx.store, PostgresStore) else None
+        if backend.tenant_context_id is None and tenant is not None:
+            backend = copy(backend)
+            backend.tenant_context_id = tenant
+            content._backend = backend
+        return content

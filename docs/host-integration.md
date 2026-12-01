@@ -866,7 +866,8 @@ wrapped data key, and backups of SQL contain no secret value. Hosting must
 exclude recoverable copies of the KMS Secret values from the restore domain.
 Use a synchronous host worker. Content writes share the owning SQL
 transaction's existing persistence deadline or establish one on the first
-remote key request, with 250 ms reserved for SQL commit.
+remote key request, with 250 ms reserved for SQL commit. Ordinary SQL
+key destruction also uses this budget and reserve in the cleanup transaction.
 
 The adapter uses
 [force deletion without recovery](https://www.alibabacloud.com/help/en/kms/key-management-service/developer-reference/api-kms-2016-01-20-deletesecret)

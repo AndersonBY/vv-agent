@@ -346,8 +346,8 @@ class SessionDeletionStore:
             if outcome == "pending":
                 raise ContentCleanupUnavailable("external ciphertext erasure is pending terminal storage evidence")
             if outcome == "inline":
-                with scoped._transaction():
-                    self._content_store.forget_session(tenant_id, tombstone.session_id)
+                with scoped.atomic() as tx:
+                    self._content_store._for_deletion(tx).forget_session(tenant_id, tombstone.session_id)
 
     def _erase_pending_external_content(
         self, scoped: SQLStore, tenant_id: str, tombstone: ForgetTombstone, *, signed: bool

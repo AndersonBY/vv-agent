@@ -24,7 +24,7 @@ from test_s1_postgres_rls import disposable_pg as disposable_pg
 from test_s1_postgres_rls import rls_database as rls_database
 
 from vv_agent.kernel import _postgres
-from vv_agent.kernel._content import ContentLabels, ContentUnavailable, Principal
+from vv_agent.kernel._content import ContentLabels, ContentRef, ContentUnavailable, Principal, TombstoneState
 from vv_agent.kernel._content_store import ContentState
 from vv_agent.kernel._postgres import SESSION_TABLES
 from vv_agent.kernel._sql import SQLSessionTx
@@ -451,6 +451,35 @@ def test_postgres_lease_entry_points_respect_runtime_roles(rls_database, key_pro
         (claimed,) = worker.claim_runnable(owner="worker", ttl_ms=60_000)
         assert claimed.lease is not None and claimed.lease.epoch == picked.epoch + 1
         assert view.release(claimed.lease)
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize(("role", "operation"), [("worker", "forget"), ("gateway", "purge")])
+def test_inline_deletion_scopes_the_root_content_adapter(rls_database, key_provider: LocalKeyProvider, role, operation) -> None:
+    _provision_with_settings_lock(rls_database)
+    actors = {}
+    for tenant_id in (TENANT_A, TENANT_B):
+        with _open_tenant(rls_database, tenant_id) as tenant:
+            create_fixture_session(wrap_fixture_store(tenant, key_provider), SHARED, consumers=())
+            actors[tenant_id] = _actor(tenant, key_provider, SHARED, "service/delete")
+
+    if role == "worker":
+        open_runtime = PostgresStore.worker_standalone(_dsn(rls_database, rls_database.worker_role, rls_database.worker_password))
+    else:
+        open_runtime = PostgresStore.shared_gateway_standalone(
+            _dsn(rls_database, rls_database.gateway_role, rls_database.gateway_password)
+        )
+    with open_runtime as runtime:
+        runtime.configure_input_admission(allow_unsigned=True)
+        deletion = SessionDeletionStore(runtime, PostgresContentStore(runtime, key_provider))
+        erase = deletion.forget_session if operation == "forget" else deletion.purge_session
+        assert erase(TENANT_A, SHARED, actor=actors[TENANT_A]).session_ids == (SHARED,)
+        with _open_tenant(rls_database, TENANT_B) as neighbor:
+            created = neighbor.read(SHARED).records[0].record
+            ref = ContentRef.from_dict(created.payload["workspace"])
+            assert PostgresContentStore(neighbor, key_provider).get(TENANT_B, SHARED, ref) == b'"/tmp"'
+        assert deletion.verify_tombstones(TENANT_A, SHARED)[0].state is TombstoneState.COMPLETE
+        assert erase(TENANT_B, SHARED, actor=actors[TENANT_B]).session_ids == (SHARED,)
 
 
 @pytest.mark.postgres

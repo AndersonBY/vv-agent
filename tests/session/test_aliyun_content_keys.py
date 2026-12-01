@@ -292,8 +292,8 @@ def test_https_content_key_create_shares_original_sql_cutoff(tmp_path, kms, monk
 
 
 @pytest.mark.postgres
-def test_https_content_keys_on_ordinary_postgres(database, kms):
-    factory, _, _, _, _ = kms
+def test_https_content_keys_on_ordinary_postgres(database, kms, monkeypatch):
+    factory, _, calls, _, _ = kms
     provider = factory()
     with PostgresStore.standalone(database) as store:
         store.install_schema()
@@ -304,5 +304,28 @@ def test_https_content_keys_on_ordinary_postgres(database, kms):
             assert driver.read_record_content("target", 1, ref, slot=SESSION_WORKSPACE) == "/target"
             deletion = SessionDeletionStore(store, PostgresContentStore(store, provider))
             actor = Principal.from_dict(principal("operator", "service"))
+
+            now = 1_000_000_000
+            call = provider._call
+
+            def advance_after_describe(operation, *args, **kwargs):
+                nonlocal now
+                reply = call(operation, *args, **kwargs)
+                if operation == "describe_secret":
+                    now += 600_000_000
+                return reply
+
+            before = len(calls)
+            with monkeypatch.context() as patch:
+                patch.setattr(provider, "_call", advance_after_describe)
+                patch.setattr(provider, "_fallback_persistence_deadline", lambda: (now + 750_000_000, lambda: now))
+                with pytest.raises(KeyUnavailable, match="unconfirmed"):
+                    deletion.forget_session("default", "target", actor=actor)
+            assert [action for action, _ in calls[before:]] == ["DescribeSecret"]
+            tombstone = store._tombstone("target")
+            assert tombstone is not None and tombstone.state is TombstoneState.PENDING
+            assert store._rows("SELECT key_id FROM sk_session_key WHERE session_id='target'") == [(ref.key_id,)]
+            assert store._rows("SELECT content_id FROM sk_content WHERE session_id='target'")
+
             assert deletion.forget_session("default", "target", actor=actor).authenticity == "signed"
             assert store.verify_ledger("target")[0] == 1
