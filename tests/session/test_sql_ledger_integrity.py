@@ -356,6 +356,50 @@ def test_warm_record_bytes_still_revalidate_chain_checkpoints_and_commits(store,
         store.read_state("s")
 
 
+def test_batched_commit_proofs_preserve_prior_record_ownership(store, monkeypatch) -> None:
+    monkeypatch.setattr(ledger_sql, "_RECORD_READ_PAGE_SIZE", 2)
+    store.configure_input_admission(Ed25519LedgerSigner("ledger-key", Ed25519PrivateKey.generate()))
+    create(store)
+    lease = store.acquire("s", owner="worker", ttl_ms=10_000)
+    assert lease is not None
+    first = record("turn_started")
+    with store.atomic() as tx:
+        tx.append("s", lease=lease, expected_seq=1, commit_id="turn", records=(first,))
+
+    additions = tuple(record("usage_observed", meter_id=f"proof/{index}", observation=index) for index in range(1, 4))
+    records = (first, *additions)
+    with store.atomic() as tx:
+        receipt = tx.append("s", lease=lease, expected_seq=2, commit_id="usage", records=records)
+    with store.atomic() as tx:
+        replay = tx.append("s", lease=lease, expected_seq=2, commit_id="usage", records=records)
+
+    assert (
+        receipt.record_sequences == replay.record_sequences == tuple((item.record_id, seq) for seq, item in enumerate(records, 2))
+    )
+    assert store.verify_ledger("s")[0] == receipt.head_seq == 5
+    _, stored, _ = store.read_state("s")
+    assert [row.commit_id for row in stored[1:]] == ["turn", "usage", "usage", "usage"]
+
+
+def test_append_rolls_back_when_a_written_record_loses_its_commit_binding(store, monkeypatch) -> None:
+    store.configure_input_admission(Ed25519LedgerSigner("ledger-key", Ed25519PrivateKey.generate()))
+    create(store)
+    lease = store.acquire("s", owner="worker", ttl_ms=10_000)
+    assert lease is not None
+    write = ledger_sql.SQLSessionTx._write
+
+    def change_commit_digest(tx, value, **fields):
+        write(tx, value, **fields)
+        store._rows("UPDATE sk_record SET commit_digest=%s WHERE session_id='s' AND seq=%s", ("0" * 64, fields["seq"]))
+
+    monkeypatch.setattr(ledger_sql.SQLSessionTx, "_write", change_commit_digest)
+    with pytest.raises(LedgerIntegrityError, match="commit references a record outside its transaction"), store.atomic() as tx:
+        tx.append("s", lease=lease, expected_seq=1, commit_id="turn", records=(record("turn_started"),))
+
+    assert store.verify_ledger("s")[0] == 1
+    assert store._rows("SELECT 1 FROM sk_commit WHERE commit_id='turn'") == []
+
+
 def test_native_signature_cache_rejects_changed_warm_proofs_and_distrusted_keys(store) -> None:
     old, new = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
     store.configure_input_admission(Ed25519LedgerSigner("old", old))

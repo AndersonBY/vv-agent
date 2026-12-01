@@ -1322,9 +1322,9 @@ class SQLStore:
         expected_time = self._now() if now is None else now
         actual = self._routing_cache_from_row(row)
         expected = self._derive_routing_cache(routing_prefix, now=expected_time)
-        minimum_level = self._level_floor(routing_prefix.records, routing_prefix.stored_inputs)
         matches = actual.requirements == expected.requirements and actual.active_turn_id == expected.active_turn_id
         if not matches:
+            minimum_level = self._level_floor(routing_prefix.records, routing_prefix.stored_inputs)
             projection_times = self._routing_projection_times(
                 session_id,
                 head=row[0],
@@ -3426,21 +3426,35 @@ class SQLSessionTx:
         _natural(now, "commit created_ms")
         if head != max([head_seq, *(seq for _, seq in sequences)]):
             raise LedgerIntegrityError("commit resulting head does not match its record sequences")
-        if head_chain_digest != self.store._chain_anchor(session_id, head_seq):
+        store = self.store
+        scope = (store.tenant_id, session_id)
+        requested_seqs = tuple(dict.fromkeys(seq for seq in (head_seq, *(seq for _, seq in sequences)) if seq != 0))
+        persisted: dict[int, tuple[str, str, str, str, str]] = {}
+        for start in range(0, len(requested_seqs), _RECORD_READ_PAGE_SIZE):
+            page = requested_seqs[start : start + _RECORD_READ_PAGE_SIZE]
+            placeholders = ",".join("%s" for _ in page)
+            for seq, record_id, digest, chain, owner, owner_digest in store._rows(
+                "SELECT seq,record_id,digest,chain_digest,commit_id,commit_digest FROM sk_record "
+                f"WHERE tenant_id=%s AND session_id=%s AND seq IN ({placeholders})",
+                (*scope, *page),
+            ):
+                persisted[seq] = (record_id, digest, chain, owner, owner_digest)
+        if head_seq == 0:
+            anchor = _initial_chain_digest(*scope)
+        elif head_seq in persisted:
+            anchor = persisted[head_seq][2]
+        else:
+            raise Conflict("session or cursor not found")
+        if head_chain_digest != anchor:
             raise LedgerIntegrityError("commit head_chain_digest does not match the persisted head")
         record_refs: list[tuple[str, str]] = []
         for record_id, seq in sequences:
             _identity(record_id)
             _positive(seq, "commit record seq")
-            record_refs.append(
-                (
-                    record_id,
-                    self.store._one(
-                        "SELECT digest FROM sk_record WHERE tenant_id=%s AND session_id=%s AND record_id=%s AND seq=%s",
-                        (self.store.tenant_id, session_id, record_id, seq),
-                    )[0],
-                )
-            )
+            stored = persisted.get(seq)
+            if stored is None or stored[0] != record_id:
+                raise Conflict("session or cursor not found")
+            record_refs.append((record_id, stored[1]))
         stored_body = _commit_manifest(
             head_seq=head_seq,
             head_chain_digest=head_chain_digest,
@@ -3451,17 +3465,10 @@ class SQLSessionTx:
         if stored_body != manifest_body:
             raise LedgerIntegrityError("commit manifest does not match persisted record digests")
         stored_digest = sha256(stored_body).hexdigest()
-        for _record_id, seq in sequences:
-            if seq <= head_seq:
-                continue
-            updated = self.store._rows(
-                "UPDATE sk_record SET commit_digest=%s WHERE tenant_id=%s AND session_id=%s "
-                "AND seq=%s AND commit_id=%s RETURNING seq",
-                (stored_digest, self.store.tenant_id, session_id, seq, commit_id),
-            )
-            if len(updated) != 1:
+        for _, seq in sequences:
+            if seq > head_seq and persisted[seq][3:] != (commit_id, stored_digest):
                 raise LedgerIntegrityError("commit references a record outside its transaction")
-        self.store._rows(
+        store._rows(
             "INSERT INTO sk_commit(tenant_id,session_id,commit_id,body,digest,record_sequences,head_seq,created_ms) "
             "VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
             (
