@@ -15,6 +15,9 @@ from test_s1_postgres_rls import rls_database as rls_database
 from test_s1_postgres_rls_matrix import _provision_with_settings_lock
 
 from vv_agent import Agent, RunConfig, _token_counting
+from vv_agent.app_server import ChannelTransport, DefaultAppServerHost
+from vv_agent.app_server.outgoing import OutgoingRouter
+from vv_agent.app_server.thread_state import ThreadStateManager
 from vv_agent.kernel._compaction_counting import _tokenizer_capability
 from vv_agent.kernel._content_publication import COUNTING_EVIDENCE
 from vv_agent.kernel._requirements import normalize_requirements
@@ -22,6 +25,7 @@ from vv_agent.kernel._sql import UnsupportedWorkerCapabilities
 from vv_agent.kernel._store import DEFAULT_TENANT_ID
 from vv_agent.model import ScriptedModelProvider
 from vv_agent.session import surfaces
+from vv_agent.session.app_server import _KernelRunAdapter, _KernelThreadStore
 from vv_agent.session.content_store import LocalKeyProvider
 from vv_agent.session.kernel import drive
 from vv_agent.session.ledger import Ed25519LedgerSigner
@@ -30,7 +34,7 @@ from vv_agent.session.records import InboxItem
 from vv_agent.session.result import project_result
 from vv_agent.session.store import Conflict
 from vv_agent.session.surfaces import SessionDriver
-from vv_agent.types import LLMResponse
+from vv_agent.types import LLMResponse, Message
 
 from .conftest import open_store
 from .test_compaction import SUMMARY, history
@@ -315,6 +319,87 @@ def test_cold_host_resumes_verified_inbox_and_follow_up(managed_store, tmp_path,
         assert tuple(row.record.encode() for row in rows[: len(prefix)]) == tuple(row.record.encode() for row in prefix)
         assert state.turns[tid].ended
         assert factories == ["s"] and calls == ["primary"]
+
+
+def test_app_server_cold_subscription_requires_current_counting_binding(managed_store, tmp_path, monkeypatch):
+    open_host, tenant = managed_store
+    signer = Ed25519LedgerSigner("app-counting-resume", Ed25519PrivateKey.generate())
+    key_state = tmp_path / "keys.sqlite"
+    agent = Agent("host", "Be precise.", model="deepseek-chat")
+    calls = []
+
+    def complete(request):
+        calls.append(request.metadata["purpose"])
+        return LLMResponse("resumed")
+
+    config = _managed_counting_config(tmp_path, complete)
+
+    def host(store, provider):
+        store.configure_input_admission(signer)
+        return closing(SessionDriver(store=store, tenant_id=tenant, worker_level=4, content_key_provider=provider))
+
+    class PauseDrive(Exception):
+        pass
+
+    def pause(point, record):
+        if point == "after_commit" and record is not None and record.kind == "turn_started":
+            raise PauseDrive
+
+    with (
+        open_host() as store,
+        closing(LocalKeyProvider(bytes(range(32)), state_path=key_state)) as provider,
+        host(store, provider) as writer,
+    ):
+        writer.create("s", str(tmp_path), attributes={"app_server": {"agent_key": "default", "cwd": None, "metadata": {}}})
+        content = {
+            "text": "go",
+            "messages": [Message("user", "go").to_dict()],
+            "app_server": {"input": [{"type": "text", "text": "go"}], "metadata": {}, "kind": "start", "expected_turn_id": None},
+        }
+        with monkeypatch.context() as staged:
+            staged.setattr(writer._worker, "start", lambda: None)
+            writer.start("s", agent, config, content, input_id="initial")
+            runtime = writer.runtime(agent, config, session_id="s")
+            runtime.hook = pause
+            runtime.heartbeat_store = writer.store.heartbeat_store
+            with pytest.raises(PauseDrive):
+                drive(writer.store, "s", runtime=runtime)
+
+    tid = "s/turn/initial"
+    with (
+        open_host() as store,
+        closing(LocalKeyProvider(bytes(range(32)), state_path=key_state)) as provider,
+        host(store, provider) as cold,
+    ):
+        state, _, _ = cold.store.read_state("s")
+        assert state.active_turn_id == tid
+        capability = _tokenizer_capability(state.turns[tid].start.payload["tokenizer_binding"])
+        transport = ChannelTransport(connection_id="test", outbound_capacity=10000)
+        router = OutgoingRouter()
+        router.register_transport(transport)
+        adapter = _KernelRunAdapter(
+            kernel=cold,
+            host=DefaultAppServerHost(agent=agent, run_config=config),
+            store=_KernelThreadStore(cold),
+            state_manager=ThreadStateManager(),
+            router=router,
+        )
+        before = cold.store.lease_status("s")
+        assert capability not in cold._worker.support.capabilities
+        adapter.subscribe("s", "test")
+        assert capability in cold._worker.support.capabilities
+
+        with monkeypatch.context() as unavailable:
+            unavailable.setattr(_token_counting, "_replayable_deepseek_tokenizer", lambda: None)
+            with pytest.raises(UnsupportedWorkerCapabilities, match="tokenizer:"):
+                adapter.resume_turn(connection_id="test", thread_id="s", turn_id=tid)
+        assert cold.store.lease_status("s") == before
+        assert not calls
+
+        adapter.resume_turn(connection_id="test", thread_id="s", turn_id=tid)
+        _wait_for(lambda: cold.store.read_state("s")[0].turns[tid].ended, timeout=20)
+        assert project_result(cold.store, "s", tid).final_output == "resumed"
+        assert calls == ["primary"]
 
 
 def test_host_summary_publishes_and_cold_worker_replays(managed_store, tmp_path, monkeypatch):

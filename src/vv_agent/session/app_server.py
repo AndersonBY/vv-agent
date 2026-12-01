@@ -25,7 +25,7 @@ from vv_agent.kernel._content_runtime import _root_content_publication, _support
 from vv_agent.kernel._postgres import _ObjectPublicationBusy
 from vv_agent.kernel._provider_outcomes import ProviderResultInvalid
 from vv_agent.kernel._requirements import SessionRequirements, normalize_requirements
-from vv_agent.kernel._sql import UnsupportedFeatureLevel
+from vv_agent.kernel._sql import MAX_WORKER_FEATURE_LEVEL, UnsupportedFeatureLevel
 from vv_agent.kernel._state import queued_input_starts_turn
 from vv_agent.model import ModelError
 from vv_agent.types import AgentStatus, Message
@@ -742,16 +742,23 @@ class _KernelRunAdapter(RunAdapter):
             if set(declared.capabilities) <= required_capabilities:
                 capabilities.update(declared.capabilities)
 
-        level = max(self.kernel._worker.support.level, required.level, base.level)
+        # A previous registration cannot prove the tokenizer for this binding.
+        capabilities = {capability for capability in capabilities if not capability.startswith("tokenizer:")}
+        counting_capability = self.kernel._counting_capability(agent, config, runtime.resolved)
+        if counting_capability is not None:
+            capabilities.add(counting_capability)
+
+        level = max(self.kernel._worker.support.level, min(base.level, MAX_WORKER_FEATURE_LEVEL))
+        supported = tuple(sorted(capabilities))
         self.kernel._require_session_support(
             required,
             level=level,
             handler_version=handler_version,
-            capabilities=tuple(sorted(capabilities)),
+            capabilities=supported,
         )
         self.kernel._ensure_static_worker_support(
             level=level,
-            capabilities=tuple(sorted(capabilities)),
+            capabilities=supported,
         )
 
     def _warn_worker_support_restore(self, thread_id: str, error: Exception, reason: str) -> None:
