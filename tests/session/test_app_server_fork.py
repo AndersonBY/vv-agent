@@ -158,8 +158,17 @@ def test_ledger_relink_leaves_session_unlocked_while_waiting_for_content_key(sto
         run_turn(server, "source", "initial")
         worker = server.kernel._worker
         scan = worker._periodic_scan
-        allow_scan = Event()
-        monkeypatch.setattr(worker, "_periodic_scan", lambda db: scan(db) if allow_scan.is_set() else None)
+        allow_scan, scan_parked = Event(), Event()
+
+        def gated_scan(db):
+            if allow_scan.is_set():
+                return scan(db)
+            scan_parked.set()
+            return None
+
+        monkeypatch.setattr(worker, "_periodic_scan", gated_scan)
+        worker.wake("source")
+        assert scan_parked.wait(5), "coordinator did not finish its previous scan"
         send(
             server,
             "clear",
