@@ -461,8 +461,17 @@ def test_host_gateway_queues_ordinary_follow_up_during_bound_turn(managed_store,
             assert follow_up.payload["requirements"]["level"] == 2 and follow_up.payload["tokenizer_binding"] is None
 
 
-@pytest.mark.parametrize(("write_level", "tokenizer_available"), [(2, True), (4, False)])
-def test_host_keeps_legacy_admission_without_both_prerequisites(store, write_level, tokenizer_available, tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("write_level", "tokenizer_available", "opt_in"),
+    [
+        pytest.param(2, True, True, id="lower-write-ceiling"),
+        pytest.param(4, False, True, id="missing-tokenizer"),
+        pytest.param(4, True, False, id="default-worker"),
+    ],
+)
+def test_host_keeps_legacy_admission_without_all_prerequisites(
+    store, write_level, tokenizer_available, opt_in, tmp_path, monkeypatch
+):
     store.configure_input_admission(Ed25519LedgerSigner("host-counting", Ed25519PrivateKey.generate()))
     with store.atomic():
         store._rows("UPDATE sk_settings SET write_level=%s WHERE singleton=1", (write_level,))
@@ -474,9 +483,10 @@ def test_host_keeps_legacy_admission_without_both_prerequisites(store, write_lev
         model_provider=ScriptedModelProvider.new("deepseek", "deepseek-chat", [LLMResponse("ordinary")]),
         session_memory_enabled=False,
     )
+    options = {"worker_level": 4} if opt_in else {}
     with (
         closing(LocalKeyProvider(bytes(range(32)), state_path=tmp_path / "keys.sqlite")) as provider,
-        closing(SessionDriver(store=store, worker_level=4, content_key_provider=provider)) as driver,
+        closing(SessionDriver(store=store, content_key_provider=provider, **options)) as driver,
     ):
         driver.create("s", str(tmp_path))
         assert driver.start("s", agent, config, "go", input_id="initial").result(timeout=15).final_output == "ordinary"
@@ -485,4 +495,4 @@ def test_host_keeps_legacy_admission_without_both_prerequisites(store, write_lev
         [started] = [entry.record for entry in driver.store.read("s").records if entry.record.kind == "turn_started"]
         assert started.payload["tokenizer_binding"] is None
         assert store.max_feature_level == write_level
-        assert any(tag.startswith("tokenizer:") for tag in store.worker_supports.capabilities) == tokenizer_available
+        assert any(tag.startswith("tokenizer:") for tag in store.worker_supports.capabilities) == (opt_in and tokenizer_available)

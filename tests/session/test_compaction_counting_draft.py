@@ -185,12 +185,18 @@ def test_capture_and_replay_authoritative_counts(compaction, monkeypatch):
     assert all(compacted.record_id != record.record_id for compacted in fold.state.compactions)
 
 
-def test_canonical_draft_counting_vectors():
-    vector_path = os.environ.get("VV_AGENT_DRAFT_COMPACTION_COUNTING_FIXTURE")
-    if not vector_path:
-        pytest.skip("requires the separate Contract 41.1.0 draft fixture")
-    vectors = json.loads(Path(vector_path).read_text())
-    assert vectors["contract_version"] == "41.1.0" and vectors["provenance"]["producer_capture"] is False
+def test_canonical_counting_vectors():
+    python_root = Path(__file__).resolve().parents[2]
+    contract_source = os.environ.get("VV_AGENT_CONTRACT_SOURCE")
+    if contract_source:
+        fixtures = Path(contract_source) / "fixtures"
+    else:
+        lock = json.loads((python_root / "contract.lock.json").read_text())
+        if lock["contract_version"] != "42.0.0":
+            pytest.skip("requires the Contract 42.0.0 fixture")
+        fixtures = python_root / lock["snapshot_path"]
+    vectors = json.loads((fixtures / "session_compaction_counting.json").read_text())
+    assert vectors["contract_version"] == "42.0.0" and vectors["provenance"]["producer_capture"] is False
     binding = vectors["tokenizer_binding"]
     for mode in vectors["modes"].values():
         counts = draft._read_observations(binding, mode["body"])

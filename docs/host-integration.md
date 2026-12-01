@@ -144,7 +144,7 @@ needed by configured sub-agents. Persisted bootstrap and input requirements are
 checks against that declaration; they never add capabilities to a worker's
 support set.
 
-For the Contract 41.1.0 draft with inline SQL content, opt in with
+For Contract 42.0.0 with inline SQL content, opt in with
 `SessionDriver(..., worker_level=4)`. A managed worker derives the exact
 tokenizer capability from the trusted agent configuration and verified local
 tokenizer. The database owner enables level-4 writes separately through the S1
@@ -768,7 +768,7 @@ Ed25519 PEMs.
 
 An explicitly selected forgotten session also verifies its complete tombstone
 without loading a content key.
-The Contract 41.1.0 draft CLI reads level-4 ledgers with public keys alone.
+The Contract 42.0.0 CLI reads level-4 ledgers with public keys alone.
 
 ```bash
 vv-agent ledger verify --sqlite ./sessions.sqlite --session SESSION_ID \
@@ -822,7 +822,7 @@ skeleton. Hydration is an explicit include-content operation: call
 from an already verified session snapshot. Missing content raises
 `ContentUnavailable`; an unavailable or destroyed key raises `KeyUnavailable`.
 The skeleton path must not call either read or hydration.
-For Contract 41.1.0 draft sessions, configure the SDK store with
+For Contract 42.0.0 sessions, configure the SDK store with
 `configure_reader(level=4)` before reading a forgotten skeleton or exporting.
 An include-content export reads the counting evidence through its original
 record link. A skeleton export retains the reference.
