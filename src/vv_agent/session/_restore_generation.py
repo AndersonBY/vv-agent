@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import secrets
 import sqlite3
@@ -225,6 +226,25 @@ class _RestoreGenerationRegister:
         """Advance a verified committed fence or resume the same signed retirement."""
         operation_id = canonical_json_bytes(["session/retire-key", session_id, key_id, tombstone_signature]).decode("utf-8")
         return self._reserve_publication(active, operation_id, resume=True, committed_fence=committed_fence)
+
+    def _pending_key_retirement(self, active: _RestoreActivation) -> tuple[str, str] | None:
+        """Find an exact session and tombstone whose acknowledged SQL commit may still need settlement."""
+        with self._transaction() as db:
+            row = db.execute(
+                "SELECT pending FROM restore_generation WHERE phase='active' AND generation=? AND target_id=? AND nonce=?",
+                active._binding(),
+            ).fetchone()
+        if row is None or row[0] is None:
+            return None
+        try:
+            operation = json.loads(row[0])
+        except json.JSONDecodeError:
+            return None
+        if isinstance(operation, list) and len(operation) == 4 and operation[0] == "session/retire-key":
+            session_id, _, signature = operation[1:]
+            if isinstance(session_id, str) and isinstance(signature, str):
+                return session_id, signature
+        return None
 
     def _reserve_orphan_cleanup(
         self, active: _RestoreActivation, allocation_id: bytes, *, resume_only: bool

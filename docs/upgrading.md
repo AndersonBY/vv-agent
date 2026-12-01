@@ -131,7 +131,7 @@ successful idempotent object cleaner before deletion can complete. Missing
 capability and unknown or failed remote outcomes leave deletion fenced and
 retryable.
 
-For automatic inline SQL retention, the host scheduler calls
+For automatic retention, the host scheduler calls
 `SessionDeletionStore.forget_expired_sessions` with each enrolled tenant's
 positive `retention_days`, a stable service Principal dedicated to retention,
 and a per-session `authorize(actor, session_id, "forget")` policy. Enroll only
@@ -145,15 +145,22 @@ new sweep at the first page.
 The store rechecks inactivity from creation, committed work and received input
 under the deletion lock. It skips held leases, active or parked work, unresolved
 attempts, pending inputs, unacknowledged consumers and any sessions in a parent
-or child relationship. An App Server history becomes eligible once its durable
-consumers have acknowledged its committed prefix. Subscribing to or reading
+or child relationship. App Server histories in inline SQL and SQLite with
+registered object storage require their durable consumers to acknowledge their
+committed prefix. Subscribing to or reading
 App Server events alone does not advance those acknowledgements. A fork has
 its own retention lifecycle. For an in-progress built-in fork, retention skips
-the source until preparation and destination publication finish. Content
-staging pins also defer retention. This entry point excludes external object
-installations. PostgreSQL candidates with a busy session or content key are left
-for a later sweep. If key destruction fails after the signed fence commits,
-retry the page with the same Principal to complete the original tombstone.
+the source until preparation and destination publication finish. PostgreSQL
+object installations retain App Server fork sources while destination publication
+there remains unavailable.
+
+Automatic retention supports isolated object-backed roots with a registered
+issuer and terminal erasure capability. PostgreSQL additionally requires the
+current restore generation and cleanup journal. Live SQL or journal staging
+pins, unconfirmed object writes and mismatched owner inventories leave the
+session live. Busy sessions and keys are retried in later sweeps. After a
+signed fence commits, retry with the same Principal to complete its tombstone
+and any pending PostgreSQL generation settlement.
 
 On SQLite, fork coordination uses empty lock files named
 `.vv-agent-fork-retention-<filename-digest>.<bucket>` next to the main database.

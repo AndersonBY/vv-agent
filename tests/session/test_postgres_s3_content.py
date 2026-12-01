@@ -28,12 +28,19 @@ from vv_agent.kernel._content import (
     TombstoneState,
     WrappedDataKey,
 )
-from vv_agent.kernel._content_runtime import SessionContentWriter, _ContentSessionStoreAdapter
+from vv_agent.kernel._content_runtime import (
+    SessionContentWriter,
+    _ContentSessionStoreAdapter,
+    _root_content_publication,
+    content_runtime_binding_for,
+)
+from vv_agent.kernel._external_content import _SQLiteObjectContent
 from vv_agent.kernel._hydration import MissingContent
 from vv_agent.kernel._sql import SQLStore
 from vv_agent.kernel._store import Conflict, Lease, LeaseLost
 from vv_agent.model import ScriptedModelProvider
 from vv_agent.session import _postgres_allocation_journal
+from vv_agent.session._fork_retention import fork_source_fence
 from vv_agent.session._postgres_allocation_journal import (
     JournalRole,
     PostgresAllocationJournal,
@@ -51,6 +58,7 @@ from vv_agent.session.postgres import PostgresContentStore, PostgresStore
 from vv_agent.session.projection import hydrate_record_payload, hydration_for_session_store
 from vv_agent.session.records import InboxItem
 from vv_agent.session.s3_content import CiphertextTemporarilyUnavailable, S3ProcessTransport
+from vv_agent.session.sqlite import SQLiteContentStore, SQLiteStore
 from vv_agent.session.surfaces import SessionDriver
 from vv_agent.tools.function import function_tool
 from vv_agent.types import LLMResponse, ToolCall
@@ -1497,6 +1505,166 @@ def test_signed_postgres_deletion_preserves_uncertain_object_inventory(object_pr
             with pytest.raises(KeyUnavailable):
                 provider.unwrap(TENANT, "root", key)
             assert _pending_publication(path) is None
+
+
+def _age_object_retention(driver, scoped, session_id):
+    with _root_content_publication(driver.store, ("retention-fixture", session_id)) as tx:
+        for consumer in ("events", "app_server", "traces"):
+            batch = tx.consumer_batch(session_id, consumer)
+            assert batch is not None
+            tx.ack(batch)
+        for table in ("sk_session", "sk_commit"):
+            scoped._rows(f"UPDATE {table} SET created_ms=1 WHERE session_id=%s", (session_id,))
+
+
+def _wait_for_retention_pins(journal, clock_ms, tenant_id, session_id):
+    keys = journal.scoped_key_intents(tenant_id, (session_id,))
+    allocations = journal.scoped_allocations(tenant_id, (session_id,))
+    expires = max(item.pin_until_ms for item in (*keys, *allocations))
+    Event().wait(max(0, expires - clock_ms(0) + 10) / 1_000)
+
+
+def _object_retention(store, content, driver, storage, journal, clock_ms, inspector, bucket, *, erase=None):
+    scoped = store._scoped(driver.tenant_id)
+    driver.create("expired", "/expired")
+    driver.create("neighbor", "/neighbor")
+    _age_object_retention(driver, scoped, "expired")
+    actor = Principal.from_dict(scoped.read("expired", limit=1).records[0].record.payload["principal"])
+    deletion = SessionDeletionStore(store, content)
+    sweep = partial(deletion.forget_expired_sessions, driver.tenant_id, retention_days=1, actor=actor, authorize=lambda *_: True)
+    allocations = journal.scoped_allocations(driver.tenant_id, ("expired",))
+    assert allocations and all(item.put_confirmed for item in allocations)
+    root_objects = {storage._key(item.allocation_id) for item in allocations}
+    assert sweep() == ((), None)
+    assert scoped._tombstone("expired") is None
+    _wait_for_retention_pins(journal, clock_ms, driver.tenant_id, "expired")
+    receipts, after = sweep() if erase is None else erase(sweep)
+    assert after is None and [(r.session_ids, r.authenticity) for r in receipts] == [(("expired",), "signed")]
+    tombstone = deletion.read_skeleton(driver.tenant_id, "expired").tombstone
+    assert tombstone is not None and tombstone.state is TombstoneState.COMPLETE
+    assert not journal.scoped_allocations(driver.tenant_id, ("expired",))
+    objects = {entry["Key"] for entry in inspector.list_objects_v2(Bucket=bucket)["Contents"]}
+    assert objects and not objects.intersection(root_objects)
+    assert scoped.read("neighbor", limit=1).records
+    assert sweep() == ((), None)
+    return sweep, scoped
+
+
+@pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
+def test_retention_erases_only_a_stale_postgres_object_root(object_primary, publication_authority, monkeypatch):
+    monkeypatch.setattr("vv_agent.kernel._external_content._ALLOCATION_PIN_MS", 8_000)
+    _, dsn, _, provider, objects, upload, inspector, bucket = object_primary
+    journal = objects.journal._key_retirement_journal
+    issuer = objects.objects._issuer
+    with (
+        PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store,
+        closing(SessionDriver(store=store)) as driver,
+    ):
+        store.configure_input_admission(Ed25519LedgerSigner("retention-fixture", Ed25519PrivateKey.generate()))
+
+        def erase(sweep):
+            release = issuer.release_erased_owners
+
+            def lose_settlement(*args):
+                release(*args)
+                raise ContentUnavailable("fixture lost completion settlement")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(issuer, "release_erased_owners", lose_settlement)
+                with pytest.raises(ContentUnavailable, match="lost completion settlement"):
+                    sweep()
+            tombstone = store._tombstone("expired")
+            assert tombstone is not None and tombstone.state is TombstoneState.COMPLETE
+            assert objects.pending_key_retirement() == ("expired", tombstone.signature)
+            receipts = sweep()
+            assert store._tombstone("expired") == tombstone
+            assert _pending_publication(publication_authority["path"]) is None
+            return receipts
+
+        sweep, scoped = _object_retention(
+            store,
+            PostgresContentStore(store, provider),
+            driver,
+            objects.objects,
+            journal,
+            objects.journal._pin_until_ms,
+            inspector,
+            bucket,
+            erase=erase,
+        )
+        _age_object_retention(driver, scoped, "neighbor")
+        driver.create("app-source", "/app-source", attributes={"app_server": {}})
+        _age_object_retention(driver, scoped, "app-source")
+        upload.fail = True
+        with pytest.raises(CiphertextTemporarilyUnavailable):
+            driver.push("neighbor", InboxItem("unknown-put", "user", {"content": "unconfirmed fixture"}))
+        upload.fail = False
+        _wait_for_retention_pins(journal, objects.journal._pin_until_ms, TENANT, "neighbor")
+        assert any(not item.put_confirmed for item in journal.scoped_allocations(TENANT, ("neighbor",)))
+        pending = _pending_publication(publication_authority["path"])
+        assert pending is not None
+        assert sweep() == ((), None)
+        assert _pending_publication(publication_authority["path"]) == pending
+        assert scoped._tombstone("neighbor") is None
+        assert scoped._tombstone("app-source") is None
+        assert scoped.read("neighbor", limit=1).records
+
+
+def test_retention_erases_only_a_stale_sqlite_object_root(rustfs, rustfs_policy, tmp_path, monkeypatch):
+    monkeypatch.setattr("vv_agent.kernel._external_content._ALLOCATION_PIN_MS", 8_000)
+    bucket, _, inspector = rustfs
+    upload, policy, _ = rustfs_policy
+    issuer_path = tmp_path / "authority" / "issuer.sqlite"
+    issuer_path.parent.mkdir(mode=0o700)
+    journal_path = tmp_path / "journal.sqlite"
+    with (
+        closing(LocalKeyProvider(b"r" * 32, state_path=tmp_path / "key.sqlite")) as provider,
+        SQLiteStore.s3_standalone(
+            str(tmp_path / "primary.sqlite"),
+            journal_path=journal_path,
+            namespace="retention-fixture",
+            bucket=bucket,
+            transport=upload,
+            key_provider=provider,
+            provision=True,
+            allocation_issuer_path=issuer_path,
+            allocation_policy_transport=policy,
+        ) as store,
+        closing(SessionDriver(store=store)) as driver,
+    ):
+        store.configure_input_admission(Ed25519LedgerSigner("retention-fixture", Ed25519PrivateKey.generate()))
+        binding = content_runtime_binding_for(store)
+        assert binding is not None and isinstance(binding._object_content, _SQLiteObjectContent)
+        objects = binding._object_content
+
+        def erase(sweep):
+            with fork_source_fence(driver.store, "expired") as still_live:
+                assert still_live is not None
+                assert sweep() == ((), None)
+                assert store._tombstone("expired") is None
+            return sweep()
+
+        sweep, scoped = _object_retention(
+            store,
+            SQLiteContentStore(store, provider),
+            driver,
+            objects.objects,
+            objects.journal,
+            objects.journal._pin_until_ms,
+            inspector,
+            bucket,
+            erase=erase,
+        )
+        _age_object_retention(driver, scoped, "neighbor")
+        upload.fail = True
+        with pytest.raises(CiphertextTemporarilyUnavailable):
+            driver.push("neighbor", InboxItem("unknown-put", "user", {"content": "unconfirmed fixture"}))
+        upload.fail = False
+        _wait_for_retention_pins(objects.journal, objects.journal._pin_until_ms, driver.tenant_id, "neighbor")
+        assert any(not item.put_confirmed for item in objects.journal.scoped_allocations(driver.tenant_id, ("neighbor",)))
+        assert sweep() == ((), None)
+        assert scoped._tombstone("neighbor") is None
+        assert scoped.read("neighbor", limit=1).records
 
 
 @pytest.mark.parametrize("object_primary", ["retirement"], indirect=True)

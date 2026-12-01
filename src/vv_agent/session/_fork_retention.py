@@ -59,8 +59,8 @@ def fork_source_fence(store: SessionStore, session_id: str) -> Iterator[Callable
         yield None
         return
     install = scoped._object_installation()
-    if install is None or install[1] is not None:
-        yield None  # Automatic retention supports only installed inline SQL stores.
+    if install is None or (install[1] is not None and getattr(scoped, "_current_issuer", None) is None):
+        yield None  # Object fork sources need the guard only on enrolled SQLite installations.
         return
     with scoped._connection_lock:
         if scoped._transaction_in_progress():

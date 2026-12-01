@@ -321,6 +321,7 @@ class _PostgresObjectContent(_ObjectContent[_PostgresContentJournal]):
     reserve_key_retirement: Callable[[str, str, str, str], Callable[[], None]] | None = None
     root_model_turns: bool = False
     reserve_orphan_cleanup: Callable[[bytes, bool], Callable[[], None] | None] | None = None
+    pending_key_retirement: Callable[[], tuple[str, str] | None] | None = None
 
 
 @dataclass(frozen=True, slots=True)
