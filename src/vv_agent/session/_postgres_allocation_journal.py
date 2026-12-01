@@ -1077,4 +1077,8 @@ class PostgresObjectJournal:
         return self._scope._live_allocation_ms(expected)
 
     def _complete_put(self, expected: Allocation) -> int | None:
-        return self._binder._complete_put(expected)
+        try:
+            return self._binder._complete_put(expected)
+        except ContentUnavailable:
+            # The caller already has the S3 acknowledgment. Only the journal commit can be uncertain here.
+            return self._scope._live_allocation_ms(replace(expected, put_confirmed=True))

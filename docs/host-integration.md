@@ -1020,10 +1020,13 @@ independent activation authority. See the
 The supported producer paths are signed level-one root creation and immediate
 root user input. Ciphertext publication uses a tenant advisory lock and the
 owning SQL transaction's persistence deadline. It requires a durable journal
-acknowledgment before publishing a locator. Retained reads use store-owned
-SQL snapshots to check the owner and key lifecycle, with no SQL transaction
-held during the ciphertext fetch. The final read snapshot also rechecks
-activation. Worker, child, and generic host transaction writes reject object mode.
+acknowledgment before publishing a locator. If the journal commit reply is
+lost after an acknowledged S3 write, the same invocation can verify its exact
+confirmed binding while the pin and write fence remain live. Retained reads
+use store-owned SQL snapshots to check the owner and key lifecycle, with no SQL
+transaction held during the ciphertext fetch. The final read snapshot also
+rechecks activation. Worker, child, and generic host transaction writes reject
+object mode.
 
 If root creation fails after allocating an exact key, PostgreSQL retains the
 key intent even after a confirmed SQL rollback. A retry with the same root ID

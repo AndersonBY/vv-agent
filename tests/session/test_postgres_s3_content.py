@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import os
 import sqlite3
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from functools import partial
 from hashlib import sha256
+from time import monotonic_ns
 from uuid import uuid4
 
 import pytest
@@ -842,6 +843,91 @@ def test_registered_postgres_publication_settles_only_after_owning_commit(object
             driver.push("root", InboxItem("late", "user", {"content": "must stay fenced"}))
         assert _pending_publication(path) is None
         assert inspector.list_objects_v2(Bucket=bucket)["Contents"] == before
+
+
+@pytest.mark.parametrize("object_primary", ["retirement"], indirect=True)
+@pytest.mark.parametrize("cut", ["confirmed", "unconfirmed", "changed_claim", "unreadable", "expired"])
+def test_registered_postgres_recovers_lost_put_receipt_commit_reply(object_primary, publication_authority, monkeypatch, cut):
+    import psycopg
+
+    _, dsn, _, provider, objects, transport, _, _ = object_primary
+    path = publication_authority["path"]
+    journal = objects.journal
+    complete = journal._binder._complete_put
+    observe = journal._scope._live_allocation_ms
+    execute = transport.execute
+    original_transaction = psycopg.Connection.transaction
+    writes = []
+    receipts = []
+    checks = []
+    clock_offset = 0
+
+    def capture_put(request, **kwargs):
+        response = execute(request, **kwargs)
+        if request.operation == "put_object":
+            assert response.status == 200
+            writes.append((request.key, request.if_match))
+        return response
+
+    @contextmanager
+    def lose_commit_reply(connection, *args, **kwargs):
+        with original_transaction(connection, *args, **kwargs):
+            yield
+            if cut == "unconfirmed":
+                raise psycopg.errors.ConnectionFailure("fixture interrupted the commit")
+        raise psycopg.errors.ConnectionFailure("fixture lost the commit response")
+
+    def interrupt_confirmation(expected):
+        nonlocal clock_offset
+        assert len(writes) == 2 and writes[-1][1] == expected.reservation_etag
+        receipts.append(expected)
+        with monkeypatch.context() as patch, pytest.raises(ContentUnavailable) as interrupted:
+            patch.setattr(psycopg.Connection, "transaction", lose_commit_reply)
+            complete(expected)
+        readback = journal._scope.get(expected.allocation_id)
+        assert readback == replace(expected, put_confirmed=cut != "unconfirmed")
+        if cut == "changed_claim":
+            assert journal._key_retirement_journal.claim_bound(readback) is not None
+        if cut == "expired":
+            clock_offset = 10_000_000_000
+        raise interrupted.value
+
+    def observe_confirmation(expected):
+        if expected.put_confirmed:
+            checks.append(expected)
+            if cut == "unreadable":
+                raise ContentUnavailable("fixture scope connection unavailable")
+        return observe(expected)
+
+    with (
+        PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store,
+        closing(SessionDriver(store=store)) as driver,
+    ):
+        store.configure_input_admission(Ed25519LedgerSigner("fixture", Ed25519PrivateKey.generate()))
+        driver.create("root", "/fixture")
+        item = InboxItem("lost-journal-reply", "user", {"content": "already acknowledged by S3"})
+        with monkeypatch.context() as patch:
+            patch.setattr(transport, "execute", capture_put)
+            patch.setattr(journal._binder, "_complete_put", interrupt_confirmation)
+            patch.setattr(journal._scope, "_live_allocation_ms", observe_confirmation)
+            patch.setattr(objects.objects, "_monotonic_ns", lambda: monotonic_ns() + clock_offset)
+            if cut == "confirmed":
+                assert not driver.push("root", item).replayed
+            else:
+                with pytest.raises(CiphertextTemporarilyUnavailable):
+                    driver.push("root", item)
+
+        (expected,) = receipts
+        assert checks == [replace(expected, put_confirmed=True)]
+        assert len(writes) == 2 and writes[0] == (writes[1][0], None)
+        if cut == "confirmed":
+            assert _pending_publication(path) is None
+            (stored,) = store.peek_inbox("root")
+            ref = ContentRef.from_dict(stored.item.payload["content"])
+            assert driver.read_input_content("root", item.input_id, ref) == item.payload["content"]
+        else:
+            assert not store.peek_inbox("root")
+            assert _pending_publication(path) == '["session/input","root","lost-journal-reply"]'
 
 
 @pytest.mark.parametrize("object_primary", ["generation"], indirect=True)
