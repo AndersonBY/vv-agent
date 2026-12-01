@@ -1,0 +1,86 @@
+# PostgreSQL object restore authority proposal
+
+The PostgreSQL S3 development activation is scoped to the live provisioning
+owner, the original key provider and its authenticated tenant. Restarting or
+restoring the PostgreSQL primary, allocation journal or provider state requires
+an independent activation authority.
+
+Contract 41.0.5 supplies an independently retained `expected_head` for a
+session's signed ledger. A lost ciphertext acknowledgement can leave journal
+state after the SQL transaction rolls back. A provider can also retire an exact
+key before the journal confirms retirement. Both events can leave the session
+head unchanged. The primary installation ID, journal identity and provider
+instance ID survive copying and cannot establish the current generation.
+
+## Proposed host boundary
+
+The host acquires an exclusive restore fence for one installation and tenant
+from an authority outside the primary, journal, provider and object backup
+domains. The authority supplies the latest signed activation manifest for that
+scope. Its trusted public key and latest generation come from host
+configuration and the independent authority. The authority issues generations
+monotonically, accounts for unresolved writes, and prevents stale manifests
+from becoming current again. A valid signature establishes who issued a
+manifest. The current authority generation establishes whether it can still
+authorize activation.
+
+A manifest uses a closed versioned canonical encoding and binds one generation
+to all of the following evidence.
+
+- The primary installation and tenant, storage format and binding digest, and
+  the complete inventory of signed session heads, admitted inputs, tombstones,
+  key envelopes and content ownership links for that scope. The SDK verifies
+  the ledger, ingestion and tombstone signatures against separately retained
+  public keys.
+- The journal identity, namespace and authoritative state digest or
+  non-regressing checkpoint. Evidence covers allocation ownership, anonymous
+  reservations and deletion claims, key intents, and terminal outcomes.
+- The provider instance and authoritative inventory or non-regressing
+  checkpoint for exact-key allocation and retirement. Retirements recorded in
+  the journal must match the provider's terminal evidence for the same key and
+  owner. Pending or unknown outcomes remain fenced.
+- The object endpoint, bucket and namespace and verified ciphertext versions
+  or authenticated body digests for the journal's relevant allocations.
+  Mutable object names and successful listing do not establish currentness.
+
+The authority takes evidence under a fence shared by every writer that can
+change it, including cleanup and provider operations. Begin with an isolated
+journal and object namespace dedicated to the authenticated tenant so this
+fence covers anonymous reservations as well. The authority retains independently
+observed lifecycle advances or unresolved outcomes before issuing another
+manifest. Where any participant cannot supply the evidence or enforce the
+fence, the host cannot activate that snapshot.
+
+The SDK verifies the exact manifest against the candidate components while the
+fence is held. The authority binds the fence to the specific live restore
+target with an activation identity issued outside the backups. Copies with the
+same data and logical IDs cannot reuse that identity. The fence prevents
+another generation or writer from taking over before all prior writes have
+committed or rolled back. Revalidate it at activation and before the owning SQL
+commit. A check that releases its exclusion before COMMIT leaves a race. Keep
+the existing live primary and tenant advisory checks as local fences. Stale
+generation, missing authority, indeterminate evidence, insufficient fence
+lifetime, or any component mismatch rejects before activation or rolls back
+publication. External outcomes with an unknown acknowledgement stay pending
+under their original identities.
+
+Initially, this could authorize tenant-scoped retained reads and the existing
+signed level-one root creation and immediate user input paths. Worker, generic
+transaction, child and cleanup operations would require separate authorization
+and evidence.
+
+## Acceptance
+
+- Independently advance only the journal after a lost object acknowledgement
+  and only the provider after a retirement. The same valid primary head still
+  verifies. Each stale component, and an entirely stale set with matching
+  installation IDs, is rejected before binding.
+- Swap each component individually across snapshots or tenants. Reject an
+  older correctly signed manifest, an untrusted signer, and an unavailable
+  current authority.
+- Race fence loss or a superseding generation against staged publication.
+  Verify the SQL admission is absent, any unknown external effects remain
+  fenced, and two snapshots cannot concurrently act as the current primary.
+- On one verified current set, open a new tenant connection through the
+  proposed host API, read eligible retained content, and publish one signed
+  immediate input. Verify all existing restricted paths still reject.

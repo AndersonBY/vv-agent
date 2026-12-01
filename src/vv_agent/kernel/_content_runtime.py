@@ -324,7 +324,7 @@ def _verify_content_binding(root: object, binding: ContentRuntimeBinding) -> Non
     objects = binding._object_content
     if isinstance(root, PostgresStore):
         if isinstance(objects, _PostgresObjectContent):
-            objects.check_activation(root)
+            objects.check_activation(root, binding.key_provider)
             digest = objects.verify_installation(objects.journal.identity.database_id, binding.key_provider)
             root._verify_object_journal(objects.journal, digest)
         elif objects is not None:
@@ -1103,7 +1103,7 @@ class _ContentSessionStoreAdapter:
             content_digest=objects._binding_digest(),
             deadline_ns=clock_ns() + 5_000_000_000,
             clock_ns=clock_ns,
-            check_activation=lambda: objects.check_activation(root),
+            check_activation=lambda: objects.check_activation(root, self._binding.key_provider),
         ) as (tx, fence):
             adapter = _ContentSessionTxAdapter(tx, self._binding, check_publication=fence)
             try:

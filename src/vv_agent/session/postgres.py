@@ -160,7 +160,10 @@ class PostgresStore(CorePostgresStore, SQLStore):
         owner_pid = self.connection.info.backend_pid
         owner_key = (secrets.randbits(31), secrets.randbits(31))
 
-        def check_activation(store: CorePostgresStore) -> None:
+        def check_activation(store: CorePostgresStore, provider: KeyProvider) -> None:
+            # A provider snapshot preserves the instance ID.
+            if provider is not key_provider:
+                raise ContentUnavailable("PostgreSQL object activation requires the original key provider")
             if (
                 self.connection.closed
                 or store._object_primary_epoch() != epoch
@@ -180,7 +183,7 @@ class PostgresStore(CorePostgresStore, SQLStore):
     def s3_tenant_standalone(
         cls, conninfo: str, *, objects: _PostgresObjectContent, key_provider: LocalKeyProvider
     ) -> Iterator[PostgresStore]:
-        """Attach a tenant connection to a live development activation."""
+        """Attach a tenant connection using the provider held by a live development activation."""
         from vv_agent.kernel._content_runtime import bind_content_runtime
 
         with cls.tenant_standalone(conninfo, tenant_id=objects.journal.tenant_id) as store:

@@ -845,12 +845,14 @@ The binder, scope and key-intent roles are each bound to the tenant. Construct
 `journal` argument. The [PostgreSQL and S3 integration fixture](../tests/session/test_postgres_s3_content.py)
 shows the provisioning order and role bindings. Pass the returned activation to
 `PostgresStore.s3_tenant_standalone(...)` after installing the matching tenant
-login. Keep the original owner connection open during this isolated development
-run. Each activation check verifies the provisioning backend still holds its
-session advisory lock. Publication checks it again after staging and before
+login. Keep the original owner connection and key provider open during this
+isolated development run. New tenant connections use the same provider object.
+Each activation check verifies the provider and the provisioning backend's
+session advisory lock. Publication checks them again after staging and before
 commit. The binding also checks the primary database and schema, server start
-time, tenant, journal, endpoint, bucket and exact key provider. Recovery or restart
-requires a separately verified activation procedure.
+time, tenant, journal, endpoint and bucket. Recovery or restart requires an
+independent activation authority. See the
+[restore authority proposal](design/postgres-object-restore-authority.md).
 
 The supported producer paths are signed level-one root creation and immediate
 root user input. Ciphertext publication uses a tenant advisory lock and the

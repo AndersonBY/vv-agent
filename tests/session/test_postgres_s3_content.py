@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 from contextlib import closing
 from dataclasses import replace
 from functools import partial
@@ -282,6 +283,44 @@ def test_postgres_s3_activation_ends_when_primary_owner_backend_exits(object_pri
 
             assert not store._rows("SELECT session_id FROM sk_session WHERE session_id='late'")
             assert not objects.journal.key_intents_for_admission(TENANT, "late", "late", "session/create")
+            assert inspector.list_objects_v2(Bucket=bucket)["Contents"] == before
+
+
+def test_postgres_s3_activation_rejects_provider_snapshot_with_current_signed_head(object_primary, tmp_path):
+    owner, dsn, _, provider, objects, _, inspector, bucket = object_primary
+    snapshot_path = tmp_path / "old-provider.sqlite"
+    signer = Ed25519LedgerSigner("ephemeral-ledger", Ed25519PrivateKey.generate())
+    with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
+        store.configure_input_admission(signer)
+        with closing(SessionDriver(store=store)) as driver:
+            driver.create("root", "/fixture")
+            record = store.read("root", limit=1).records[0].record
+            workspace = ContentRef.from_dict(record.payload["workspace"])
+            assert driver.read_record_content("root", 1, workspace, slot=SESSION_WORKSPACE) == "/fixture"
+            expected_head = store.verify_ledger("root")
+            (intent,) = objects.journal.key_intents_for_admission(TENANT, "root", "root", "session/create")
+            assert provider._verify_exact_retirement(intent.intent) is None
+            with closing(sqlite3.connect(snapshot_path)) as snapshot:
+                provider._state_connection().backup(snapshot)
+
+            # An acknowledged provider retirement can precede journal confirmation.
+            retired = provider._retire_exact_key(intent.intent)
+            assert retired.evidence_id is not None
+            assert provider._verify_exact_retirement(intent.intent) == retired.evidence_id
+            assert store.verify_ledger("root", expected_head=expected_head) == expected_head
+            with pytest.raises(KeyUnavailable):
+                driver.read_record_content("root", 1, workspace, slot=SESSION_WORKSPACE)
+            before = inspector.list_objects_v2(Bucket=bucket)["Contents"]
+
+            with closing(LocalKeyProvider(b"p" * 32, state_path=snapshot_path)) as stale:
+                assert stale._exact_key_provider_instance_id() == objects.provider_instance_id
+                assert stale._verify_exact_retirement(intent.intent) is None
+                assert not owner.connection.closed
+                with (
+                    pytest.raises(ContentUnavailable, match="original key provider"),
+                    PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=stale),
+                ):
+                    pytest.fail("a stale key-provider snapshot acquired the live PostgreSQL activation")
             assert inspector.list_objects_v2(Bucket=bucket)["Contents"] == before
 
 
