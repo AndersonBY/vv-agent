@@ -4,6 +4,7 @@ import json
 from copy import deepcopy
 from dataclasses import replace
 from threading import Event, Thread
+from time import monotonic, sleep
 from typing import Any
 
 import pytest
@@ -1002,7 +1003,25 @@ def test_cancellation_descendant_control_result_events_parity(store, database, t
         assert handle.result(timeout=30).completion_reason == CompletionReason.CANCELLED
         turns = wait_for_sdk_child_turns(handle, count=1, ready=lambda turn: turn.ended)
         assert all(turn.cancelled for turn in turns.values())
-        handle.kernel._worker.wait_idle(timeout=30)
+        (child_id,) = turns
+        # Child terminal delivery can schedule a new audit drive after the parent is idle.
+        deadline = monotonic() + 30
+        while True:
+            state, parent_rows, _ = handle.kernel.store.read_state(handle.session_id)
+            delivered = [
+                row
+                for row in parent_rows
+                if row.record.kind == "input_applied"
+                and (child_result := row.record.payload["input"])["kind"] == "child_result"
+                and child_result["payload"]["session_id"] == child_id
+            ]
+            if delivered:
+                break
+            assert monotonic() < deadline, "parent did not audit the child terminal result"
+            sleep(0.02)
+        (delivery,) = delivered
+        assert state is not None and delivery.seq > state.terminal_seq
+        assert delivery.record.payload["disposition"] in {"applied", "noop"}
         sdk_events = list(handle.events())
         assert handle.state().cancelled
         assert [e.type for e in sdk_events].count("tool_call_started") == 1
