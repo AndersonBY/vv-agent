@@ -471,7 +471,7 @@ def _read_sqlite_object_json(
     root = _root_store(store)
     if isinstance(root, SQLiteStore):
         with root._connection_lock:
-            if root.connection.in_transaction:
+            if root._transaction_in_progress():
                 raise RuntimeError("retained SQLite object reads require a connection outside a caller transaction")
     durable = cast(_ValidatedDurableContentStore, durable_content_store(store))
     # The frame checks the link before GET and rechecks lifecycle before returning plaintext.
