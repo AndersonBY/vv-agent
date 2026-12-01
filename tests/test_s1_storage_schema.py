@@ -224,7 +224,9 @@ def test_sqlite_installs_complete_s1_schema_and_reopens(tmp_path):
         assert settings == [(1, "S1", 1)]
         installation = store._object_installation()
         assert installation is not None and len(installation[0]) == 64 and installation[1] is None
-        assert _sqlite._schema_fingerprint(store.connection) == _sqlite.SCHEMA_FINGERPRINT
+        version, objects = _sqlite._schema_catalog(store.connection)
+        assert version == _sqlite.SCHEMA_VERSION
+        assert _sqlite._schema_fingerprint(objects) == _sqlite.SCHEMA_FINGERPRINT
 
         actual_tables = {
             row[0]
@@ -315,6 +317,30 @@ def test_sqlite_schema_fingerprint_rejects_changed_check(tmp_path):
 
     with pytest.raises(ValueError, match="unsupported session SQLite schema version"), sqlite_store(path):
         pass
+
+
+def test_sqlite_open_observes_a_complete_catalog_during_installation(tmp_path, monkeypatch):
+    path = tmp_path / "concurrent-install.sqlite"
+    read_catalog = _sqlite._schema_catalog
+    observed = []
+
+    with sqlite_store(path) as installer:
+
+        def observe(connection):
+            result = read_catalog(connection)
+            if connection is installer.connection and connection.in_transaction:
+                with sqlite_store(path) as reader:
+                    observed.append(read_catalog(reader.connection))
+            return result
+
+        monkeypatch.setattr(_sqlite, "_schema_catalog", observe)
+        installer.install_schema()
+
+    assert observed == [(0, [])]
+    with sqlite_store(path) as reopened:
+        version, objects = read_catalog(reopened.connection)
+        assert version == _sqlite.SCHEMA_VERSION
+        assert _sqlite._schema_fingerprint(objects) == _sqlite.SCHEMA_FINGERPRINT
 
 
 @pytest.mark.parametrize("version", [1, 3, 5])

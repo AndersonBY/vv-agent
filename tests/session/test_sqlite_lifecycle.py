@@ -106,7 +106,10 @@ def test_existing_database_heartbeat_connections_skip_journal_configuration_unde
         writer.connection.execute("ROLLBACK")
 
     assert results == [("wal", 2, 250)] * 3
-    assert not [statement for statement in statements if statement.strip().lower() == "pragma journal_mode=wal"]
+    statements = [statement.strip().lower() for statement in statements]
+    assert sum("sqlite_master" in statement for statement in statements) == 3
+    assert sum("from sk_settings" in statement for statement in statements) == 3
+    assert "pragma journal_mode=wal" not in statements
 
 
 @pytest.mark.sqlite_file

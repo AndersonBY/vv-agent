@@ -189,34 +189,32 @@ CREATE INDEX sk_tombstone_state ON sk_tombstone(state,tenant_id,session_id);
 """
 
 
-def _schema_tables(connection: sqlite3.Connection) -> set[str]:
-    return {
-        row[0]
-        for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'sk\\_%' ESCAPE '\\'")
-    }
+def _schema_catalog(connection: sqlite3.Connection) -> tuple[int, list[tuple[str, str, str, str]]]:
+    """Observe the version and stored schema together during first installation."""
 
-
-def _schema_objects(connection: sqlite3.Connection) -> list[tuple[str, str, str, str]]:
-    """Return a deterministic, stored-text schema manifest for fingerprinting."""
-
-    return connection.execute(
-        "SELECT type,name,tbl_name,sql FROM sqlite_master "
-        "WHERE (name LIKE 'sk\\_%' ESCAPE '\\' OR tbl_name LIKE 'sk\\_%' ESCAPE '\\') "
-        "AND type IN ('table','index','trigger','view') AND (type IN ('table','view') OR sql IS NOT NULL) "
-        "ORDER BY type,name"
+    rows = connection.execute(
+        "SELECT version.user_version, schema.type, schema.name, schema.tbl_name, schema.sql "
+        "FROM pragma_user_version AS version LEFT JOIN sqlite_master AS schema ON "
+        "(schema.name LIKE 'sk\\_%' ESCAPE '\\' OR schema.tbl_name LIKE 'sk\\_%' ESCAPE '\\') "
+        "AND schema.type IN ('table','index','trigger','view') "
+        "AND (schema.type IN ('table','view') OR schema.sql IS NOT NULL) "
+        "ORDER BY schema.type,schema.name"
     ).fetchall()
+    return rows[0][0], [row[1:] for row in rows if row[1] is not None]
 
 
-def _schema_fingerprint(connection: sqlite3.Connection) -> str:
-    material = {"version": SCHEMA_FINGERPRINT_VERSION, "objects": _schema_objects(connection)}
+def _schema_fingerprint(objects: list[tuple[str, str, str, str]]) -> str:
+    material = {"version": SCHEMA_FINGERPRINT_VERSION, "objects": objects}
     encoded = json.dumps(material, ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode("utf-8")
     return sha256(encoded).hexdigest()
 
 
-def _schema_is_current(connection: sqlite3.Connection) -> bool:
-    if connection.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+def _schema_is_current(connection: sqlite3.Connection, version: int, objects: list[tuple[str, str, str, str]]) -> bool:
+    if version != SCHEMA_VERSION:
         return False
-    if _schema_tables(connection) != SCHEMA_TABLES or _schema_fingerprint(connection) != SCHEMA_FINGERPRINT:
+    if {name for kind, name, _, _ in objects if kind == "table"} != SCHEMA_TABLES:
+        return False
+    if _schema_fingerprint(objects) != SCHEMA_FINGERPRINT:
         return False
     try:
         settings = connection.execute("SELECT singleton,storage_major,write_level FROM sk_settings").fetchall()
@@ -315,9 +313,8 @@ class SQLiteStore(SQLStore):
             timeout=busy_timeout_ms / 1000,
             check_same_thread=False,
         )
-        version = self.connection.execute("PRAGMA user_version").fetchone()[0]
-        objects = _schema_objects(self.connection)
-        if not _schema_is_current(self.connection) and (version != 0 or objects):
+        version, objects = _schema_catalog(self.connection)
+        if (version != 0 or objects) and not _schema_is_current(self.connection, version, objects):
             self.connection.close()
             raise ValueError("unsupported session SQLite schema version")
         self.connection.execute("PRAGMA foreign_keys=ON")
@@ -465,10 +462,10 @@ class SQLiteStore(SQLStore):
 
     def install_schema(self) -> None:
         with self._connection_lock:
-            version = self.connection.execute("PRAGMA user_version").fetchone()[0]
-            if _schema_is_current(self.connection):
+            version, objects = _schema_catalog(self.connection)
+            if _schema_is_current(self.connection, version, objects):
                 return
-            if version != 0 or _schema_objects(self.connection):
+            if version != 0 or objects:
                 raise ValueError("unsupported session SQLite schema version")
             self.connection.execute("PRAGMA journal_mode=WAL")
             with self._transaction():
@@ -480,7 +477,7 @@ class SQLiteStore(SQLStore):
                     (secrets.token_hex(32),),
                 )
                 self.connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
-                if not _schema_is_current(self.connection):
+                if not _schema_is_current(self.connection, *_schema_catalog(self.connection)):
                     raise ValueError("session SQLite schema fingerprint does not match this runtime")
 
 
