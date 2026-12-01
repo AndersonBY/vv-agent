@@ -162,7 +162,10 @@ and any pending PostgreSQL generation settlement.
 The PostgreSQL S3 restore verifier expects the independent allocation issuer
 to retain the exact parent and signed admission plan of an erased child after
 its primary and journal rows are removed. It verifies that ownership against
-the key provider's retirement evidence and the signed deletion scope.
+the key provider's retirement evidence and the signed deletion scope. The
+private registered PostgreSQL child path reserves one generation for the
+entire subtree and retains a digest of all signed members. Retries use the
+original signed scope and actor, including after SQL commit.
 
 On PostgreSQL with registered S3 content, App Server can create level-one
 root threads, submit an ordinary `turn/start` and fork an ended context using

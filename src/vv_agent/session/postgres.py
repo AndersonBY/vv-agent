@@ -344,7 +344,7 @@ class PostgresStore(CorePostgresStore, SQLStore):
             )
 
         issuer_digest, receipts = storage._issuer._restore_inventory_digest(
-            allocations, tenant_id=tenant_id, erasures=erasures, deadline_ns=call_deadline
+            allocations, tenant_id=tenant_id, erasures=erasures, scope_roots=scope_roots, deadline_ns=call_deadline
         )
         provider_receipts: dict[str, tuple[_ExactKeyIntent, str | None]] = {}
         parents = {}
@@ -465,11 +465,14 @@ class PostgresStore(CorePostgresStore, SQLStore):
         }
         if not sessions.issubset(parent_links):
             raise ContentUnavailable("restore exact key has no primary session")
+        direct_parents = {parent_links[sid][0] for sid in sessions} - {None}
         prefixes = {
-            session_id: self._prefix(session_id, self._head(session_id), require_worker=False) for session_id in sorted(sessions)
+            session_id: self._prefix(session_id, self._head(session_id), require_worker=False)
+            for session_id in sorted(sessions | direct_parents)
         }
         admissions = {}
-        for session_id, prefix in prefixes.items():
+        for session_id in sessions:
+            prefix = prefixes[session_id]
             parent_id, operation_id = parent_links[session_id]
             created = prefix.records[0].record
             if created.kind != "session_created" or (
@@ -572,6 +575,7 @@ class PostgresStore(CorePostgresStore, SQLStore):
         reserve_publication: Callable[[str], Callable[[], None]] | None = None
         reserve_deletion_fence: Callable[[str], Callable[[], None]] | None = None
         reserve_key_retirement: Callable[[str, str, str, str], Callable[[], None]] | None = None
+        reserve_subtree_retirement: Callable[[str, str, str], Callable[[], None]] | None = None
         reserve_orphan_cleanup: Callable[[bytes, bool], Callable[[], None] | None] | None = None
         pending_key_retirement: Callable[[], tuple[str, str] | None] | None = None
         if restore_generation is not None:
@@ -598,6 +602,11 @@ class PostgresStore(CorePostgresStore, SQLStore):
                     return register._reserve_key_retirement(active, session_id, key_id, signature, committed_fence)
 
                 if storage._has_retirement_inventory:
+
+                    def reserve_subtree_retirement(
+                        session_id: str, scope_digest: str, committed_fence: str
+                    ) -> Callable[[], None]:
+                        return register._reserve_subtree_retirement(active, session_id, scope_digest, committed_fence)
 
                     def pending_key_retirement() -> tuple[str, str] | None:
                         return register._pending_key_retirement(active)
@@ -632,6 +641,7 @@ class PostgresStore(CorePostgresStore, SQLStore):
             root_model_turns=restore_generation is not None and storage._has_retirement_inventory,
             reserve_orphan_cleanup=reserve_orphan_cleanup,
             pending_key_retirement=pending_key_retirement,
+            reserve_subtree_retirement=reserve_subtree_retirement,
         )
 
     def _s3_reopen_source_id(self) -> str:

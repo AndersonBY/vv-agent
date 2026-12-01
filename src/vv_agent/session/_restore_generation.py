@@ -231,6 +231,12 @@ class _RestoreGenerationRegister:
         operation_id = canonical_json_bytes(["session/retire-key", session_id, key_id, tombstone_signature]).decode("utf-8")
         return self._reserve_publication(active, operation_id, resume=True, committed_fence=committed_fence)
 
+    def _reserve_subtree_retirement(
+        self, active: _RestoreActivation, session_id: str, scope_digest: str, committed_fence: str
+    ) -> Callable[[], None]:
+        operation_id = canonical_json_bytes(["session/retire-subtree", session_id, scope_digest]).decode("utf-8")
+        return self._reserve_publication(active, operation_id, resume=True, committed_fence=committed_fence)
+
     def _pending_key_retirement(self, active: _RestoreActivation) -> tuple[str, str] | None:
         """Find an exact session and tombstone whose acknowledged SQL commit may still need settlement."""
         with self._transaction() as db:

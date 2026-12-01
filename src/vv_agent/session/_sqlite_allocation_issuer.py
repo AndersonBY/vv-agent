@@ -64,6 +64,11 @@ _CHILD_ERASURE_SCHEMA = """CREATE TABLE scoped_child_erasure (
     parent_session_id TEXT NOT NULL CHECK (length(parent_session_id)>0),
     admission_id TEXT NOT NULL CHECK (length(admission_id)>0)
 ) STRICT"""
+_SUBTREE_ERASURE_SCHEMA = """CREATE TABLE subtree_erasure (
+    scope BLOB PRIMARY KEY NOT NULL CHECK (length(scope)=32),
+    operation BLOB NOT NULL CHECK (length(operation)=32),
+    digest TEXT NOT NULL CHECK (length(digest)=64)
+) STRICT"""
 
 
 def _scope_digest(tenant_id: str, session_id: str) -> bytes:
@@ -72,6 +77,10 @@ def _scope_digest(tenant_id: str, session_id: str) -> bytes:
 
 def _erasure_id(session_id: str, tombstone_signature: str) -> bytes:
     return sha256(canonical_json_bytes([session_id, tombstone_signature])).digest()
+
+
+def _subtree_erasure_digest(members: list[tuple[str, str, str, str, str]]) -> str:
+    return canonical_json_sha256(["vv-agent/S1/s3-subtree-erasure/v1", sorted(members)])
 
 
 def _owner_digests(owner: AllocationOwner) -> tuple[bytes, bytes, bytes]:
@@ -295,7 +304,7 @@ class _SQLiteAllocationIssuer:
                     if not provision:
                         schema = {row[0] for row in connection.execute("SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL")}
                         if self._policy is not None:
-                            schema.discard(_CHILD_ERASURE_SCHEMA)
+                            schema.difference_update((_CHILD_ERASURE_SCHEMA, _SUBTREE_ERASURE_SCHEMA))
                         if schema != self._schema:
                             raise ContentUnavailable("allocation issuer schema does not match")
                         rows = connection.execute("SELECT identity,binding FROM issuer").fetchall()
@@ -428,6 +437,7 @@ class _SQLiteAllocationIssuer:
         *,
         tenant_id: str,
         erasures: dict[str, bytes],
+        scope_roots: dict[str, str],
         deadline_ns: int,
     ) -> tuple[str, dict[str, tuple[str, str, tuple[str, str] | None]]]:
         """Compare all live owner receipts under the host's separate restore fence."""
@@ -468,6 +478,19 @@ class _SQLiteAllocationIssuer:
             children = self._child_erasure_rows(connection)
             if not children.keys() <= scopes.keys():
                 raise ContentUnavailable("restore issuer has orphaned child erasure receipts")
+            subtrees = self._subtree_erasures(connection)
+            if any(_scope_digest(tenant_id, scope_roots[scopes[scope][0]]) not in subtrees for scope in children):
+                raise ContentUnavailable("restore issuer lacks a child erasure scope receipt")
+            members: dict[bytes, list[tuple[str, str, str, str, str]]] = {scope: [] for scope in subtrees}
+            for scope, operation, key_id, _ in receipts:
+                sid = scopes[scope][0]
+                root_scope = _scope_digest(tenant_id, scope_roots[sid])
+                if root_scope in members:
+                    parent, admission = children.get(scope, (sid, "session/create"))
+                    members[root_scope].append((sid, key_id, parent, admission, operation.hex()))
+            for scope, (operation, digest) in subtrees.items():
+                if scope not in scopes or scopes[scope][1] != operation or digest != _subtree_erasure_digest(members[scope]):
+                    raise ContentUnavailable("restore issuer subtree receipt does not match its signed scope")
             evidence = [
                 "vv-agent/S1/s3-restore-issuer/v1",
                 self.identity,
@@ -480,6 +503,10 @@ class _SQLiteAllocationIssuer:
             ]
             if children:
                 evidence.append([[scope.hex(), *owner] for scope, owner in sorted(children.items())])
+            if subtrees:
+                evidence.append(
+                    [[scope.hex(), operation.hex(), digest] for scope, (operation, digest) in sorted(subtrees.items())]
+                )
             digest = canonical_json_sha256(evidence)
             policy.require(None, deadline_ns=deadline_ns)
         return digest, {
@@ -558,6 +585,17 @@ class _SQLiteAllocationIssuer:
         with self._transaction() as connection:
             return self._scope_erasure(connection, scope, operation)
 
+    def erasure_owner_evidence(
+        self, tenant_id: str, session_id: str, operation: bytes
+    ) -> tuple[str, str, tuple[str, str] | None] | None:
+        scope = _scope_digest(tenant_id, session_id)
+        with self._transaction() as connection:
+            evidence = self._scope_erasure(connection, scope, operation)
+            child = self._child_erasure_rows(connection, scope).get(scope)
+            if evidence is None and child is not None:
+                raise ContentUnavailable("external allocation has orphaned child erasure evidence")
+            return None if evidence is None else (*evidence, child)
+
     @staticmethod
     def _child_erasure_rows(connection: sqlite3.Connection, scope: bytes | None = None) -> dict[bytes, tuple[str, str]]:
         if connection.execute("SELECT 1 FROM sqlite_schema WHERE name='scoped_child_erasure'").fetchone() is None:
@@ -565,6 +603,25 @@ class _SQLiteAllocationIssuer:
         query = "SELECT scope,parent_session_id,admission_id FROM scoped_child_erasure"
         rows = connection.execute(query) if scope is None else connection.execute(query + " WHERE scope=?", (scope,))
         return {saved_scope: (parent, admission_id) for saved_scope, parent, admission_id in rows}
+
+    @staticmethod
+    def _subtree_erasures(connection: sqlite3.Connection, scope: bytes | None = None) -> dict[bytes, tuple[bytes, str]]:
+        if connection.execute("SELECT 1 FROM sqlite_schema WHERE name='subtree_erasure'").fetchone() is None:
+            return {}
+        query = "SELECT scope,operation,digest FROM subtree_erasure"
+        rows = connection.execute(query) if scope is None else connection.execute(query + " WHERE scope=?", (scope,))
+        return {saved_scope: (operation, digest) for saved_scope, operation, digest in rows}
+
+    def require_subtree_erasure(self, tenant_id: str, session_id: str, operation: bytes, digest: str, *, terminal: bool) -> None:
+        scope = _scope_digest(tenant_id, session_id)
+        with self._transaction() as connection:
+            observed = self._subtree_erasures(connection, scope).get(scope)
+            if observed == (operation, digest):
+                return
+            if observed is not None or terminal:
+                raise ContentUnavailable("external subtree erasure does not match its signed scope receipt")
+            connection.execute(_SUBTREE_ERASURE_SCHEMA.replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS", 1))
+            connection.execute("INSERT INTO subtree_erasure VALUES (?,?,?)", (scope, operation, digest))
 
     def record_erasure(
         self,
@@ -602,12 +659,15 @@ class _SQLiteAllocationIssuer:
             elif observed != (key_id, evidence_id) or children.get(scope) != child_admission:
                 raise ContentUnavailable("external allocation retirement key evidence changed")
 
-    def release_erased_owners(self, tenant_id: str, session_id: str, operation: bytes) -> None:
+    def release_erased_owners(self, tenant_id: str, session_id: str, operation: bytes, *, owned_only: bool = False) -> None:
         scope = _scope_digest(tenant_id, session_id)
         with self._transaction() as connection:
             if self._scope_erasure(connection, scope, operation) is None:
                 raise ContentUnavailable("external allocation retirement has no terminal storage proof")
-            connection.execute("DELETE FROM allocation_owner WHERE session_scope=? OR admission_scope=?", (scope, scope))
+            connection.execute(
+                "DELETE FROM allocation_owner WHERE session_scope=? OR (NOT ? AND admission_scope=?)",
+                (scope, owned_only, scope),
+            )
 
     def release_erased_allocation(self, allocation_id: bytes) -> None:
         """Release one address after confirmed journal removal under its generation reservation."""

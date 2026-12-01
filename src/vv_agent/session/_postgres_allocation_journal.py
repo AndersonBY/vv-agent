@@ -873,16 +873,18 @@ class PostgresAllocationJournal:
                 == 1
             )
 
-    def release_confirmed_scope(self, intent: _ExactKeyIntent, evidence_id: str, confirmed: tuple[Allocation, ...]) -> None:
+    def release_confirmed_scope(
+        self, intent: _ExactKeyIntent, evidence_id: str, confirmed: tuple[Allocation, ...], *, owned_only: bool = False
+    ) -> None:
         """Remove one retired key and all terminal claims atomically under the caller's primary fence."""
         if self._role != JournalRole("cleanup", intent.tenant_id) or any(
             entry.journal_id != self._identity.journal_id or not entry.put_confirmed or not entry.delete_confirmed
             for entry in confirmed
         ):
             raise ContentCleanupUnavailable("external allocation release requires terminal exact claims")
-        scope = (intent.tenant_id, intent.session_id, intent.session_id)
-        allocation_scope = "tenant_id=%s AND (session_id=%s OR admission_session_id=%s)"
-        key_scope = "tenant_id=%s AND (session_id=%s OR admission_root_id=%s)"
+        scope = (intent.tenant_id, intent.session_id, owned_only, intent.session_id)
+        allocation_scope = "tenant_id=%s AND (session_id=%s OR (NOT %s AND admission_session_id=%s))"
+        key_scope = "tenant_id=%s AND (session_id=%s OR (NOT %s AND admission_root_id=%s))"
         with self._transaction() as connection:
             released = self._allocations(
                 _query_rows(

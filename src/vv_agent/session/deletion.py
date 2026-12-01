@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Literal
 
-from vv_agent.kernel._allocation_journal import Allocation, KeyIntent
+from vv_agent.kernel._allocation_journal import Allocation, AllocationOwner, KeyIntent
 from vv_agent.kernel._canonical_json import canonical_json_bytes, canonical_json_sha256
 from vv_agent.kernel._content import (
     _EXACT_KEY_ID_PREFIX,
@@ -46,9 +46,10 @@ from vv_agent.session._authorization import SessionResourceAuthorization, author
 from vv_agent.session._fork_retention import retention_fence_transaction, try_postgres_retention_fence
 from vv_agent.session._postgres_allocation_journal import PostgresAllocationJournal
 from vv_agent.session._restore_generation import _RestorePublicationBusy
-from vv_agent.session._sqlite_allocation_issuer import _erasure_id
+from vv_agent.session._sqlite_allocation_issuer import _erasure_id, _SQLiteAllocationIssuer, _subtree_erasure_digest
 from vv_agent.session._sqlite_allocation_journal import SQLiteAllocationJournal
 from vv_agent.session.content_store import LocalKeyProvider
+from vv_agent.session.postgres import PostgresStore as SDKPostgresStore
 from vv_agent.session.s3_content import _LOCATOR_VERSION, S3CiphertextStore
 from vv_agent.session.sqlite import SQLiteStore as SDKSQLiteStore
 
@@ -110,6 +111,15 @@ class _ScopeMember:
     head_seq: int
     chain_digest: str | None
     deletion_state: str
+
+
+@dataclass(frozen=True, slots=True)
+class _PostgresErasureMember:
+    operation: bytes
+    owner: _ExactKeyIntent
+    key: KeyIntent | None
+    allocations: tuple[Allocation, ...]
+    evidence_id: str | None
 
 
 class SessionDeletionStore:
@@ -721,6 +731,13 @@ class SessionDeletionStore:
         ):
             raise ContentCleanupUnavailable("PostgreSQL exact key retirement requires a signed tenant root")
 
+        if retention is None and objects.root_model_turns and objects._child_model_turns:
+            if not isinstance(root, SDKPostgresStore) or issuer is None or not isinstance(journal, PostgresAllocationJournal):
+                raise ContentCleanupUnavailable("PostgreSQL subtree erasure requires its registered object primary")
+            return self._delete_registered_postgres_subtree(
+                scoped, root, session_id, actor, authority, operation, objects, provider, journal, issuer
+            )
+
         def check_activation() -> None:
             objects.check_activation(root, provider)
 
@@ -943,6 +960,361 @@ class SessionDeletionStore:
         if unknown_put:
             raise ContentCleanupUnavailable("PostgreSQL deletion inventory has an unconfirmed ciphertext PUT")
         raise ContentCleanupUnavailable("external ciphertext erasure is pending terminal storage evidence")
+
+    def _delete_registered_postgres_subtree(
+        self,
+        scoped: SQLStore,
+        root: SDKPostgresStore,
+        session_id: str,
+        actor: Principal,
+        authority: _Authority,
+        operation: Literal["forget", "purge"],
+        objects: _PostgresObjectContent,
+        provider: LocalKeyProvider,
+        journal: PostgresAllocationJournal,
+        issuer: _SQLiteAllocationIssuer,
+    ) -> DeletionReceipt:
+        storage = objects.objects
+        reserve_fence, reserve_retirement = objects.reserve_deletion_fence, objects.reserve_subtree_retirement
+        if not isinstance(storage, S3CiphertextStore) or reserve_fence is None or reserve_retirement is None:
+            raise ContentCleanupUnavailable("PostgreSQL subtree erasure requires generation reservations")
+        tenant_id, clock = scoped.tenant_id, objects.clock_ns
+        expected = "forgetting" if operation == "forget" else "purging"
+        fence_id = canonical_json_bytes(
+            ["session/deletion-fence", operation, session_id, canonical_json_sha256(actor.to_dict())]
+        ).decode()
+
+        def publication(reserve: Callable[[], Callable[[], None]]):
+            return root._object_publication_atomic(
+                objects.journal,
+                content_digest=objects._binding_digest(),
+                deadline_ns=clock() + 5_000_000_000,
+                clock_ns=clock,
+                check_activation=lambda: objects.check_activation(root, provider),
+                reserve_publication=reserve,
+            )
+
+        args = (tenant_id, session_id)
+        state = scoped._rows("SELECT deletion_state FROM sk_session WHERE tenant_id=%s AND session_id=%s", args)
+        terminal_state = [("forgotten",)] if operation == "forget" else []
+        if state not in ([(expected,)], terminal_state):
+            with publication(lambda: reserve_fence(fence_id)) as (tx, _):
+                scope = scoped._deletion_scope(session_id)
+                for row in scope:
+                    existing = scoped._tombstone(row.session_id, for_update=True)
+                    if existing is not None and (existing.actor, existing.scope_root_session_id) != (actor, session_id):
+                        raise ContentCleanupUnavailable("PostgreSQL subtree erasure requires its original signed scope and actor")
+                begin = scoped.begin_forget if operation == "forget" else scoped.begin_purge
+                begin(
+                    session_id,
+                    actor,
+                    bound_signer=authority.bound,
+                    verifier=authority.verifier,
+                    allow_unsigned=False,
+                    _outer_tx=tx,
+                )
+
+        members: tuple[_PostgresErasureMember, ...]
+        scope_digest: str
+
+        def reserve() -> Callable[[], None]:
+            settle = reserve_retirement(session_id, scope_digest, fence_id)
+
+            def settle_subtree() -> None:
+                for item in members:
+                    issuer.release_erased_owners(tenant_id, item.owner.session_id, item.operation, owned_only=True)
+                settle()
+
+            return settle_subtree
+
+        with publication(reserve) as (tx, check_publication), _journal_key_access():
+            scope = scoped._deletion_scope(session_id)
+            state = next((row.deletion_state for row in scope if row.session_id == session_id), None)
+            terminal = state == ("forgotten" if operation == "forget" else None)
+            ids = tuple(row.session_id for row in scope)
+            if terminal and not scope:
+                ids = tuple(
+                    row[0]
+                    for row in scoped._rows(
+                        "SELECT session_id FROM sk_tombstone WHERE tenant_id=%s AND scope_root_session_id=%s ORDER BY session_id",
+                        args,
+                    )
+                )
+                if not ids:
+                    raise Conflict("session not found in tenant")
+            tombstones = self._verify_scope_evidence(
+                scoped,
+                tenant_id,
+                session_id,
+                ids,
+                require_present=bool(scope) or operation == "forget",
+                expected_states={"forgotten" if terminal else expected},
+                require_complete=terminal,
+                authority=authority,
+            )
+            required = TombstoneState.COMPLETE if terminal else TombstoneState.PENDING
+            if any((item.actor, item.scope_root_session_id, item.state) != (actor, session_id, required) for item in tombstones):
+                raise ContentCleanupUnavailable("PostgreSQL subtree erasure requires its original signed scope and actor")
+            admissions = root._restore_key_admissions(set(ids)) if scope else {}
+            members = self._prepare_postgres_subtree_erasure(
+                scoped,
+                objects,
+                provider,
+                journal,
+                issuer,
+                tombstones,
+                admissions,
+                terminal=terminal,
+            )
+            if terminal and not scope:
+                members = self._order_purged_subtree(scoped, session_id, members)
+                ids = tuple(item.owner.session_id for item in members)
+            scope_digest = _subtree_erasure_digest(
+                [
+                    (
+                        item.owner.session_id,
+                        item.owner.key_id,
+                        item.owner.admission_root_id,
+                        item.owner.admission_id,
+                        item.operation.hex(),
+                    )
+                    for item in members
+                ]
+            )
+            root_operation = next(item.operation for item in members if item.owner.session_id == session_id)
+            if terminal:
+                issuer.require_subtree_erasure(tenant_id, session_id, root_operation, scope_digest, terminal=True)
+            with tx._external_call_budget(reserve_ns=250_000_000) as (deadline, deadline_clock):
+
+                def check_fence() -> None:
+                    check_publication()
+                    objects.check_activation(root, provider)
+                    tx._check_external_budget(deadline, deadline_clock)
+
+                transport_deadline = storage._transport_deadline(deadline, deadline_clock)
+                check_fence()
+                storage._require_unversioned(transport_deadline)
+                proven_absent = issuer.require_retired_inventory(
+                    tenant_id,
+                    ids,
+                    tuple(row for item in members for row in item.allocations),
+                    released_journal=tuple(item.owner.session_id for item in members if item.key is None),
+                    deadline_ns=transport_deadline,
+                )
+                if not terminal:
+                    issuer.require_subtree_erasure(tenant_id, session_id, root_operation, scope_digest, terminal=False)
+                for item in members:
+                    check_fence()
+                    if not terminal:
+                        self._erase_postgres_subtree_member(
+                            item,
+                            scoped,
+                            objects,
+                            provider,
+                            journal,
+                            issuer,
+                            proven_absent,
+                            transport_deadline,
+                            check_fence,
+                        )
+                if not terminal:
+                    if journal.scoped_allocations(tenant_id, ids) or journal.scoped_key_intents(tenant_id, ids):
+                        raise ContentCleanupUnavailable("PostgreSQL subtree retained external journal ownership")
+                    if operation == "forget":
+                        scoped.complete_forget(session_id)
+                    elif scoped.complete_purge(session_id) != ids:
+                        raise LedgerIntegrityError("purge completion returned a different session scope")
+                if operation == "forget":
+                    self._verify_forget_outcome(scoped, tenant_id, session_id, ids, authority)
+                else:
+                    self._verify_purge_outcome(scoped, tenant_id, session_id, ids, authority)
+                check_fence()
+        return DeletionReceipt(operation, session_id, ids, authority.authenticity)
+
+    @staticmethod
+    def _order_purged_subtree(
+        scoped: SQLStore, root: str, members: tuple[_PostgresErasureMember, ...]
+    ) -> tuple[_PostgresErasureMember, ...]:
+        parents = {
+            item.owner.session_id: (
+                None if item.owner.admission_root_id == item.owner.session_id else item.owner.admission_root_id
+            )
+            for item in members
+        }
+        depths = {root: 0}
+        root_parent = parents[root]
+        if root_parent is not None and (
+            root_parent in parents
+            or not scoped._rows(
+                "SELECT session_id FROM sk_session WHERE tenant_id=%s AND session_id=%s "
+                "UNION SELECT session_id FROM sk_tombstone WHERE tenant_id=%s AND session_id=%s AND state='complete'",
+                (scoped.tenant_id, root_parent, scoped.tenant_id, root_parent),
+            )
+        ):
+            raise ContentCleanupUnavailable("PostgreSQL purged subtree root lacks its exact parent")
+        for session_id in parents:
+            current = session_id
+            chain = []
+            seen = set()
+            while current not in depths:
+                if current in seen or (parent := parents.get(current)) is None:
+                    raise ContentCleanupUnavailable("PostgreSQL purged subtree has inconsistent child ancestry")
+                seen.add(current)
+                chain.append(current)
+                current = parent
+            for child in reversed(chain):
+                depths[child] = depths[current] + 1
+                current = child
+        return tuple(sorted(members, key=lambda item: (-depths[item.owner.session_id], item.owner.session_id)))
+
+    @staticmethod
+    def _prepare_postgres_subtree_erasure(
+        scoped: SQLStore,
+        objects: _PostgresObjectContent,
+        provider: LocalKeyProvider,
+        journal: PostgresAllocationJournal,
+        issuer: _SQLiteAllocationIssuer,
+        tombstones: tuple[ForgetTombstone, ...],
+        admissions: dict[str, tuple[str, str]],
+        *,
+        terminal: bool,
+    ) -> tuple[_PostgresErasureMember, ...]:
+        tenant_id = scoped.tenant_id
+        ids = tuple(item.session_id for item in tombstones)
+        allocations: dict[str, list[Allocation]] = {sid: [] for sid in ids}
+        keys: dict[str, KeyIntent] = {}
+        for row in journal.scoped_allocations(tenant_id, ids):
+            if row.owner is None or row.owner.session_id not in allocations or not row.put_confirmed:
+                raise ContentCleanupUnavailable("PostgreSQL subtree has unconfirmed or out-of-scope ciphertext")
+            allocations[row.owner.session_id].append(row)
+        for row in journal.scoped_key_intents(tenant_id, ids):
+            sid = row.intent.session_id
+            if sid not in allocations or sid in keys:
+                raise ContentCleanupUnavailable("PostgreSQL subtree has an unexpected journal key")
+            keys[sid] = row
+
+        members = []
+        with provider._try_exact_key_state():
+            for tombstone in tombstones:
+                sid = tombstone.session_id
+                args = tenant_id, sid
+                operation = _erasure_id(sid, tombstone.signature)
+                evidence = issuer.erasure_owner_evidence(tenant_id, sid, operation)
+                sql_keys = scoped._rows(
+                    "SELECT key_id,provider_id,state FROM sk_session_key WHERE tenant_id=%s AND session_id=%s FOR UPDATE", args
+                )
+                key_id = sql_keys[0][0] if sql_keys else evidence[0] if evidence else ""
+                exact_key = keys.get(sid)
+                if (
+                    not key_id.startswith(objects._key_prefix())
+                    or (sql_keys and sql_keys != [(key_id, provider.provider_id, "active")])
+                    or (evidence is not None and evidence[0] != key_id)
+                    or (terminal and (sql_keys or exact_key is not None or allocations[sid]))
+                ):
+                    raise ContentCleanupUnavailable("PostgreSQL subtree exact key does not match its primary")
+                lineage = admissions.get(sid, evidence[2] if evidence else None) or (sid, "session/create")
+                child_admission = lineage if lineage[0] != sid else None
+                if evidence is not None and evidence[2] != child_admission:
+                    raise ContentCleanupUnavailable("PostgreSQL subtree retirement does not match its signed child admission")
+                intent = _ExactKeyIntent(key_id, objects.provider_instance_id, tenant_id, sid, *lineage)
+                retired = provider._verify_exact_retirement(intent, require_owned=True)
+                evidence_id = evidence[1] if evidence is not None else None
+                if evidence is not None and retired != evidence_id:
+                    raise ContentCleanupUnavailable("PostgreSQL subtree retirement does not match its key provider")
+                if exact_key is None:
+                    if evidence is None or allocations[sid]:
+                        raise ContentCleanupUnavailable("PostgreSQL subtree lacks its exact journal key or retirement receipt")
+                elif (
+                    exact_key.intent != intent
+                    or exact_key.state == "reserved"
+                    or (exact_key.state == "allocating" and retired is not None)
+                    or (exact_key.state == "retired" and exact_key.evidence_id != retired)
+                    or (evidence is not None and exact_key.state != "retired")
+                ):
+                    raise ContentCleanupUnavailable("PostgreSQL subtree journal key does not match its signed admission")
+
+                sql_content = scoped._rows(
+                    "SELECT content_id,key_id,object_locator FROM sk_content WHERE tenant_id=%s AND session_id=%s", args
+                )
+                locators: set[tuple[bytes, AllocationOwner]] = set()
+                for content_id, content_key, locator in sql_content:
+                    if (
+                        content_key != key_id
+                        or not isinstance(locator, bytes)
+                        or len(locator) != 33
+                        or not locator.startswith(_LOCATOR_VERSION)
+                    ):
+                        raise ContentCleanupUnavailable("PostgreSQL subtree primary has a malformed exact locator")
+                    locators.add((locator[1:], objects._owner(intent, content_id)))
+                journal_locators = set()
+                for row in allocations[sid]:
+                    if row.owner is None or row.owner != objects._owner(intent, row.owner.content_id):
+                        raise ContentCleanupUnavailable("PostgreSQL subtree ciphertext does not match its signed admission")
+                    if evidence is not None and not row.delete_confirmed:
+                        raise ContentCleanupUnavailable("PostgreSQL subtree retirement retained unconfirmed ciphertext")
+                    journal_locators.add((row.allocation_id, row.owner))
+                if evidence is not None:
+                    issuer.require_erased_locators(tenant_id, sid, locators)
+                elif not locators.issubset(journal_locators):
+                    raise ContentCleanupUnavailable("PostgreSQL subtree primary lacks a confirmed ciphertext locator")
+                members.append(_PostgresErasureMember(operation, intent, exact_key, tuple(allocations[sid]), evidence_id))
+        return tuple(members)
+
+    @staticmethod
+    def _erase_postgres_subtree_member(
+        item: _PostgresErasureMember,
+        scoped: SQLStore,
+        objects: _PostgresObjectContent,
+        provider: LocalKeyProvider,
+        journal: PostgresAllocationJournal,
+        issuer: _SQLiteAllocationIssuer,
+        proven_absent: frozenset[bytes],
+        deadline: int,
+        check_fence: Callable[[], None],
+    ) -> None:
+        owner = item.owner
+        evidence_id = item.evidence_id
+        confirmed = []
+        if evidence_id is None:
+            assert item.key is not None
+            with provider._try_exact_key_state():
+                retired = objects._retire(provider, item.key, journal=journal, check_fence=check_fence)
+                objects._verify_retired_key(provider, retired)
+            evidence_id = retired.evidence_id
+            assert evidence_id is not None
+            for row in item.allocations:
+                check_fence()
+                if row.delete_confirmed and row.allocation_id in proven_absent:
+                    confirmed.append(row)
+                    continue
+                claim = journal.claim_bound(row)
+                if claim is None:
+                    raise ContentCleanupUnavailable("PostgreSQL subtree lost its exact ciphertext claim")
+                issuer.erase_retired_object(row.allocation_id, deadline_ns=deadline)
+                check_fence()
+                confirmed.append(journal.confirm_bound_delete(claim))
+            issuer.record_erasure(
+                owner.tenant_id,
+                owner.session_id,
+                item.operation,
+                key_id=owner.key_id,
+                evidence_id=evidence_id,
+                owned_only=True,
+                child_admission=None
+                if owner.admission_root_id == owner.session_id
+                else (
+                    owner.admission_root_id,
+                    owner.admission_id,
+                ),
+            )
+        else:
+            if any(row.allocation_id not in proven_absent for row in item.allocations):
+                raise ContentCleanupUnavailable("PostgreSQL subtree issuer lacks confirmed ciphertext absence")
+            confirmed.extend(item.allocations)
+        check_fence()
+        journal.release_confirmed_scope(owner, evidence_id, tuple(confirmed), owned_only=True)
+        for table in ("sk_content_link", "sk_content", "sk_session_key"):
+            scoped._rows(f"DELETE FROM {table} WHERE tenant_id=%s AND session_id=%s", (owner.tenant_id, owner.session_id))
 
     def _verify_forget_outcome(
         self,

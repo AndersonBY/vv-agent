@@ -9,7 +9,16 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from vv_agent import Agent, RunConfig
 from vv_agent.kernel._budget_values import RunBudgetLimits
-from vv_agent.kernel._content import ContentRef, ContentUnavailable, Principal, _ExactKeyIntent
+from vv_agent.kernel._content import (
+    ContentCleanupUnavailable,
+    ContentRef,
+    ContentUnavailable,
+    KeyUnavailable,
+    Principal,
+    TombstoneState,
+    WrappedDataKey,
+    _ExactKeyIntent,
+)
 from vv_agent.kernel._content_publication import (
     link_declared_record_content,
     publish_record_content,
@@ -19,11 +28,13 @@ from vv_agent.kernel._content_runtime import SessionContentWriter, _ContentSessi
 from vv_agent.kernel._external_content import _child_admission_id, _PostgresObjectContent
 from vv_agent.model import ScriptedModelProvider
 from vv_agent.session._postgres_allocation_journal import _restore_journal_snapshot
-from vv_agent.session._sqlite_allocation_issuer import _erasure_id
+from vv_agent.session._s3_transport import _S3TransportTimeout
+from vv_agent.session._sqlite_allocation_issuer import _scope_digest, _subtree_erasure_digest
 from vv_agent.session.content_runtime import SESSION_WORKSPACE
 from vv_agent.session.content_store import LocalKeyProvider
+from vv_agent.session.deletion import SessionDeletionStore
 from vv_agent.session.ledger import Ed25519LedgerSigner, Ed25519LedgerVerifier
-from vv_agent.session.postgres import PostgresStore
+from vv_agent.session.postgres import PostgresContentStore, PostgresStore
 from vv_agent.session.records import InboxItem, SessionSpec, digest
 from vv_agent.session.surfaces import SessionDriver
 from vv_agent.types import ToolCall
@@ -260,13 +271,13 @@ def test_registered_postgres_restore_proves_child_ownership_after_subtree_purge(
     import psycopg
 
     owner, dsn, _, provider, objects, _, inspector, bucket = object_primary
+    objects = replace(objects, _child_model_turns=True)
     journal = objects.journal._key_retirement_journal
     issuer = objects.objects._issuer
     assert journal is not None and issuer is not None
     signing_key = Ed25519PrivateKey.generate()
     signer = Ed25519LedgerSigner("child-fixture", signing_key)
     verifier = Ed25519LedgerVerifier({"child-fixture": signing_key.public_key()})
-    child_owner = None
 
     def isolated_host():
         # This fixture holds all backing services and keeps the purge and restore sequential.
@@ -280,44 +291,71 @@ def test_registered_postgres_restore_proves_child_ownership_after_subtree_purge(
         admission_id = _seed_signed_child(driver, monkeypatch)
         parent_creation = store.read("parent", limit=1).records[0].record
         actor = Principal.from_dict(parent_creation.payload["principal"])
-        assert store.begin_purge("parent", actor, bound_signer=signer.bind_key(), verifier=verifier, allow_unsigned=False) == (
-            "child",
-            "parent",
+        child_owner = ("parent", admission_id)
+        child_key = WrappedDataKey(
+            TENANT, "child", *store._one("SELECT key_id,wrapped_key FROM sk_session_key WHERE session_id='child'")
         )
-        # Build the terminal backing state using the real provider, journal and issuer.
-        # Registered production subtree purge remains gated.
-        for session_id in ("child", "parent"):
-            (key,) = journal.scoped_key_intents(TENANT, (session_id,))
-            if session_id == "child":
-                child_owner = ("parent", admission_id)
-                assert (key.intent.admission_root_id, key.intent.admission_id) == child_owner
-            with provider._try_exact_key_state():
-                retired = objects._retire(provider, key, journal=journal, check_fence=isolated_host)
-                assert retired.evidence_id is not None
-                assert provider._verify_exact_retirement(key.intent) == retired.evidence_id
-            allocations = journal.scoped_allocations(TENANT, (session_id,))
-            assert allocations
-            deadline_ns = monotonic_ns() + 20_000_000_000
-            assert not issuer.require_retired_inventory(TENANT, session_id, allocations, deadline_ns=deadline_ns)
-            for allocation in allocations:
-                claim = journal.claim_bound(allocation)
-                assert claim is not None
-                issuer.erase_retired_object(allocation.allocation_id, deadline_ns=deadline_ns)
-                journal.confirm_bound_delete(claim)
-            tombstone = store._tombstone(session_id)
-            assert tombstone is not None
-            operation = _erasure_id(session_id, tombstone.signature)
-            issuer.record_erasure(
-                TENANT,
-                session_id,
-                operation,
-                key_id=key.intent.key_id,
-                evidence_id=retired.evidence_id,
-                child_admission=child_owner if session_id == "child" else None,
-            )
-            journal.release_confirmed_scope(key.intent, retired.evidence_id, journal.scoped_allocations(TENANT, (session_id,)))
-            issuer.release_erased_owners(TENANT, session_id, operation)
-        assert store.complete_purge("parent") == ("child", "parent")
+        owner_keys = tuple(
+            WrappedDataKey(TENANT, *row)
+            for row in store._rows("SELECT session_id,key_id,wrapped_key FROM sk_session_key ORDER BY session_id")
+        )
+        child_head = store.verify_ledger("child")
+        deletion = SessionDeletionStore(store, PostgresContentStore(store, provider))
+        policy = publication_authority["policy"]
+        execute = policy.execute
+        retire = provider._retire_exact_key
+
+        def lose_delete_reply(request, **kwargs):
+            reply = execute(request, **kwargs)
+            if request.operation == "delete_object":
+                assert reply.status == 204
+                raise _S3TransportTimeout(may_have_dispatched=True)
+            return reply
+
+        def lose_provider_retirement_reply(intent):
+            assert retire(intent).evidence_id
+            raise ContentUnavailable("injected provider acknowledgement loss")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(provider, "_retire_exact_key", lose_provider_retirement_reply)
+            with pytest.raises(ContentUnavailable, match="provider acknowledgement loss"):
+                deletion.forget_session(TENANT, "parent", actor=actor)
+        assert _pending_publication(publication_authority["path"]).startswith('["session/retire-subtree","parent",')
+        assert [store._tombstone(sid).state for sid in ("child", "parent")] == [TombstoneState.PENDING] * 2
+
+        with monkeypatch.context() as patch:
+            patch.setattr(policy, "execute", lose_delete_reply)
+            with pytest.raises(ContentUnavailable, match="policy request did not confirm success"):
+                deletion.forget_session(TENANT, "parent", actor=actor)
+        assert _pending_publication(publication_authority["path"]).startswith('["session/retire-subtree","parent",')
+        assert [store._tombstone(sid).state for sid in ("child", "parent")] == [TombstoneState.PENDING] * 2
+        with pytest.raises(KeyUnavailable):
+            provider.unwrap(TENANT, "child", child_key)
+        with pytest.raises(ContentCleanupUnavailable, match="original signed scope and actor"):
+            deletion.forget_session(TENANT, "parent", actor=replace(actor, subject_id="different-actor"))
+        assert deletion.forget_session(TENANT, "parent", actor=actor).session_ids == ("child", "parent")
+        assert deletion.read_skeleton(TENANT, "child").chain_digest == child_head[1]
+        with closing(LocalKeyProvider(b"p" * 32, state_path=provider._state_path)) as restarted_provider:
+            for key in owner_keys:
+                with pytest.raises(KeyUnavailable):
+                    restarted_provider.unwrap(TENANT, key.session_id, key)
+        release = issuer.release_erased_owners
+
+        def lose_purge_settlement(*args, **kwargs):
+            release(*args, **kwargs)
+            raise ContentUnavailable("injected lost settlement after SQL commit")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(issuer, "release_erased_owners", lose_purge_settlement)
+            with pytest.raises(ContentUnavailable, match="lost settlement after SQL commit"):
+                deletion.purge_session(TENANT, "parent", actor=actor)
+        assert not store._rows("SELECT session_id FROM sk_session")
+        assert [store._tombstone(sid).state for sid in ("child", "parent")] == [TombstoneState.COMPLETE] * 2
+        assert _pending_publication(publication_authority["path"]).startswith('["session/retire-subtree","parent",')
+        first = deletion.purge_session(TENANT, "parent", actor=actor)
+        assert first.session_ids == ("child", "parent")
+        assert deletion.purge_session(TENANT, "parent", actor=actor) == first
+        assert _pending_publication(publication_authority["path"]) is None
         assert not store._rows("SELECT session_id FROM sk_session")
         assert not store._rows("SELECT session_id FROM sk_session_key")
         assert not journal.scoped_key_intents(TENANT, ("child", "parent"))
@@ -342,17 +380,34 @@ def test_registered_postgres_restore_proves_child_ownership_after_subtree_purge(
 
         original = collect()
         (receipt,) = receipts.execute("SELECT * FROM scoped_child_erasure").fetchall()
+        (scope_proof,) = receipts.execute("SELECT * FROM subtree_erasure").fetchall()
         assert receipt[1:] == child_owner
         with receipts:
             receipts.execute("DELETE FROM scoped_child_erasure")
-        with pytest.raises(ContentUnavailable, match="missing its exact child ancestry"):
+        with pytest.raises(ContentUnavailable, match="subtree receipt does not match its signed scope"):
             collect()
+        wrong_plan = _child_admission_id("unrelated")
+        operations = dict(receipts.execute("SELECT scope,operation FROM scoped_erasure"))
+        forged_scope = _subtree_erasure_digest(
+            [
+                (
+                    key.session_id,
+                    key.key_id,
+                    "parent",
+                    wrong_plan if key.session_id == "child" else "session/create",
+                    operations[_scope_digest(TENANT, key.session_id)].hex(),
+                )
+                for key in owner_keys
+            ]
+        )
         with receipts:
-            receipts.execute("INSERT INTO scoped_child_erasure VALUES (?,?,?)", (*receipt[:2], _child_admission_id("unrelated")))
+            receipts.execute("INSERT INTO scoped_child_erasure VALUES (?,?,?)", (*receipt[:2], wrong_plan))
+            receipts.execute("UPDATE subtree_erasure SET digest=?", (forged_scope,))
         with pytest.raises(ContentUnavailable, match="exact key owner or retirement receipt does not match"):
             collect()
         with receipts:
             receipts.execute("UPDATE scoped_child_erasure SET admission_id=?", (admission_id,))
+            receipts.execute("UPDATE subtree_erasure SET digest=?", (scope_proof[2],))
         assert collect() == original
 
 
