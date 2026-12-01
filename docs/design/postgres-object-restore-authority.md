@@ -129,6 +129,10 @@ pending. Settlement requires the outer COMMIT, even after successful savepoints.
 The active generation is checked again before the SQL commit, and draining cannot
 advance it while work is pending.
 
+Managed root publishers on the owning host share a slot through generation
+settlement. An append, deferral or release can wait up to 250 ms for a short
+publication by the heartbeat, within the operation's persistence budget.
+
 The private planned-reopen path supports a Python owner process handoff on the
 same running PostgreSQL server with the original dedicated journal, key provider,
 allocation issuer and unversioned policy-managed bucket. The old owner drains

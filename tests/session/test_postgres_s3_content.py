@@ -12,6 +12,7 @@ from multiprocessing import get_context
 from queue import Empty
 from threading import Event
 from time import monotonic_ns
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -766,6 +767,69 @@ def test_signed_postgres_s3_root_model_turn_reopens_with_authenticated_content(o
                 assert request in json.dumps(planned)
                 assert response in json.dumps(completed)
                 assert tool_result in json.dumps(completed)
+
+
+@pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
+def test_postgres_s3_leased_append_waits_for_heartbeat_generation_settlement(object_primary, publication_authority):
+    _, dsn, _, provider, objects, _, _, _ = object_primary
+    signer = Ed25519LedgerSigner("object-model-contention", Ed25519PrivateKey.generate())
+    settling, waiting, allow_settlement = Event(), Event(), Event()
+    lock = objects._publication_lock
+    observed_lock = Mock(wraps=lock)
+    reserve_publication = objects.reserve_publication
+    assert reserve_publication is not None
+
+    def acquire(*, timeout):
+        if timeout > 0 and lock.locked():
+            waiting.set()
+        return lock.acquire(timeout=timeout)
+
+    observed_lock.acquire.side_effect = acquire
+
+    def reserve(operation):
+        settle = reserve_publication(operation)
+        if json.loads(operation)[0] != "session/lease-renew":
+            return settle
+
+        def pause_before_settlement():
+            settling.set()
+            assert allow_settlement.wait(10)
+            settle()
+
+        return pause_before_settlement
+
+    objects = replace(objects, reserve_publication=reserve, _publication_lock=observed_lock)
+    open_store = partial(PostgresStore.s3_tenant_standalone, dsn, objects=objects, key_provider=provider)
+    with open_store() as store, open_store() as contender, ThreadPoolExecutor(max_workers=2) as threads:
+        store.configure_input_admission(signer)
+        contender.configure_input_admission(signer)
+        with closing(SessionDriver(store=store)) as driver, closing(SessionDriver(store=contender)) as peer:
+            driver.create("root", "/fixture")
+            driver.push("root", InboxItem("message", "user", {"content": "go"}))
+            lease = driver.store._claim_object_root("root", owner="worker", ttl_ms=60_000)
+            assert lease is not None
+
+            def append():
+                with peer.store._leased_object_publication(lease, 1, monotonic_ns() + 5_000_000_000, monotonic_ns):
+                    assert _pending_publication(publication_authority["path"]) is None
+
+            heartbeat = threads.submit(driver.store.renew, lease, ttl_ms=60_000)
+            try:
+                assert settling.wait(10)
+                assert json.loads(_pending_publication(publication_authority["path"])) == [
+                    "session/lease-renew",
+                    "root",
+                    str(lease.epoch),
+                ]
+                publication = threads.submit(append)
+                assert waiting.wait(10)
+                assert not publication.done()
+            finally:
+                allow_settlement.set()
+            heartbeat.result(timeout=5)
+            publication.result(timeout=5)
+            assert _pending_publication(publication_authority["path"]) is None
+            assert driver.store.release(lease)
 
 
 @pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
@@ -1604,7 +1668,12 @@ def test_public_postgres_object_fork_reencrypts_and_retains_either_side(object_p
                 pytest.fail(f"turn observation stopped at {state.phase}, last={rows[-1].record.kind}, warnings={notices}")
             assert accepted["accepted"] and not accepted["replayed"]
             assert completed["turnId"] == accepted["turnId"]
-            assert completed["finalOutput"] == "copied assistant output"
+            if completed.get("finalOutput") != "copied assistant output":
+                _, rows, _ = store.read_state("source")
+                pytest.fail(
+                    f"unexpected completion {completed!r}; records={[row.record.kind for row in rows]!r}; "
+                    f"warnings={notices!r}; worker={driver._worker.last_error!r}"
+                )
             retained = store.read_input("source", "message")
             assert retained is not None and retained.consumed_seq is not None
             assert send(server, "turn-retry", "turn/start", turn_params) == accepted | {"replayed": True}

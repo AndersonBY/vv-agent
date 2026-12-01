@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import secrets
+from _thread import LockType, allocate_lock
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 from typing import TYPE_CHECKING, Protocol, cast
 
@@ -322,6 +323,7 @@ class _PostgresObjectContent(_ObjectContent[_PostgresContentJournal]):
     root_model_turns: bool = False
     reserve_orphan_cleanup: Callable[[bytes, bool], Callable[[], None] | None] | None = None
     pending_key_retirement: Callable[[], tuple[str, str] | None] | None = None
+    _publication_lock: LockType = field(default_factory=allocate_lock, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)

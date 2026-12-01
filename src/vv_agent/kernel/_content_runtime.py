@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Any, Protocol, cast
@@ -1148,6 +1148,7 @@ class _ContentSessionStoreAdapter:
         *,
         lease_budget: tuple[int, Callable[[], int]] | None = None,
         read_session_id: str | None = None,
+        wait_for_publication: bool = False,
     ) -> Iterator[SessionTx]:
         root = self._root
         objects = self._binding._object_content
@@ -1172,14 +1173,23 @@ class _ContentSessionStoreAdapter:
             def reserve_publication() -> Callable[[], None]:
                 return reserve(operation_id)
 
-        with root._object_publication_atomic(
-            objects.journal,
-            content_digest=objects._binding_digest(),
-            deadline_ns=started_ns + duration_ns,
-            clock_ns=clock_ns,
-            check_activation=lambda: objects.check_activation(root, self._binding.key_provider),
-            reserve_publication=reserve_publication,
-        ) as (tx, fence):
+        deadline_ns = started_ns + duration_ns
+        # A same-host heartbeat owns this slot through SQL commit and generation settlement.
+        wait_seconds = max(0.0, min(0.25, (deadline_ns - clock_ns()) / 1e9)) if wait_for_publication else 0.0
+        with ExitStack() as publication:
+            if not objects._publication_lock.acquire(timeout=wait_seconds):
+                raise _ObjectPublicationBusy("object publication is busy for this tenant")
+            publication.callback(objects._publication_lock.release)
+            tx, fence = publication.enter_context(
+                root._object_publication_atomic(
+                    objects.journal,
+                    content_digest=objects._binding_digest(),
+                    deadline_ns=deadline_ns,
+                    clock_ns=clock_ns,
+                    check_activation=lambda: objects.check_activation(root, self._binding.key_provider),
+                    reserve_publication=reserve_publication,
+                )
+            )
             adapter = _ContentSessionTxAdapter(tx, self._binding, check_publication=fence)
             if read_session_id is not None:
                 assert tx._persistence_deadline is not None
@@ -1212,6 +1222,7 @@ class _ContentSessionStoreAdapter:
                 ("session/append", sid, str(lease.epoch), str(expected_seq)),
                 lease_budget=(deadline_ns, clock_ns),
                 read_session_id=sid,
+                wait_for_publication=True,
             ) as tx:
                 root._require_object_root_session(sid)
                 row = root._lock(sid)
@@ -1224,7 +1235,10 @@ class _ContentSessionStoreAdapter:
 
     @contextmanager
     def _object_lease_write(self, sid: str, kind: str, *identity: str) -> Iterator[None]:
-        with self._root_publication((kind, sid, *identity)):
+        with self._root_publication(
+            (kind, sid, *identity),
+            wait_for_publication=kind in {"session/lease-defer", "session/lease-idle", "session/lease-release"},
+        ):
             self._root._require_object_root_session(sid)
             yield
 
