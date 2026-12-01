@@ -847,9 +847,16 @@ The supported producer paths are signed level-one root creation and immediate
 root user input. Ciphertext publication uses a tenant advisory lock and the
 owning SQL transaction's persistence deadline. Retained content reads verify
 their SQL owner under the pinned binding. Worker, child, and generic host
-transaction writes reject object mode. Authorized forget and purge requests
-retain the SQL deletion fence and pending tombstone until storage currentness
-and terminal deletion evidence become available.
+transaction writes reject object mode.
+
+If root creation fails after allocating an exact key, PostgreSQL retains the
+key intent even after a confirmed SQL rollback. A retry with the same root ID
+raises `KeyUnavailable` while that intent remains. The publication logins
+cannot retire the key or release the intent. Recovery requires a separate
+cleanup authority, evidence from the current primary that the key has no SQL
+owner, and terminal storage evidence for any bound ciphertext. Authorized
+forget and purge requests retain the SQL deletion fence and pending tombstone
+until storage currentness and terminal deletion evidence become available.
 
 ## Model selection
 

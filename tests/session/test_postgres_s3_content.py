@@ -10,6 +10,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from vv_agent.kernel._content import ContentCleanupUnavailable, ContentRef, ContentUnavailable, KeyUnavailable, Principal
+from vv_agent.kernel._content_runtime import SessionContentWriter
 from vv_agent.kernel._store import Conflict
 from vv_agent.session._postgres_allocation_journal import JournalRole, PostgresAllocationJournal, PostgresObjectJournal
 from vv_agent.session._s3_transport import _S3TransportTimeout
@@ -274,3 +275,47 @@ def test_postgres_s3_activation_ends_when_primary_owner_backend_exits(object_pri
             assert not store._rows("SELECT session_id FROM sk_session WHERE session_id='late'")
             assert not objects.journal.key_intents_for_admission(TENANT, "late", "late", "session/create")
             assert inspector.list_objects_v2(Bucket=bucket)["Contents"] == before
+
+
+@pytest.mark.parametrize("after_object_write", [False, True])
+def test_postgres_s3_witnessed_root_rollback_keeps_intent_for_separate_cleanup(object_primary, monkeypatch, after_object_write):
+    _, dsn, _, provider, objects, transport, inspector, bucket = object_primary
+    journal = objects.journal
+    admission = (TENANT, "failed-root", "failed-root", "session/create")
+    link = SessionContentWriter.link_record
+
+    def fail_before_dispatch(*args, **kwargs):
+        raise ValueError("root creation interrupted")
+
+    def fail_after_link(*args, **kwargs):
+        link(*args, **kwargs)
+        assert store._rows("SELECT 1 FROM sk_content_link WHERE session_id=%s", (admission[1],))
+        raise ValueError("root creation interrupted")
+
+    with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
+        store.configure_input_admission(Ed25519LedgerSigner("fixture", Ed25519PrivateKey.generate()))
+        with closing(SessionDriver(store=store)) as driver:
+            with monkeypatch.context() as cut:
+                if after_object_write:
+                    cut.setattr(SessionContentWriter, "link_record", fail_after_link)
+                else:
+                    cut.setattr(transport, "execute", fail_before_dispatch)
+                with pytest.raises(ValueError, match="root creation interrupted"):
+                    driver.create(admission[1], "/interrupted")
+
+            for table in ("sk_session", "sk_session_key", "sk_content", "sk_content_link"):
+                assert not store._rows(f"SELECT 1 FROM {table} WHERE session_id=%s", (admission[1],))
+            (intent,) = journal.key_intents_for_admission(*admission)
+            assert intent.state == "allocating"
+            assert provider._verify_exact_retirement(intent.intent) is None
+            assert journal._keys.claim_key_intent(intent, require_expired_pin=False) is None
+
+            before = inspector.list_objects_v2(Bucket=bucket).get("Contents", [])
+            assert bool(before) is after_object_write
+
+    with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as reopened:
+        reopened.configure_input_admission(Ed25519LedgerSigner("fixture", Ed25519PrivateKey.generate()))
+        with closing(SessionDriver(store=reopened)) as driver, pytest.raises(KeyUnavailable, match="requires reconciliation"):
+            driver.create(admission[1], "/retry")
+    assert journal.key_intents_for_admission(*admission) == (intent,)
+    assert inspector.list_objects_v2(Bucket=bucket).get("Contents", []) == before
