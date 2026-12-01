@@ -852,13 +852,7 @@ class SessionContentWriter:
         scope = (self.tenant_id, self.session_id)
         with self._durable._object_budget() as (_deadline, _clock, check_fence), provider._try_exact_key_state():
             _verify_content_binding(root, self._binding)
-            if root._rows(
-                "SELECT 1 FROM sk_session WHERE tenant_id=%s AND session_id=%s "
-                "UNION ALL SELECT 1 FROM sk_session_key WHERE tenant_id=%s AND session_id=%s "
-                "UNION ALL SELECT 1 FROM sk_content WHERE tenant_id=%s AND session_id=%s "
-                "UNION ALL SELECT 1 FROM sk_tombstone WHERE tenant_id=%s AND session_id=%s LIMIT 1",
-                scope * 4,
-            ):
+            if root._has_object_session_rows(*scope):
                 return
             objects.retire_rolled_back_key(self._key_provider, *scope, key_id, check_fence=check_fence)
 

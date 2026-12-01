@@ -425,6 +425,17 @@ class SQLiteStore(SQLStore):
     def _epoch(self) -> int:
         return self._transaction_state.epoch
 
+    def _has_object_session_rows(self, tenant_id: str, session_id: str) -> bool:
+        return bool(
+            self._rows(
+                "SELECT 1 FROM sk_session WHERE tenant_id=%s AND session_id=%s "
+                "UNION ALL SELECT 1 FROM sk_session_key WHERE tenant_id=%s AND session_id=%s "
+                "UNION ALL SELECT 1 FROM sk_content WHERE tenant_id=%s AND session_id=%s "
+                "UNION ALL SELECT 1 FROM sk_tombstone WHERE tenant_id=%s AND session_id=%s LIMIT 1",
+                (tenant_id, session_id) * 4,
+            )
+        )
+
     def _object_installation(self) -> tuple[str, str | None] | None:
         with self._connection_lock:
             try:
