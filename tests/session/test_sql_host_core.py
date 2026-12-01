@@ -4,17 +4,20 @@ from contextlib import nullcontext
 from threading import RLock
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from vv_agent.kernel import _driver_dispatch
 from vv_agent.session import kernel
 from vv_agent.session.children import ChildSession, ChildTool, InvalidChildBatch
+from vv_agent.session.ledger import Ed25519LedgerSigner
 from vv_agent.session.postgres import PostgresStore
+from vv_agent.session.records import SessionSpec
 from vv_agent.session.sql import SQLSessionTx
 from vv_agent.session.store import LeaseLost, SequenceConflict
 from vv_agent.session.supervisor import _tick
 
 from .conftest import open_store
-from .helpers import fixture_child_spec, read_fixture_state, wrap_fixture_store
+from .helpers import content_ref, fixture_child_spec, principal, read_fixture_state, wrap_fixture_store
 from .test_children import parent_runtime
 from .test_recovery_matrix import start
 
@@ -43,6 +46,23 @@ def store(store):
 
 def rows(store, sid="s", kind=None):
     return [r for r in read_fixture_state(store, sid)[1] if kind is None or r.record.kind == kind]
+
+
+@pytest.mark.postgres
+def test_host_owned_connection_shares_signed_checkpoint_cache_with_preexisting_views(store):
+    host = HostPostgresStore(store.connection)
+    view = host.for_tenant(host.tenant_id)
+    host.configure_input_admission(Ed25519LedgerSigner("test-key", Ed25519PrivateKey.generate()))
+
+    with view.atomic() as tx:
+        spec = SessionSpec("signed", principal(), content_ref("workspace"), attributes=content_ref("attributes"))
+        tx.create(spec, consumers=())
+        head = view.verify_ledger("signed")
+
+    assert head[0] == 1
+    assert host._checkpoint_preimages is not None
+    assert len(host._checkpoint_preimages) == 1
+    assert host.verify_ledger("signed", expected_head=head) == head
 
 
 @pytest.mark.postgres

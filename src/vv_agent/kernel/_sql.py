@@ -11,8 +11,7 @@ from contextlib import AbstractContextManager, contextmanager
 from copy import copy
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
-from threading import Lock
-from typing import Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from vv_agent.kernel._canonical_json import _stdlib_compatible, canonical_json_bytes, validate_sha256
 from vv_agent.kernel._content import (
@@ -52,6 +51,9 @@ from vv_agent.kernel._store import (
     WorkItem,
     WorkKinds,
 )
+
+if TYPE_CHECKING:
+    from threading import RLock
 
 _DRIVE_RUNNABLE_SQL = """
     (s.lease_until_ms IS NULL OR s.lease_until_ms<=t.ms)
@@ -425,14 +427,13 @@ class SQLStore:
     _worker_supports = WorkerSupports()
     _all_tenants = False
     _reader_level = 2
+    _connection_lock: RLock
+    _checkpoint_preimages: dict[tuple[str, str, int, str, str, int], bytes] | None = None
 
     def __init__(self, *, fold_factory: Callable[[], Fold]):
         self.fold_factory = fold_factory
         self._transaction_state = _TransactionState()
         self._commit_parse_cache: dict[tuple[bytes, bytes], _CommitPayload] = {}
-        # Tenant views share this connection-local quota and include tenant ID in each key.
-        self._checkpoint_preimages: dict[tuple[str, str, int, str, str, int], bytes] = {}
-        self._checkpoint_preimages_lock = Lock()
         self._stored_input_body_cache: dict[tuple[str, str, int], bytes] = {}
         self._stored_input_digest_cache: dict[tuple[str, str, int], str] = {}
 
@@ -1225,7 +1226,9 @@ class SQLStore:
                 raise LedgerIntegrityError(f"ledger verifier is required to verify stored checkpoint at seq {rows[0][0]}")
             return
         assert verifier is not None
-        preimages = self._checkpoint_preimages
+        # Tenant views share the connection's root cache, including views created before the first signed read.
+        root = self._root_store or self
+        preimages = root._checkpoint_preimages
         tenant_id = self.tenant_id
         cacheable_scope = type(tenant_id) is str and type(session_id) is str
         for expected_seq in range(1, len(chains) + 1):
@@ -1251,7 +1254,7 @@ class SQLStore:
                 and type(stored_chain) is str
                 and type(key_id) is str
             )
-            cached_message = preimages.get(fields) if cacheable else None
+            cached_message = preimages.get(fields) if cacheable and preimages is not None else None
             message = cached_message if cached_message is not None else _checkpoint_message(*fields)
             if not verifier.verify(key_id, message, bytes(signature)):
                 raise LedgerIntegrityError(f"ledger checkpoint signature is invalid at seq {seq}")
@@ -1262,7 +1265,10 @@ class SQLStore:
                 and len(message) <= _CACHEABLE_PROOF_BYTES
                 and _CACHEABLE_CHECKPOINT_PROOF.fullmatch(message)
             ):
-                with self._checkpoint_preimages_lock:
+                with self._connection_lock:
+                    preimages = root._checkpoint_preimages
+                    if preimages is None:
+                        preimages = root._checkpoint_preimages = {}
                     if len(preimages) >= _CHECKPOINT_PREIMAGE_CACHE_LIMIT and fields not in preimages:
                         preimages.clear()
                     preimages[fields] = message
