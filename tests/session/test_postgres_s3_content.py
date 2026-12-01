@@ -589,7 +589,8 @@ def _planned_reopen_child(channel, config, journal, publisher, baseline, host_fe
                 assert not driver.push("root", InboxItem("new", "user", {"content": "published after process restart"})).replayed
                 store.verify_ledger("root", expected_head=config["head"])
                 assert [(item.input_seq, item.item.input_id) for item in store.peek_inbox("root")] == [(1, "old"), (2, "new")]
-                assert store.peek_inbox("root")[1].item.admission_proof["admission_key_id"] == "reopen-ledger"
+                proof = store.peek_inbox("root")[1].item.admission_proof
+                assert proof is not None and proof["admission_key_id"] == "reopen-ledger"
 
                 transport.fail = True
                 with pytest.raises(CiphertextTemporarilyUnavailable) as failure:
