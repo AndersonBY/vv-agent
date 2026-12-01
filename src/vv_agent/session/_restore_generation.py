@@ -155,10 +155,7 @@ class _RestoreGenerationRegister:
 
     def activate(self, manifest: _RestoreManifest, *, target_id: str, observed: _RestoreEvidence) -> _RestoreActivation:
         """Consume the sealed manifest before this target may admit any publication."""
-        message = self._verify_manifest(manifest)
-        if target_id != manifest.target_id or observed != manifest.evidence:
-            raise ContentUnavailable("restore target or component evidence does not match")
-        active = _RestoreActivation(manifest.ticket.generation + 1, target_id, secrets.token_hex(32))
+        message, active = self._verified_activation(manifest, target_id, observed)
         with self._transaction() as db:
             consumed = db.execute(
                 "UPDATE restore_generation SET generation=?,target_id=?,nonce=?,phase='active' "
@@ -167,6 +164,36 @@ class _RestoreGenerationRegister:
             )
             if consumed.rowcount != 1:
                 raise ContentUnavailable("sealed restore manifest is not current")
+        return active
+
+    def _verified_activation(
+        self, manifest: _RestoreManifest, target_id: str, observed: _RestoreEvidence
+    ) -> tuple[bytes, _RestoreActivation]:
+        message = self._verify_manifest(manifest)
+        if target_id != manifest.target_id or observed != manifest.evidence:
+            raise ContentUnavailable("restore target or component evidence does not match")
+        active = _RestoreActivation(manifest.ticket.generation + 1, target_id, secrets.token_hex(32))
+        return message, active
+
+    def _activate_drained(
+        self,
+        manifest: _RestoreManifest,
+        *,
+        target_id: str,
+        observed: _RestoreEvidence,
+        check_host_fence: Callable[[], None],
+    ) -> _RestoreActivation:
+        """Persist the signed manifest and consume the drained ticket in one transaction."""
+        message, active = self._verified_activation(manifest, target_id, observed)
+        with self._transaction() as db:
+            consumed = db.execute(
+                "UPDATE restore_generation SET generation=?,target_id=?,nonce=?,phase='active',manifest=?,signature=? "
+                "WHERE phase='drained' AND generation=? AND nonce=?",
+                (*active._binding(), message, manifest.signature, manifest.ticket.generation, manifest.ticket.nonce),
+            )
+            if consumed.rowcount != 1:
+                raise ContentUnavailable("restore seal ticket is not current")
+            check_host_fence()
         return active
 
     @contextmanager

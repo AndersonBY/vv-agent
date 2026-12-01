@@ -958,6 +958,20 @@ class PostgresStore(SQLStore):
         )
         return sha256(binding).hexdigest()
 
+    def _require_object_schema_owner(self) -> str:
+        if not _schema_is_current(self.connection):
+            raise ContentUnavailable("object journal activation requires a current PostgreSQL S1 installation")
+        (schema,) = self._one("SELECT pg_catalog.current_schema()")
+        if self._rows(
+            "SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace "
+            "WHERE n.nspname=%s AND c.relname='sk_settings' AND session_user=current_user "
+            "AND pg_catalog.pg_get_userbyid(c.relowner)=session_user "
+            "AND pg_catalog.pg_has_role(session_user,n.nspowner,'USAGE')",
+            (schema,),
+        ) != [(1,)]:
+            raise ContentUnavailable("object journal activation requires the PostgreSQL schema owner")
+        return schema
+
     def _provision_object_journal(
         self, journal: _PostgresContentJournal, *, content_digest: str, owner_key: tuple[int, int]
     ) -> None:
@@ -970,18 +984,7 @@ class PostgresStore(SQLStore):
             if self._transaction_in_progress() or self.runtime_mode != "unbound-internal":
                 raise ContentUnavailable("object journal provisioning requires an idle PostgreSQL schema owner")
             with self._transaction():
-                if not _schema_is_current(self.connection):
-                    raise ContentUnavailable("object journal provisioning requires a current PostgreSQL S1 installation")
-                (schema,) = self._one("SELECT pg_catalog.current_schema()")
-                owner = self._rows(
-                    "SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace "
-                    "WHERE n.nspname=%s AND c.relname='sk_settings' AND session_user=current_user "
-                    "AND pg_catalog.pg_get_userbyid(c.relowner)=session_user "
-                    "AND pg_catalog.pg_has_role(session_user,n.nspowner,'USAGE')",
-                    (schema,),
-                )
-                if owner != [(1,)]:
-                    raise ContentUnavailable("object journal provisioning requires the PostgreSQL schema owner")
+                schema = self._require_object_schema_owner()
                 if self._one(
                     "SELECT pg_catalog.pg_is_in_recovery(), c.relrowsecurity FROM pg_catalog.pg_class c "
                     "JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace "
