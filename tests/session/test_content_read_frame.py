@@ -1323,6 +1323,7 @@ def test_record_batch_uses_two_lifecycle_snapshots_and_disposes_frame(
     backend = reader._store._durable._backend
     original_snapshot = backend.read_snapshot
     snapshot_calls = 0
+    fetchone = Mock(wraps=backend.fetchone)
 
     @contextmanager
     def counted_snapshot() -> Iterator[None]:
@@ -1342,6 +1343,7 @@ def test_record_batch_uses_two_lifecycle_snapshots_and_disposes_frame(
             yield frame_reader
 
     monkeypatch.setattr(backend, "read_snapshot", counted_snapshot)
+    monkeypatch.setattr(backend, "fetchone", fetchone)
     monkeypatch.setattr(reader, "_read_frame", capture_frame)
     hydrated = hydrate_session_records(
         records,
@@ -1350,6 +1352,9 @@ def test_record_batch_uses_two_lifecycle_snapshots_and_disposes_frame(
 
     assert len(hydrated) == len(records)
     assert snapshot_calls == 2
+    lifecycle_reads = [call.args[0] for call in fetchone.call_args_list if "sk_session" in call.args[0]]
+    assert len(lifecycle_reads) == 2
+    assert lifecycle_reads[0] == lifecycle_reads[1]
     assert len(frames) == 1
     frame = frames[0]
     assert frame._session_key is None

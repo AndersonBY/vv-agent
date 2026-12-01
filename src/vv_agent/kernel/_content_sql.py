@@ -49,6 +49,12 @@ _NONCE_BYTES = 12
 _STAGING_PIN_MS = 5 * 60 * 1000
 _EXTERNAL_COMMIT_RESERVE_NS = 250_000_000
 _CONTENT_COLUMNS = "content_id,key_id,mac,size,labels,state,nonce,ciphertext,object_locator"
+_CONTENT_FRAME_LIFECYCLE_SQL = (
+    "SELECT s.deletion_state,k.key_id,k.provider_id,k.wrapped_key,k.state "
+    "FROM sk_session s LEFT JOIN sk_session_key k "
+    "ON k.tenant_id=s.tenant_id AND k.session_id=s.session_id "
+    "WHERE s.tenant_id={p} AND s.session_id={p}"
+)
 _READ_FRAME_OWNER_BATCH = 256
 _CONTENT_LINK_INSERT_BATCH = 128
 _COMMAND_POLICY_FIELDS = frozenset({"network_policy_digest", "isolation_policy_digest"})
@@ -383,10 +389,7 @@ class _ContentReadFrame:
     def _require_current_lifecycle(self) -> None:
         try:
             row = self._backend.fetchone(
-                "SELECT s.deletion_state,k.key_id,k.provider_id,k.wrapped_key,k.state "
-                "FROM sk_session s LEFT JOIN sk_session_key k "
-                "ON k.tenant_id=s.tenant_id AND k.session_id=s.session_id "
-                "WHERE s.tenant_id={p} AND s.session_id={p}",
+                _CONTENT_FRAME_LIFECYCLE_SQL,
                 (self.tenant_id, self.session_id),
             )
         except BaseException:
@@ -958,15 +961,15 @@ class CoreSQLContentStore:
         link_rows: list[tuple[Any, ...]] = []
         content_rows: list[tuple[Any, ...]] = []
         with self._read_snapshot() as stable_snapshot:
-            live_row = self._backend.fetchone(
-                "SELECT deletion_state FROM sk_session WHERE tenant_id={p} AND session_id={p}",
+            lifecycle = self._backend.fetchone(
+                _CONTENT_FRAME_LIFECYCLE_SQL,
                 (tenant_id, session_id),
             )
-            if live_row is None:
+            if lifecycle is None:
                 raise ContentUnavailable("content session is unavailable")
-            if live_row[0] != "live":
+            if lifecycle[0] != "live":
                 raise ContentUnavailable("content session is fenced for deletion")
-            key_row = self._key_row(tenant_id, session_id)
+            key_row = lifecycle[1:] if lifecycle[1] is not None else None
             owner_select = (
                 "SELECT record_seq,input_id,slot,content_id FROM sk_content_link WHERE tenant_id={p} AND session_id={p} AND "
             )
@@ -1012,7 +1015,7 @@ class CoreSQLContentStore:
             tenant_id=tenant_id,
             session_id=session_id,
             backend=self._backend,
-            live_row=live_row,
+            live_row=lifecycle[:1],
             key_row=key_row,
             link_rows=link_rows,
             content_rows=content_rows,
