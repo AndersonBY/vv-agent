@@ -31,7 +31,7 @@ from vv_agent.kernel._record_schema import ADMISSION_PROOF
 from vv_agent.kernel._records import InboxItem, Record, SessionSpec, _MessageCache, _validate_admission_proof, copy_json
 from vv_agent.kernel._reducer import Fold
 from vv_agent.kernel._requirements import SessionRequirements, normalize_requirements
-from vv_agent.kernel._state import ExecutionState, queued_input_starts_turn, queued_turn_inputs
+from vv_agent.kernel._state import ExecutionState, child_handles, queued_input_starts_turn, queued_turn_inputs
 from vv_agent.kernel._store import (
     DEFAULT_TENANT_ID,
     SESSION_PURGE_DELETE_ORDER,
@@ -1254,33 +1254,56 @@ class SQLStore:
         ):
             raise SequenceConflict("ready new-turn inputs must be applied before verifying turn admission")
 
-    def _draft_worker_rejects_w3(self, prefix: _Prefix) -> bool:
-        if self.worker_level != 4:
-            return False
+    def _prefix_has_w3(self, prefix: _Prefix) -> bool:
         return (
             self._bootstrap_requirements(prefix).level == 3
             or any(_w3_record(stored.record) for stored in prefix.records)
             or any(_w3_declaration(stored.item.feature_level, stored.item.requirements) for stored in prefix.stored_inputs)
-            or self._draft_has_w3_child_result(prefix)
         )
 
-    def _draft_has_w3_child_result(self, prefix: _Prefix) -> bool:
+    def _draft_worker_rejects_w3(self, prefix: _Prefix, *, lock_dependencies: bool = False) -> bool:
+        if self.worker_level != 4:
+            return False
+        if self._prefix_has_w3(prefix):
+            return True
         child_ids = {stored.item.payload["session_id"] for stored in prefix.stored_inputs if stored.item.kind == "child_result"}
+        state = prefix.reducer.state
+        child_ids.update(
+            child["session_id"]
+            for (operation_id, _), wait in state.waits.items()
+            if state.operations[operation_id].turn_id == state.active_turn_id and wait["handle"]["kind"] == "child"
+            for child in child_handles(wait["handle"])
+        )
+        return self._draft_rejects_child_dependencies(prefix.session_id, child_ids, lock=lock_dependencies)
+
+    def _draft_rejects_child_dependencies(self, parent_id: str, child_ids: set[str], *, lock: bool = False) -> bool:
         if not child_ids:
             return False
         placeholders = ",".join("%s" for _ in child_ids)
-        return bool(
-            self._rows(
-                "SELECT 1 FROM sk_session WHERE tenant_id=%s AND parent_session_id=%s AND deletion_state='live' "
-                f"AND level=3 AND session_id IN ({placeholders}) LIMIT 1",
-                (self.tenant_id, prefix.session_id, *sorted(child_ids)),
-            )
+        scope = (
+            "FROM sk_session WHERE tenant_id=%s AND parent_session_id=%s AND deletion_state='live' "
+            f"AND session_id IN ({placeholders})"
+        )
+        args = (self.tenant_id, parent_id, *sorted(child_ids))
+        lock_clause = " FOR SHARE SKIP LOCKED" if lock and self.lock_clause else ""
+        rows = self._rows(
+            "SELECT session_id,head_seq,inbox_seq,lease_epoch,lease_owner,lease_until_ms,drive_retry_at_ms,"
+            f"level,deletion_state,handler_version,required_capabilities,active_turn_id {scope} "
+            f"ORDER BY session_id{lock_clause}",
+            args,
+        )
+        # Child delivery can already hold the child lock and need the parent lock.
+        if lock_clause and len(rows) != self._one(f"SELECT COUNT(*) {scope}", args)[0]:
+            return True
+        return any(
+            row[6] == 3 or self._prefix_has_w3(self._prefix(child_id, tuple(row), require_worker=False))
+            for child_id, *row in rows
         )
 
     def _locked_worker_accepts_route(self, session_id: str, row: tuple[Any, ...]) -> bool:
         try:
             prefix = self._prefix(session_id, row, require_worker=False) if self.worker_level == 4 else None
-            if prefix is not None and self._draft_worker_rejects_w3(prefix):
+            if prefix is not None and self._draft_worker_rejects_w3(prefix, lock_dependencies=True):
                 return False
             routing = self._require_routing_cache(session_id, row, prefix=prefix)
         except UnsupportedFeatureLevel:
@@ -1301,8 +1324,12 @@ class SQLStore:
             )
         )
 
-    def _require_draft_input_publication(self, item: InboxItem, input_level: int) -> None:
-        if self.worker_level == 4 and (input_level == 3 or _w3_declaration(item.feature_level, item.requirements)):
+    def _require_draft_input_publication(self, session_id: str, item: InboxItem, input_level: int) -> None:
+        if self.worker_level == 4 and (
+            input_level == 3
+            or _w3_declaration(item.feature_level, item.requirements)
+            or (item.kind == "child_result" and self._draft_rejects_child_dependencies(session_id, {item.payload["session_id"]}))
+        ):
             raise UnsupportedFeatureLevel("draft compaction counting worker cannot publish W3 inputs")
 
     def _require_model_selection_route(self, item: InboxItem, routing: _RoutingCache) -> None:
@@ -3699,7 +3726,7 @@ class SQLSessionTx:
                 return InputReceipt(item.input_id, stored.input_seq, stored.received_ms, True)
             prefix_before = s._prefix(session_id, row, require_worker=False)
             input_level = s._input_level(item, parent_session_id=session_id)
-            s._require_draft_input_publication(item, input_level)
+            s._require_draft_input_publication(session_id, item, input_level)
             if s._draft_worker_rejects_w3(prefix_before):
                 raise UnsupportedFeatureLevel("draft compaction counting worker cannot publish inputs to a W3 session")
             routing_before = s._require_routing_cache(session_id, row, prefix=prefix_before)
@@ -3827,7 +3854,7 @@ class SQLSessionTx:
                     receipts[item.input_id] = InputReceipt(item.input_id, stored.input_seq, stored.received_ms, True)
                     continue
                 input_level = s._input_level(item, parent_session_id=session_id)
-                s._require_draft_input_publication(item, input_level)
+                s._require_draft_input_publication(session_id, item, input_level)
                 if routing_before is None:
                     if s._draft_worker_rejects_w3(prefix_before):
                         raise UnsupportedFeatureLevel("draft compaction counting worker cannot publish inputs to a W3 session")

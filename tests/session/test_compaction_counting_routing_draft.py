@@ -120,7 +120,8 @@ def test_explicit_lower_turn_runs_before_level_four_bootstrap(store, database, s
     assert start.payload["requirements"]["level"] == 2 and start.payload["tokenizer_binding"] is None
 
 
-def test_draft_worker_never_claims_signed_child_result_with_live_w3_dependency(store, database, signed_workspace):
+@pytest.mark.parametrize("dependency", ["ready-result", "delayed-result", "level-four-result", "parked"])
+def test_draft_worker_never_claims_parent_with_live_w3_dependency(store, database, signed_workspace, dependency):
     wrapped, signer = signed_workspace
     create_fixture_session(wrapped, "s")
     push_fixture_input(wrapped, "s", InboxItem("initial", "user", {"content": "initial"}))
@@ -133,31 +134,85 @@ def test_draft_worker_never_claims_signed_child_result_with_live_w3_dependency(s
     child.heartbeat_store = store.heartbeat_store_factory()
     assert drive(wrapped, "child", runtime=child, _one_turn=True)
 
-    # The trusted publisher schedules a new W3 turn before the previous terminal is delivered.
+    # A trusted publisher can schedule new work before delivering the previous terminal.
     store.configure_reader(level=4)
+    delayed = dependency in {"delayed-result", "level-four-result"}
     push_fixture_input(
         wrapped,
         "child",
         InboxItem(
-            "w3-follow-up", "follow_up", {"content": "continue"}, feature_level=2, requirements=SessionRequirements(3, "1", ())
+            "w3-follow-up",
+            "follow_up",
+            {"content": "continue"},
+            available_ms=store._now() + 60_000 if delayed else 0,
+            feature_level=2,
+            requirements=SessionRequirements(3, "1", ()),
         ),
     )
-    assert _cache_level(store, "child") == 3
+    assert _cache_level(store, "child") == (2 if delayed else 3)
+    capabilities = ()
+    if dependency == "level-four-result":
+        rt, _ = _configured_draft_runtime(database, "summary")
+        binding = counting._draft_message_counting_binding(rt.model_binding(rt.llm, rt.resolved))
+        high = static_session_requirements(
+            rt.agent, rt.config, rt.resolved, level=4, handler_version="1", extra_capabilities=(_tokenizer_capability(binding),)
+        )
+        push_fixture_input(
+            wrapped, "child", InboxItem("counting", "user", {"content": "count"}, feature_level=2, requirements=high)
+        )
+        assert _cache_level(store, "child") == 4
+        capabilities = high.capabilities
+    if dependency == "parked":
+        push_fixture_input(wrapped, "s", InboxItem("suspend", "control", {"action": "suspend"}))
+
     with open_store(database, allow_unsigned=False) as draft_store:
         draft_store.configure_input_admission(signer)
-        draft_store.configure_worker(level=4)
-        draft_workspace = wrap_fixture_store(draft_store)
-        with pytest.raises(UnsupportedFeatureLevel, match="cannot publish W3 inputs"), draft_workspace.atomic() as tx:
-            children.child_delivery(draft_workspace, tx, "child")
-        assert store.peek_inbox("s") == ()
+        draft_store.configure_worker(level=4, capabilities=capabilities)
+        if dependency != "parked":
+            draft_workspace = wrap_fixture_store(draft_store)
+            with pytest.raises(UnsupportedFeatureLevel, match="cannot publish W3 inputs"), draft_workspace.atomic() as tx:
+                children.child_delivery(draft_workspace, tx, "child")
+            assert store.peek_inbox("s") == ()
 
-        with wrapped.atomic() as tx:
-            assert children.child_delivery(wrapped, tx, "child") > 0
-        assert _cache_level(store) == 3
-        (result,) = store.peek_inbox("s")
-        assert result.item.kind == "child_result" and result.item.feature_level == 1 and result.item.admission_proof is not None
+            with wrapped.atomic() as tx:
+                assert children.child_delivery(wrapped, tx, "child") > 0
+            (result,) = store.peek_inbox("s")
+            assert (
+                result.item.kind == "child_result" and result.item.feature_level == 1 and result.item.admission_proof is not None
+            )
+        assert any(work.session_id == "s" for work in store.list_runnable(work_kinds=("drive",)))
         before = store.lease_status("s")
-
         assert _lease(draft_store, runnable=False) is None
         assert _lease(draft_store, runnable=True) is None
         assert store.lease_status("s") == before
+
+
+def test_draft_worker_claims_compatible_parent_after_child_is_available(store, database, signed_workspace):
+    wrapped, signer = signed_workspace
+    create_fixture_session(wrapped, "s")
+    push_fixture_input(wrapped, "s", InboxItem("initial", "user", {"content": "initial"}))
+    parent = parent_runtime(wrapped, database)
+    parent.heartbeat_store = store.heartbeat_store_factory()
+    assert drive(wrapped, "s", runtime=parent)
+    child = fixture_runtime(wrapped, database, "child", [LLMResponse("child finished")])
+    child.heartbeat_store = store.heartbeat_store_factory()
+    assert drive(wrapped, "child", runtime=child, _one_turn=True)
+
+    with wrapped.atomic() as tx:
+        assert children.child_delivery(wrapped, tx, "child") > 0
+    before = store.lease_status("s")
+    with open_store(database, allow_unsigned=False) as draft_store:
+        draft_store.configure_input_admission(signer)
+        draft_store.configure_worker(level=4)
+        if store.lock_clause:
+            with wrapped.atomic() as tx:
+                tx.lock_session("child")
+                assert _lease(draft_store, runnable=False) is None
+                assert _lease(draft_store, runnable=True) is None
+                assert store.lease_status("s") == before
+
+        lease = _lease(draft_store, runnable=False)
+        assert lease is not None and lease.epoch == before[1] + 1
+        assert draft_store.release(lease)
+        claimed = _lease(draft_store, runnable=True)
+        assert claimed is not None and claimed.epoch == lease.epoch + 1
