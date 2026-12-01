@@ -52,6 +52,9 @@ def _stdlib_compatible(value: Any) -> bool:
         return True
     if kind is int:
         return -MAX_WIRE_INTEGER <= value <= MAX_WIRE_INTEGER
+    if kind is float:
+        # The stdlib encoder uses repr() for finite floats.
+        return math.isfinite(value) and repr(value) == _jcs_float(value)
     if kind is dict:
         for key, item in value.items():
             if type(key) is not str or (not key.isascii() and _ASTRAL_KEY_RE.search(key) is not None):
