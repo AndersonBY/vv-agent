@@ -237,7 +237,9 @@ VV_AGENT_RUN_LIVE_TESTS=1 uv run pytest -m live
 - PostgreSQL tests create disposable databases and drop them afterwards.
   Set `VV_AGENT_TEST_POSTGRES_DSN` to select the admin database. An invalid
   explicit DSN fails setup. With the variable unset, tests using the shared
-  fixture try local discovery and skip when PostgreSQL is unavailable.
+  fixture try local discovery and skip when PostgreSQL is unavailable. The RLS
+  tests use the configured disposable service over password-authenticated TCP.
+  With the variable unset, they start a private PostgreSQL cluster.
 
 ### Bounded-result fixture ownership
 

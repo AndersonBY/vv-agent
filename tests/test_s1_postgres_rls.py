@@ -8,7 +8,7 @@ import socket
 import subprocess
 import time
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import uuid4
 
@@ -27,16 +27,8 @@ def _fold_factory():
 
 
 @dataclass(frozen=True)
-class PGCluster:
-    host: str
-    port: int
-    admin_role: str
-    admin_password: str
-
-
-@dataclass(frozen=True)
 class RLSDatabase:
-    cluster: PGCluster
+    admin_dsn: str = field(repr=False)
     name: str
     migration_role: str
     migration_password: str
@@ -81,7 +73,11 @@ def _free_port() -> int:
 
 
 @pytest.fixture(scope="module")
-def disposable_pg(tmp_path_factory) -> Iterator[PGCluster]:
+def disposable_pg(request: pytest.FixtureRequest, tmp_path_factory) -> Iterator[str]:
+    if "VV_AGENT_TEST_POSTGRES_DSN" in os.environ:
+        yield request.getfixturevalue("postgres_admin_dsn")
+        return
+
     psycopg = pytest.importorskip("psycopg", reason="PostgreSQL tests need the postgres extra")
     from psycopg.conninfo import make_conninfo
 
@@ -132,13 +128,12 @@ def disposable_pg(tmp_path_factory) -> Iterator[PGCluster]:
             ]
         )
         started = True
-        cluster = PGCluster("127.0.0.1", port, admin_role, admin_password)
         dsn = make_conninfo(
-            host=cluster.host,
-            hostaddr=cluster.host,
-            port=cluster.port,
-            user=cluster.admin_role,
-            password=cluster.admin_password,
+            host="127.0.0.1",
+            hostaddr="127.0.0.1",
+            port=port,
+            user=admin_role,
+            password=admin_password,
             dbname="postgres",
             connect_timeout=3,
         )
@@ -151,7 +146,7 @@ def disposable_pg(tmp_path_factory) -> Iterator[PGCluster]:
                 if time.monotonic() >= deadline:
                     raise
                 time.sleep(0.05)
-        yield cluster
+        yield dsn
     finally:
         if started:
             _run([str(bindir / "pg_ctl"), "-D", str(data), "-m", "fast", "-w", "stop"])
@@ -161,9 +156,7 @@ def _dsn(database: RLSDatabase, role: str, password: str) -> str:
     from psycopg.conninfo import make_conninfo
 
     return make_conninfo(
-        host=database.cluster.host,
-        hostaddr=database.cluster.host,
-        port=database.cluster.port,
+        database.admin_dsn,
         user=role,
         password=password,
         dbname=database.name,
@@ -172,14 +165,13 @@ def _dsn(database: RLSDatabase, role: str, password: str) -> str:
 
 
 @pytest.fixture
-def rls_database(disposable_pg: PGCluster) -> Iterator[RLSDatabase]:
+def rls_database(disposable_pg: str) -> Iterator[RLSDatabase]:
     import psycopg
     from psycopg import sql
-    from psycopg.conninfo import make_conninfo
 
     nonce = uuid4().hex
     database = RLSDatabase(
-        cluster=disposable_pg,
+        admin_dsn=disposable_pg,
         name=f"vv_rls_{nonce}",
         migration_role=f"vv_rls_migration_{nonce}",
         migration_password=f"{uuid4().hex}'migration",
@@ -196,43 +188,32 @@ def rls_database(disposable_pg: PGCluster) -> Iterator[RLSDatabase]:
         gateway_role=f"vv_rls_gateway_{nonce}",
         gateway_password=f"{uuid4().hex}'gateway",
     )
-    admin_dsn = make_conninfo(
-        host=disposable_pg.host,
-        hostaddr=disposable_pg.host,
-        port=disposable_pg.port,
-        user=disposable_pg.admin_role,
-        password=disposable_pg.admin_password,
-        dbname="postgres",
-        connect_timeout=3,
-    )
     roles = [
         (database.migration_role, database.migration_password, sql.SQL("CREATEROLE")),
         (database.superuser_role, database.superuser_password, sql.SQL("SUPERUSER")),
         (database.bypass_role, database.bypass_password, sql.SQL("BYPASSRLS")),
     ]
-    with psycopg.connect(admin_dsn, autocommit=True) as admin:
-        for role, password, attribute in roles:
+    with psycopg.connect(disposable_pg, autocommit=True, connect_timeout=3) as admin:
+        cleanup_roles = []
+        database_created = False
+        try:
+            for role, password, attribute in roles:
+                admin.execute(
+                    sql.SQL("CREATE ROLE {} LOGIN PASSWORD {} {}").format(sql.Identifier(role), sql.Literal(password), attribute)
+                )
+                cleanup_roles.append(role)
             admin.execute(
-                sql.SQL("CREATE ROLE {} LOGIN PASSWORD {} {}").format(sql.Identifier(role), sql.Literal(password), attribute)
+                sql.SQL("CREATE DATABASE {} OWNER {}").format(
+                    sql.Identifier(database.name), sql.Identifier(database.migration_role)
+                )
             )
-        admin.execute(
-            sql.SQL("CREATE DATABASE {} OWNER {}").format(sql.Identifier(database.name), sql.Identifier(database.migration_role))
-        )
-    try:
-        yield database
-    finally:
-        with psycopg.connect(admin_dsn, autocommit=True) as admin:
-            admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(database.name)))
-            cleanup_roles = [
-                database.tenant_a_role,
-                database.tenant_b_role,
-                database.worker_role,
-                database.gateway_role,
-                database.bypass_role,
-                database.superuser_role,
-                database.migration_role,
-            ]
-            for role in cleanup_roles:
+            database_created = True
+            cleanup_roles.extend((database.tenant_a_role, database.tenant_b_role, database.worker_role, database.gateway_role))
+            yield database
+        finally:
+            if database_created:
+                admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(database.name)))
+            for role in reversed(cleanup_roles):
                 admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role)))
 
 
@@ -310,6 +291,16 @@ def test_tenant_credentials_are_bound_to_tenant_and_forced_context(rls_database)
     from psycopg import sql
 
     _provision(rls_database)
+    if "VV_AGENT_TEST_POSTGRES_DSN" in os.environ:
+        with psycopg.connect(os.environ["VV_AGENT_TEST_POSTGRES_DSN"], connect_timeout=3) as admin:
+            assert admin.execute("SELECT 1 FROM pg_database WHERE datname=%s", (rls_database.name,)).fetchone() == (1,)
+
+    with (
+        pytest.raises(psycopg.OperationalError, match="password authentication failed"),
+        psycopg.connect(_dsn(rls_database, rls_database.tenant_a_role, uuid4().hex)),
+    ):
+        pass
+
     with psycopg.connect(
         _dsn(rls_database, rls_database.tenant_a_role, rls_database.tenant_a_password), autocommit=True
     ) as tenant_a:
@@ -324,8 +315,7 @@ def test_tenant_credentials_are_bound_to_tenant_and_forced_context(rls_database)
             _dsn(rls_database, rls_database.tenant_a_role, rls_database.tenant_a_password), tenant_id=TENANT_A
         ):
             pass
-        assert tenant_a.info.host == rls_database.cluster.host
-        assert tenant_a.info.password == rls_database.tenant_a_password
+        assert tenant_a.execute("SELECT inet_server_addr() IS NOT NULL").fetchone() == (True,)
         with tenant_a.transaction():
             assert tenant_a.execute("SELECT session_id FROM sk_session ORDER BY session_id").fetchall() == []
         assert _query_in_context(tenant_a, TENANT_A, "SELECT session_id FROM sk_session ORDER BY session_id") == [("a-owned",)]
