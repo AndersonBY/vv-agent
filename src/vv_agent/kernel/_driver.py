@@ -522,6 +522,8 @@ class CoreDriver:
         timings: list[tuple[str, float, str, str | None]] = []
         atomic_start = self.clock.monotonic_ns()
         atomic_error = None
+        # A renewal may update append's lease without extending an external call budget.
+        safety_deadline = getattr(self.scope, "safety_deadline", None)
 
         @contextmanager
         def phase(name: str):
@@ -537,6 +539,9 @@ class CoreDriver:
 
         try:
             with ExitStack() as latch, self.store.atomic() as tx:
+                bind_deadline = getattr(tx, "_bind_persistence_deadline", None)
+                if callable(bind_deadline) and safety_deadline is not None:
+                    bind_deadline(int(safety_deadline * 1_000_000_000), self.clock.monotonic_ns)
                 if prepare is not None:
                     with phase("prepare"):
                         prepared_records.extend(prepare(tx))

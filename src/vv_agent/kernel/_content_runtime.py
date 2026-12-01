@@ -830,6 +830,12 @@ class _ContentSessionTxAdapter:
     def bind_lease_guard(self, guard: Callable[[], Lease]) -> None:
         self._tx.bind_lease_guard(guard)
 
+    def _bind_persistence_deadline(self, deadline_ns: int, clock_ns: Callable[[], int]) -> None:
+        self._tx._bind_persistence_deadline(deadline_ns, clock_ns)
+
+    def _external_call_budget(self, *, reserve_ns: int) -> AbstractContextManager[tuple[int, Callable[[], int]]]:
+        return self._tx._external_call_budget(reserve_ns=reserve_ns)
+
     def create(self, spec: SessionSpec, *, consumers: tuple[str, ...]) -> CreateReceipt:
         return self._tx.create(spec, consumers=consumers)
 

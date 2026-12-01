@@ -889,17 +889,18 @@ class PostgresStore(SQLStore):
             cursor.execute(query)
 
     @contextmanager
-    def _transaction(self) -> Iterator[None]:
+    def _transaction(self) -> Iterator[bool]:
         from psycopg.pq import TransactionStatus
 
         try:
             with self._connection_lock:
                 self._read_snapshot_prefix = None
                 context_tenant = self.tenant_context_id
+                owns_commit = self.connection.info.transaction_status == TransactionStatus.IDLE
                 with self.connection.transaction():
                     if self.connection.info.transaction_status == TransactionStatus.INTRANS:
                         _bind_tenant_context(self.connection, context_tenant)
-                    yield
+                    yield owns_commit
         except BaseException:
             self._fold_cache = None
             self._previous_prefix = None

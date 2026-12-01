@@ -357,7 +357,7 @@ class SQLiteStore(SQLStore):
             return self.connection.execute(query.replace("%s", "?"), params).fetchall()
 
     @contextmanager
-    def _transaction(self) -> Iterator[None]:
+    def _transaction(self) -> Iterator[bool]:
         with self._connection_lock:
             state = self._transaction_state
             self._read_snapshot_prefix = None
@@ -370,7 +370,7 @@ class SQLiteStore(SQLStore):
                 self.connection.execute(f"SAVEPOINT {savepoint}")
             state.depth += 1
             try:
-                yield
+                yield outer
                 self.connection.execute("COMMIT" if outer else f"RELEASE {savepoint}")
             except BaseException:
                 self._fold_cache = None
