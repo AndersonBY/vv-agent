@@ -16,7 +16,6 @@ from vv_agent.session.app_server import SubmissionConflict
 FIXTURE_DIR = Path(__file__).parent / "fixtures" / "parity"
 
 database = session_fixtures.database
-postgres_admin_dsn = session_fixtures.postgres_admin_dsn
 store = session_fixtures.store
 
 

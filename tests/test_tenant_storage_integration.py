@@ -7,7 +7,6 @@ separate TCP/password installation and startup coverage in test_s1_postgres_rls.
 
 from __future__ import annotations
 
-import os
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
@@ -127,19 +126,6 @@ def test_raw_kernel_postgres_store_cannot_be_a_runtime_entrypoint():
         SessionDriver(store=raw_store, tenant_id=TENANT_A)
 
 
-@pytest.fixture(scope="session")
-def tenant_postgres_admin_dsn() -> str:
-    psycopg = pytest.importorskip("psycopg", reason="PostgreSQL tests need the postgres extra")
-    configured = os.environ.get("VV_AGENT_TEST_POSTGRES_DSN")
-    for dsn in ([configured] if configured else []) + ["dbname=postgres"]:
-        try:
-            with psycopg.connect(dsn, autocommit=True, connect_timeout=3):
-                return dsn
-        except psycopg.OperationalError:
-            continue
-    pytest.skip("No PostgreSQL via VV_AGENT_TEST_POSTGRES_DSN or local unix socket")
-
-
 @pytest.fixture
 def tenant_store(request, tmp_path) -> Iterator[SQLStore]:
     if request.param == "sqlite":
@@ -153,7 +139,7 @@ def tenant_store(request, tmp_path) -> Iterator[SQLStore]:
             yield store
         return
 
-    dsn = request.getfixturevalue("tenant_postgres_admin_dsn")
+    dsn = request.getfixturevalue("postgres_admin_dsn")
     import psycopg
     from psycopg import sql
     from psycopg.conninfo import make_conninfo

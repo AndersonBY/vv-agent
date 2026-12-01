@@ -1,5 +1,4 @@
 import json
-import os
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -472,19 +471,6 @@ def test_sqlite_kind_check_uses_identifier_boundary_while_codecs_stay_closed(tmp
         input_value["kind"] = "future_input_kind"
         with pytest.raises(RecordError):
             InboxItem.parse(canonical_json_bytes(input_value))
-
-
-@pytest.fixture(scope="session")
-def postgres_admin_dsn() -> str:
-    psycopg = pytest.importorskip("psycopg", reason="PostgreSQL tests need the postgres extra")
-    configured = os.environ.get("VV_AGENT_TEST_POSTGRES_DSN")
-    for dsn in ([configured] if configured else []) + ["dbname=postgres"]:
-        try:
-            with psycopg.connect(dsn, autocommit=True, connect_timeout=3):
-                return dsn
-        except psycopg.OperationalError:
-            continue
-    pytest.skip("No PostgreSQL via VV_AGENT_TEST_POSTGRES_DSN or local unix socket")
 
 
 @pytest.fixture

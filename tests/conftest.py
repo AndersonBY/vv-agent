@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pytest
+from support.postgres import discover_postgres_admin_dsn
 
 from vv_agent import Runner
 from vv_agent.app_server.thread_store import ThreadStore
@@ -14,6 +15,19 @@ def pytest_configure(config):
         "markers",
         f"{_B8_UNCONFIGURED_STORAGE_MARKER}: keep disposable SQLite stores unconfigured for fail-closed integrity tests",
     )
+
+
+@pytest.fixture(scope="session")
+def postgres_admin_dsn() -> str:
+    return discover_postgres_admin_dsn()
+
+
+@pytest.fixture(scope="module")
+def postgres_admin(postgres_admin_dsn):
+    import psycopg
+
+    with psycopg.connect(postgres_admin_dsn, autocommit=True, connect_timeout=3) as connection:
+        yield connection
 
 
 @pytest.fixture

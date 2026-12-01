@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass, field
 from threading import RLock
 from typing import Any
@@ -70,42 +69,22 @@ class _CheckpointSigner:
         return True
 
 
-@pytest.fixture(scope="session")
-def postgres_admin():
-    psycopg = pytest.importorskip("psycopg", reason="PostgreSQL tests need the postgres extra")
-    configured = os.environ.get("VV_AGENT_TEST_POSTGRES_DSN")
-    connection = None
-    for dsn in ([configured] if configured else []) + ["dbname=postgres"]:
-        try:
-            connection = psycopg.connect(dsn, autocommit=True, connect_timeout=3)
-            break
-        except psycopg.OperationalError:
-            continue
-    if connection is None:
-        pytest.skip("No PostgreSQL via VV_AGENT_TEST_POSTGRES_DSN or local unix socket")
-    try:
-        yield connection
-    finally:
-        connection.close()
-
-
 @pytest.fixture
-def pg_database(postgres_admin):
+def pg_database(postgres_admin, postgres_admin_dsn):
     import psycopg
     from psycopg import sql
     from psycopg.conninfo import make_conninfo
 
-    admin_dsn = os.environ.get("VV_AGENT_TEST_POSTGRES_DSN") or postgres_admin.info.dsn
     name = f"vv_w2a_fix_{uuid4().hex}"
     try:
         postgres_admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
     except psycopg.errors.InsufficientPrivilege:
         pytest.skip("PostgreSQL test role cannot create disposable databases")
-    database = PGDatabase(postgres_admin, make_conninfo(admin_dsn, dbname=name))
+    database = PGDatabase(postgres_admin, make_conninfo(postgres_admin_dsn, dbname=name))
     try:
         yield database
     finally:
-        with psycopg.connect(admin_dsn, autocommit=True, connect_timeout=3) as admin:
+        with psycopg.connect(postgres_admin_dsn, autocommit=True, connect_timeout=3) as admin:
             admin.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(name)))
             for role in database.roles:
                 admin.execute(sql.SQL("REASSIGN OWNED BY {} TO CURRENT_USER").format(sql.Identifier(role)))

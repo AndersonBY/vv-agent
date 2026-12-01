@@ -1935,20 +1935,18 @@ class SQLStore:
             if not valid:
                 self._fold_cache = cached = None
                 self._previous_prefix = None
-            elif cached.epoch != epoch:
-                # The immutable prefix survives a lease change; execution authority does not.
-                cached = _Prefix(
-                    self.tenant_id,
-                    session_id,
-                    epoch,
-                    cached.head_digest,
-                    cached.reducer,
-                    cached.records,
-                    stored_inputs,
-                    row[1],
-                    cached.chains,
-                )
-        through = len(cached.records) if cached else 0
+        cached_records = cached.records if cached is not None else ()
+        refreshed_records = None
+        for index, stored in enumerate(cached_records):
+            _, seq, commit_id, writer_epoch, created_ms, _ = stored_rows[index]
+            # The chain covers the canonical record bytes. Use current SQL metadata for its wrapper.
+            if (stored.commit_id, stored.writer_epoch, stored.created_ms) != (commit_id, writer_epoch, created_ms):
+                if refreshed_records is None:
+                    refreshed_records = list(cached_records)
+                refreshed_records[index] = StoredRecord(stored.record, seq, commit_id, writer_epoch, created_ms)
+        if refreshed_records is not None:
+            cached_records = tuple(refreshed_records)
+        through = len(cached_records)
         if cached is not None and through == head:
             cached = _Prefix(
                 self.tenant_id,
@@ -1956,7 +1954,7 @@ class SQLStore:
                 epoch,
                 cached.head_digest,
                 cached.reducer,
-                cached.records,
+                cached_records,
                 stored_inputs,
                 row[1],
                 chains,
@@ -1992,7 +1990,7 @@ class SQLStore:
             epoch,
             head_digest,
             reducer,
-            (cached.records if cached else ()) + tuple(records),
+            cached_records + tuple(records),
             stored_inputs,
             row[1],
             chains,

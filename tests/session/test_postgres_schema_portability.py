@@ -86,14 +86,9 @@ def test_postgres_store_keeps_runtime_binding_checks(monkeypatch):
     def verify_tenant_connection(_cls, connection, tenant_id):
         calls.append(("tenant", (connection, tenant_id)))
 
-    def object_installation(store):
-        calls.append(("object installation", store.connection))
-        return None
-
     monkeypatch.setattr(_postgres, "_schema_status", schema_status)
     monkeypatch.setattr(_postgres, "_verified_role_binding", verified_role_binding)
     monkeypatch.setattr(_postgres.PostgresStore, "_verify_bound_policy", staticmethod(verify_bound_policy))
-    monkeypatch.setattr(_postgres.PostgresStore, "_object_installation", object_installation)
     monkeypatch.setattr(
         _postgres.PostgresStore,
         "verify_tenant_connection",
@@ -109,10 +104,8 @@ def test_postgres_store_keeps_runtime_binding_checks(monkeypatch):
         ("role", worker_binding),
         ("policy", worker_binding),
         ("schema", worker_connection),
-        ("object installation", worker_connection),
         ("tenant", (tenant_connection, "tenant-a")),
         ("schema", tenant_connection),
-        ("object installation", tenant_connection),
     ]
     assert worker.runtime_binding == worker_binding
     assert tenant.runtime_binding == tenant_binding

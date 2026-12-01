@@ -1174,6 +1174,12 @@ def test_trace_delivery_requires_top_level_transaction_for_real_store(store, dat
         selected = wrap_fixture_store(reopened, provider) if wrapped else reopened
         with selected.atomic(), pytest.raises(ValueError, match="top-level transaction"):
             deliver_spans(selected, "control", [Processor()])
+        reopened.connection.execute("BEGIN")
+        try:
+            with pytest.raises(ValueError, match="top-level transaction"):
+                deliver_spans(selected, "control", [Processor()])
+        finally:
+            reopened.connection.execute("ROLLBACK")
         assert not seen
         assert deliver_spans(selected, "control", [Processor()]) == 4
 

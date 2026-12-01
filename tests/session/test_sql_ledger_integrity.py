@@ -271,6 +271,37 @@ def test_cached_record_body_requires_matching_fresh_sql_identity(tmp_path, colum
             store.read("s")
 
 
+@pytest.mark.parametrize("append_suffix", [False, True], ids=["same-head", "extended-head"])
+def test_warm_records_use_verified_sql_metadata(store, database, append_suffix):
+    signer = Ed25519LedgerSigner("ledger-key", Ed25519PrivateKey.generate())
+    store.configure_input_admission(signer)
+    create(store)
+    original = store.read_state("s")[1][0]
+
+    with open_store(database, allow_unsigned=False) as writer:
+        writer.configure_input_admission(signer)
+        metadata = writer._one(
+            "UPDATE sk_record SET writer_epoch=writer_epoch+7,created_ms=created_ms+101 "
+            "WHERE tenant_id=%s AND session_id=%s AND seq=1 RETURNING writer_epoch,created_ms",
+            (store.tenant_id, "s"),
+        )
+        if append_suffix:
+            lease = writer.acquire("s", owner="worker", ttl_ms=10_000)
+            assert lease is not None
+            with writer.atomic() as tx:
+                tx.append("s", lease=lease, expected_seq=1, commit_id="turn", records=(record("turn_started", sid="s"),))
+
+    with open_store(database, allow_unsigned=False) as cold:
+        cold.configure_input_admission(signer)
+        cold_state, cold_records, cold_inbox = cold.read_state("s")
+    warm_state, warm_records, warm_inbox = store.read_state("s")
+
+    assert (cold_records[0].writer_epoch, cold_records[0].created_ms) == metadata
+    assert (warm_state, warm_records, warm_inbox) == (cold_state, cold_records, cold_inbox)
+    assert warm_records[0].record is original.record
+    assert store.read_state("s")[1] is warm_records
+
+
 @pytest.mark.parametrize(
     "target,message",
     [

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
@@ -442,28 +441,16 @@ def test_adapter_requires_callers_transaction_and_rejects_non_active_key_state(t
 
 
 @pytest.fixture
-def disposable_postgres_dsn() -> Iterator[str]:
-    psycopg = pytest.importorskip("psycopg", reason="PostgreSQL tests need the postgres extra")
-    configured = os.environ.get("VV_AGENT_TEST_POSTGRES_DSN")
-    admin_dsn = None
-    for candidate in ([configured] if configured else []) + ["dbname=postgres"]:
-        try:
-            with psycopg.connect(candidate, autocommit=True, connect_timeout=3):
-                admin_dsn = candidate
-                break
-        except psycopg.OperationalError:
-            continue
-    if admin_dsn is None:
-        pytest.skip("No PostgreSQL via VV_AGENT_TEST_POSTGRES_DSN or local unix socket")
-
+def disposable_postgres_dsn(postgres_admin_dsn: str) -> Iterator[str]:
+    import psycopg
     from psycopg import sql
     from psycopg.conninfo import make_conninfo
 
     name = f"vv_content_test_{uuid4().hex}"
-    with psycopg.connect(admin_dsn, autocommit=True) as admin:
+    with psycopg.connect(postgres_admin_dsn, autocommit=True) as admin:
         admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
         try:
-            yield make_conninfo(admin_dsn, dbname=name)
+            yield make_conninfo(postgres_admin_dsn, dbname=name)
         finally:
             deadline = monotonic() + 10
             while True:

@@ -6,19 +6,25 @@ import sqlite3
 import threading
 import time
 from contextlib import contextmanager
+from gc import collect
+from weakref import ref
 
 import pytest
+from sim.world import SimWorld
 
 from vv_agent.kernel._sqlite import SQLiteStore as CoreSQLiteStore
 from vv_agent.kernel._store import LeaseLost
+from vv_agent.runtime.cancellation import CancellationToken
 from vv_agent.session import timing as session_timing
 from vv_agent.session._driver_scope import _lease_backend, _LeaseHeartbeat, _Scope
+from vv_agent.session.kernel import drive
 from vv_agent.session.reducer import Fold
 from vv_agent.session.sqlite import SQLiteStore
 from vv_agent.session.timing import SystemClock, ThreadLeaseKeeper, _SharedLeaseKeeper
+from vv_agent.types import LLMResponse
 
 from .helpers import acquire_fixture_lease, create_fixture_session, wrap_fixture_store
-from .test_recovery_matrix import runtime
+from .test_recovery_matrix import runtime, start
 
 
 def _wait_until(predicate, *, timeout: float = 3.0) -> None:
@@ -72,6 +78,82 @@ def test_core_drive_store_factory_tenant_facade_is_supported(tmp_path):
                 assert poll is not None and poll.lease.tenant_id == lease.tenant_id
             finally:
                 heartbeat.close()
+
+
+@pytest.mark.sqlite_file
+@pytest.mark.parametrize("seed", [6006], ids=["seed-6006"])
+def test_stale_sqlite_heartbeat_cancels_only_its_drive(tmp_path, seed):
+    database = tmp_path / "stale-heartbeat.sqlite"
+    host_token = CancellationToken()
+    stale_cancelled = threading.Event()
+    with SimWorld(database, seed=seed) as world:
+        world.create("stale")
+        world.create("peer")
+        store = world.connection("host")
+        stale_lease = store.acquire("stale", owner="stale-owner", ttl_ms=4_000)
+        peer_lease = store.acquire("peer", owner="peer-owner", ttl_ms=4_000)
+        assert stale_lease is not None and peer_lease is not None
+        rt = runtime(database, [], clock=world.clock, ttl_ms=4_000, heartbeat_seconds=0.04)
+        rt.heartbeat_store = store.heartbeat_store_factory()
+        rt.config = rt.config.with_cancellation_token(host_token)
+        stale = _Scope(stale_lease, rt, now_ms=store._now())
+        peer = _Scope(peer_lease, rt, now_ms=store._now())
+        stale.token.on_cancel(stale_cancelled.set)
+
+        def renew_peer():
+            peer.start()
+            assert peer.ready.wait(3) and peer.successful_ready
+
+        def replace_and_renew_stale():
+            assert peer.successful_ready, "seed must schedule the peer renewal before the lease handoff"
+            assert store.release(stale_lease)
+            replacement = store.acquire("stale", owner="replacement", ttl_ms=4_000)
+            assert replacement is not None and replacement.epoch > stale_lease.epoch
+            stale.start()
+            assert stale_cancelled.wait(3)
+            assert stale.lost and stale.token.reason == "lease_lost"
+            _assert_current_lease(store, replacement)
+
+        world.enqueue("peer/renew", renew_peer)
+        world.enqueue("stale/handoff-and-renew", replace_and_renew_stale)
+        try:
+            assert world.step() and world.step()
+            assert not host_token.cancelled and not peer.token.cancelled
+            host_token.cancel("host requested cancellation")
+            assert peer.token.reason == "host requested cancellation"
+        finally:
+            stale.close()
+            peer.close()
+
+
+@pytest.mark.sqlite_file
+def test_completed_sqlite_drives_release_unreferenced_cancellation_tokens(store, database, monkeypatch):
+    host_token = CancellationToken()
+    closed_tokens = []
+    descendants = []
+    close = _Scope.close
+
+    def capture_closed_scope(scope):
+        close(scope)
+        closed_tokens.append(ref(scope.token))
+        if not descendants:
+            descendants.append(scope.token.child().child())
+
+    monkeypatch.setattr(_Scope, "close", capture_closed_scope)
+    for index in range(4):
+        session_id = f"drive-{index}"
+        start(store, session_id)
+        rt = runtime(database, [LLMResponse("done")])
+        rt.config = rt.config.with_cancellation_token(host_token)
+        assert drive(store, session_id, runtime=rt)
+
+    collect()
+    assert len(closed_tokens) == 4
+    assert all(token() is None for token in closed_tokens[1:])
+    # The last binding can leave a weak entry until the next registration.
+    assert len(host_token._callbacks) <= 3
+    host_token.cancel("host requested cancellation")
+    assert descendants[0].reason == "host requested cancellation"
 
 
 @pytest.mark.sqlite_file

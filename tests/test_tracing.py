@@ -176,9 +176,12 @@ def test_typed_output_terminal_and_trace(tmp_path: Path, response: str, status: 
             ),
         )
         assert ending.wait(30)
-        # The business result and its event are observable while tracing is still in flight.
-        result = handle.result(timeout=15)
+        # The terminal is durable while the shared coordinator is still delivering spans.
+        records = driver.store.read_state(handle.session_id)[1]
+        assert [r.record.payload["status"] for r in records if r.record.kind == "turn_ended"] == [status]
         assert processor.ended == []
+        release_end.set()
+        result = handle.result(timeout=15)
         assert result.status.value == status
         if status == "failed":
             assert result.error_code == "output_type_invalid"
@@ -186,10 +189,7 @@ def test_typed_output_terminal_and_trace(tmp_path: Path, response: str, status: 
             assert "Expected final output JSON object" in result.raw_result.error["message"]
         else:
             assert result.final_output == {"answer": "ok"}
-        records = driver.store.read_state(result.raw_result.session_id)[1]
-        assert [r.record.payload["status"] for r in records if r.record.kind == "turn_ended"] == [status]
         assert [type(e) for e in event_store.events if isinstance(e, (RunFailedEvent, RunCompletedEvent))] == [terminal_event]
-        release_end.set()
         assert ended.wait(15)
         assert [(span.name, span.metadata["status"]) for span in processor.ended] == [("agent", status), ("run", status)]
     finally:
