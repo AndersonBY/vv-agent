@@ -18,6 +18,7 @@ from vv_agent.budget import RunBudgetLimits
 from vv_agent.kernel import _driver_recovery
 from vv_agent.kernel._content_publication import make_record_before_publication
 from vv_agent.session.kernel import drive
+from vv_agent.session.projection import hydrate_records, hydration_for_session_store
 from vv_agent.session.records import digest
 from vv_agent.types import LLMResponse, ToolExecutionResult
 
@@ -251,12 +252,14 @@ def long_prefix(monkeypatch, database):
         original_start(store, sid)
         seed_completed_prefix(store, database)
 
+    def records_of(store, kind):
+        _, rows, _ = store.read_state("s")
+        suffix = tuple(row for row in rows if row.seq > 5000)
+        hydrated = hydrate_records(suffix, hydration_for_session_store(store, "s"))
+        return [row.record for row in hydrated if row.record.kind == kind]
+
     monkeypatch.setattr(recovery, "start", start)
-    monkeypatch.setattr(
-        recovery,
-        "records_of",
-        lambda store, kind: [r.record for r in read_fixture_state(store, "s")[1] if r.seq > 5000 and r.record.kind == kind],
-    )
+    monkeypatch.setattr(recovery, "records_of", records_of)
 
 
 @pytest.mark.parametrize("cooperative", [False, True])
