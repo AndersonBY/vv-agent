@@ -28,7 +28,7 @@ from vv_agent.kernel._content import (
     TombstoneState,
     WrappedDataKey,
 )
-from vv_agent.kernel._content_runtime import SessionContentWriter
+from vv_agent.kernel._content_runtime import SessionContentWriter, _ContentSessionStoreAdapter
 from vv_agent.kernel._hydration import MissingContent
 from vv_agent.kernel._sql import SQLStore
 from vv_agent.kernel._store import Conflict, Lease, LeaseLost
@@ -551,6 +551,7 @@ def test_signed_postgres_s3_root_model_turn_reopens_with_authenticated_content(o
         store.configure_input_admission(signer)
         with closing(SessionDriver(store=store)) as driver:
             driver.create("root", "/fixture")
+            assert isinstance(driver.store, _ContentSessionStoreAdapter)
             stale = Lease("root", "expired-owner", 0, 1, TENANT)
             with (
                 pytest.raises(LeaseLost),
