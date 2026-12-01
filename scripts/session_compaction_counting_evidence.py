@@ -28,6 +28,7 @@ GENERATOR_PATH = Path(__file__).resolve().relative_to(ROOT).as_posix()
 MODES = ("summary", "emergency", "micro")
 SLOT = "counting_evidence"
 SCHEMA = "vv-agent.session-compaction-counting-producer-capture.v1"
+CONTRACT_VERSION = "42.0.0"
 KEY_ID = "vv-agent-a17-capture-fixture-ed25519-v1"
 PUBLIC_KEY = "TXinInq+fAvZvAI2Mc0jtcJsCNTjeQ2GAJ39k7VgC8E="
 FIXTURE_BLOCKS_PER_MODE = 1024
@@ -264,7 +265,7 @@ def generate(contract: Path, source_revision: str) -> dict[str, Any]:
         modes = {mode: run_producer(Path(temp), mode, key) for mode in MODES}
     return {
         "schema_version": SCHEMA,
-        "contract_version": "41.1.0",
+        "contract_version": CONTRACT_VERSION,
         "status": "producer-captured",
         "provenance": {
             "producer_capture": True,
@@ -290,7 +291,10 @@ def generate(contract: Path, source_revision: str) -> dict[str, Any]:
 @cache
 def contract_validator(contract: Path):
     require(not git(contract, "status", "--porcelain"), "dirty contract checkout")
-    require(json.loads((contract / "contract.json").read_text())["version"] == "41.1.0", "capture requires draft Contract 41.1.0")
+    require(
+        json.loads((contract / "contract.json").read_text())["version"] == CONTRACT_VERSION,
+        f"capture requires Contract {CONTRACT_VERSION}",
+    )
     scripts = contract / "scripts"
     sys.path.insert(0, str(scripts))
     validator = importlib.import_module("session_validation")
@@ -309,7 +313,7 @@ def verify_capture(contract: Path, capture: dict[str, Any]) -> None:
         and provenance["source_worktree_dirty"] is False,
         "capture provenance",
     )
-    require(capture["contract_version"] == "41.1.0", "wrong Contract version")
+    require(capture["contract_version"] == CONTRACT_VERSION, "wrong Contract version")
     require(provenance["contract_revision"] == git(contract, "rev-parse", "HEAD"), "wrong Contract revision")
     source = provenance["source_revision"]
     require(
