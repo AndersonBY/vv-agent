@@ -592,7 +592,9 @@ def test_sync_runner_child_delivery_and_driver_close(tmp_path, monkeypatch, cut)
     def project(driver, store, child_sid, consumer):
         state, _, _ = store.read_state(child_sid)
         if not any(turn.ended for turn in state.turns.values()):
-            return original_project(driver, store, child_sid, consumer)
+            # Keep the cursor pending until this cut sees the terminal. The
+            # delivery transaction could see a terminal committed after our read.
+            return
         deadline = monotonic() + 5
         while store.lease_status(child_sid)[2] > 0:
             assert monotonic() < deadline
