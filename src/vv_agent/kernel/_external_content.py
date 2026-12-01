@@ -96,6 +96,7 @@ class _ContentJournal(Protocol):
     def key_intents_for_admission(
         self, tenant_id: str, session_id: str, admission_root_id: str, admission_id: str
     ) -> tuple[KeyIntent, ...]: ...
+    def _has_key_intent(self, tenant_id: str, session_id: str) -> bool: ...
     def reserve_key_intent(self, intent: _ExactKeyIntent, *, pin_until_ms: int) -> KeyIntent | None: ...
     def claim_key_allocation(self, expected: KeyIntent) -> KeyIntent | None: ...
 
@@ -116,7 +117,6 @@ class _KeyRetirementJournal(Protocol):
 
 
 class _SQLiteContentJournal(_ContentJournal, _KeyRetirementJournal, Protocol):
-    def _has_key_intent(self, tenant_id: str, session_id: str) -> bool: ...
     def finish_key_intent(self, retired: KeyIntent) -> bool: ...
 
 
@@ -195,11 +195,9 @@ class _ObjectContent[JournalT: _ContentJournal]:
             raise KeyUnavailable("external content requires an exact key provider")
         admission_root_id, admission_id = child_admission or (session_id, "session/create")
         with _journal_key_access():
-            if isinstance(self, _SQLiteObjectContent):
+            if isinstance(self, _SQLiteObjectContent) or child_admission is not None:
                 # A failed admission can leave an exact key for this child under an older plan.
                 pending = self.journal._has_key_intent(tenant_id, session_id)
-            elif child_admission is not None:
-                raise KeyUnavailable("external child key allocation requires its registered SQLite journal")
             else:
                 pending = bool(self.journal.key_intents_for_admission(tenant_id, session_id, admission_root_id, admission_id))
         if pending:
@@ -342,6 +340,7 @@ class _PostgresObjectContent(_ObjectContent[_PostgresContentJournal]):
     reserve_orphan_cleanup: Callable[[bytes, bool], Callable[[], None] | None] | None = None
     pending_key_retirement: Callable[[], tuple[str, str] | None] | None = None
     _publication_lock: LockType = field(default_factory=allocate_lock, repr=False, compare=False)
+    _child_model_turns: bool = False
 
 
 @dataclass(frozen=True, slots=True)

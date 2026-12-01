@@ -21,6 +21,8 @@ from vv_agent.kernel._content import (
     ContentUnavailable,
     Principal,
 )
+from vv_agent.kernel._content_runtime import read_input_json, read_record_json
+from vv_agent.kernel._hydration import MissingContent, MissingContentLink
 from vv_agent.kernel._records import InboxItem, Record, SessionSpec
 from vv_agent.kernel._requirements import normalize_requirements
 from vv_agent.kernel._sql import SessionNotLive
@@ -371,17 +373,13 @@ def _verified_parent_copy(store: SessionStore, parent_id: str, item: InboxItem) 
     tenant_id = _store_tenant_id(store)
     if item.actor["tenant_id"] != tenant_id:
         return _UNVERIFIED
-    with store.atomic() as tx:
-        parent_writer = _content_writer(tx, tenant_id=tenant_id, session_id=parent_id)
-        try:
-            parent_writer.assert_input(item.input_id, item.actor["attributes"], INPUT_ACTOR_ATTRIBUTES)
-            result_ref = item.payload["result"]
-            if result_ref is None:
-                return None
-            parent_writer.assert_input(item.input_id, result_ref, CHILD_RESULT)
-            return parent_writer.get_json(result_ref)
-        except (ContentBindingMismatch, ContentUnavailable):
-            return _UNVERIFIED
+    try:
+        ownership = {"tenant_id": tenant_id, "session_id": parent_id, "input_id": item.input_id}
+        read_input_json(store, **ownership, ref=item.actor["attributes"], slot=INPUT_ACTOR_ATTRIBUTES)
+        result_ref = item.payload["result"]
+        return None if result_ref is None else read_input_json(store, **ownership, ref=result_ref, slot=CHILD_RESULT)
+    except (ContentBindingMismatch, ContentUnavailable, MissingContent, MissingContentLink):
+        return _UNVERIFIED
 
 
 def _matched_completion_handle(parent_id: str, handles: dict[str, Any], item: InboxItem) -> dict[str, Any] | None:
@@ -415,12 +413,17 @@ def _verify_live_completion(
         return None
     created_stored = store.read(p["session_id"], limit=1).records[0]
     created = created_stored.record
+    tenant_id = _store_tenant_id(store)
     created_attributes_ref = created.payload["attributes"]
     if is_content_ref(created_attributes_ref):
-        with store.atomic() as tx:
-            writer = _content_writer(tx, tenant_id=_store_tenant_id(store), session_id=p["session_id"])
-            writer.assert_record(created_stored.seq, created_attributes_ref, SESSION_ATTRIBUTES)
-            created_attributes = writer.get_json(created_attributes_ref)
+        created_attributes = read_record_json(
+            store,
+            tenant_id=tenant_id,
+            session_id=p["session_id"],
+            record_seq=created_stored.seq,
+            ref=created_attributes_ref,
+            slot=SESSION_ATTRIBUTES,
+        )
     else:
         created_attributes = created_attributes_ref
     if (
@@ -449,21 +452,23 @@ def _verify_live_completion(
         != replace(item, admission_proof=None).encode()
     ):
         return None
-    tenant_id = _store_tenant_id(store)
     delivered_result = _verified_parent_copy(store, parent_id, item)
     if delivered_result is _UNVERIFIED:
         return None
-    with store.atomic() as tx:
-        child_writer = _content_writer(tx, tenant_id=tenant_id, session_id=p["session_id"])
-        result_ref = item.payload["result"]
-        if result_ref is not None:
-            terminal_result = r.payload["result"]
-            if not is_content_ref(terminal_result):
-                return None
-            child_writer.assert_record(terminal.seq, terminal_result, "turn_ended_result")
-            terminal_result = child_writer.get_json(terminal_result)
-            if canonical_json_bytes(delivered_result) != canonical_json_bytes(terminal_result):
-                return None
+    if item.payload["result"] is not None:
+        terminal_ref = r.payload["result"]
+        if not is_content_ref(terminal_ref):
+            return None
+        terminal_result = read_record_json(
+            store,
+            tenant_id=tenant_id,
+            session_id=p["session_id"],
+            record_seq=terminal.seq,
+            ref=terminal_ref,
+            slot="turn_ended_result",
+        )
+        if canonical_json_bytes(delivered_result) != canonical_json_bytes(terminal_result):
+            return None
     return ChildCompletion(
         session_id=p["session_id"],
         turn_id=p["turn_id"],

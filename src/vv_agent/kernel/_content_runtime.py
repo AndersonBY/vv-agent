@@ -57,6 +57,7 @@ from ._postgres import CorePostgresContentStore, PostgresStore, _ObjectPublicati
 from ._records import Record, SessionSpec
 from ._sql import SQLSessionTx, _TenantSQLStore
 from ._sqlite import CoreSQLiteContentStore, SQLiteStore
+from ._state import _child_admission_plan_id
 from ._store import (
     CommitReceipt,
     ConsumerBatch,
@@ -880,10 +881,19 @@ class SessionContentWriter:
             return
         root = _root_store(self.tx.store)
         configured, allow_unsigned, signer = self.tx.store._input_admission_policy()
+        sqlite_registered = (
+            isinstance(objects, _SQLiteObjectContent)
+            and objects.registered_issuer is not None
+            and getattr(root, "_current_issuer", None) is objects.registered_issuer
+        )
+        postgres_registered = (
+            isinstance(objects, _PostgresObjectContent)
+            and objects.root_model_turns
+            and objects._child_model_turns
+            and plan.feature_level <= 2
+        )
         if (
-            not isinstance(objects, _SQLiteObjectContent)
-            or objects.registered_issuer is None
-            or getattr(root, "_current_issuer", None) is not objects.registered_issuer
+            not (sqlite_registered or postgres_registered)
             or not configured
             or allow_unsigned
             or signer is None
@@ -940,7 +950,7 @@ class SessionContentWriter:
         objects = self._binding._object_content
         child_plan = self._object_child_plan
         if child_plan is not None:
-            assert isinstance(objects, _SQLiteObjectContent)
+            assert objects is not None
             admission = (child_plan.session_id, _child_admission_id(child_plan.record_id))
             if existing:
                 key = self._durable._write_session_key(self.tenant_id, self.session_id)
@@ -1003,6 +1013,12 @@ class SessionContentWriter:
         self._require_supported_creation(spec.parent_session_id)
         if self._object_child_plan is not None and spec.parent_operation_id != self._object_child_plan.operation_id:
             raise ContentRuntimeUnavailable("external child creation does not match its signed parent operation")
+        if (
+            self._object_child_plan is not None
+            and isinstance(self._binding._object_content, _PostgresObjectContent)
+            and spec.feature_level > 2
+        ):
+            raise ContentRuntimeUnavailable("PostgreSQL object child creation supports feature levels one and two")
         principal = Principal.from_dict(spec.principal)
         if principal.tenant_id != self.tenant_id:
             raise ValueError("session principal must use the content writer tenant")
@@ -1216,6 +1232,7 @@ class _ContentSessionStoreAdapter:
         lease_budget: tuple[int, Callable[[], int]] | None = None,
         read_session_id: str | None = None,
         wait_for_publication: bool = False,
+        duration_ns: int = 5_000_000_000,
     ) -> Iterator[SessionTx]:
         root = self._root
         objects = self._binding._object_content
@@ -1226,7 +1243,6 @@ class _ContentSessionStoreAdapter:
             raise ContentRuntimeUnavailable("PostgreSQL object publication requires signed ledger admission")
         clock_ns = objects.clock_ns
         started_ns = clock_ns()
-        duration_ns = 5_000_000_000
         if lease_budget is not None:
             lease_deadline_ns, lease_clock_ns = lease_budget
             duration_ns = min(duration_ns, lease_deadline_ns - lease_clock_ns())
@@ -1278,7 +1294,7 @@ class _ContentSessionStoreAdapter:
 
     @contextmanager
     def _leased_object_publication(
-        self, lease: Lease, expected_seq: int, deadline_ns: int, clock_ns: Callable[[], int]
+        self, lease: Lease, expected_seq: int, deadline_ns: int, clock_ns: Callable[[], int], *, child_admission: bool = False
     ) -> Iterator[SessionTx]:
         if not _supports_postgres_root_turns(self):
             raise ContentRuntimeUnavailable("PostgreSQL object worker activation is unavailable")
@@ -1290,8 +1306,10 @@ class _ContentSessionStoreAdapter:
                 lease_budget=(deadline_ns, clock_ns),
                 read_session_id=sid,
                 wait_for_publication=True,
+                # One atomic child batch stages several individually bounded uploads.
+                duration_ns=15_000_000_000 if child_admission and _supports_postgres_child_turns(self) else 5_000_000_000,
             ) as tx:
-                root._require_object_root_session(sid)
+                self._require_object_execution_session(sid)
                 row = root._lock(sid)
                 root._check_lease(sid, lease, row, root._now())
                 if row[0] != expected_seq:
@@ -1306,8 +1324,28 @@ class _ContentSessionStoreAdapter:
             (kind, sid, *identity),
             wait_for_publication=kind in {"session/lease-defer", "session/lease-idle", "session/lease-release"},
         ):
-            self._root._require_object_root_session(sid)
+            self._require_object_execution_session(sid)
             yield
+
+    def _require_object_execution_session(self, sid: str) -> None:
+        root = self._root
+        objects = self._binding._object_content
+        if not isinstance(objects, _PostgresObjectContent) or not objects._child_model_turns:
+            root._require_object_root_session(sid)
+            return
+        seen: set[str] = set()
+        while sid not in seen:
+            seen.add(sid)
+            created = root.read(sid, limit=1).records[0].record
+            parent_id = created._payload["parent_session_id"]
+            if parent_id is None:
+                return
+            parent_state, _, _ = root.read_state(parent_id)
+            plan_id = _child_admission_plan_id(parent_state, sid, created._payload["parent_operation_id"])
+            if plan_id is None or created.feature_level > 2:
+                raise ContentUnavailable("PostgreSQL object child requires its exact signed parent admission")
+            sid = parent_id
+        raise ContentUnavailable("PostgreSQL object child ancestry contains a cycle")
 
     def _claim_object_root(self, sid: str, *, owner: str, ttl_ms: int) -> Lease | None:
         if not _supports_postgres_root_turns(self):
@@ -1380,6 +1418,12 @@ def _supports_postgres_root_turns(store: object) -> bool:
     binding = content_runtime_binding_for(store)
     objects = None if binding is None else binding._object_content
     return isinstance(objects, _PostgresObjectContent) and objects.root_model_turns
+
+
+def _supports_postgres_child_turns(store: object) -> bool:
+    binding = content_runtime_binding_for(store)
+    objects = None if binding is None else binding._object_content
+    return isinstance(objects, _PostgresObjectContent) and objects.root_model_turns and objects._child_model_turns
 
 
 def _uses_sqlite_objects(store: SessionStore) -> bool:

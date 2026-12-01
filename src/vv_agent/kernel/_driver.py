@@ -512,6 +512,7 @@ class CoreDriver:
         *,
         guarded: bool = False,
         prepare: Callable[[SessionTx], list[Record]] | None = None,
+        child_admission: bool = False,
         _logical_base: Fold | None = None,
     ) -> None:
         tid = self.state.active_turn_id
@@ -543,7 +544,11 @@ class CoreDriver:
                 if safety_deadline is None:
                     raise LeaseLost("object publication requires a confirmed lease deadline")
                 atomic = cast(Any, self.store)._leased_object_publication(
-                    self.scope.lease, self.records[-1].seq, int(safety_deadline * 1_000_000_000), self.clock.monotonic_ns
+                    self.scope.lease,
+                    self.records[-1].seq,
+                    int(safety_deadline * 1_000_000_000),
+                    self.clock.monotonic_ns,
+                    child_admission=child_admission,
                 )
             else:
                 atomic = self.store.atomic()

@@ -1105,6 +1105,18 @@ class PostgresObjectJournal:
             return ()
         return self._scope.key_intents_for_admission(tenant_id, session_id, admission_root_id, admission_id)
 
+    def _has_key_intent(self, tenant_id: str, session_id: str) -> bool:
+        if tenant_id != self._tenant_id:
+            return False
+        with self._scope._transaction() as connection:
+            return bool(
+                _query_rows(
+                    connection,
+                    f"SELECT 1 FROM {_KEY_TABLE} WHERE tenant_id=%s AND session_id=%s LIMIT 1",
+                    (tenant_id, session_id),
+                )
+            )
+
     def reserve_key_intent(self, intent: _ExactKeyIntent, *, pin_until_ms: int) -> KeyIntent | None:
         if intent.tenant_id != self._tenant_id:
             return None

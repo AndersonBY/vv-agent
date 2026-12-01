@@ -236,7 +236,12 @@ class _DispatchHost:
         elif isinstance(request, core.HasDelegation):
             return request.name in driver.runtime.delegated_tools
         elif isinstance(request, core.AdmitChildren):
-            driver.commit(request.records, guarded=True, prepare=lambda tx: self.run(core.admit_children(driver, tx, request)))
+            driver.commit(
+                request.records,
+                guarded=True,
+                child_admission=True,
+                prepare=lambda tx: self.run(core.admit_children(driver, tx, request)),
+            )
         elif isinstance(request, core.CallChildAdmission):
             binding = self.binding
             if isinstance(binding, SummaryChildTool):

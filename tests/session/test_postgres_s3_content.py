@@ -21,6 +21,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 from vv_agent import Agent, RunConfig
 from vv_agent.app_server import AppServer, ChannelTransport, DefaultAppServerHost
 from vv_agent.app_server.protocol.errors import AppServerErrorCode
+from vv_agent.kernel._child_store import ChildSession
 from vv_agent.kernel._content import (
     ContentCleanupUnavailable,
     ContentIntegrityError,
@@ -39,9 +40,9 @@ from vv_agent.kernel._content_runtime import (
     _root_content_publication,
     content_runtime_binding_for,
 )
-from vv_agent.kernel._external_content import _SQLiteObjectContent
+from vv_agent.kernel._external_content import _child_admission_id, _SQLiteObjectContent
 from vv_agent.kernel._hydration import MissingContent
-from vv_agent.kernel._sql import SQLStore
+from vv_agent.kernel._sql import SQLSessionTx, SQLStore
 from vv_agent.kernel._store import Conflict, Lease, LeaseLost
 from vv_agent.model import ScriptedModelProvider
 from vv_agent.session import _postgres_allocation_journal
@@ -55,7 +56,7 @@ from vv_agent.session._postgres_allocation_journal import (
 )
 from vv_agent.session._restore_generation import _RestoreEvidence, _RestoreGenerationRegister, _RestoreManifest
 from vv_agent.session._s3_transport import _S3TransportTimeout
-from vv_agent.session.content_runtime import SESSION_WORKSPACE, ContentRuntimeUnavailable
+from vv_agent.session.content_runtime import CHILD_RESULT, SESSION_WORKSPACE, ContentRuntimeUnavailable
 from vv_agent.session.content_store import LocalKeyProvider, _restore_provider_digest
 from vv_agent.session.deletion import SessionDeletionStore
 from vv_agent.session.ledger import Ed25519LedgerSigner, Ed25519LedgerVerifier
@@ -68,6 +69,7 @@ from vv_agent.session.surfaces import SessionDriver
 from vv_agent.tools.function import function_tool
 from vv_agent.types import LLMResponse, ToolCall
 
+from .helpers import fixture_child_spec
 from .test_app_server_fork import request, send
 
 pytestmark = pytest.mark.postgres
@@ -767,6 +769,169 @@ def test_signed_postgres_s3_root_model_turn_reopens_with_authenticated_content(o
                 assert request in json.dumps(planned)
                 assert response in json.dumps(completed)
                 assert tool_result in json.dumps(completed)
+
+
+@pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
+def test_signed_postgres_s3_native_child_delivery_reencrypts_the_result(
+    object_primary, publication_authority, tmp_path, monkeypatch
+):
+    from vv_agent.kernel._driver import CoreDriver
+
+    owner, dsn, _, provider, objects, _, _, _ = object_primary
+    objects = replace(objects, _child_model_turns=True)
+    owner._rows("UPDATE sk_settings SET write_level=2 WHERE singleton=1")
+    child = Agent("worker", "Return the child fixture result.", model="m")
+    parent = Agent("parent", "Delegate, then answer from the result.", model="m", tools=[child.as_tool()])
+    child_reply = "signed child fixture result"
+    final_reply = "parent received the fixture result"
+    publication_errors = []
+    commit = CoreDriver.commit
+
+    def observe_commit(driver, records, *args, **kwargs):
+        try:
+            return commit(driver, records, *args, **kwargs)
+        except Exception as exc:
+            publication_errors.append((driver.sid, [record.kind for record in records], repr(exc), repr(exc.__context__)))
+            raise
+
+    monkeypatch.setattr(CoreDriver, "commit", observe_commit)
+
+    def finish(request):
+        assert child_reply in json.dumps([message.to_dict() for message in request.messages])
+        return LLMResponse(final_reply)
+
+    config = RunConfig(
+        model_provider=ScriptedModelProvider.from_steps(
+            "fixture",
+            "m",
+            [LLMResponse("", [ToolCall("delegate", "worker", {"task_description": "Work"})]), LLMResponse(child_reply), finish],
+        ),
+        workspace=tmp_path,
+    )
+    with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
+        store.configure_input_admission(Ed25519LedgerSigner("object-child-ledger", Ed25519PrivateKey.generate()))
+        with closing(SessionDriver(store=store, worker_level=2)) as driver:
+            driver.create("root", str(tmp_path))
+            handle = driver.start("root", parent, config, "Delegate once.")
+            try:
+                result = handle.result(timeout=100)
+            except Exception as exc:
+                pytest.fail(
+                    f"result error={exc!r}; worker={driver._worker.last_error!r}, "
+                    f"heads={[(sid, store.read(sid).records[-1].record.kind) for sid in store.list_sessions()]!r}, "
+                    f"publication={_pending_publication(publication_authority['path'])!r}; errors={publication_errors!r}"
+                )
+            assert result.final_output == final_reply, (result.raw_result.error, result.completion_reason)
+            (child_id,) = [sid for sid in store.list_sessions() if sid != "root"]
+            root_state, _, _ = store.read_state("root")
+            (attempt,) = [a for op in root_state.operations.values() for a in op.attempts.values() if a.child_handle]
+            journal = objects.journal._key_retirement_journal
+            (key,) = [key for key in journal.scoped_key_intents(TENANT, (child_id,)) if key.intent.session_id == child_id]
+            expected_admission = ("root", _child_admission_id(attempt.plan.record_id))
+            assert (key.intent.admission_root_id, key.intent.admission_id) == expected_admission
+            child_records = store.read(child_id).records
+            terminal = child_records[-1]
+            assert terminal.record.kind == "turn_ended"
+            delivered_id = f"child/{child_id}/{terminal.record.record_id}"
+            delivered = store.read_input("root", delivered_id)
+            assert delivered is not None and delivered.consumed_seq is not None
+            assert delivered.item.payload["terminal_digest"] == terminal.record.digest
+            child_ref = ContentRef.from_dict(terminal.record._payload["result"])
+            parent_ref = ContentRef.from_dict(delivered.item.payload["result"])
+            assert child_ref.key_id == key.intent.key_id and parent_ref.key_id != child_ref.key_id
+            child_value = driver.read_record_content(child_id, terminal.seq, child_ref, slot="turn_ended_result")
+            parent_value = driver.read_input_content("root", delivered_id, parent_ref, slot=CHILD_RESULT)
+            assert child_value == parent_value == child_reply
+            assert store._one(
+                "SELECT last_seq FROM sk_consumer WHERE session_id=%s AND consumer='child_delivery'", (child_id,)
+            ) == (terminal.seq,)
+            assert _pending_publication(publication_authority["path"]) is None
+
+
+@pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
+@pytest.mark.parametrize("cut", ["second_child_put", "after_parent_append"])
+def test_postgres_s3_child_batch_preserves_atomicity_on_publication_failure(
+    object_primary, publication_authority, cut, monkeypatch
+):
+    from psycopg import sql
+
+    owner, dsn, _, provider, objects, upload, _, _ = object_primary
+    objects = replace(objects, _child_model_turns=True)
+    child_ids = ("batch/one", "batch/two")
+    journal = objects.journal._key_retirement_journal
+    called, reached_cut = [], Event()
+    prefix = objects.objects._key(b"\0" * 32).removesuffix("0" * 64)
+    owner._rows("CREATE TABLE host_child (session_id text PRIMARY KEY)")
+
+    @function_tool
+    def batch() -> str:
+        raise AssertionError("native child admission must run inside the parent transaction")
+
+    def runtime_factory(drive_store, agent, config, task, sid):
+        runtime = driver.runtime(agent, config, task, session_id=sid, store=drive_store)
+
+        def admit(_plan):
+            called.append(drive_store.read(sid, limit=1).head_seq)
+            for child_id in child_ids:
+                drive_store._rows("INSERT INTO host_child VALUES (%s)", (child_id,))
+            return tuple(ChildSession(fixture_child_spec(drive_store, sid, child_id), "work") for child_id in child_ids)
+
+        runtime.children["batch"] = admit
+        return runtime
+
+    append = SQLSessionTx.append
+    execute = upload.execute
+
+    def lose_second_put(request, *, deadline_ns, authorize=None):
+        reply = execute(request, deadline_ns=deadline_ns, authorize=authorize)
+        if request.operation == "put_object" and request.if_match is not None:
+            alloc = journal.get(bytes.fromhex(request.key.removeprefix(prefix)))
+            if alloc.owner.session_id == child_ids[1]:
+                assert reply.status == 200
+                reached_cut.set()
+                raise _S3TransportTimeout(may_have_dispatched=True)
+        return reply
+
+    def after_parent_append(tx, session_id, *, records, **kwargs):
+        result = append(tx, session_id, records=records, **kwargs)
+        if session_id == "root" and any(record.kind == "op_parked" for record in records):
+            assert tx.store._rows("SELECT session_id FROM host_child ORDER BY session_id") == [(sid,) for sid in child_ids]
+            assert set(tx.store.list_sessions()) == {"root", *child_ids}
+            reached_cut.set()
+            raise RuntimeError("cut after parent child-admission append")
+        return result
+
+    if cut == "second_child_put":
+        monkeypatch.setattr(upload, "execute", lose_second_put)
+    else:
+        monkeypatch.setattr(SQLSessionTx, "append", after_parent_append)
+    with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
+        owner.connection.execute(
+            sql.SQL("GRANT SELECT, INSERT ON host_child TO {}").format(sql.Identifier(store.connection.info.user))
+        )
+        store.configure_input_admission(Ed25519LedgerSigner("object-child-cut", Ed25519PrivateKey.generate()))
+        with closing(SessionDriver(store=store, runtime_factory=runtime_factory)) as driver:
+            driver.create("root", "/fixture")
+            parent = Agent("parent", "Admit a batch.", model="m", tools=[batch])
+            model = ScriptedModelProvider.from_steps("fixture", "m", [LLMResponse("", [ToolCall("batch-call", "batch", {})])])
+            driver.start("root", parent, RunConfig(model_provider=model), "Batch.")
+            assert reached_cut.wait(80), (driver._worker.last_error, driver._errors)
+            driver._worker.wait_idle(timeout=20)
+            assert store.list_sessions() == ("root",)
+            assert store._rows("SELECT session_id FROM host_child") == []
+            assert not any(record.record.kind == "op_parked" for record in store.read("root").records)
+            (expected_head,) = called
+            assert store.verify_ledger("root")[0] == expected_head
+            _, lease_epoch, _ = store.lease_status("root")
+            assert json.loads(_pending_publication(publication_authority["path"])) == [
+                "session/append",
+                "root",
+                str(lease_epoch),
+                str(expected_head),
+            ]
+            allocations = journal.scoped_allocations(TENANT, ("root",))
+            assert {entry.owner.session_id for entry in allocations if entry.owner is not None} >= set(child_ids)
+            assert any(not entry.put_confirmed for entry in allocations) == (cut == "second_child_put")
 
 
 @pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)

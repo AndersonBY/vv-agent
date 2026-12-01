@@ -42,7 +42,12 @@ from vv_agent.kernel._content_publication import (
     link_declared_input_content,
     publish_session_created_content,
 )
-from vv_agent.kernel._content_runtime import _root_content_publication, _supports_postgres_root_turns, _uses_postgres_objects
+from vv_agent.kernel._content_runtime import (
+    _root_content_publication,
+    _supports_postgres_child_turns,
+    _supports_postgres_root_turns,
+    _uses_postgres_objects,
+)
 from vv_agent.kernel._driver_inputs import _pending_batch_in_state, _steer_held_in_state
 from vv_agent.kernel._postgres import PostgresStore as CorePostgresStore
 from vv_agent.kernel._postgres import _bind_tenant_context
@@ -821,7 +826,7 @@ class SessionDriver:
                 level=worker_level,
                 handler_versions=self.handler_versions,
                 capabilities=self.capabilities,
-                _named_object_roots=(lambda: tuple(self._runtimes.copy())) if managed_root_turns else None,
+                _named_object_sessions=self._named_postgres_sessions if managed_root_turns else None,
             )
         )
         self._closed = False
@@ -1269,6 +1274,8 @@ class SessionDriver:
     def _observe_registered_handles(self, store: SessionStore) -> None:
         """Advance one coordinator-owned durable projection cursor per session."""
 
+        if _supports_postgres_child_turns(store) and not self._worker.drive_available:
+            return
         roots = tuple(self._runtimes)
         candidates = set(roots)
         candidates.update(handle.session_id for handle in self.handles)
@@ -1512,6 +1519,27 @@ class SessionDriver:
                         self._worker.wake(child_sid)
         return tuple(dict.fromkeys(child_ids))
 
+    def _named_postgres_sessions(self, store: SessionStore) -> tuple[str, ...]:
+        roots = tuple(self._runtimes.copy())
+        if not _supports_postgres_child_turns(store):
+            return roots
+        sessions = list(roots)
+        seen = set(sessions)
+        for sid in sessions:
+            try:
+                children = self._discover_child_runtimes(store, sid)
+            except Conflict as exc:
+                if not self._is_deleted_session_conflict(exc):
+                    raise
+                self._drop_deleted_session_observation(sid)
+                continue
+            for child_sid in children:
+                if child_sid not in seen:
+                    seen.add(child_sid)
+                    sessions.append(child_sid)
+                    self._deliver_child_session(store, child_sid)
+        return (*reversed(sessions[len(roots) :]), *roots)
+
     def _deliver_child_session(self, store: SessionStore, sid: str) -> int:
         page = store.read(sid, limit=1)
         if not page.records:
@@ -1526,7 +1554,25 @@ class SessionDriver:
             if point == "after_parent_inbox":
                 delivered += 1
 
-        with store.atomic() as tx:
+        postgres_object_child = _supports_postgres_child_turns(store)
+        if postgres_object_child:
+            scoped = _tenant_bound_sql_store(store)
+            assert isinstance(scoped, CorePostgresStore)
+            cursors = scoped._rows(
+                "SELECT c.last_seq FROM sk_consumer c WHERE c.tenant_id=%s AND c.session_id=%s AND c.consumer='child_delivery' "
+                "AND EXISTS (SELECT 1 FROM sk_record r WHERE r.tenant_id=c.tenant_id AND r.session_id=c.session_id "
+                "AND r.seq>c.last_seq AND r.kind='turn_ended')",
+                (self.tenant_id, sid),
+            )
+            if not cursors:
+                return 0
+            ((last_seq,),) = cursors
+            publication = _root_content_publication(store, ("session/child-delivery", sid, str(last_seq)))
+        else:
+            publication = store.atomic()
+        with publication as tx:
+            if postgres_object_child:
+                cast(Any, store)._require_object_execution_session(sid)
             count = child_delivery(store, tx, sid, hook=delivered_hook)
         if count and delivered:
             self._wake_session(parent_sid)
@@ -2685,7 +2731,8 @@ class SessionDriver:
         if postgres_objects:
             if not _supports_postgres_root_turns(self.store):
                 raise ContentRuntimeUnavailable("PostgreSQL object worker activation is unavailable")
-            if (content is None and consumer != "app_server") or self._worker.support.level != 1:
+            maximum_worker_level = 2 if _supports_postgres_child_turns(self.store) else 1
+            if (content is None and consumer != "app_server") or self._worker.support.level > maximum_worker_level:
                 raise ContentRuntimeUnavailable("PostgreSQL object drive requires initial input for a level-one root turn")
             cast(Any, self._root_store)._require_object_root_session(sid)
         state, source_records, inbox_seq = self.store.read_state(sid)

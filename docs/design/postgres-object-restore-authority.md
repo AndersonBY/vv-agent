@@ -133,6 +133,14 @@ Managed root publishers on the owning host share a slot through generation
 settlement. An append, deferral or release can wait up to 250 ms for a short
 publication by the heartbeat, within the operation's persistence budget.
 
+The private child producer uses the signed parent plan as the admission owner
+for each child key and allocation. A native child retains its existing
+level-two bootstrap and requires an explicit level-two write ceiling and worker.
+The atomic admission batch has a 15-second persistence window, capped by the
+lease safety deadline. Each upload keeps its own dispatch deadline and pin.
+Delivery copies the authenticated terminal result under the parent key and
+acknowledges the child cursor in the same generation-fenced transaction.
+
 The private planned-reopen path supports a Python owner process handoff on the
 same running PostgreSQL server with the original dedicated journal, key provider,
 allocation issuer and unversioned policy-managed bucket. The old owner drains

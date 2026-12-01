@@ -283,6 +283,7 @@ class _Driver(CoreDriver):
         *,
         guarded: bool = False,
         prepare: Callable[[Any], list[Record]] | None = None,
+        child_admission: bool = False,
         _logical_base: CoreFold | None = None,
     ) -> None:
         if self._logical_history_deferred and (prepare is not None or any(r.kind != "turn_ended" for r in records)):
@@ -310,6 +311,7 @@ class _Driver(CoreDriver):
                     consumed,
                     guarded=guarded,
                     prepare=prepare,
+                    child_admission=child_admission,
                     _logical_base=logical_base,
                 )
         finally:
