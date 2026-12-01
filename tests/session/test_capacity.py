@@ -268,10 +268,15 @@ def test_long_log_cancel_5000(store, database, monkeypatch, cooperative, record_
 
     def receive(pipe, expected, timeout=12):
         nonlocal running
-        value = original_receive(pipe, expected, timeout)
         if expected == "tool_running":
+            # The worker cold-loads the 5,000-record history before starting the tool.
+            waiting_since = time.monotonic()
+            value = original_receive(pipe, expected, timeout=45)
             running = time.monotonic()
-        elif expected == "token":
+            record_property("tool_readiness_wait_s", running - waiting_since)
+            return value
+        value = original_receive(pipe, expected, timeout)
+        if expected == "token":
             assert running is not None
             record_property("cancel_latency_s", value - running)
         return value
