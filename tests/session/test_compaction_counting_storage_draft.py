@@ -46,7 +46,7 @@ def signed_workspace(store, database):
     store._rows("UPDATE sk_settings SET write_level=4 WHERE singleton=1")
     wrapped = wrap_fixture_store(store)
 
-    def activate(mode, *, hook=None, initial_kind="user"):
+    def activate(mode, *, hook=None, initial_kind="user", protect_unseen=False):
         steps: list[ScriptStep] = [LLMResponse(SUMMARY), LLMResponse("done")]
         messages = history()
         if mode == "emergency":
@@ -88,7 +88,7 @@ def signed_workspace(store, database):
                 "seed": {
                     "messages": [message.to_dict() for message in messages],
                     "shared_state": {},
-                    "unseen_input_protection": False,
+                    "unseen_input_protection": protect_unseen,
                     "response_rejection": True,
                 }
             },
@@ -486,3 +486,48 @@ def test_ready_input_clock_cut_retries_admission_before_dispatch(store, database
     rows = wrapped.read("s").records
     assert [row.record.turn_id for row in rows if row.record.kind == "turn_started"] == ["s/turn/late"]
     assert [row.record.turn_id for row in rows if row.record.kind == "op_started"] == ["s/turn/late"]
+
+
+def test_cold_historical_result_replays_protected_compaction(store, database, signed_workspace, monkeypatch):
+    wrapped, signer, activate = signed_workspace
+    rt, binding = activate("summary", protect_unseen=True)
+    bound = SessionRequirements(4, "1", store.worker_supports.capabilities)
+
+    def follow_up(input_id, requirements):
+        push_fixture_input(
+            wrapped,
+            "s",
+            InboxItem(input_id, "follow_up", {"content": input_id}, feature_level=2, requirements=requirements),
+        )
+
+    # A primary result must cover the imported history before it can be summarized.
+    rt.memory_manager.compact_threshold = 999_999
+    rt.llm.steps[:] = [LLMResponse("first")]
+    assert drive(wrapped, "s", runtime=rt, _one_turn=True)
+
+    follow_up("compacted", bound)
+    rt.config = replace(rt.config, initial_messages=[])
+    rt.memory_manager.compact_threshold = 1000
+    rt.llm.steps[:] = [LLMResponse(SUMMARY), LLMResponse("second")]
+    assert drive(wrapped, "s", runtime=rt, _one_turn=True)
+    turn_id = "s/turn/compacted"
+    rows = wrapped.read("s").records
+    compaction = next(row.record for row in rows if row.record.kind == "context_compacted")
+    assert (compaction.turn_id, compaction.feature_level) == (turn_id, 4)
+    expected = project_result(wrapped, "s", turn_id)
+    assert expected.final_output == "second"
+
+    follow_up(
+        "current",
+        SessionRequirements(2, "1", tuple(cap for cap in bound.capabilities if cap != draft._tokenizer_capability(binding))),
+    )
+    rt.llm.steps[:] = [LLMResponse("third")]
+    assert drive(wrapped, "s", runtime=rt, _one_turn=True)
+
+    monkeypatch.setattr(counting, "_replayable_deepseek_tokenizer", lambda: None)
+    with open_store(database, allow_unsigned=False) as cold:
+        cold.configure_input_admission(signer)
+        cold.configure_reader(level=4)
+        result = project_result(wrap_fixture_store(cold), "s", turn_id)
+        assert result.final_output == expected.final_output
+        assert result.raw_result.messages == expected.raw_result.messages

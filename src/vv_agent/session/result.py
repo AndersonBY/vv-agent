@@ -42,18 +42,15 @@ def project_result(
     _, source_records, _ = snapshot if snapshot is not None else store.read_state(session_id)
     hydration = hydration_for_session_store(store, session_id)
     records = hydrate_records(source_records, hydration)
-    state = fold_hydrated_records(records, source_records, _fold_factory_for(store), hydration)
+    fold_factory = _fold_factory_for(store)
+    state = fold_hydrated_records(records, source_records, fold_factory, hydration)
     turn = state.turns[turn_id]
     task = AgentTask.from_dict(turn.start._payload["definition"]["task"])
     terminal, records = turn_result_prefix(records, turn_id)
-    source_by_id = {row.record.record_id: row for row in source_records}
-    result_bodies = tuple(source_by_id[row.record.record_id].record.encode() for row in records)
-    messages = project_context(
-        records,
-        state,
-        _fold_factory=_fold_factory_for(store),
-        _record_bodies=result_bodies,
-    )
+    context_state = state
+    if state._protection is not None and len(records) < len(source_records):
+        context_state = fold_hydrated_records(records, source_records[: len(records)], fold_factory, hydration)
+    messages = project_context(records, context_state)
     shared = deepcopy(task.initial_shared_state)
     for stored in records:
         r = stored.record
