@@ -15,6 +15,7 @@ from uuid import uuid4
 from vv_agent.kernel._sql import MAX_WORKER_FEATURE_LEVEL, UnsupportedFeatureLevel, _supports_worker_level
 from vv_agent.kernel._store import ProjectionConsumers, WorkKind
 
+from .content_runtime import _require_inline_counting_content
 from .store import Lease, LeaseLost, SessionStore
 from .supervisor import _tick
 
@@ -266,6 +267,7 @@ class LocalWorker:
         support: WorkerSupport | None = None,
     ) -> None:
         selected = self.support if support is None else support
+        _require_inline_counting_content(store, selected.level)
         configure = getattr(store, "configure_worker", None)
         if callable(configure):
             configure(

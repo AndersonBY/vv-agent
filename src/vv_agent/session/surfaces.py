@@ -82,6 +82,7 @@ from .content_runtime import (
     ContentRuntimeUnavailable,
     SessionContentWriter,
     _ContentSessionStoreAdapter,
+    _require_inline_counting_content,
     bind_content_key_provider,
     content_key_provider_for,
     content_runtime_binding_for,
@@ -160,14 +161,6 @@ def _verified_routing_cache(
     row = sql_store._lock(sid)
     sql_store._require_live_row(row)
     return sql_store._require_routing_cache(sid, row), ceiling
-
-
-def _require_inline_counting_content(store: SessionStore, level: int) -> None:
-    if level != 4:
-        return
-    binding = content_runtime_binding_for(store)
-    if binding is not None and binding._object_content is not None:
-        raise ContentRuntimeUnavailable("level-4 compaction counting requires inline SQL content")
 
 
 def _without_retained_counting(requirements: SessionRequirements, *, route_level: int) -> SessionRequirements:
@@ -921,6 +914,8 @@ class SessionDriver:
         if not _supports_worker_level(level):
             raise UnsupportedFeatureLevel(f"worker feature level {level} exceeds supported level {MAX_WORKER_FEATURE_LEVEL}")
         current = self._worker.support
+        support_level = max(current.level, level)
+        _require_inline_counting_content(self.store, support_level)
         legacy_level = min(level, MAX_WORKER_FEATURE_LEVEL)
         if legacy_level >= 2 and self._owns_store and isinstance(self._root_store, CoreSQLiteStore):
             write_level = self._root_store.max_feature_level
@@ -936,7 +931,7 @@ class SessionDriver:
         # stores capture the same support snapshot.
         support = replace(
             current,
-            level=max(current.level, level),
+            level=support_level,
             capabilities=tuple(sorted(set(current.capabilities) | set(capabilities))),
         )
         self._worker.support = support
@@ -2550,11 +2545,13 @@ class SessionDriver:
                     Message.from_dict(message)
         bootstrap = self._next_session_requirements
         self._next_session_requirements = None
-        if bootstrap is not None and bootstrap.level == 1:
-            # L1 static capabilities bind the worker; only L2/L3 requirements are durable bootstrap.
-            bootstrap = None
-        if _uses_postgres_objects(self.store) and bootstrap is not None:
-            raise ContentRuntimeUnavailable("PostgreSQL object creation supports level-one root sessions")
+        if bootstrap is not None:
+            _require_inline_counting_content(self.store, bootstrap.level)
+            if bootstrap.level == 1:
+                # L1 static capabilities bind the worker without a durable bootstrap.
+                bootstrap = None
+            elif _uses_postgres_objects(self.store):
+                raise ContentRuntimeUnavailable("PostgreSQL object creation supports level-one root sessions")
         with _root_content_publication(self.store, ("session/create", sid)) as tx:
             writer = SessionContentWriter.bind(tx, tenant_id=self.tenant_id, session_id=sid)
 
