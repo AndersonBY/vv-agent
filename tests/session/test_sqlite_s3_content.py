@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from vv_agent.kernel._content import ContentCleanupUnavailable, ContentRef, ContentUnavailable, KeyUnavailable, Principal
+from vv_agent.kernel._content_runtime import SessionContentWriter
 from vv_agent.session import _sqlite_allocation_journal
 from vv_agent.session._sqlite_allocation_journal import SQLiteAllocationJournal
 from vv_agent.session.content_runtime import SESSION_WORKSPACE, ContentRuntimeUnavailable
@@ -80,6 +81,10 @@ def test_host_sqlite_s3_store_publishes_and_preserves_pending_cleanup(tmp_path: 
                 with closing(sqlite3.connect(restored_primary)) as restored:
                     store.connection.backup(restored)
 
+                driver.create("after-backup", "/current")
+                current_record = driver.store.read("after-backup", limit=1).records[0].record
+                current_workspace = ContentRef.from_dict(current_record.payload["workspace"])
+
                 transport.fail = "ciphertext"
                 with pytest.raises(CiphertextTemporarilyUnavailable):
                     driver.create("failed", "/outside")
@@ -88,6 +93,11 @@ def test_host_sqlite_s3_store_publishes_and_preserves_pending_cleanup(tmp_path: 
                 reopened = SQLiteAllocationJournal.open(journal_path)
                 (orphan,) = reopened.scoped_allocations("default", ("failed",))
                 assert orphan.state == "bound" and not orphan.delete_confirmed
+                (bound_key,) = reopened.key_intents_for_admission("default", "failed", "failed", "session/create")
+                assert bound_key.state == "retired"
+                assert provider._verify_exact_retirement(bound_key.intent) == bound_key.evidence_id
+                with pytest.raises(KeyUnavailable, match="requires reconciliation"):
+                    driver.create("failed", "/outside")
                 transport.fail = "marker"
                 with pytest.raises(CiphertextTemporarilyUnavailable):
                     driver.create("unbound", "/outside")
@@ -121,8 +131,142 @@ def test_host_sqlite_s3_store_publishes_and_preserves_pending_cleanup(tmp_path: 
 
         with open_store(restored_primary) as restored:
             restored.configure_input_admission(allow_unsigned=True)
-            with closing(SessionDriver(store=restored)) as driver, pytest.raises(KeyUnavailable):
-                driver.read_record_content("root", 1, workspace, slot=SESSION_WORKSPACE)
+            with closing(SessionDriver(store=restored)) as driver:
+                with pytest.raises(KeyUnavailable):
+                    driver.read_record_content("root", 1, workspace, slot=SESSION_WORKSPACE)
+                with pytest.raises(KeyUnavailable, match="requires reconciliation"):
+                    driver.create("after-backup", "/stale")
+        with open_store(primary) as store, closing(SessionDriver(store=store)) as driver:
+            assert driver.read_record_content("after-backup", 1, current_workspace, slot=SESSION_WORKSPACE) == "/current"
 
         with SQLiteStore.standalone(primary) as raw, pytest.raises(ContentRuntimeUnavailable, match="external content binding"):
             SessionDriver(store=raw, content_key_provider=provider)
+
+
+@pytest.mark.parametrize("witnessed_failure", [True, False])
+def test_sqlite_s3_root_retry_requires_local_rollback_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, witnessed_failure: bool
+) -> None:
+    journal_path = tmp_path / "journal.sqlite"
+    journal_scope = ("default", "root", "root", "session/create")
+    transport = JournalTransport(journal_path)
+    with closing(LocalKeyProvider(b"s" * 32, state_path=tmp_path / "provider.sqlite")) as provider:
+        open_store = partial(
+            SQLiteStore.s3_standalone,
+            str(tmp_path / "primary.sqlite"),
+            journal_path=journal_path,
+            transport=transport,
+            namespace="fixture",
+            bucket="fixture",
+            key_provider=provider,
+        )
+        with open_store(provision=True) as store:
+            store.configure_input_admission(allow_unsigned=True)
+            journal = SQLiteAllocationJournal.open(journal_path)
+            original_put = transport.put_object
+            attempts = []
+
+            def capture_failed_marker(**request: Any) -> dict[str, Any]:
+                (key,) = journal.key_intents_for_admission(*journal_scope)
+                assert key.state == "allocating"
+                attempts.append(key.intent)
+                try:
+                    return original_put(**request)
+                except TimeoutError:
+                    if not witnessed_failure:
+                        raise KeyboardInterrupt from None
+                    raise
+
+            with closing(SessionDriver(store=store)) as driver, monkeypatch.context() as cut:
+                cut.setattr(transport, "put_object", capture_failed_marker)
+                transport.fail = "marker"
+                with pytest.raises(CiphertextTemporarilyUnavailable if witnessed_failure else KeyboardInterrupt):
+                    driver.create("root", "/outside")
+                transport.fail = ""
+
+        (old_intent,) = attempts
+        (marker_key,) = transport.objects
+        marker = journal.get(bytes.fromhex(marker_key.rsplit("/", 1)[1]))
+        assert marker is not None and marker.state == "unbound" and not marker.delete_confirmed
+
+        with open_store() as store:
+            store.configure_input_admission(allow_unsigned=True)
+            with closing(SessionDriver(store=store)) as driver:
+                if not witnessed_failure:
+                    with pytest.raises(KeyUnavailable, match="requires reconciliation"):
+                        driver.create("root", "/retry")
+                    assert provider._verify_exact_retirement(old_intent) is None
+                    (pending,) = journal.key_intents_for_admission(*journal_scope)
+                    assert pending.intent == old_intent and pending.state == "allocating"
+                    return
+
+                assert journal.key_intents_for_admission(*journal_scope) == ()
+                assert provider._verify_exact_retirement(old_intent)
+                with pytest.raises(KeyUnavailable, match="already been used"):
+                    provider._allocate_exact_key(old_intent)
+                driver.create("root", "/retry")
+                (new_key,) = journal.key_intents_for_admission(*journal_scope)
+                assert new_key.intent.key_id != old_intent.key_id
+                record = driver.store.read("root", limit=1).records[0].record
+                workspace = ContentRef.from_dict(record.payload["workspace"])
+                assert driver.read_record_content("root", 1, workspace, slot=SESSION_WORKSPACE) == "/retry"
+        assert marker_key in transport.objects
+
+
+@pytest.mark.parametrize("provider_busy", [False, True])
+def test_sqlite_s3_failure_after_link_staging_rolls_back_sql_before_key_retirement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider_busy: bool
+) -> None:
+    journal_path = tmp_path / "journal.sqlite"
+    provider_path = tmp_path / "provider.sqlite"
+    primary = str(tmp_path / "primary.sqlite")
+    transport = JournalTransport(journal_path)
+    with (
+        closing(LocalKeyProvider(b"s" * 32, state_path=provider_path)) as provider,
+        closing(sqlite3.connect(provider_path)) as competing_provider,
+        SQLiteStore.s3_standalone(
+            primary,
+            journal_path=journal_path,
+            transport=transport,
+            namespace="fixture",
+            bucket="fixture",
+            key_provider=provider,
+            provision=True,
+        ) as store,
+    ):
+        store.configure_input_admission(allow_unsigned=True)
+        original_link = SessionContentWriter.link_record
+        original_retire = provider._retire_exact_key
+
+        def fail_after_link(*args: Any, **kwargs: Any) -> None:
+            original_link(*args, **kwargs)
+            assert store._rows("SELECT 1 FROM sk_content_link WHERE session_id=%s", ("root",))
+            if provider_busy:
+                competing_provider.execute("BEGIN IMMEDIATE")
+            raise ValueError("creation link interrupted")
+
+        def retire_after_rollback(intent):
+            assert store.connection.in_transaction
+            assert provider._state_connection().execute("PRAGMA busy_timeout").fetchone() == (0,)
+            with (
+                closing(sqlite3.connect(primary, timeout=0)) as contender,
+                pytest.raises(sqlite3.OperationalError, match="locked"),
+            ):
+                contender.execute("BEGIN IMMEDIATE")
+            for table in ("sk_session", "sk_session_key", "sk_content", "sk_content_link"):
+                assert not store._rows(f"SELECT 1 FROM {table} WHERE session_id=%s", ("root",))
+            return original_retire(intent)
+
+        monkeypatch.setattr(SessionContentWriter, "link_record", fail_after_link)
+        monkeypatch.setattr(provider, "_retire_exact_key", retire_after_rollback)
+        with closing(SessionDriver(store=store)) as driver, pytest.raises(ValueError, match="creation link interrupted"):
+            driver.create("root", "/outside")
+        competing_provider.rollback()
+        journal = SQLiteAllocationJournal.open(journal_path)
+        (key,) = journal.key_intents_for_admission("default", "root", "root", "session/create")
+        assert key.state == ("reaping" if provider_busy else "retired")
+        assert provider._verify_exact_retirement(key.intent) == key.evidence_id
+        assert (key.evidence_id is None) == provider_busy
+        assert provider._state_connection().execute("PRAGMA busy_timeout").fetchone() == (30_000,)
+        allocations = journal.scoped_allocations("default", ("root",))
+        assert allocations and all(row.state == "bound" and not row.delete_confirmed for row in allocations)

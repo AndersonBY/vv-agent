@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Any, Protocol, cast
@@ -822,6 +822,54 @@ class SessionContentWriter:
         if not existing:
             factory_writer, deferred_backend = _deferred_content_writer(self)
 
+        objects = self._binding._object_content
+        attempt: AbstractContextManager[None] = nullcontext()
+        if (
+            deferred_backend is not None
+            and isinstance(objects, _SQLiteObjectContent)
+            and objects.rollback_key_provider is self._key_provider
+        ):
+            root = self.tx.store
+            assert isinstance(root, SQLiteStore)
+            attempt = root._object_create_savepoint(
+                self.tx, lambda: self._retire_rolled_back_key(root, deferred_backend, objects)
+            )
+        with attempt:
+            return self._create_session(spec_factory, consumers, existing, factory_writer, deferred_backend)
+
+    def _retire_rolled_back_key(
+        self, root: SQLiteStore, deferred: _DeferredContentBackend, objects: _SQLiteObjectContent
+    ) -> None:
+        deferred_key = deferred._key_values
+        if deferred_key is None:
+            return
+        key_id = deferred_key["key_id"]
+        self._durable._discard_session_memo(self.tenant_id, self.session_id)
+        self._published_refs.difference_update(ref for ref in self._published_refs.copy() if ref.key_id == key_id)
+        provider = objects.rollback_key_provider
+        if provider is None or provider is not self._key_provider:
+            return
+        scope = (self.tenant_id, self.session_id)
+        with self._durable._object_budget() as (_deadline, _clock, check_fence), provider._try_exact_key_state():
+            _verify_content_binding(root, self._binding)
+            if root._rows(
+                "SELECT 1 FROM sk_session WHERE tenant_id=%s AND session_id=%s "
+                "UNION ALL SELECT 1 FROM sk_session_key WHERE tenant_id=%s AND session_id=%s "
+                "UNION ALL SELECT 1 FROM sk_content WHERE tenant_id=%s AND session_id=%s "
+                "UNION ALL SELECT 1 FROM sk_tombstone WHERE tenant_id=%s AND session_id=%s LIMIT 1",
+                scope * 4,
+            ):
+                return
+            objects.retire_rolled_back_key(self._key_provider, *scope, key_id, check_fence=check_fence)
+
+    def _create_session(
+        self,
+        spec_factory: Callable[[SessionContentWriter], SessionSpec],
+        consumers: tuple[str, ...],
+        existing: bool,
+        factory_writer: SessionContentWriter,
+        deferred_backend: _DeferredContentBackend | None,
+    ) -> CreateReceipt:
         spec = spec_factory(factory_writer)
         if spec.session_id != self.session_id:
             raise ValueError("session spec does not match the content writer binding")

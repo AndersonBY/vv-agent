@@ -102,7 +102,12 @@ class SQLiteStore(CoreSQLiteStore, SQLStore):
                 provider_id = key_provider._exact_key_provider_instance_id()
             if journal.identity.namespace != namespace or journal.identity.database_id != placement[0]:
                 raise ContentUnavailable("external content journal belongs to a different SQLite installation")
-            objects = _SQLiteObjectContent(journal, S3CiphertextStore(transport, bucket=bucket, journal=journal), provider_id)
+            objects = _SQLiteObjectContent(
+                journal,
+                S3CiphertextStore(transport, bucket=bucket, journal=journal),
+                provider_id,
+                rollback_key_provider=key_provider if type(key_provider) is LocalKeyProvider else None,
+            )
             if provision:
                 store._provision_object_content(lambda database_id: objects.verify_installation(database_id, key_provider))
             bind_content_runtime(store, key_provider=key_provider, cipher=AESGCMCipher(), _object_content=objects)

@@ -809,6 +809,15 @@ uncertain upload can leave a journal entry after a primary rollback.
 expired anonymous reservations and returns a cursor for the next page. It
 retains every cleanup claim because a delayed reservation can still arrive.
 
+After an acknowledged local key allocation, a root creation whose savepoint
+rolls back under its original SQLite writer lock can retire that exact key. A
+later create can use a fresh key once the journal confirms the retired key
+owns no objects. The anonymous reservation collector still owns unbound markers.
+Bound objects and their retired key intents remain pending until terminal
+storage evidence is available. An intent from an interrupted process or an
+allocation whose provider reply was lost requires independent evidence before
+recovery.
+
 An authorized forget or purge fences the session and retires its exact key.
 The tombstone and object inventory stay pending until terminal storage evidence
 is available. Restored primaries and their independently held journal and

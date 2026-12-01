@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import secrets
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 from typing import TYPE_CHECKING, Protocol, cast
@@ -75,6 +75,10 @@ class _ExactAllocator(KeyProvider, Protocol):
     def _allocate_exact_key(self, intent: _ExactKeyIntent) -> WrappedDataKey: ...
 
 
+class _SQLiteRollbackProvider(KeyProvider, Protocol):
+    def _try_exact_key_state(self) -> AbstractContextManager[None]: ...
+
+
 class _ContentJournal(Protocol):
     @property
     def identity(self) -> JournalIdentity: ...
@@ -97,6 +101,7 @@ class _SQLiteContentJournal(_ContentJournal, Protocol):
     def scoped_key_intents(self, tenant_id: str, session_ids: tuple[str, ...]) -> tuple[KeyIntent, ...]: ...
     def claim_key_intent(self, expected: KeyIntent, *, require_expired_pin: bool) -> KeyIntent | None: ...
     def record_key_retirement(self, claim: KeyIntent, outcome: KeyDestroyOutcome) -> KeyIntent | None: ...
+    def finish_key_intent(self, retired: KeyIntent) -> bool: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -243,6 +248,23 @@ class _PostgresObjectContent(_ObjectContent[_PostgresContentJournal]):
 
 @dataclass(frozen=True, slots=True)
 class _SQLiteObjectContent(_ObjectContent[_SQLiteContentJournal]):
+    rollback_key_provider: _SQLiteRollbackProvider | None = None
+
+    def retire_rolled_back_key(
+        self, provider: KeyProvider, tenant_id: str, session_id: str, key_id: str, *, check_fence: Callable[[], None]
+    ) -> None:
+        check_fence()
+        if self.rollback_key_provider is not provider:
+            raise ContentCleanupUnavailable("rolled-back key retirement requires its original local provider")
+        key = self._key(tenant_id, session_id, key_id)
+        if (key.intent.admission_root_id, key.intent.admission_id) != (session_id, "session/create"):
+            raise ContentCleanupUnavailable("external key does not belong to the rolled-back root creation")
+        retired = self._retire(provider, key, check_fence=check_fence)
+        self._verify_retired_key(provider, retired)
+        check_fence()
+        # A bound object can still have a late remote request. Keep its intent until object cleanup is terminal.
+        self.journal.finish_key_intent(retired)
+
     def retire_root_key(
         self, provider: KeyProvider, tenant_id: str, session_id: str, key_id: str, *, check_fence: Callable[[], None]
     ) -> None:
@@ -255,12 +277,16 @@ class _SQLiteObjectContent(_ObjectContent[_SQLiteContentJournal]):
             raise ContentCleanupUnavailable("external key inventory does not match the fenced root")
         self._retire(provider, keys[0], check_fence=check_fence)
 
+    @staticmethod
+    def _verify_retired_key(provider: KeyProvider, key: KeyIntent) -> None:
+        verify = getattr(provider, "_verify_exact_retirement", None)
+        if not callable(verify) or verify(key.intent) != key.evidence_id:
+            raise ContentCleanupUnavailable("external key retirement evidence changed")
+
     def _retire(self, provider: KeyProvider, key: KeyIntent, *, check_fence: Callable[[], None]) -> KeyIntent:
         check_fence()
         if key.state == "retired":
-            verify = getattr(provider, "_verify_exact_retirement", None)
-            if not callable(verify) or verify(key.intent) != key.evidence_id:
-                raise ContentCleanupUnavailable("external key retirement evidence changed")
+            self._verify_retired_key(provider, key)
             check_fence()
             return key
         retire = getattr(provider, "_retire_exact_key", None)

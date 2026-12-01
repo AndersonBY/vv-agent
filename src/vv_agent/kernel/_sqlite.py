@@ -393,6 +393,24 @@ class SQLiteStore(SQLStore):
             if not tx._owns_commit or self._transaction_state.depth != 1:
                 raise RuntimeError("external content requires a store-owned SQLite write transaction")
 
+    @contextmanager
+    def _object_create_savepoint(self, tx: SQLSessionTx, on_rollback: Callable[[], None]) -> Iterator[None]:
+        self._require_content_write_fence(tx)
+        self.connection.execute("SAVEPOINT object_create")
+        try:
+            yield
+        except BaseException as exc:
+            self.connection.execute("ROLLBACK TO object_create")
+            self.connection.execute("RELEASE object_create")
+            if isinstance(exc, Exception):
+                try:
+                    on_rollback()
+                except Exception:
+                    exc.add_note("The external key intent may still require reconciliation.")
+            raise
+        else:
+            self.connection.execute("RELEASE object_create")
+
     def _transaction_id(self) -> object:
         with self._connection_lock:
             if not self._transaction_state.depth or not self.connection.in_transaction:

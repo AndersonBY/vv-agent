@@ -147,6 +147,24 @@ class LocalKeyProvider:
             connection.close()
             self._connection = None
 
+    @contextmanager
+    def _try_exact_key_state(self) -> Iterator[None]:
+        # Rollback cleanup already holds a primary write fence.
+        if not self._lock.acquire(blocking=False):
+            raise KeyUnavailable("local key state is busy")
+        try:
+            connection = self._state_connection()
+            if connection.in_transaction:
+                raise KeyUnavailable("local key state is busy")
+            (busy_timeout,) = connection.execute("PRAGMA busy_timeout").fetchone()
+            connection.execute("PRAGMA busy_timeout=0")
+            try:
+                yield
+            finally:
+                connection.execute(f"PRAGMA busy_timeout={busy_timeout}")
+        finally:
+            self._lock.release()
+
     def _initialize_state(self) -> None:
         master_fingerprint = hashlib.sha256(self._master_key).hexdigest()
         with self._lock, self._state_connection() as connection:
