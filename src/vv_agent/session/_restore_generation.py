@@ -1,0 +1,204 @@
+"""Independent host storage for one tenant's restore generations."""
+
+from __future__ import annotations
+
+import os
+import secrets
+import sqlite3
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+from vv_agent.kernel._canonical_json import canonical_json_bytes, validate_sha256
+from vv_agent.kernel._content import ContentUnavailable
+
+
+@dataclass(frozen=True, slots=True)
+class _RestoreEvidence:
+    primary: str
+    journal: str
+    provider: str
+    objects: str
+
+
+@dataclass(frozen=True, slots=True)
+class _SealTicket:
+    generation: int
+    nonce: str
+
+
+@dataclass(frozen=True, slots=True)
+class _RestoreManifest:
+    installation_id: str
+    tenant_id: str
+    ticket: _SealTicket
+    target_id: str
+    evidence: _RestoreEvidence
+    signature: bytes
+
+    def signing_bytes(self) -> bytes:
+        if type(self.ticket.generation) is not int or not 1 <= self.ticket.generation < 2**53:
+            raise ValueError("restore manifest generation is invalid")
+        return canonical_json_bytes(
+            [
+                "vv-agent/host-restore-generation/v1",
+                _identity(self.installation_id),
+                _identity(self.tenant_id),
+                self.ticket.generation,
+                validate_sha256(self.ticket.nonce, "restore seal nonce"),
+                _identity(self.target_id),
+                validate_sha256(self.evidence.primary, "restore primary evidence"),
+                validate_sha256(self.evidence.journal, "restore journal evidence"),
+                validate_sha256(self.evidence.provider, "restore provider evidence"),
+                validate_sha256(self.evidence.objects, "restore object evidence"),
+            ]
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _RestoreActivation:
+    generation: int
+    target_id: str
+    nonce: str = field(repr=False)
+
+    def _binding(self) -> tuple[int, str, str]:
+        return self.generation, self.target_id, self.nonce
+
+
+def _identity(value: str) -> str:
+    if not isinstance(value, str) or not value or value != value.strip() or "\x00" in value:
+        raise ValueError("restore identity must be nonempty and canonical")
+    return value
+
+
+class _RestoreGenerationRegister:
+    """Serialize cooperating hosts without using a connection or lease as durable ownership."""
+
+    def __init__(self, path: Path, *, installation_id: str, tenant_id: str, verifier: Ed25519PublicKey) -> None:
+        self._path = path.absolute()
+        self._scope = (_identity(installation_id), _identity(tenant_id))
+        self._verifier = verifier
+
+    def provision(self) -> None:
+        """Explicit initial creation. An unavailable or existing register is never replaced."""
+        os.close(os.open(self._path, os.O_EXCL | os.O_CREAT | os.O_WRONLY, 0o600))
+        with self._transaction(provision=True) as db:
+            db.execute(
+                """
+                CREATE TABLE restore_generation(
+                  singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                  installation_id TEXT NOT NULL, tenant_id TEXT NOT NULL, verifier BLOB NOT NULL,
+                  generation INTEGER NOT NULL CHECK(generation>=1 AND generation<9007199254740992),
+                  phase TEXT NOT NULL CHECK(phase IN ('drained','sealed','active')),
+                  nonce TEXT NOT NULL, target_id TEXT, manifest BLOB, signature BLOB, pending TEXT,
+                  CHECK((phase='drained')=(target_id IS NULL)),
+                  CHECK((phase='drained')=(manifest IS NULL)),
+                  CHECK((manifest IS NULL)=(signature IS NULL)),
+                  CHECK(pending IS NULL OR phase='active')
+                ) STRICT
+                """
+            )
+            db.execute(
+                "INSERT INTO restore_generation VALUES(1,?,?,?,1,'drained',?,NULL,NULL,NULL,NULL)",
+                (*self._scope, self._verifier.public_bytes_raw(), secrets.token_hex(32)),
+            )
+
+    @contextmanager
+    def _transaction(self, *, provision: bool = False) -> Iterator[sqlite3.Connection]:
+        try:
+            with closing(sqlite3.connect(self._path.as_uri() + "?mode=rw", uri=True, timeout=1.0)) as db:
+                db.execute("PRAGMA synchronous=EXTRA")
+                with db:
+                    db.execute("BEGIN IMMEDIATE")
+                    if not provision and db.execute(
+                        "SELECT installation_id,tenant_id,verifier FROM restore_generation WHERE singleton=1"
+                    ).fetchone() != (*self._scope, self._verifier.public_bytes_raw()):
+                        raise ContentUnavailable("restore generation register scope is unavailable")
+                    yield db
+        except sqlite3.Error:
+            raise ContentUnavailable("restore generation register is unavailable") from None
+
+    def seal_ticket(self) -> _SealTicket:
+        """Obtain the drained generation before independently verifying component evidence."""
+        with self._transaction() as db:
+            row = db.execute("SELECT generation,nonce FROM restore_generation WHERE phase='drained'").fetchone()
+            if row is None:
+                raise ContentUnavailable("restore generation is not drained")
+            return _SealTicket(*row)
+
+    def _verify_manifest(self, manifest: _RestoreManifest) -> bytes:
+        if (manifest.installation_id, manifest.tenant_id) != self._scope:
+            raise ContentUnavailable("restore manifest scope does not match")
+        try:
+            message = manifest.signing_bytes()
+            self._verifier.verify(manifest.signature, message)
+        except (InvalidSignature, TypeError, ValueError):
+            raise ContentUnavailable("restore manifest signature is invalid") from None
+        return message
+
+    def seal(self, manifest: _RestoreManifest) -> None:
+        """Persist the authority's signed evidence for the exact drained generation."""
+        message = self._verify_manifest(manifest)
+        with self._transaction() as db:
+            sealed = db.execute(
+                "UPDATE restore_generation SET phase='sealed',target_id=?,manifest=?,signature=? "
+                "WHERE phase='drained' AND generation=? AND nonce=?",
+                (manifest.target_id, message, manifest.signature, manifest.ticket.generation, manifest.ticket.nonce),
+            )
+            if sealed.rowcount != 1:
+                raise ContentUnavailable("restore seal ticket is not current")
+
+    def activate(self, manifest: _RestoreManifest, *, target_id: str, observed: _RestoreEvidence) -> _RestoreActivation:
+        """Consume the sealed manifest before this target may admit any publication."""
+        message = self._verify_manifest(manifest)
+        if target_id != manifest.target_id or observed != manifest.evidence:
+            raise ContentUnavailable("restore target or component evidence does not match")
+        active = _RestoreActivation(manifest.ticket.generation + 1, target_id, secrets.token_hex(32))
+        with self._transaction() as db:
+            consumed = db.execute(
+                "UPDATE restore_generation SET generation=?,target_id=?,nonce=?,phase='active' "
+                "WHERE phase='sealed' AND manifest=? AND signature=?",
+                (*active._binding(), message, manifest.signature),
+            )
+            if consumed.rowcount != 1:
+                raise ContentUnavailable("sealed restore manifest is not current")
+        return active
+
+    @contextmanager
+    def publication(self, active: _RestoreActivation, operation_id: str) -> Iterator[None]:
+        """Hold durable exclusion through the caller's acknowledged outer commit."""
+        with self._transaction() as db:
+            admitted = db.execute(
+                "UPDATE restore_generation SET pending=? WHERE phase='active' AND generation=? AND target_id=? "
+                "AND nonce=? AND pending IS NULL",
+                (_identity(operation_id), *active._binding()),
+            )
+            if admitted.rowcount != 1:
+                raise ContentUnavailable("restore generation is unavailable for publication")
+        # An exceptional exit leaves the original operation pending.
+        yield
+        with self._transaction() as db:
+            settled = db.execute(
+                "UPDATE restore_generation SET pending=NULL WHERE phase='active' AND generation=? AND target_id=? "
+                "AND nonce=? AND pending=?",
+                (*active._binding(), operation_id),
+            )
+            if settled.rowcount != 1:
+                raise ContentUnavailable("restore publication settlement could not be confirmed")
+
+    def drain(self, active: _RestoreActivation) -> _SealTicket:
+        """Stop new publication before collecting evidence for another manifest."""
+        ticket = _SealTicket(active.generation + 1, secrets.token_hex(32))
+        with self._transaction() as db:
+            drained = db.execute(
+                "UPDATE restore_generation SET phase='drained',generation=?,nonce=?,target_id=NULL,manifest=NULL,signature=NULL "
+                "WHERE phase='active' AND generation=? AND target_id=? AND nonce=? AND pending IS NULL",
+                (ticket.generation, ticket.nonce, *active._binding()),
+            )
+            if drained.rowcount != 1:
+                raise ContentUnavailable("restore generation still owns publication or is no longer active")
+        return ticket

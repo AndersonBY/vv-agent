@@ -69,6 +69,38 @@ signed level-one root creation and immediate user input paths. Worker, generic
 transaction, child and cleanup operations would require separate authorization
 and evidence.
 
+## Durable generation register prototype
+
+`session/_restore_generation.py` provides a private single-host primitive. The
+host provisions one SQLite file per installation and tenant on durable storage
+outside all candidate backup domains. The file and its signing trust are host
+configuration. All cooperating publishers must use the same file. The host
+allocates the exact live target identity independently of the backup.
+
+Draining atomically stops new admissions and issues a fresh seal ticket. A
+trusted host signer attests the drained ticket, scope, target and four verified
+component digests. The register seals that signed manifest. Activation compares
+the signed data with the exact stored manifest and the independently observed
+target and evidence, then consumes the sealed generation in a committed
+transaction.
+
+Before admitting each write the register durably records its operation ID.
+Place the register context outside the target transaction so it can clear the
+pending operation only after the SQL commit is acknowledged and external
+outcomes have settled. A process or PostgreSQL backend can exit while a commit
+is in flight. The independent pending record survives either outcome and
+blocks new publication and draining. A lease timeout or reconnect never clears
+it. Reconciliation needs an authoritative result for the original operation
+and is outside this prototype.
+
+The register serializes cooperating publishers independently of their
+PostgreSQL sessions. Binding this authorization to the live primary transaction
+and enforcing it for every external writer remain prerequisites for a usable
+restore entry point. The primitive checks the signed evidence digests and
+ticket. Complete evidence collection, target attestation and handling of
+writes still in flight at the journal, provider or object backend remain
+responsibilities of the host integration.
+
 ## Acceptance
 
 - Independently advance only the journal after a lost object acknowledgement
