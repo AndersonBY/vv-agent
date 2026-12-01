@@ -69,6 +69,36 @@ uv run ruff check .
 uv run ty check
 ```
 
+### Aliyun KMS distribution checks
+
+The install matrix builds a wheel and sdist, then installs the wheel into a fresh
+environment for each extra combination. The base installation imports the ledger
+CLI and signer factory without the Alibaba SDK. The `aliyun-kms` and
+`postgres,s3,aliyun-kms` variants run a signed turn with an in-process SDK
+emulator. Set `VV_AGENT_TEST_POSTGRES_DSN` to a disposable local PostgreSQL
+instance to include the PostgreSQL turn.
+
+```bash
+uv run --no-project python scripts/install_matrix.py
+```
+
+Run the checks below after `uv sync --locked --dev --extra s3`. Repeat with
+`--extra aliyun-kms` added to the sync command to exercise the SDK-enabled
+environment.
+
+```bash
+uv run --no-sync ty check
+uv run --no-sync python scripts/check_repository_contracts.py
+uv run --no-sync pytest -q --strict-markers \
+  tests/test_repository_contracts.py tests/test_kernel_boundaries.py \
+  tests/test_kernel_storage_boundary.py tests/test_kernel_dispatch_boundary.py \
+  tests/sim/test_import_boundary.py tests/sim/test_core_reachability.py \
+  tests/test_parity_evidence_manifests.py
+uv run --no-sync pytest -q tests/session/test_aliyun_kms_ledger.py tests/test_ledger_cli.py
+```
+
+### Full test suite
+
 Before you report a broad change as complete, run the full checks remotely.
 Keep correctness tests on their regular temporary filesystem and run the local
 Linux simulator performance gate separately. Live tests are skipped by default.

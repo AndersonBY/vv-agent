@@ -11,14 +11,16 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-EXTRAS = ("", "postgres", "s3", "postgres,s3")
+EXTRAS = ("", "postgres", "s3", "postgres,s3", "aliyun-kms", "postgres,s3,aliyun-kms")
 PROBE = r"""
+import base64
 import importlib
 import importlib.metadata as metadata
+import importlib.util
 import json
 import os
 import sys
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -26,8 +28,10 @@ from uuid import uuid4
 
 import vv_agent
 from vv_agent import Agent, RunConfig, Runner, ScriptedModelProvider, SQLiteStore
+from vv_agent.cli import main as cli_main
 from vv_agent.constants import get_default_tool_schemas
 from vv_agent.session.content_store import LocalKeyProvider
+from vv_agent.session.ledger import aliyun_kms_ledger_signer
 from vv_agent.session.surfaces import SessionDriver
 from vv_agent.types import LLMResponse
 
@@ -65,19 +69,61 @@ for surface in fixture['surfaces']:
                 assert callable(getattr(resolve(mapping.get('target', surface['python_target'])), mapping['name']))
 assert get_default_tool_schemas(), 'builtin schemas absent'
 installed = packages()
-for extra, package in (('postgres', 'psycopg'), ('s3', 'boto3')):
+for extra, package in (('postgres', 'psycopg'), ('s3', 'boto3'), ('aliyun-kms', 'alibabacloud-kms20160120')):
     assert (package in installed) == (extra in extras), installed
+assert callable(cli_main) and 'alibabacloud_kms20160120' not in sys.modules
 for package in ('redis', 'celery'):
     assert package not in installed and package not in sys.modules
 if not extras:
     assert not any(p in installed for p in ('psycopg', 'psycopg-binary', 'boto3', 'redis', 'celery'))
     assert not any(p in sys.modules for p in ('psycopg', 'boto3', 'redis', 'celery'))
 
-def turn(workspace, store=None):
+def kms_signer(patches):
+    key_id, version = 'fixture-key', 'fixture-version'
+    if 'aliyun-kms' not in extras:
+        assert importlib.util.find_spec('alibabacloud_kms20160120') is None
+        try:
+            aliyun_kms_ledger_signer(object(), key_id=key_id, key_version_id=version)
+        except RuntimeError as error:
+            assert 'vv-agent[aliyun-kms]' in str(error)
+        else:
+            raise AssertionError('signer accepted a missing SDK')
+        return None
+
+    from alibabacloud_kms20160120 import models
+    from alibabacloud_kms20160120.client import Client
+    from alibabacloud_tea_openapi.utils_models import Config
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa, utils
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+    private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    ids = {'key_id': key_id, 'key_version_id': version}
+
+    async def get_key(client, request, runtime):
+        assert (request.key_id, request.key_version_id) == (key_id, version)
+        pem = private.public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo)
+        return models.GetPublicKeyResponse(
+            status_code=200, body=models.GetPublicKeyResponseBody(**ids, public_key=pem.decode())
+        )
+
+    async def sign(client, request, runtime):
+        assert (request.key_id, request.key_version_id) == (key_id, version)
+        assert request.algorithm == 'RSA_PKCS1_SHA_256'
+        signature = private.sign(base64.b64decode(request.digest), padding.PKCS1v15(), utils.Prehashed(hashes.SHA256()))
+        return models.AsymmetricSignResponse(
+            status_code=200, body=models.AsymmetricSignResponseBody(**ids, value=base64.b64encode(signature).decode())
+        )
+
+    patches.enter_context(patch.object(Client, 'get_public_key_with_options_async', get_key))
+    patches.enter_context(patch.object(Client, 'asymmetric_sign_with_options_async', sign))
+    return aliyun_kms_ledger_signer(Config(region_id='cn-hangzhou'), **ids)
+
+def turn(workspace, store=None, signer=None):
     marker = f"install-matrix-{uuid4().hex}"
     key_provider = None
     if store is not None:
-        store.configure_input_admission(allow_unsigned=True)
+        store.configure_input_admission(signer, allow_unsigned=signer is None)
         key_provider = LocalKeyProvider(
             b"i" * 32,
             state_path=workspace / f"key-state-{uuid4().hex}.sqlite3",
@@ -92,6 +138,10 @@ def turn(workspace, store=None):
             result = Runner.run_sync(Agent('install', 'Finish.', model='m'), marker, run_config=config)
         assert result.final_output == marker and result.status.value == 'completed'
         if store is not None:
+            if signer is not None:
+                [(session_id,)] = store._rows('SELECT session_id FROM sk_session')
+                head_seq, _ = store.verify_ledger(session_id)
+                assert head_seq > 1
             ciphertext = [bytes(row[0]) for row in store._rows(
                 'SELECT ciphertext FROM sk_content WHERE tenant_id=%s AND ciphertext IS NOT NULL',
                 (store.tenant_id,),
@@ -110,12 +160,13 @@ def turn(workspace, store=None):
         if key_provider:
             key_provider.close()
 
-with TemporaryDirectory(prefix='vvsk-install-turn-') as directory:
+with ExitStack() as patches, TemporaryDirectory(prefix='vvsk-install-turn-') as directory:
+    ledger_signer = kms_signer(patches)
     workspace = Path(directory)
     turn(workspace)
     with SQLiteStore.standalone(str(workspace / 'session.sqlite')) as store:
         store.install_schema()
-        turn(workspace, store)
+        turn(workspace, store, ledger_signer)
     pg = 'not applicable'
     if 'postgres' in extras:
         dsn = os.environ.get('VV_AGENT_TEST_POSTGRES_DSN')
@@ -131,13 +182,14 @@ with TemporaryDirectory(prefix='vvsk-install-turn-') as directory:
                 try:
                     with PostgresStore.standalone(make_conninfo(dsn, dbname=name)) as store:
                         store.install_schema()
-                        turn(workspace, store)
+                        turn(workspace, store, ledger_signer)
                     pg = 'passed'
                 finally:
                     admin.execute(sql.SQL('DROP DATABASE {}').format(sql.Identifier(name)))
 print(json.dumps({'extra': sys.argv[2] or 'base', 'version': metadata.version('vv-agent'),
                   'api_capabilities': len(exports), 'sqlite_memory': 'passed', 'sqlite_file': 'passed',
-                  'postgres': pg, 'packages': installed}, sort_keys=True))
+                  'postgres': pg, 'aliyun_kms': 'signed' if ledger_signer else 'SDK absent',
+                  'packages': installed}, sort_keys=True))
 """
 
 

@@ -12,7 +12,6 @@ from contextlib import AbstractContextManager, contextmanager
 from copy import copy
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
-from time import monotonic_ns
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from vv_agent.kernel._canonical_json import _stdlib_compatible, canonical_json_bytes, validate_sha256
@@ -3191,9 +3190,10 @@ class SQLSessionTx:
     def _sign(self, bound: Any, message: bytes) -> bytes:
         bounded_sign = getattr(bound, "_sign_with_budget", None)
         if callable(bounded_sign):
-            timeout_ns = getattr(bound, "_persistence_timeout_ns", None)
-            if self._persistence_deadline is None and timeout_ns is not None:
-                self._bind_persistence_deadline(monotonic_ns() + timeout_ns, monotonic_ns)
+            if self._persistence_deadline is None:
+                fallback = bound._fallback_persistence_deadline()
+                if fallback is not None:
+                    self._bind_persistence_deadline(*fallback)
             return bounded_sign(message, self._external_call_budget)
         return bound.sign(message)
 

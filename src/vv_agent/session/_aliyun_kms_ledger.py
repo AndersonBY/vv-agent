@@ -210,6 +210,11 @@ class _AliyunKmsKeyBinding:
     def sign(self, message: bytes) -> bytes:
         raise KeyUnavailable("Aliyun KMS signing requires a deadline-bound outer transaction")
 
+    def _fallback_persistence_deadline(self) -> tuple[int, Callable[[], int]] | None:
+        if self._persistence_timeout_ns is None:
+            return None
+        return monotonic_ns() + self._persistence_timeout_ns, monotonic_ns
+
     def _sign_with_budget(self, message: bytes, budget: _PersistenceBudget) -> bytes:
         with budget(reserve_ns=self._reserve_ns) as (deadline_ns, clock_ns):
             response = _request(
