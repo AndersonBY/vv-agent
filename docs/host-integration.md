@@ -784,8 +784,12 @@ The SQL content store deletes local ciphertext rows itself. A row with an
 external object locator also requires an idempotent cleaner attached with
 `set_object_locator_cleaner(...)`; without that capability deletion raises
 `ContentCleanupUnavailable`, and any cleaner exception remains a failed,
-retryable deletion rather than an assumed remote success. Provider copies, host
-tables, logs, exports and backups remain outside this deletion boundary.
+retryable deletion rather than an assumed remote success. The SQL-only content
+store requires inline ciphertext when deduplicating writes or publishing links.
+An existing external locator remains available to structural link checks and
+cleanup, while hydrating its content raises `ContentUnavailable`. Provider
+copies, host tables, logs, exports and backups remain outside this deletion
+boundary.
 
 ## Model selection
 

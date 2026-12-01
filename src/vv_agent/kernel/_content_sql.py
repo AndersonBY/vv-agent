@@ -253,6 +253,12 @@ def _content_from_row(
     return ref, state, nonce, ciphertext, locator
 
 
+def _require_inline_ciphertext(ciphertext: bytes | None, locator: bytes | None) -> bytes:
+    if locator is not None or ciphertext is None:
+        raise ContentUnavailable("content ciphertext is unavailable")
+    return ciphertext
+
+
 def _key_from_row(tenant_id: str, session_id: str, row: tuple[Any, ...]) -> SessionKeyRecord:
     key_id, provider_id, wrapped_key, state_value = row
     try:
@@ -487,8 +493,7 @@ class _ContentReadFrame:
                 key, _state, nonce, ciphertext, locator = self._validated_content(tenant_id, session_id, ref)
         else:
             key, _state, nonce, ciphertext, locator = self._validated_content(tenant_id, session_id, ref)
-        if locator is not None or ciphertext is None:
-            raise ContentUnavailable("content ciphertext is unavailable")
+        ciphertext = _require_inline_ciphertext(ciphertext, locator)
         if len(nonce) != _NONCE_BYTES or len(ciphertext) < 16:
             raise ContentIntegrityError("content metadata or ciphertext is malformed")
         cached = self._plaintext.get(ref)
@@ -834,8 +839,9 @@ class CoreSQLContentStore:
             raise ContentBindingMismatch("content key does not belong to the session binding")
         if stored != ref:
             raise ContentIntegrityError("content metadata does not match its reference")
-        if state is ContentState.GC_PENDING or locator is not None or ciphertext is None:
+        if state is ContentState.GC_PENDING:
             raise ContentUnavailable("content ciphertext is unavailable")
+        ciphertext = _require_inline_ciphertext(ciphertext, locator)
         if len(nonce) != _NONCE_BYTES or len(ciphertext) < 16:
             raise ContentIntegrityError("content metadata or ciphertext is malformed")
         return key, row, stored, state, nonce, ciphertext
@@ -1046,9 +1052,10 @@ class CoreSQLContentStore:
             (tenant_id, session_id, wrapped.key_id, mac, labels_bytes),
         )
         if existing_row is not None:
-            existing, existing_state, _nonce, _ciphertext, _locator = _content_from_row(existing_row)
+            existing, existing_state, _nonce, existing_ciphertext, locator = _content_from_row(existing_row)
             if existing.mac != mac or existing.labels != labels or existing.size != len(plaintext):
                 raise ContentIntegrityError("deduplicated content metadata is inconsistent")
+            _require_inline_ciphertext(existing_ciphertext, locator)
             return self._reuse_content(
                 tenant_id,
                 session_id,
@@ -1102,7 +1109,8 @@ class CoreSQLContentStore:
         )
         if row is None:
             raise ContentUnavailable("content insertion did not produce a row")
-        existing, existing_state, _nonce, _ciphertext, _locator = _content_from_row(row)
+        existing, existing_state, _nonce, existing_ciphertext, locator = _content_from_row(row)
+        _require_inline_ciphertext(existing_ciphertext, locator)
         return self._reuse_content(
             tenant_id,
             session_id,
@@ -1322,11 +1330,13 @@ class CoreSQLContentStore:
         )
         if row is None:
             raise ContentUnavailable("content is unavailable")
-        stored, state, _nonce, _ciphertext, _locator = _content_from_row(row[:-1])
+        stored, state, _nonce, ciphertext, locator = _content_from_row(row[:-1])
         if stored.key_id != key.key_id or ref.key_id != key.key_id:
             raise ContentBindingMismatch("content key does not belong to the session binding")
         if stored != ref:
             raise ContentIntegrityError("content metadata does not match its reference")
+        if for_update:
+            _require_inline_ciphertext(ciphertext, locator)
         if state is ContentState.GC_PENDING:
             raise ContentUnavailable("content is unavailable")
         if state is ContentState.STAGED and (not for_update or row[-1] is None or row[-1] <= self._backend.now_ms()):
@@ -1413,13 +1423,14 @@ class CoreSQLContentStore:
             )
             now_ms = self._backend.now_ms()
             for row in rows:
-                stored, state, _nonce, _ciphertext, _locator = _content_from_row(row[:-1])
+                stored, state, _nonce, ciphertext, locator = _content_from_row(row[:-1])
                 candidates = refs_by_id.pop(stored.content_id, ())
                 for ref in candidates:
                     if stored.key_id != key.key_id or ref.key_id != key.key_id:
                         raise ContentBindingMismatch("content key does not belong to the session binding")
                     if stored != ref:
                         raise ContentIntegrityError("content metadata does not match its reference")
+                    _require_inline_ciphertext(ciphertext, locator)
                     if state is ContentState.GC_PENDING:
                         raise ContentUnavailable("content is unavailable")
                     if state is ContentState.STAGED and (row[-1] is None or row[-1] <= now_ms):
