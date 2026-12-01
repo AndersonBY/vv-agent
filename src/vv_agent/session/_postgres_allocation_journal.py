@@ -928,6 +928,7 @@ class PostgresObjectJournal:
         binder: PostgresAllocationJournal,
         scope: PostgresAllocationJournal,
         keys: PostgresAllocationJournal,
+        _cleanup: PostgresAllocationJournal | None = None,
     ) -> None:
         tenant_id = scope._role.tenant_id
         if (
@@ -937,6 +938,10 @@ class PostgresObjectJournal:
             or keys._role != JournalRole("key-intent", tenant_id)
             or anonymous._role != JournalRole("anonymous")
             or not (scope._identity == binder._identity == anonymous._identity == keys._identity)
+            or (
+                _cleanup is not None
+                and (_cleanup._role != JournalRole("cleanup", tenant_id) or _cleanup._identity != scope._identity)
+            )
         ):
             raise ValueError("object journal requires matching provisioned role bindings")
         self._tenant_id = tenant_id
@@ -944,6 +949,7 @@ class PostgresObjectJournal:
         self._binder = binder
         self._scope = scope
         self._keys = keys
+        self._cleanup = _cleanup
 
     @property
     def identity(self) -> JournalIdentity:
@@ -962,6 +968,10 @@ class PostgresObjectJournal:
     @property
     def tenant_id(self) -> str:
         return self._tenant_id
+
+    @property
+    def _key_retirement_journal(self) -> PostgresAllocationJournal | None:
+        return self._cleanup
 
     def get_key_intent(self, provider_instance_id: str, key_id: str) -> KeyIntent | None:
         return self._scope.get_key_intent(provider_instance_id, key_id)
