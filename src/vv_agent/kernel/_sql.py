@@ -2451,9 +2451,7 @@ class SQLStore:
         self._require_configured_ledger("idle drive deferral")
         _positive(poll_ms, "poll_ms")
         sid = lease.session_id
-        self._require_live(sid)
-        captured = self._head(sid)
-        self._require_worker_accepts_row(captured)
+        captured = self._require_live(sid)
         state = self._prefix(sid, captured).reducer.state
         with self._transaction():
             if lease_guard is not None:
@@ -2468,7 +2466,7 @@ class SQLStore:
             )[0]
             if scheduled is None or scheduled > now:
                 return False
-            if (row[0], row[1], row[2], row[6], row[8], row[9], row[10]) != captured:
+            if (row[:3], row[6], row[8:11]) != (captured[:3], captured[6], captured[8:11]):
                 raise SequenceConflict("head or inbox watermark changed")
             due = [now + poll_ms, *(t for t in state.due_ms if t > now)]
             available = self._one(
