@@ -8,9 +8,11 @@ import time
 from contextlib import contextmanager
 
 import pytest
+from sim.world import SimWorld
 
 from vv_agent.kernel._sqlite import SQLiteStore as CoreSQLiteStore
 from vv_agent.kernel._store import LeaseLost
+from vv_agent.runtime.cancellation import CancellationToken
 from vv_agent.session import timing as session_timing
 from vv_agent.session._driver_scope import _lease_backend, _LeaseHeartbeat, _Scope
 from vv_agent.session.reducer import Fold
@@ -72,6 +74,52 @@ def test_core_drive_store_factory_tenant_facade_is_supported(tmp_path):
                 assert poll is not None and poll.lease.tenant_id == lease.tenant_id
             finally:
                 heartbeat.close()
+
+
+@pytest.mark.sqlite_file
+@pytest.mark.parametrize("seed", [6006], ids=["seed-6006"])
+def test_stale_sqlite_heartbeat_cancels_only_its_drive(tmp_path, seed):
+    database = tmp_path / "stale-heartbeat.sqlite"
+    host_token = CancellationToken()
+    stale_cancelled = threading.Event()
+    with SimWorld(database, seed=seed) as world:
+        world.create("stale")
+        world.create("peer")
+        store = world.connection("host")
+        stale_lease = store.acquire("stale", owner="stale-owner", ttl_ms=4_000)
+        peer_lease = store.acquire("peer", owner="peer-owner", ttl_ms=4_000)
+        assert stale_lease is not None and peer_lease is not None
+        rt = runtime(database, [], clock=world.clock, ttl_ms=4_000, heartbeat_seconds=0.04)
+        rt.heartbeat_store = store.heartbeat_store_factory()
+        rt.config = rt.config.with_cancellation_token(host_token)
+        stale = _Scope(stale_lease, rt, now_ms=store._now())
+        peer = _Scope(peer_lease, rt, now_ms=store._now())
+        stale.token.on_cancel(stale_cancelled.set)
+
+        def renew_peer():
+            peer.start()
+            assert peer.ready.wait(3) and peer.successful_ready
+
+        def replace_and_renew_stale():
+            assert peer.successful_ready, "seed must schedule the peer renewal before the lease handoff"
+            assert store.release(stale_lease)
+            replacement = store.acquire("stale", owner="replacement", ttl_ms=4_000)
+            assert replacement is not None and replacement.epoch > stale_lease.epoch
+            stale.start()
+            assert stale_cancelled.wait(3)
+            assert stale.lost and stale.token.reason == "lease_lost"
+            _assert_current_lease(store, replacement)
+
+        world.enqueue("peer/renew", renew_peer)
+        world.enqueue("stale/handoff-and-renew", replace_and_renew_stale)
+        try:
+            assert world.step() and world.step()
+            assert not host_token.cancelled and not peer.token.cancelled
+            host_token.cancel("host requested cancellation")
+            assert peer.token.reason == "host requested cancellation"
+        finally:
+            stale.close()
+            peer.close()
 
 
 @pytest.mark.sqlite_file
