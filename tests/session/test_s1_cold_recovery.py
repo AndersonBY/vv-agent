@@ -7,9 +7,11 @@ from typing import Any
 
 import pytest
 
+from scripts import session_kernel_benchmark as benchmark
 from vv_agent import Agent, RunConfig, function_tool
 from vv_agent.config import ResolvedModelConfig
 from vv_agent.kernel._content_publication import declared_content_ref
+from vv_agent.kernel._hydration import MissingContentLink
 from vv_agent.kernel._records import Record
 from vv_agent.kernel._reducer import Fold, TransitionError, _operation, logical_operation_payloads
 from vv_agent.kernel._state import Attempt, ExecutionState, Operation, Turn
@@ -59,6 +61,51 @@ def _park_approval(database, effects: list[str]):
         llm = ScriptedLLM([LLMResponse("", [ToolCall("guarded-call", "guarded", {})])])
         drive(store, SID, runtime=_runtime(database, store, llm, (guarded,)))
         return guarded, next(row for row in store.read(SID).records if row.record.kind == "op_parked")
+
+
+@pytest.mark.postgres
+def test_closed_receipt_projection_matches_full_recovery_on_one_signed_prefix(database, store_backend, monkeypatch):
+    del store_backend
+    assert isinstance(database, str)
+    with benchmark._open_store(database, install_schema=True) as store:
+        seed = benchmark.seed_a12(store, database, turns=3, target_bytes_per_turn=4096)
+        captured_head = store.verify_ledger(SID)
+        historical_body = tuple(row.record.encode() for row in store.read(SID).records)
+
+    select_archive = SessionDriver._archived_receipt_prefix
+    completed = []
+    for use_scope in (False, True):
+        selected = []
+
+        def select(driver, hydration, *, scoped=use_scope, observed=selected):
+            archived = select_archive(driver, hydration) if scoped else ()
+            observed.extend(row.record.turn_id for row in archived)
+            return archived
+
+        with monkeypatch.context() as patches, benchmark._open_store(database) as store:
+            patches.setattr(SessionDriver, "_archived_receipt_prefix", select)
+            benchmark._drive_only(store, database)
+            state, rows, _ = store.read_state(SID)
+            assert state.active_turn_id is None
+            assert tuple(row.record.encode() for row in rows[: captured_head[0]]) == historical_body
+            assert [row.record.kind for row in rows[captured_head[0] :]] == ["usage_observed", "turn_ended"]
+            assert store.verify_ledger(SID)[0] == captured_head[0] + 2
+            completed.append(hydrate_record_payload(rows[-1], hydration_for_session_store(store, SID)))
+            expected_archive = [turn_id for turn_id in seed["turn_ids"] for _ in range(2)] if use_scope else []
+            assert selected == expected_archive
+            benchmark.reset_measured_records(store, seed["base_head"], seed["reset_state"])
+            assert store.verify_ledger(SID) == captured_head
+    assert completed[0] == completed[1]
+    assert completed[1]["result"] == "retained answer"
+
+    with benchmark._open_store(database) as store:
+        store._rows(
+            "DELETE FROM sk_content_link WHERE tenant_id=%s AND session_id=%s AND record_seq=2 AND slot='definition'",
+            (store.tenant_id, SID),
+        )
+        with pytest.raises(MissingContentLink, match="record:2/definition"):
+            benchmark._drive_only(store, database)
+        assert store.verify_ledger(SID) == captured_head
 
 
 @pytest.mark.persistent_store

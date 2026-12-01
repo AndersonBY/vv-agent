@@ -32,7 +32,7 @@ from vv_agent.kernel._content import SESSION_ATTRIBUTES, ContentRef, KeyUnavaila
 from vv_agent.kernel._driver import CoreDriver
 from vv_agent.kernel._driver_planning import ProviderAvailable, _PlanningStopIteration
 from vv_agent.kernel._execution_values import SubTaskOutcome
-from vv_agent.kernel._hydration import DefinitionContent, HydrationError
+from vv_agent.kernel._hydration import DefinitionContent, HydrationError, reference_digest
 from vv_agent.kernel._record_codec import RecordError
 from vv_agent.kernel._reducer import Fold as CoreFold
 from vv_agent.kernel._reducer import logical_operation_payloads
@@ -160,6 +160,7 @@ class _Driver(CoreDriver):
         self._logical_scope_depth = 0
         self._active_logical_fold: CoreFold | None = None
         self._logical_hydrated_records: tuple[StoredRecord, ...] = ()
+        self._logical_history_deferred = False
         self._logical_projected_state: ExecutionState | None = None
         self._logical_retry_record_ids: set[str] = set()
         self._logical_retry_source_record_ids: set[str] = set()
@@ -313,6 +314,7 @@ class _Driver(CoreDriver):
     def _discard_active_logical_view(self) -> None:
         self._active_logical_fold = None
         self._logical_hydrated_records = ()
+        self._logical_history_deferred = False
         self._logical_projected_state = None
         self._logical_retry_record_ids.clear()
         self._logical_retry_source_record_ids.clear()
@@ -321,6 +323,9 @@ class _Driver(CoreDriver):
         self._logical_frame_fingerprints.clear()
 
     def _park_logical_view(self) -> None:
+        if self._logical_history_deferred:
+            self._invalidate_logical_view()
+            return
         reader = self.content_reader
         fingerprints = getattr(reader, "fingerprints", None)
         if not isinstance(fingerprints, dict):
@@ -351,7 +356,68 @@ class _Driver(CoreDriver):
             self._logical_prefix_fingerprints = dict(self._logical_frame_fingerprints)
         self._discard_active_logical_view()
 
-    def _logical_view(self) -> HydratedFoldResult:
+    def _archived_receipt_prefix(self, hydration: SessionHydration) -> tuple[StoredRecord, ...]:
+        """Identify closed turns without operations that cannot affect a retained receipt."""
+
+        ledger_mode = getattr(self.store, "_ledger_integrity_mode", None)
+        if not callable(ledger_mode) or ledger_mode() != "signed":
+            return ()
+        state = self.fold.state
+        active = state.active_turn_id
+        if active is None or len(state.turns) < 2 or len(state.operations) != 1:
+            return ()
+        turn = state.turns[active]
+        operation = next(iter(state.operations.values()))
+        if (
+            turn.cancelled
+            or turn.suspended
+            or turn.wait is not None
+            or operation.turn_id != active
+            or operation.kind != "model"
+            or operation.selected_attempt != 1
+            or len(operation.attempts) != 1
+        ):
+            return ()
+        attempt = operation.attempts[1]
+        if attempt.result is None or attempt.context != "normal" or attempt.plan._payload["purpose"] != "primary":
+            return ()
+        assert_link = getattr(hydration.reader, "assert_link", None)
+        if not callable(assert_link) or self.runtime.hooks.has_hooks() or self.runtime.config.after_cycle_hooks:
+            return ()
+        agent = self.runtime.agent
+        if agent.output_guardrails or agent.output_type is not None or agent.output_validation_enabled:
+            return ()
+        archived = tuple(row for row in self.records if row.record.turn_id in state.turns and row.record.turn_id != active)
+        if len(archived) != 2 * (len(state.turns) - 1) or any(
+            row.record.feature_level != 1 or row.record.kind not in {"turn_started", "turn_ended"} for row in archived
+        ):
+            return ()
+
+        created = self.records[0]
+        attributes = created.record._payload["attributes"]
+        if _is_content_ref(attributes):
+            attributes = hydration.read(f"record:{created.seq}", SESSION_ATTRIBUTES, ContentRef.from_dict(attributes))
+        seed = attributes.get("seed") if type(attributes) is dict else None
+        if type(seed) is not dict or seed.get("unseen_input_protection", False):
+            return ()
+        receipt = self.hydrate_record_field(attempt.result, "result", attempt.result._payload["result"])
+        if type(receipt) is not dict or receipt.get("tool_calls") or receipt.get("error_code"):
+            return ()
+        if self.hydrated_definition(turn.start).task.no_tool_policy != "finish":
+            return ()
+        # The signed skeleton still binds the archived owners. A transcript or
+        # historical projection materializes their contents through its own frame.
+        for row in archived:
+            if row.record.kind == "turn_started":
+                payload = row.record._payload
+                definition = declared_content_ref(payload["definition"])
+                if definition is None or reference_digest(definition) != payload["definition_digest"]:
+                    return ()
+        for owner, slot, ref in logical_owner_links(archived):
+            assert_link(hydration.tenant_id, hydration.session_id, owner, slot, ref)
+        return archived
+
+    def _logical_view(self, *, recovering_receipt: bool = False) -> HydratedFoldResult:
         if self._active_logical_fold is not None and len(self._active_logical_fold.history) == len(self.records):
             assert self._logical_projected_state is not None
             result = HydratedFoldResult(self._active_logical_fold, self._logical_projected_state, ())
@@ -362,6 +428,7 @@ class _Driver(CoreDriver):
                 record_seqs=(stored.seq for stored in self.records),
                 input_ids=input_ids,
             ) as hydration:
+                archived = self._archived_receipt_prefix(hydration) if recovering_receipt else ()
                 deep_record_ids, retry_source_ids = self._logical_plan_hydration_ids(
                     self.records,
                     hydration,
@@ -376,8 +443,10 @@ class _Driver(CoreDriver):
                         self.records,
                         _fold_factory_for(self.store),
                         hydration,
+                        hydrated_records=archived or None,
                         deep_record_ids=deep_record_ids,
                     )
+            self._logical_history_deferred = bool(archived)
             self._active_logical_fold = result.fold
             self._logical_hydrated_records = result.hydrated_records
             self._logical_projected_state = self._logical_state_from_fold(result.fold)
@@ -768,7 +837,7 @@ class _Driver(CoreDriver):
         )
 
     @contextmanager
-    def _logical_state_scope(self) -> Iterator[ExecutionState]:
+    def _logical_state_scope(self, *, recovering_receipt: bool = False) -> Iterator[ExecutionState]:
         """Expose a call-local logical view while the raw fold remains authoritative."""
 
         outer = self._logical_scope_depth == 0
@@ -787,7 +856,7 @@ class _Driver(CoreDriver):
             ) as hydration:
                 result = self._resume_logical_prefix(hydration)
                 if result is None:
-                    result = self._logical_view()
+                    result = self._logical_view(recovering_receipt=recovering_receipt)
                 self.state = result.state
                 self._logical_scope_depth += 1
                 try:
@@ -1148,7 +1217,11 @@ class _Driver(CoreDriver):
     def transcript(self) -> list[Message]:
         if self.content_reader is None:
             return project_context(self.records, self.state, _fold_factory=_fold_factory_for(self.store))
-        if self._active_logical_fold is not None and len(self._active_logical_fold.history) == len(self.records):
+        if (
+            not self._logical_history_deferred
+            and self._active_logical_fold is not None
+            and len(self._active_logical_fold.history) == len(self.records)
+        ):
             return project_context(
                 self._logical_hydrated_records,
                 self._active_logical_fold.state,
@@ -1179,7 +1252,7 @@ class _Driver(CoreDriver):
     def step(self) -> bool:
         if self.fold.state.active_turn_id is None:
             return _driver_recovery.step(self)
-        with self._logical_state_scope():
+        with self._logical_state_scope(recovering_receipt=True):
             return _driver_recovery.step(self)
 
 
