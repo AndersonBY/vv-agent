@@ -871,7 +871,10 @@ remote key request, with 250 ms reserved for SQL commit.
 The adapter uses
 [force deletion without recovery](https://www.alibabacloud.com/help/en/kms/key-management-service/developer-reference/api-kms-2016-01-20-deletesecret)
 against the enrolled name and requires both a matching acknowledgment and
-an absence check for completion. If an acknowledgment is lost, verify the
+an absence check for completion. While an acknowledged deletion propagates,
+the provider fences the key, returns the request ID in the pending outcome,
+and checks only for absence on retry. A host can persist that ID and pass it
+as retirement evidence after restart. If an acknowledgment is lost, verify the
 exact successful force deletion in the host's KMS audit evidence and retry
 with `retirement_evidence={content_key_id: delete_request_id}` on a replacement
 provider. A missing Secret alone leaves the tombstone pending. This

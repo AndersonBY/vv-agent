@@ -239,16 +239,18 @@ class AliyunKmsKeyProvider:
             if receipt is None:
                 raise KeyUnavailable("Aliyun secret erasure is unconfirmed") from None
             return KeyDestroyOutcome(True, KeyDestroyStatus.ALREADY_DESTROYED, receipt)
-        if state.get("PlannedDeleteTime"):
-            return KeyDestroyOutcome(True, KeyDestroyStatus.DESTROYING, None)
+        receipt = self._retirement_evidence.get(key_id)
+        if receipt is not None or state.get("PlannedDeleteTime"):
+            return KeyDestroyOutcome(True, KeyDestroyStatus.DESTROYING, receipt)
         # DeleteSecret targets a name, so confirm the enrolled version before deleting.
         self._wrapping_key(name, version)
         reply = self._call("delete_secret", "DeleteSecretRequest", secret_name=name, force_delete_without_recovery="true")
         receipt = reply.get("RequestId")
         if reply.get("SecretName") != name or not isinstance(receipt, str) or _IDENTIFIER.fullmatch(receipt) is None:
             raise KeyUnavailable("Aliyun secret erasure acknowledgment is invalid")
+        self._retirement_evidence[key_id] = receipt
         try:
             self._describe(name)
         except _SecretAbsent:
             return KeyDestroyOutcome(True, KeyDestroyStatus.DESTROYED, receipt)
-        return KeyDestroyOutcome(True, KeyDestroyStatus.DESTROYING, None)
+        return KeyDestroyOutcome(True, KeyDestroyStatus.DESTROYING, receipt)

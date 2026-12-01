@@ -68,7 +68,7 @@ def kms(tmp_path, monkeypatch):
             body = {"SecretName": name, "RequestId": token_hex(16), "SecretType": "Generic"}
             if mode.get(action) == "unavailable":
                 status, body = 500, {"Code": "InternalFailure", "Message": "fixture private diagnostics"}
-            elif name not in vault:
+            elif name not in vault or (mode.get(action) == "propagated" and name in delete_receipts):
                 status, body = 404, {"Code": "Forbidden.ResourceNotFound", "Message": "absent", "RequestId": token_hex(16)}
             elif action == "DescribeSecret":
                 body.update(Arn=f"acs:kms:{_REGION}:{_ACCOUNT}:secret/{name}", DKMSInstanceId=_INSTANCE, EncryptionKeyId=_CMK)
@@ -78,7 +78,8 @@ def kms(tmp_path, monkeypatch):
                 body.update(VersionId=version, SecretData=key, SecretDataType="text")
             elif action == "DeleteSecret":
                 assert request == {"SecretName": name, "ForceDeleteWithoutRecovery": "true"}
-                del vault[name]
+                if mode.get(action) != "delayed":
+                    del vault[name]
                 delete_receipts[name] = body["RequestId"]
                 if mode.get(action) == "lost_reply":
                     return
@@ -198,6 +199,29 @@ def test_https_content_key_erasure_blocks_restored_sql(tmp_path, kms, lose_reply
                 driver.read_record_content("target", 1, refs["target"], slot=SESSION_WORKSPACE)
             assert driver.read_record_content("sibling", 1, refs["sibling"], slot=SESSION_WORKSPACE) == "/sibling"
     assert sum(action == "DeleteSecret" for action, _ in calls) == 1
+
+
+def test_https_acknowledged_delete_only_polls_for_absence(kms):
+    factory, bindings, calls, mode, receipts = kms
+    provider = factory()
+    wrapped = provider.generate_data_key("default", "target")
+    key_id = wrapped.key_id
+    name = bindings["default", "target"][0]
+    mode["DeleteSecret"] = "delayed"
+    pending = provider.destroy("default", key_id)
+    assert (pending.status.value, pending.evidence_id) == ("destroying", receipts[name])
+    restored = factory(retirement_evidence={key_id: pending.evidence_id})
+    before = len(calls)
+    for active in (provider, restored):
+        with pytest.raises(KeyUnavailable, match="retired"):
+            active.unwrap("default", "target", wrapped)
+        assert active.destroy("default", key_id) == pending
+    mode["DescribeSecret"] = "propagated"
+    for active in (provider, restored):
+        outcome = active.destroy("default", key_id)
+        assert (outcome.status.value, outcome.evidence_id) == ("already_destroyed", receipts[name])
+    assert calls[before:] == [("DescribeSecret", name)] * 4
+    assert calls.count(("DeleteSecret", name)) == 1
 
 
 @pytest.mark.sqlite_file
