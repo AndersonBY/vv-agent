@@ -939,7 +939,13 @@ def test_hydrated_turn_record_retains_bytes_and_caches_one_logical_task(tmp_path
 
         assert decode_calls == 1
         assert hydrated.encode() == retained_body
-        assert hydrated.to_dict()["payload"]["definition"]["task"]["user_prompt"] == "go"
+        definition = hydrated.to_dict()["payload"]["definition"]
+        assert definition == boundary_hydration._definition_value(driver.hydrated_definition(stored.record))
+        assert definition["task"]["user_prompt"] == "go"
+        definition["model_binding"].clear()
+        definition["tools"].append({})
+        assert hydrated.to_dict()["payload"]["definition"]["model_binding"]
+        assert {} not in hydrated.to_dict()["payload"]["definition"]["tools"]
         assert first.user_prompt == second.user_prompt == "go"
         assert first.initial_shared_state == second.initial_shared_state == {}
         first.initial_shared_state["isolated"] = True
