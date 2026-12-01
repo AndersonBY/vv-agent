@@ -219,6 +219,54 @@ def test_signed_postgres_s3_root_publication_retained_read_and_failure_guards(ob
             with pytest.raises(ContentUnavailable):
                 driver.read_record_content("root", 1, workspace, slot=SESSION_WORKSPACE)
 
-    owner.connection.close()
+    with open_store(dsn) as store, closing(SessionDriver(store=store)) as driver:
+        store.configure_input_admission(signer)
+        driver.create("inflight", "/fixture")
+        push = driver._push_in_transaction
+
+        def close_owner_after_staging(*args, **kwargs):
+            receipt = push(*args, **kwargs)
+            owner.connection.close()
+            return receipt
+
+        monkeypatch.setattr(driver, "_push_in_transaction", close_owner_after_staging)
+        with pytest.raises(ContentUnavailable, match="original current primary"):
+            driver.push("inflight", InboxItem("late", "user", {"content": "queued"}))
+        assert not store.peek_inbox("inflight")
+
     with pytest.raises(ContentUnavailable, match="original current primary"), open_store(dsn):
         pytest.fail("a closed activation allowed object publication")
+
+
+def test_postgres_s3_activation_ends_when_primary_owner_backend_exits(object_primary, postgres_admin_dsn):
+    import psycopg
+
+    owner, dsn, _, provider, objects, _, inspector, bucket = object_primary
+    open_store = partial(PostgresStore.s3_tenant_standalone, objects=objects, key_provider=provider)
+    with open_store(dsn) as store:
+        store.configure_input_admission(Ed25519LedgerSigner("fixture", Ed25519PrivateKey.generate()))
+        with closing(SessionDriver(store=store)) as driver:
+            driver.create("root", "/fixture")
+            record = store.read("root", limit=1).records[0].record
+            workspace = ContentRef.from_dict(record.payload["workspace"])
+            assert driver.read_record_content("root", 1, workspace, slot=SESSION_WORKSPACE) == "/fixture"
+            original_epoch = store._object_primary_epoch()
+            before = inspector.list_objects_v2(Bucket=bucket)["Contents"]
+
+            with psycopg.connect(postgres_admin_dsn, autocommit=True) as admin:
+                assert admin.execute(
+                    "SELECT pg_terminate_backend(%s, 5000)", (owner.connection.info.backend_pid,)
+                ).fetchone() == (True,)
+
+            assert not owner.connection.closed
+            assert store._object_primary_epoch() == original_epoch
+            with pytest.raises(ContentUnavailable, match="original current primary"):
+                driver.create("late", "/must-not-publish")
+            with pytest.raises(ContentUnavailable, match="original current primary"):
+                driver.read_record_content("root", 1, workspace, slot=SESSION_WORKSPACE)
+            with pytest.raises(ContentUnavailable, match="original current primary"), open_store(dsn):
+                pytest.fail("a disconnected activation accepted a new tenant store")
+
+            assert not store._rows("SELECT session_id FROM sk_session WHERE session_id='late'")
+            assert not objects.journal.key_intents_for_admission(TENANT, "late", "late", "session/create")
+            assert inspector.list_objects_v2(Bucket=bucket)["Contents"] == before

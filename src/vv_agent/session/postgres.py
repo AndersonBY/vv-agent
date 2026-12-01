@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import secrets
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Literal
@@ -155,15 +156,22 @@ class PostgresStore(CorePostgresStore, SQLStore):
         if epoch[-1] is not False:
             raise ContentUnavailable("PostgreSQL object provisioning requires a writable primary")
 
+        owner_pid = self.connection.info.backend_pid
+        owner_key = (secrets.randbits(31), secrets.randbits(31))
+
         def check_activation(store: CorePostgresStore) -> None:
-            if self.connection.closed or store._object_primary_epoch() != epoch:
+            if (
+                self.connection.closed
+                or store._object_primary_epoch() != epoch
+                or not store._object_owner_active(owner_pid, owner_key)
+            ):
                 raise ContentUnavailable("PostgreSQL object activation requires the original current primary")
 
         objects = _PostgresObjectContent(
             journal, S3CiphertextStore(transport, bucket=bucket, journal=journal), provider_id, check_activation
         )
         digest = objects.verify_installation(installation[0], key_provider)
-        self._provision_object_journal(journal, content_digest=digest)
+        self._provision_object_journal(journal, content_digest=digest, owner_key=owner_key)
         return objects
 
     @classmethod

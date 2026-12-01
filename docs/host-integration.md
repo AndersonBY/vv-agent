@@ -822,8 +822,10 @@ connection to call `provision_s3_content(...)`. The journal uses a separate
 database and authenticated tenant-scoped roles. Pass the returned activation to
 `PostgresStore.s3_tenant_standalone(...)` after installing the matching tenant
 login. Keep the original owner connection open during this isolated development
-run. The binding checks the primary database and schema, server start time,
-tenant, journal, endpoint, bucket and exact key provider. Recovery or restart
+run. Each activation check verifies the provisioning backend still holds its
+session advisory lock. Publication checks it again after staging and before
+commit. The binding also checks the primary database and schema, server start
+time, tenant, journal, endpoint, bucket and exact key provider. Recovery or restart
 requires a separately verified activation procedure.
 
 The supported producer paths are signed level-one root creation and immediate

@@ -950,7 +950,9 @@ class PostgresStore(SQLStore):
         )
         return sha256(binding).hexdigest()
 
-    def _provision_object_journal(self, journal: _PostgresContentJournal, *, content_digest: str) -> None:
+    def _provision_object_journal(
+        self, journal: _PostgresContentJournal, *, content_digest: str, owner_key: tuple[int, int]
+    ) -> None:
         """Pin the authenticated journal installation on a quiesced primary."""
 
         from psycopg import sql
@@ -991,6 +993,9 @@ class PostgresStore(SQLStore):
                     rows = cursor.fetchall()
                 if rows != [(1,)]:
                     raise ContentUnavailable("object journal does not match an unbound PostgreSQL installation")
+                # PostgreSQL releases session locks as soon as the provisioning backend exits.
+                if self._one("SELECT pg_catalog.pg_try_advisory_lock(%s::int, %s::int)", owner_key) != (True,):
+                    raise ContentUnavailable("PostgreSQL object activation lock is unavailable")
 
     @contextmanager
     def _object_publication_atomic(
@@ -1046,6 +1051,7 @@ class PostgresStore(SQLStore):
 
                 check_fence()
                 yield tx, check_fence
+                check_activation()
                 check_fence()
                 tx._finalize_lease_fence()
         finally:
@@ -1091,6 +1097,16 @@ class PostgresStore(SQLStore):
                 "FROM pg_catalog.pg_database d, pg_catalog.pg_namespace n "
                 "WHERE d.datname=pg_catalog.current_database() AND n.nspname=pg_catalog.current_schema()"
             )
+
+    def _object_owner_active(self, pid: int, owner_key: tuple[int, int]) -> bool:
+        with self._connection_lock, _read_only_probe(self.connection):
+            return self._one(
+                "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_locks WHERE locktype='advisory' AND granted "
+                "AND mode='ExclusiveLock' AND database=(SELECT oid FROM pg_catalog.pg_database "
+                "WHERE datname=pg_catalog.current_database()) AND pid=%s AND classid=%s::oid AND objid=%s::oid "
+                "AND objsubid=2)",
+                (pid, *owner_key),
+            ) == (True,)
 
     def _schema_tables(self) -> set[str]:
         return _schema_tables(self.connection)
