@@ -28,7 +28,7 @@ from vv_agent.kernel._content import (
     TombstoneState,
     WrappedDataKey,
 )
-from vv_agent.kernel._content_runtime import SessionContentWriter, _ContentSessionStoreAdapter
+from vv_agent.kernel._content_runtime import SessionContentWriter, _ContentSessionStoreAdapter, content_runtime_binding_for
 from vv_agent.kernel._hydration import MissingContent
 from vv_agent.kernel._sql import SQLStore
 from vv_agent.kernel._store import Conflict, Lease, LeaseLost
@@ -524,6 +524,127 @@ def _pending_publication(path):
 
 
 @pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
+@pytest.mark.parametrize("cut", [None, "delete", "journal", "issuer"])
+def test_postgres_collects_only_expired_confirmed_orphans(object_primary, publication_authority, monkeypatch, cut):
+    import psycopg
+    from botocore.exceptions import ClientError
+
+    _, dsn, _, provider, objects, _, inspector, bucket = object_primary
+    journal = objects.journal._key_retirement_journal
+    adapter = objects.objects
+    issuer = adapter._issuer
+    policy = publication_authority["policy"]
+    path = publication_authority["path"]
+    register, active = publication_authority["generation"]
+    with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
+        store.configure_input_admission(Ed25519LedgerSigner("fixture", Ed25519PrivateKey.generate()))
+        with closing(SessionDriver(store=store)) as driver:
+            driver.create("root", "/retained")
+            root = store.read("root", limit=1).records[0].record
+            workspace = ContentRef.from_dict(root.payload["workspace"])
+            retained = set(journal.scoped_allocations(TENANT, ("root",)))
+            live = next(entry for entry in retained if entry.owner.content_id == workspace.content_id)
+
+            binding = content_runtime_binding_for(store)
+            publication = _ContentSessionStoreAdapter(store, binding)
+            body = b"rolled back inside a savepoint"
+            with publication._root_publication(("session/input", "root", "savepoint")) as tx, store.connection.transaction():
+                ref = tx.content_writer(tenant_id=TENANT, session_id="root").put_bytes(body)
+                raise psycopg.Rollback()
+            (orphan,) = set(journal.scoped_allocations(TENANT, ("root",))) - retained
+            assert orphan.put_confirmed and orphan.owner.content_id == ref.content_id
+            key = adapter._key(orphan.allocation_id)
+            assert _pending_publication(path) is None
+            assert not store._rows("SELECT 1 FROM sk_content WHERE content_id=%s", (ref.content_id,))
+            latest_pin = max(orphan.pin_until_ms, live.pin_until_ms)
+            if cut is None:
+                with publication._root_publication(("session/input", "root", "staged")) as tx:
+                    staged_ref = tx.content_writer(tenant_id=TENANT, session_id="root").put_bytes(body)
+                assert (staged_ref.mac, staged_ref.key_id) == (ref.mac, ref.key_id)
+                (staged,) = set(journal.scoped_allocations(TENANT, ("root",))) - retained - {orphan}
+                assert staged.owner.content_id == staged_ref.content_id
+                assert store._one("SELECT state FROM sk_content WHERE content_id=%s", (staged_ref.content_id,)) == ("staged",)
+                retained.add(staged)
+                latest_pin = max(latest_pin, staged.pin_until_ms)
+
+            journal_clock = _postgres_allocation_journal.CLOCK
+            monkeypatch.setattr(_postgres_allocation_journal, "CLOCK", str(orphan.pin_until_ms - 1))
+            assert not store.collect_s3_orphan("foreign", orphan.allocation_id)
+            assert not store.collect_s3_orphan(TENANT, orphan.allocation_id)
+            assert journal.get(orphan.allocation_id) == orphan
+            assert inspector.head_object(Bucket=bucket, Key=key)["ContentLength"] > 0
+
+            monkeypatch.setattr(_postgres_allocation_journal, "CLOCK", str(latest_pin))
+            assert not store.collect_s3_orphan(TENANT, live.allocation_id)
+            if cut is None:
+                assert not store.collect_s3_orphan(TENANT, staged.allocation_id)
+            unrelated = '["session/input","root","pending"]'
+            settle_unrelated = register._reserve_publication(active, unrelated)
+            with pytest.raises(ContentUnavailable, match="unavailable for publication"):
+                store.collect_s3_orphan(TENANT, orphan.allocation_id)
+            assert _pending_publication(path) == unrelated
+            assert journal.get(orphan.allocation_id) == orphan
+            assert inspector.head_object(Bucket=bucket, Key=key)["ContentLength"] > 0
+            settle_unrelated()
+
+            execute, finish, release = policy.execute, journal.finish_reap, issuer.release_erased_allocation
+
+            def lose_delete_reply(request, **kwargs):
+                reply = execute(request, **kwargs)
+                if request.operation == "delete_object":
+                    assert reply.status == 204 and request.key == key
+                    raise _S3TransportTimeout(may_have_dispatched=True)
+                return reply
+
+            def lose_journal_reply(*args, **kwargs):
+                assert finish(*args, **kwargs)
+                raise ContentUnavailable("lost journal release reply")
+
+            def lose_issuer_reply(*args):
+                release(*args)
+                raise ContentUnavailable("lost issuer release reply")
+
+            if cut is not None:
+                with monkeypatch.context() as patch:
+                    if cut == "delete":
+                        patch.setattr(policy, "execute", lose_delete_reply)
+                        failure = pytest.raises(ContentCleanupUnavailable, match="deletion is unconfirmed")
+                    elif cut == "journal":
+                        patch.setattr(journal, "finish_reap", lose_journal_reply)
+                        failure = pytest.raises(ContentUnavailable, match="lost journal")
+                    else:
+                        patch.setattr(issuer, "release_erased_allocation", lose_issuer_reply)
+                        failure = pytest.raises(ContentUnavailable, match="lost issuer")
+                    with failure:
+                        store.collect_s3_orphan(TENANT, orphan.allocation_id)
+                assert json.loads(_pending_publication(path)) == ["session/reap-s3-orphan", orphan.allocation_id.hex()]
+                claim = journal.get(orphan.allocation_id)
+                if cut == "delete":
+                    assert claim is not None and claim.state == "reaping" and not claim.delete_confirmed
+                else:
+                    assert claim is None
+                with pytest.raises(ContentUnavailable, match="still owns publication"):
+                    register.drain(active)
+                with pytest.raises(ContentUnavailable, match="unavailable for publication"):
+                    driver.push("root", InboxItem("blocked", "user", {"content": "cleanup pending"}))
+                assert not store.collect_s3_orphan(TENANT, b"x" * 32)
+
+            assert store.collect_s3_orphan(TENANT, orphan.allocation_id)
+            assert not store.collect_s3_orphan(TENANT, orphan.allocation_id)
+            assert _pending_publication(path) is None
+            assert set(journal.scoped_allocations(TENANT, ("root",))) == retained
+            with closing(sqlite3.connect(publication_authority["issuer_path"])) as db:
+                assert (
+                    db.execute("SELECT 1 FROM allocation_owner WHERE allocation_id=?", (orphan.allocation_id,)).fetchone() is None
+                )
+            with pytest.raises(ClientError, match="404"):
+                inspector.head_object(Bucket=bucket, Key=key)
+            assert driver.read_record_content("root", 1, workspace, slot=SESSION_WORKSPACE) == "/retained"
+            monkeypatch.setattr(_postgres_allocation_journal, "CLOCK", journal_clock)
+            assert not driver.push("root", InboxItem("next", "user", {"content": "still writable"})).replayed
+
+
+@pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
 def test_signed_postgres_s3_root_model_turn_reopens_with_authenticated_content(object_primary, publication_authority):
     import psycopg
 
@@ -665,6 +786,12 @@ def test_unknown_postgres_s3_model_result_put_keeps_the_generation_pending(objec
         head = store.verify_ledger("root")
         assert store._one("SELECT kind FROM sk_record WHERE session_id='root' AND seq=%s", (head[0],)) == ("op_started",)
         assert not store._rows("SELECT seq FROM sk_record WHERE kind='op_completed'")
+        assert json.loads(_pending_publication(publication_authority["path"]))[:2] == ["session/append", "root"]
+        journal = objects.journal._key_retirement_journal
+        (uncertain,) = [entry for entry in journal.scoped_allocations(TENANT, ("root",)) if not entry.put_confirmed]
+        monkeypatch.setattr(_postgres_allocation_journal, "CLOCK", str(uncertain.pin_until_ms))
+        assert not store.collect_s3_orphan(TENANT, uncertain.allocation_id)
+        assert journal.get(uncertain.allocation_id) == uncertain
         assert json.loads(_pending_publication(publication_authority["path"]))[:2] == ["session/append", "root"]
         with pytest.raises(ContentUnavailable, match="still owns publication"):
             owner._drain_s3_for_reopen(

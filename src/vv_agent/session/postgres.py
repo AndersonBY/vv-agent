@@ -12,8 +12,10 @@ from os import getpid
 from time import monotonic_ns
 from typing import TYPE_CHECKING, Any, Literal, LiteralString
 
+from vv_agent.kernel._allocation_journal import _require_id
 from vv_agent.kernel._canonical_json import canonical_json_bytes, canonical_json_sha256
 from vv_agent.kernel._content import (
+    ContentCleanupUnavailable,
     ContentLifecycleError,
     ContentUnavailable,
     KeyProvider,
@@ -39,7 +41,7 @@ from vv_agent.kernel._postgres import PostgresStore as CorePostgresStore
 from vv_agent.kernel._postgres import _connection_conninfo as _connection_conninfo
 from vv_agent.kernel._sql import LedgerIntegrityError, _level
 
-from ._postgres_allocation_journal import _restore_journal_snapshot
+from ._postgres_allocation_journal import PostgresAllocationJournal, _restore_journal_snapshot
 from ._restore_generation import _RestoreEvidence, _RestoreManifest
 from ._s3_allocation_policy import _S3AllocationPolicy
 from ._s3_transport import _S3Transport
@@ -501,6 +503,7 @@ class PostgresStore(CorePostgresStore, SQLStore):
         reserve_publication: Callable[[str], Callable[[], None]] | None = None
         reserve_deletion_fence: Callable[[str], Callable[[], None]] | None = None
         reserve_key_retirement: Callable[[str, str, str, str], Callable[[], None]] | None = None
+        reserve_orphan_cleanup: Callable[[bytes, bool], Callable[[], None] | None] | None = None
         if restore_generation is not None:
             register, active = restore_generation
             scope = (journal.identity.database_id, journal.tenant_id)
@@ -523,6 +526,11 @@ class PostgresStore(CorePostgresStore, SQLStore):
                     session_id: str, key_id: str, signature: str, committed_fence: str
                 ) -> Callable[[], None]:
                     return register._reserve_key_retirement(active, session_id, key_id, signature, committed_fence)
+
+                if storage._has_retirement_inventory:
+
+                    def reserve_orphan_cleanup(allocation_id: bytes, resume_only: bool) -> Callable[[], None] | None:
+                        return register._reserve_orphan_cleanup(active, allocation_id, resume_only=resume_only)
 
         def check_activation(store: CorePostgresStore, provider: KeyProvider) -> None:
             # A provider snapshot preserves the instance ID.
@@ -548,7 +556,8 @@ class PostgresStore(CorePostgresStore, SQLStore):
             reserve_publication,
             reserve_deletion_fence,
             reserve_key_retirement,
-            restore_generation is not None and storage._has_retirement_inventory,
+            root_model_turns=restore_generation is not None and storage._has_retirement_inventory,
+            reserve_orphan_cleanup=reserve_orphan_cleanup,
         )
 
     def _s3_reopen_source_id(self) -> str:
@@ -760,6 +769,125 @@ class PostgresStore(CorePostgresStore, SQLStore):
         with cls.tenant_standalone(conninfo, tenant_id=objects.journal.tenant_id) as store:
             bind_content_runtime(store, key_provider=key_provider, cipher=AESGCMCipher(), _object_content=objects)
             yield store
+
+    def collect_s3_orphan(self, tenant_id: str, allocation_id: bytes) -> bool:
+        """Reclaim one expired, confirmed upload for a live root on the active object primary."""
+        from vv_agent.kernel._content_runtime import content_runtime_binding_for
+
+        _require_id(allocation_id)
+        if tenant_id != self.credential_tenant_id or tenant_id != self.tenant_id:
+            return False
+        binding = content_runtime_binding_for(self)
+        objects = binding._object_content if binding is not None else None
+        if binding is None or not isinstance(objects, _PostgresObjectContent):
+            raise ContentCleanupUnavailable("orphan collection requires the active PostgreSQL object binding")
+        adapter = objects.objects
+        journal = objects.journal._key_retirement_journal
+        reserve_cleanup = objects.reserve_orphan_cleanup
+        provider = binding.key_provider
+        issuer = adapter._issuer if isinstance(adapter, S3CiphertextStore) else None
+        if (
+            not isinstance(adapter, S3CiphertextStore)
+            or not isinstance(journal, PostgresAllocationJournal)
+            or not isinstance(provider, LocalKeyProvider)
+            or issuer is None
+            or reserve_cleanup is None
+        ):
+            raise ContentCleanupUnavailable("orphan collection requires the policy-managed PostgreSQL generation")
+
+        def check_activation() -> None:
+            objects.check_activation(self, provider)
+
+        resume_only: bool | None = None
+        settlement: Callable[[], None] | None = None
+
+        def reserve_publication() -> Callable[[], None]:
+            nonlocal settlement
+            if resume_only is not None:
+                settlement = reserve_cleanup(allocation_id, resume_only)
+            return settlement or (lambda: None)
+
+        clock = objects.clock_ns
+        deadline = clock() + 5_000_000_000
+        commit_reserve_ns = 250_000_000
+        cutoff = deadline - commit_reserve_ns
+        with self._object_publication_atomic(
+            objects.journal,
+            content_digest=objects._binding_digest(),
+            deadline_ns=deadline,
+            clock_ns=clock,
+            check_activation=check_activation,
+            reserve_publication=reserve_publication,
+        ) as (tx, check_publication):
+
+            def check_fence() -> None:
+                check_publication()
+                check_activation()
+                tx._check_external_budget(cutoff, clock)
+
+            def primary_references_allocation() -> bool:
+                return bool(
+                    self._rows(
+                        "SELECT 1 FROM sk_content WHERE tenant_id=%s AND object_locator=%s LIMIT 1",
+                        (tenant_id, _LOCATOR_VERSION + allocation_id),
+                    )
+                )
+
+            candidate = journal.get(allocation_id)
+            if candidate is None:
+                # Journal removal precedes issuer release. Only an already-reserved cleanup can resume here.
+                resume_only = True
+                with tx._external_call_budget(reserve_ns=commit_reserve_ns):
+                    if settlement is None:
+                        return False
+                    check_fence()
+                    if primary_references_allocation():
+                        raise ContentCleanupUnavailable("primary still references the orphan allocation")
+                    issuer.release_erased_allocation(allocation_id)
+                return True
+            owner = candidate.owner
+            if (
+                owner is None
+                or not candidate.put_confirmed
+                or (owner.tenant_id, owner.admission_session_id, owner.admission_id, owner.provider_instance_id)
+                != (tenant_id, owner.session_id, "session/create", objects.provider_instance_id)
+                or journal._live_allocation_ms(candidate, check_deadline=check_fence) is not None
+            ):
+                return False
+            scope = (tenant_id, owner.session_id)
+            if self._rows(
+                "SELECT k.key_id,k.provider_id,k.state,s.deletion_state,s.parent_session_id FROM sk_session_key k "
+                "JOIN sk_session s USING(tenant_id,session_id) WHERE k.tenant_id=%s AND k.session_id=%s FOR SHARE OF k,s",
+                scope,
+            ) != [(owner.key_id, provider.provider_id, "active", "live", None)]:
+                return False
+            if primary_references_allocation():
+                return False
+            check_fence()
+            transport_deadline = adapter._transport_deadline(cutoff, clock)
+            absent = issuer.require_retired_allocation(candidate, deadline_ns=transport_deadline)
+            adapter._require_unversioned(transport_deadline)
+            if candidate.delete_confirmed and not absent:
+                raise ContentCleanupUnavailable("orphan deletion lacks its independent absence receipt")
+            resume_only = False
+            with tx._external_call_budget(reserve_ns=commit_reserve_ns):
+                check_fence()
+                claim = journal.claim_bound(candidate, require_expired_pin=True)
+                if claim is None:
+                    raise ContentCleanupUnavailable("PostgreSQL orphan cleanup lost its exact object claim")
+                if not absent:
+                    adapter._require_cleanup_claim(claim, check_fence)
+                    try:
+                        issuer.erase_retired_object(allocation_id, deadline_ns=transport_deadline)
+                    except ContentUnavailable as exc:
+                        raise ContentCleanupUnavailable("PostgreSQL orphan deletion is unconfirmed") from exc
+                check_fence()
+                confirmed = journal.confirm_bound_delete(claim)
+                if not journal.finish_reap(confirmed, remote_terminal=True):
+                    raise ContentCleanupUnavailable("PostgreSQL orphan allocation release is unconfirmed")
+                check_fence()
+                issuer.release_erased_allocation(allocation_id)
+            return True
 
     @classmethod
     @contextmanager

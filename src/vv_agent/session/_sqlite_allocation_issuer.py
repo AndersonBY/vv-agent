@@ -554,6 +554,16 @@ class _SQLiteAllocationIssuer:
                 raise ContentUnavailable("external allocation retirement has no terminal storage proof")
             connection.execute("DELETE FROM allocation_owner WHERE session_scope=? OR admission_scope=?", (scope, scope))
 
+    def release_erased_allocation(self, allocation_id: bytes) -> None:
+        """Release one address after confirmed journal removal under its generation reservation."""
+        with self._transaction() as connection:
+            row = connection.execute(
+                "SELECT put_confirmed,absence_confirmed FROM allocation_owner WHERE allocation_id=?", (allocation_id,)
+            ).fetchone()
+            if row is not None and row != (1, 1):
+                raise ContentUnavailable("orphan allocation has no terminal storage proof")
+            connection.execute("DELETE FROM allocation_owner WHERE allocation_id=?", (allocation_id,))
+
     def require_erased_locators(self, tenant_id: str, session_id: str, locators: set[tuple[bytes, AllocationOwner]]) -> None:
         scope = _scope_digest(tenant_id, session_id)
         with self._transaction() as connection:

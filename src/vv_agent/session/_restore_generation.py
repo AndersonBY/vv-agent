@@ -226,6 +226,20 @@ class _RestoreGenerationRegister:
         operation_id = canonical_json_bytes(["session/retire-key", session_id, key_id, tombstone_signature]).decode("utf-8")
         return self._reserve_publication(active, operation_id, resume=True, committed_fence=committed_fence)
 
+    def _reserve_orphan_cleanup(
+        self, active: _RestoreActivation, allocation_id: bytes, *, resume_only: bool
+    ) -> Callable[[], None] | None:
+        operation_id = canonical_json_bytes(["session/reap-s3-orphan", allocation_id.hex()]).decode("utf-8")
+        if not resume_only:
+            return self._reserve_publication(active, operation_id, resume=True)
+        with self._transaction() as db:
+            row = db.execute(
+                "SELECT pending_nonce FROM restore_generation WHERE phase='active' AND generation=? AND target_id=? "
+                "AND nonce=? AND pending=?",
+                (*active._binding(), operation_id),
+            ).fetchone()
+        return self._publication_settlement(active, operation_id, row[0]) if row is not None else None
+
     def _reserve_publication(
         self, active: _RestoreActivation, operation_id: str, *, resume: bool = False, committed_fence: str | None = None
     ) -> Callable[[], None]:
@@ -240,6 +254,9 @@ class _RestoreGenerationRegister:
             if admitted.rowcount != 1:
                 raise ContentUnavailable("restore generation is unavailable for publication")
 
+        return self._publication_settlement(active, operation_id, nonce)
+
+    def _publication_settlement(self, active: _RestoreActivation, operation_id: str, nonce: str) -> Callable[[], None]:
         def settle() -> None:
             with self._transaction() as db:
                 settled = db.execute(
