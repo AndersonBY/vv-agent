@@ -1022,7 +1022,10 @@ root user input. Ciphertext publication uses a tenant advisory lock and the
 owning SQL transaction's persistence deadline. It requires a durable journal
 acknowledgment before publishing a locator. If the journal commit reply is
 lost after an acknowledged S3 write, the same invocation can verify its exact
-confirmed binding while the pin and write fence remain live. Retained reads
+confirmed binding while the original deadline, pin and write fence remain live.
+The journal checks the deadline before opening a confirmation or readback
+connection and before issuing its query. A synchronous PostgreSQL call already
+in progress can return after the cutoff. Retained reads
 use store-owned SQL snapshots to check the owner and key lifecycle, with no SQL
 transaction held during the ciphertext fetch. The final read snapshot also
 rechecks activation. Worker, child, and generic host transaction writes reject

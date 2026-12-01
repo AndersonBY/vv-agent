@@ -30,6 +30,7 @@ from vv_agent.kernel._content_runtime import SessionContentWriter
 from vv_agent.kernel._hydration import MissingContent
 from vv_agent.kernel._sql import SQLStore
 from vv_agent.kernel._store import Conflict
+from vv_agent.session import _postgres_allocation_journal
 from vv_agent.session._postgres_allocation_journal import (
     JournalRole,
     PostgresAllocationJournal,
@@ -1585,7 +1586,7 @@ def test_registered_postgres_publication_settles_only_after_owning_commit(object
 
 
 @pytest.mark.parametrize("object_primary", ["retirement"], indirect=True)
-@pytest.mark.parametrize("cut", ["confirmed", "unconfirmed", "changed_claim", "unreadable", "expired"])
+@pytest.mark.parametrize("cut", ["confirmed", "unconfirmed", "changed_claim", "unreadable", "expired", "binder_expired"])
 def test_registered_postgres_recovers_lost_put_receipt_commit_reply(object_primary, publication_authority, monkeypatch, cut):
     import psycopg
 
@@ -1596,10 +1597,13 @@ def test_registered_postgres_recovers_lost_put_receipt_commit_reply(object_prima
     observe = journal._scope._live_allocation_ms
     execute = transport.execute
     original_transaction = psycopg.Connection.transaction
+    verify_definition = _postgres_allocation_journal._verify_journal_definition
     writes = []
     receipts = []
     checks = []
     clock_offset = 0
+    host_clock = objects.clock_ns
+    objects = replace(objects, clock_ns=lambda: host_clock() + clock_offset)
 
     def capture_put(request, **kwargs):
         response = execute(request, **kwargs)
@@ -1616,27 +1620,36 @@ def test_registered_postgres_recovers_lost_put_receipt_commit_reply(object_prima
                 raise psycopg.errors.ConnectionFailure("fixture interrupted the commit")
         raise psycopg.errors.ConnectionFailure("fixture lost the commit response")
 
-    def interrupt_confirmation(expected):
+    def expire_after_binder_verification(*args):
+        nonlocal clock_offset
+        checked = verify_definition(*args)
+        clock_offset = 10_000_000_000
+        return checked
+
+    def interrupt_confirmation(expected, *, check_deadline):
         nonlocal clock_offset
         assert len(writes) == 2 and writes[-1][1] == expected.reservation_etag
-        receipts.append(expected)
+        receipts.append((expected, check_deadline))
         with monkeypatch.context() as patch, pytest.raises(ContentUnavailable) as interrupted:
-            patch.setattr(psycopg.Connection, "transaction", lose_commit_reply)
-            complete(expected)
+            if cut == "binder_expired":
+                patch.setattr(_postgres_allocation_journal, "_verify_journal_definition", expire_after_binder_verification)
+            else:
+                patch.setattr(psycopg.Connection, "transaction", lose_commit_reply)
+            complete(expected, check_deadline=check_deadline)
         readback = journal._scope.get(expected.allocation_id)
-        assert readback == replace(expected, put_confirmed=cut != "unconfirmed")
+        assert readback == replace(expected, put_confirmed=cut not in {"unconfirmed", "binder_expired"})
         if cut == "changed_claim":
             assert journal._key_retirement_journal.claim_bound(readback) is not None
         if cut == "expired":
             clock_offset = 10_000_000_000
         raise interrupted.value
 
-    def observe_confirmation(expected):
+    def observe_confirmation(expected, *, check_deadline=None):
         if expected.put_confirmed:
-            checks.append(expected)
+            checks.append((expected, check_deadline))
             if cut == "unreadable":
                 raise ContentUnavailable("fixture scope connection unavailable")
-        return observe(expected)
+        return observe(expected, check_deadline=check_deadline)
 
     with (
         PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store,
@@ -1649,15 +1662,18 @@ def test_registered_postgres_recovers_lost_put_receipt_commit_reply(object_prima
             patch.setattr(transport, "execute", capture_put)
             patch.setattr(journal._binder, "_complete_put", interrupt_confirmation)
             patch.setattr(journal._scope, "_live_allocation_ms", observe_confirmation)
-            patch.setattr(objects.objects, "_monotonic_ns", lambda: monotonic_ns() + clock_offset)
             if cut == "confirmed":
                 assert not driver.push("root", item).replayed
             else:
-                with pytest.raises(CiphertextTemporarilyUnavailable):
+                with pytest.raises(CiphertextTemporarilyUnavailable) as unavailable:
                     driver.push("root", item)
+                assert unavailable.value.may_have_dispatched is True
 
-        (expected,) = receipts
-        assert checks == [replace(expected, put_confirmed=True)]
+        ((expected, deadline_guard),) = receipts
+        if cut in {"binder_expired", "expired"}:
+            assert checks == []
+        else:
+            assert checks == [(replace(expected, put_confirmed=True), deadline_guard)]
         assert len(writes) == 2 and writes[0] == (writes[1][0], None)
         if cut == "confirmed":
             assert _pending_publication(path) is None

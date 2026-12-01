@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 import secrets
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import ExitStack, contextmanager
 from dataclasses import astuple, dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, LiteralString
 
@@ -519,13 +519,19 @@ class PostgresAllocationJournal:
             pass
 
     @contextmanager
-    def _transaction(self) -> Iterator[Connection[Any]]:
+    def _transaction(self, *, check_deadline: Callable[[], None] | None = None) -> Iterator[Connection[Any]]:
         import psycopg
 
         connection = None
         body_completed = False
         try:
-            with psycopg.connect(self._conninfo, autocommit=True, connect_timeout=3) as connection, connection.transaction():
+            if check_deadline is not None:
+                check_deadline()
+            with ExitStack() as resources:
+                connection = resources.enter_context(psycopg.connect(self._conninfo, autocommit=True, connect_timeout=3))
+                if check_deadline is not None:
+                    check_deadline()
+                resources.enter_context(connection.transaction())
                 connection.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 connection.execute("SET LOCAL search_path = pg_catalog")
                 _query_rows(
@@ -550,7 +556,11 @@ class PostgresAllocationJournal:
                 if flags != [(True, True, False)]:
                     raise ContentUnavailable("allocation journal identity or policy does not match")
                 _verify_journal_definition(connection, self._identity)
+                if check_deadline is not None:
+                    check_deadline()
                 yield connection
+                if check_deadline is not None:
+                    check_deadline()
                 body_completed = True
         except psycopg.Error as exc:
             state = exc.sqlstate
@@ -588,9 +598,9 @@ class PostgresAllocationJournal:
             )
             return self._allocations(rows)[0] if rows else None
 
-    def _live_allocation_ms(self, expected: Allocation) -> int | None:
+    def _live_allocation_ms(self, expected: Allocation, *, check_deadline: Callable[[], None] | None = None) -> int | None:
         _require_id(expected.allocation_id)
-        with self._transaction() as connection:
+        with self._transaction(check_deadline=check_deadline) as connection:
             rows = _query_rows(
                 connection,
                 f"SELECT {_COLUMNS},pin_until_ms-({CLOCK}) FROM {_TABLE} WHERE allocation_id=%s",
@@ -604,7 +614,7 @@ class PostgresAllocationJournal:
                 return None
             return remaining_ms
 
-    def _complete_put(self, expected: Allocation) -> int | None:
+    def _complete_put(self, expected: Allocation, *, check_deadline: Callable[[], None] | None = None) -> int | None:
         """Persist a ciphertext acknowledgment for the exact live binding."""
         _require_id(expected.allocation_id)
         owner = expected.owner
@@ -617,7 +627,7 @@ class PostgresAllocationJournal:
             or expected.delete_confirmed
         ):
             return None
-        with self._transaction() as connection:
+        with self._transaction(check_deadline=check_deadline) as connection:
             rows = _query_rows(
                 connection,
                 f"UPDATE {_TABLE} SET put_confirmed=true WHERE allocation_id=%s AND state='bound' "
@@ -1131,9 +1141,11 @@ class PostgresObjectJournal:
             return None
         return self._scope._live_allocation_ms(expected)
 
-    def _complete_put(self, expected: Allocation) -> int | None:
+    def _complete_put(self, expected: Allocation, *, check_deadline: Callable[[], None] | None = None) -> int | None:
         try:
-            return self._binder._complete_put(expected)
+            return self._binder._complete_put(expected, check_deadline=check_deadline)
         except ContentUnavailable:
             # The caller already has the S3 acknowledgment. Only the journal commit can be uncertain here.
-            return self._scope._live_allocation_ms(replace(expected, put_confirmed=True))
+            if check_deadline is not None:
+                check_deadline()
+            return self._scope._live_allocation_ms(replace(expected, put_confirmed=True), check_deadline=check_deadline)

@@ -63,7 +63,7 @@ class _ObjectJournal(Protocol):
 
     def _live_allocation_ms(self, expected: Allocation) -> int | None: ...
 
-    def _complete_put(self, expected: Allocation) -> int | None: ...
+    def _complete_put(self, expected: Allocation, *, check_deadline: Callable[[], None] | None = None) -> int | None: ...
 
 
 class S3CiphertextStore:
@@ -186,15 +186,18 @@ class S3CiphertextStore:
         check_fence: Callable[[], None],
         deadline_ns: int | None = None,
         *,
-        put_acknowledged: bool = False,
+        check_confirmation_deadline: Callable[[], None] | None = None,
     ) -> int:
         check_fence()
         if deadline_ns is not None:
             self._require_live_pin(deadline_ns)
         started_ns = self._monotonic_ns()
+        put_acknowledged = check_confirmation_deadline is not None
         try:
-            observe = self._journal._complete_put if put_acknowledged else self._journal._live_allocation_ms
-            remaining_ms = observe(expected)
+            if check_confirmation_deadline is None:
+                remaining_ms = self._journal._live_allocation_ms(expected)
+            else:
+                remaining_ms = self._journal._complete_put(expected, check_deadline=check_confirmation_deadline)
         except ContentUnavailable:
             raise CiphertextTemporarilyUnavailable(
                 "external ciphertext journal is unavailable", may_have_dispatched=True if put_acknowledged else None
@@ -297,7 +300,16 @@ class S3CiphertextStore:
         )
         if reply.status != 200 or reply.version_id is not None:
             raise CiphertextTemporarilyUnavailable("external ciphertext upload did not confirm success", may_have_dispatched=True)
-        self._confirm_live_pin(expected, check_fence, pin_deadline_ns, put_acknowledged=True)
+
+        def check_confirmation_deadline() -> None:
+            if (
+                time.monotonic_ns() >= transport_deadline_ns
+                or (deadline_ns is not None and clock_ns() >= deadline_ns)
+                or (pin_deadline_ns is not None and self._monotonic_ns() >= pin_deadline_ns)
+            ):
+                raise ContentUnavailable("external ciphertext confirmation deadline expired")
+
+        self._confirm_live_pin(expected, check_fence, pin_deadline_ns, check_confirmation_deadline=check_confirmation_deadline)
         if issuer is not None:
             try:
                 issuer.close_confirmed_grant(allocation_id, deadline_ns=transport_deadline_ns)
