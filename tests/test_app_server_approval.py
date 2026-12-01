@@ -19,7 +19,7 @@ from vv_agent.config import EndpointConfig, EndpointOption, ResolvedModelConfig
 from vv_agent.events import ApprovalRequestedEvent
 from vv_agent.llm import ScriptedLLM
 from vv_agent.model import resolve_model_selection
-from vv_agent.runtime.hooks import BaseRuntimeHook, BeforeToolCallPatch
+from vv_agent.runtime.hooks import BaseRuntimeHook, BeforeToolCallPatch, RuntimeHook
 from vv_agent.session.app_server import _JoinDriveState, _KernelRunAdapter
 from vv_agent.session.reducer import ExecutionState
 from vv_agent.types import LLMResponse, ToolCall
@@ -117,7 +117,7 @@ def test_wake_keeps_committed_progress_in_forward_approval_order(monkeypatch: py
 
 def test_app_server_approval_request_includes_tool_arguments() -> None:
     calls: list[dict[str, object]] = []
-    arguments = {"path": "notes/private.txt", "force": True}
+    arguments: dict[str, object] = {"path": "notes/private.txt", "force": True}
     server, transport = _server_with_parameterized_approval_tool(calls, arguments)
 
     approval_request = _start_and_wait_for_approval(server, transport)
@@ -174,7 +174,7 @@ def test_app_server_approval_request_includes_tool_arguments() -> None:
 
 def test_app_server_approval_uses_prepared_arguments_and_bound_digest(surface) -> None:
     calls: list[dict[str, object]] = []
-    original = {"path": "notes/original.txt", "force": False}
+    original: dict[str, object] = {"path": "notes/original.txt", "force": False}
     prepared = {"path": "notes/safe.txt", "force": True}
 
     class RewriteArguments(BaseRuntimeHook):
@@ -1237,7 +1237,7 @@ def _server_with_parameterized_approval_tool(
     calls: list[dict[str, object]],
     arguments: dict[str, object],
     *,
-    hooks: list[BaseRuntimeHook] | None = None,
+    hooks: list[RuntimeHook] | None = None,
 ) -> tuple[AppServer, ChannelTransport]:
     @function_tool(needs_approval=True)
     def dangerous_tool(path: str, force: bool) -> str:

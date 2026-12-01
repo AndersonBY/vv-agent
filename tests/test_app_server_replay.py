@@ -11,6 +11,7 @@ from support import FixedModelProvider
 from vv_agent import Agent, RunConfig
 from vv_agent.app_server import AppServer, ChannelTransport
 from vv_agent.app_server.host import DefaultAppServerHost
+from vv_agent.app_server.protocol.jsonrpc import JsonValue
 from vv_agent.app_server.thread_state import ThreadStateManager
 from vv_agent.config import EndpointConfig, EndpointOption, ResolvedModelConfig
 from vv_agent.llm import LlmRequest, ScriptedLLM
@@ -130,13 +131,17 @@ def test_resume_during_active_turn_subscribes_before_later_notifications(surface
         "conn_2", {"jsonrpc": "2.0", "id": 11, "method": "thread/resume", "params": {"threadId": "thread_1"}}
     )
     resume_response = _receive_response(second_transport, 11)
-    tid = resume_response["result"]["turns"][0]["turnId"]
+    resumed_thread = resume_response["result"]
+    assert isinstance(resumed_thread, dict)
+    tid = resumed_thread["turns"][0]["turnId"]
     handles = len(surface.handles)
     server.processor.process_message(
         "conn_2", {"jsonrpc": "2.0", "id": 12, "method": "turn/resume", "params": {"threadId": "thread_1", "turnId": tid}}
     )
     active_response = _receive_response(second_transport, 12)
-    assert active_response["id"] == 12 and active_response["result"]["status"] == "running"
+    active_turn = active_response["result"]
+    assert isinstance(active_turn, dict)
+    assert active_response["id"] == 12 and active_turn["status"] == "running"
     assert len(surface.handles) == handles
 
     first_step_can_finish.set()
@@ -147,14 +152,15 @@ def test_resume_during_active_turn_subscribes_before_later_notifications(surface
     assert completed["finalOutput"] == "done"
 
     assert resume_response["id"] == 11
-    assert resume_response["result"]["thread"]["threadId"] == "thread_1"
+    assert resumed_thread["thread"]["threadId"] == "thread_1"
     cast(Any, server.run_adapter).join()
     server.processor.process_message(
         "conn_2", {"jsonrpc": "2.0", "id": 13, "method": "turn/resume", "params": {"threadId": "thread_1", "turnId": tid}}
     )
-    terminal_response = _receive_response(second_transport, 13)
-    assert terminal_response["result"]["status"] == "completed"
-    assert terminal_response["result"]["finalOutput"] == "done"
+    terminal = _receive_response(second_transport, 13)["result"]
+    assert isinstance(terminal, dict)
+    assert terminal["status"] == "completed"
+    assert terminal["finalOutput"] == "done"
     assert len(surface.handles) == handles
 
 
@@ -240,7 +246,7 @@ def _send(transport: ChannelTransport, server: AppServer, payload: dict[str, obj
         server.processor.process_next(transport)
 
 
-def _receive_response(transport: ChannelTransport, response_id: int) -> dict[str, object]:
+def _receive_response(transport: ChannelTransport, response_id: int) -> dict[str, JsonValue]:
     while True:
         message = transport.receive_outbound(timeout=10)
         if message.get("id") == response_id:

@@ -10,6 +10,7 @@ from support.interactions import target_of, text_action
 from vv_agent import Agent, InteractionAnswer, RunConfig
 from vv_agent.app_server import AppServer, ChannelTransport
 from vv_agent.app_server.host import DefaultAppServerHost
+from vv_agent.app_server.protocol.jsonrpc import JsonValue
 from vv_agent.config import EndpointConfig, EndpointOption, ResolvedModelConfig
 from vv_agent.kernel._content import ContentRef
 from vv_agent.llm import LlmRequest, ScriptedLLM
@@ -494,15 +495,17 @@ def _receive_response(transport: ChannelTransport, response_id: int) -> dict[str
 
 def _drain_until_turn_completed(
     transport: ChannelTransport, *, count: int = 1, thread_id: str | None = None
-) -> list[dict[str, object]]:
-    outbound: list[dict[str, object]] = []
+) -> list[dict[str, JsonValue]]:
+    outbound: list[dict[str, JsonValue]] = []
     completed = 0
     while completed < count:
         message = transport.receive_outbound(timeout=TURN_TIMEOUT)
         outbound.append(message)
-        params = cast(dict[str, Any], message.get("params", {}))
-        if message.get("method") == "turn/completed" and (thread_id is None or params["threadId"] == thread_id):
-            completed += 1
+        if message.get("method") == "turn/completed":
+            params = message["params"]
+            assert isinstance(params, dict)
+            if thread_id is None or params["threadId"] == thread_id:
+                completed += 1
     return outbound
 
 
@@ -560,11 +563,15 @@ def test_child_wait_user_is_exposed_and_reply_targets_child(surface):
         },
     )
     notifications = _drain_until_turn_completed(transport, thread_id="thread_1")
-    assert notifications[-1]["params"]["status"] == "interrupted"
+    completion = notifications[-1]["params"]
+    assert isinstance(completion, dict)
+    assert completion["status"] == "interrupted"
     status = next(
-        message["params"]
+        params
         for message in notifications
-        if message.get("method") == "thread/status/changed" and message["params"]["pendingInteraction"]
+        if message.get("method") == "thread/status/changed"
+        and isinstance(params := message["params"], dict)
+        and params["pendingInteraction"]
     )
     assert status["status"] == "child_running"
     wait = status["pendingInteraction"]
@@ -591,9 +598,11 @@ def test_child_wait_user_is_exposed_and_reply_targets_child(surface):
         },
     )
     notifications += _drain_until_turn_completed(transport, thread_id="thread_1")
-    final = notifications[-1]
-    assert cast(dict[str, Any], final["params"])["finalOutput"] == "parent done"
-    assert all(message.get("params", {}).get("threadId", "thread_1") == "thread_1" for message in notifications)
+    final = notifications[-1]["params"]
+    assert isinstance(final, dict) and final["finalOutput"] == "parent done"
+    for message in notifications:
+        params = message.get("params", {})
+        assert isinstance(params, dict) and params.get("threadId", "thread_1") == "thread_1"
     cast(Any, server.run_adapter).join()
     from vv_agent.interaction import derive_controller_command_id
 

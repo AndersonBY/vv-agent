@@ -133,9 +133,9 @@ def produce(case: str, database, *, guardrail_error: Exception | None = None) ->
         content = []
 
         class CaptureReads:
-            def read(self, tenant_id, sid, owner, slot, ref: ContentRef) -> bytes:
-                body = reader.read(tenant_id, sid, owner, slot, ref)
-                content.append([tenant_id, sid, owner, slot, ref.to_dict(), body.decode()])
+            def read(self, tenant_id: str, session_id: str, owner: str, slot: str, ref: ContentRef) -> bytes:
+                body = reader.read(tenant_id, session_id, owner, slot, ref)
+                content.append([tenant_id, session_id, owner, slot, ref.to_dict(), body.decode()])
                 return body
 
         hydration = SessionHydration(CaptureReads(), tenant_id=store.tenant_id, session_id="s")

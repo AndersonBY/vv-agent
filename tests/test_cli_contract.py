@@ -271,6 +271,7 @@ def test_cli_kernel_persistent_session_survives_owner_restart(monkeypatch, capsy
     from support.s1_fixture_values import fixture_key_provider
 
     from vv_agent.llm import ScriptedLLM
+    from vv_agent.session.sqlite import SQLiteStore
     from vv_agent.session.surfaces import SessionDriver
     from vv_agent.types import LLMResponse
 
@@ -296,8 +297,10 @@ def test_cli_kernel_persistent_session_survives_owner_restart(monkeypatch, capsy
     path = tmp_path / "persistent.sqlite"
     for prompt in ("first", "second"):
         kernel = SessionDriver(path, content_key_provider=fixture_key_provider())
-        kernel.store.configure_input_admission(allow_unsigned=True)
         try:
+            root_store = kernel._root_store
+            assert isinstance(root_store, SQLiteStore)
+            root_store.configure_input_admission(allow_unsigned=True)
             assert (
                 cli._run_task_cli(
                     ["--prompt", prompt, "--model", "deepseek-v4-pro", "--workspace", str(tmp_path)],

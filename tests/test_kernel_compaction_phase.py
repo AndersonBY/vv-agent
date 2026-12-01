@@ -323,11 +323,13 @@ def _threshold_history(directory):
         _, hydrated, _ = read_fixture_state(store, "s")
         raw_rows = store.read("s").records
         raw_by_id = {row.record.record_id: row.record for row in raw_rows}
-        raw_inputs = {
-            row.record._payload["input"]["input_id"]: store.read_input("s", row.record._payload["input"]["input_id"]).item
-            for row in raw_rows
-            if row.record.kind == "input_applied"
-        }
+        raw_inputs = {}
+        for row in raw_rows:
+            if row.record.kind == "input_applied":
+                input_id = row.record._payload["input"]["input_id"]
+                stored = store.read_input("s", input_id)
+                assert stored is not None
+                raw_inputs[input_id] = stored.item
         records = []
         for row in hydrated:
             record = row.record
@@ -336,12 +338,7 @@ def _threshold_history(directory):
                 record = replace(record, payload=payload)
                 record._retain(raw_by_id[record.record_id].encode(), record.to_dict())
             records.append(record)
-        inputs = [
-            store.read_input("s", row.record._payload["input"]["input_id"]).item
-            for row in raw_rows
-            if row.record.kind == "input_applied"
-        ]
-        return records, runtime, inputs
+        return records, runtime, list(raw_inputs.values())
 
 
 @pytest.fixture(scope="module")

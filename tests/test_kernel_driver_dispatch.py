@@ -595,6 +595,7 @@ def test_prepared_producer_publishes_request_tool_hook_and_shared_state_refs(tmp
     from vv_agent.kernel._tool_values import ToolCall, ToolExecutionResult
     from vv_agent.session.content_runtime import SessionContentWriter
     from vv_agent.session.content_store import LocalKeyProvider
+    from vv_agent.session.sqlite import SQLiteStore
     from vv_agent.session.surfaces import SessionDriver
 
     @function_tool
@@ -602,7 +603,9 @@ def test_prepared_producer_publishes_request_tool_hook_and_shared_state_refs(tmp
         return text
 
     sessions = SessionDriver(tmp_path / "dispatch.sqlite", content_key_provider=LocalKeyProvider(b"k" * 32))
-    sessions.store.configure_input_admission(allow_unsigned=True)
+    root_store = sessions._root_store
+    assert isinstance(root_store, SQLiteStore)
+    root_store.configure_input_admission(allow_unsigned=True)
     sessions.create("s", "/workspace", {})
     runtime = sessions.runtime(
         Agent("dispatch", "Work.", tools=[effect], model="scripted"),
