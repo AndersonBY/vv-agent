@@ -124,12 +124,9 @@ def deliver_spans(store: SessionStore, session_id: str, processors: list[TracePr
             break
         transaction_store = parent
     if isinstance(transaction_store, SQLStore):
-        try:
-            transaction_store._transaction_id()
-        except RuntimeError:
-            pass
-        else:
-            raise ValueError("span delivery requires its own top-level transaction")
+        with transaction_store._connection_lock:
+            if transaction_store._transaction_in_progress():
+                raise ValueError("span delivery requires its own top-level transaction")
     with store.atomic() as tx:
         batch = tx.consumer_batch(session_id, consumer)
         if batch is None:
