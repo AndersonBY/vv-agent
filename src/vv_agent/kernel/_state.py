@@ -115,6 +115,20 @@ def child_handles(handle: dict[str, Any]) -> list[dict[str, Any]]:
     return [base, *(base | sibling for sibling in handle.get("siblings", []))]
 
 
+def _child_admission_plan_id(state: ExecutionState, child_sid: str, parent_operation_id: str) -> str | None:
+    """Find a child's unique original plan in an already verified parent state."""
+    operation = state.operations.get(parent_operation_id)
+    if operation is None:
+        return None
+    matches = [
+        attempt.plan.record_id
+        for attempt in operation.attempts.values()
+        if attempt.child_handle is not None
+        and any(member["session_id"] == child_sid for member in child_handles(attempt.child_handle))
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
 def queued_input_starts_turn(applied: Record) -> bool:
     """Return whether a retained input-applied record can open a later turn."""
     payload = applied._payload
