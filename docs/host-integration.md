@@ -818,8 +818,14 @@ development constructor supports local validation with a current primary.
 ### PostgreSQL S3 development configuration
 
 Before installing tenant RLS, use a quiesced, empty S1 schema and its owner
-connection to call `provision_s3_content(...)`. The journal uses a separate
-database and authenticated tenant-scoped roles. Pass the returned activation to
+connection to call `provision_s3_content(...)`. After installing the primary
+schema, read its installation ID from `sk_settings.database_id`. Provision the
+journal in a separate database using that ID and the bucket namespace. Give
+each journal role a separate login. The anonymous role handles reservations.
+The binder, scope and key-intent roles are each bound to the tenant. Construct
+`PostgresObjectJournal` with these four connections and pass it as the
+`journal` argument. The [PostgreSQL and S3 integration fixture](../tests/session/test_postgres_s3_content.py)
+shows the provisioning order and role bindings. Pass the returned activation to
 `PostgresStore.s3_tenant_standalone(...)` after installing the matching tenant
 login. Keep the original owner connection open during this isolated development
 run. Each activation check verifies the provisioning backend still holds its
