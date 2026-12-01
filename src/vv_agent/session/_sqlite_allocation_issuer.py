@@ -623,6 +623,10 @@ class _SQLiteAllocationIssuer:
             connection.execute(_SUBTREE_ERASURE_SCHEMA.replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS", 1))
             connection.execute("INSERT INTO subtree_erasure VALUES (?,?,?)", (scope, operation, digest))
 
+    def has_subtree_erasure(self, tenant_id: str, session_id: str) -> bool:
+        with self._transaction() as connection:
+            return bool(self._subtree_erasures(connection, _scope_digest(tenant_id, session_id)))
+
     def record_erasure(
         self,
         tenant_id: str,

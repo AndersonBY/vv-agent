@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from base64 import b64decode
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Literal
@@ -734,9 +735,15 @@ class SessionDeletionStore:
         if retention is None and objects.root_model_turns and objects._child_model_turns:
             if not isinstance(root, SDKPostgresStore) or issuer is None or not isinstance(journal, PostgresAllocationJournal):
                 raise ContentCleanupUnavailable("PostgreSQL subtree erasure requires its registered object primary")
-            return self._delete_registered_postgres_subtree(
-                scoped, root, session_id, actor, authority, operation, objects, provider, journal, issuer
-            )
+            if issuer.has_subtree_erasure(tenant_id, session_id) or scoped._rows(
+                "SELECT 1 FROM sk_session WHERE tenant_id=%s AND (parent_session_id=%s OR "
+                "(session_id=%s AND parent_session_id IS NOT NULL)) "
+                "UNION SELECT 1 FROM sk_tombstone WHERE tenant_id=%s AND scope_root_session_id=%s AND session_id<>%s LIMIT 1",
+                (tenant_id, session_id, session_id, tenant_id, session_id, session_id),
+            ):
+                return self._delete_registered_postgres_subtree(
+                    scoped, root, session_id, actor, authority, operation, objects, provider, journal, issuer
+                )
 
         def check_activation() -> None:
             objects.check_activation(root, provider)
@@ -984,15 +991,23 @@ class SessionDeletionStore:
             ["session/deletion-fence", operation, session_id, canonical_json_sha256(actor.to_dict())]
         ).decode()
 
+        @contextmanager
         def publication(reserve: Callable[[], Callable[[], None]]):
-            return root._object_publication_atomic(
-                objects.journal,
-                content_digest=objects._binding_digest(),
-                deadline_ns=clock() + 5_000_000_000,
-                clock_ns=clock,
-                check_activation=lambda: objects.check_activation(root, provider),
-                reserve_publication=reserve,
-            )
+            deadline = clock() + 5_000_000_000
+            if not objects._publication_lock.acquire(timeout=0.25):
+                raise _ObjectPublicationBusy("object publication is busy for this tenant")
+            try:
+                with root._object_publication_atomic(
+                    objects.journal,
+                    content_digest=objects._binding_digest(),
+                    deadline_ns=deadline,
+                    clock_ns=clock,
+                    check_activation=lambda: objects.check_activation(root, provider),
+                    reserve_publication=reserve,
+                ) as transaction:
+                    yield transaction
+            finally:
+                objects._publication_lock.release()
 
         args = (tenant_id, session_id)
         state = scoped._rows("SELECT deletion_state FROM sk_session WHERE tenant_id=%s AND session_id=%s", args)

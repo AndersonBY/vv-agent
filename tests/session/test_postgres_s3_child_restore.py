@@ -26,6 +26,7 @@ from vv_agent.kernel._content_publication import (
 )
 from vv_agent.kernel._content_runtime import SessionContentWriter, _ContentSessionStoreAdapter
 from vv_agent.kernel._external_content import _child_admission_id, _PostgresObjectContent
+from vv_agent.kernel._sql import SQLStore
 from vv_agent.model import ScriptedModelProvider
 from vv_agent.session._postgres_allocation_journal import _restore_journal_snapshot
 from vv_agent.session._s3_transport import _S3TransportTimeout
@@ -286,6 +287,7 @@ def test_registered_postgres_restore_proves_child_ownership_after_subtree_purge(
     with (
         PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store,
         closing(SessionDriver(store=store)) as driver,
+        psycopg.connect(dsn) as stale_sql,
     ):
         store.configure_input_admission(signer)
         admission_id = _seed_signed_child(driver, monkeypatch)
@@ -295,15 +297,17 @@ def test_registered_postgres_restore_proves_child_ownership_after_subtree_purge(
         child_key = WrappedDataKey(
             TENANT, "child", *store._one("SELECT key_id,wrapped_key FROM sk_session_key WHERE session_id='child'")
         )
-        owner_keys = tuple(
-            WrappedDataKey(TENANT, *row)
-            for row in store._rows("SELECT session_id,key_id,wrapped_key FROM sk_session_key ORDER BY session_id")
-        )
+        stale_sql.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        stale_sql.execute("SELECT set_config('vv.tenant_id',%s,true)", (TENANT,))
+        read_old_keys = "SELECT session_id,key_id,wrapped_key FROM sk_session_key ORDER BY session_id"
+        owner_keys = tuple(WrappedDataKey(TENANT, *row) for row in stale_sql.execute(read_old_keys))
+        assert tuple(key.session_id for key in owner_keys) == ("child", "parent")
         child_head = store.verify_ledger("child")
         deletion = SessionDeletionStore(store, PostgresContentStore(store, provider))
         policy = publication_authority["policy"]
         execute = policy.execute
         retire = provider._retire_exact_key
+        register, _ = publication_authority["generation"]
 
         def lose_delete_reply(request, **kwargs):
             reply = execute(request, **kwargs)
@@ -315,6 +319,17 @@ def test_registered_postgres_restore_proves_child_ownership_after_subtree_purge(
         def lose_provider_retirement_reply(intent):
             assert retire(intent).evidence_id
             raise ContentUnavailable("injected provider acknowledgement loss")
+
+        def lose_after_fence(*_args):
+            raise ContentUnavailable("injected stop after SQL fence")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(register, "_reserve_subtree_retirement", lose_after_fence)
+            with pytest.raises(ContentUnavailable, match="stop after SQL fence"):
+                deletion.forget_session(TENANT, "parent", actor=actor)
+        assert _pending_publication(publication_authority["path"]).startswith('["session/deletion-fence","forget","parent",')
+        assert [store._tombstone(sid).state for sid in ("child", "parent")] == [TombstoneState.PENDING] * 2
+        assert all(provider.unwrap(TENANT, key.session_id, key) for key in owner_keys)
 
         with monkeypatch.context() as patch:
             patch.setattr(provider, "_retire_exact_key", lose_provider_retirement_reply)
@@ -333,10 +348,24 @@ def test_registered_postgres_restore_proves_child_ownership_after_subtree_purge(
             provider.unwrap(TENANT, "child", child_key)
         with pytest.raises(ContentCleanupUnavailable, match="original signed scope and actor"):
             deletion.forget_session(TENANT, "parent", actor=replace(actor, subject_id="different-actor"))
+        complete_forget = SQLStore.complete_forget
+
+        def roll_back_sql_completion(scoped, sid):
+            complete_forget(scoped, sid)
+            raise ContentUnavailable("injected rollback before SQL commit")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(SQLStore, "complete_forget", roll_back_sql_completion)
+            with pytest.raises(ContentUnavailable, match="rollback before SQL commit"):
+                deletion.forget_session(TENANT, "parent", actor=actor)
+        assert not journal.scoped_key_intents(TENANT, ("child", "parent"))
+        assert [store._tombstone(sid).state for sid in ("child", "parent")] == [TombstoneState.PENDING] * 2
         assert deletion.forget_session(TENANT, "parent", actor=actor).session_ids == ("child", "parent")
         assert deletion.read_skeleton(TENANT, "child").chain_digest == child_head[1]
         with closing(LocalKeyProvider(b"p" * 32, state_path=provider._state_path)) as restarted_provider:
-            for key in owner_keys:
+            stale_keys = tuple(WrappedDataKey(TENANT, *row) for row in stale_sql.execute(read_old_keys))
+            assert stale_keys == owner_keys
+            for key in stale_keys:
                 with pytest.raises(KeyUnavailable):
                     restarted_provider.unwrap(TENANT, key.session_id, key)
         release = issuer.release_erased_owners

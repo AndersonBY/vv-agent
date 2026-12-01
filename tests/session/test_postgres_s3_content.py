@@ -846,6 +846,31 @@ def test_signed_postgres_s3_native_child_delivery_reencrypts_the_result(
                 "SELECT last_seq FROM sk_consumer WHERE session_id=%s AND consumer='child_delivery'", (child_id,)
             ) == (terminal.seq,)
             assert _pending_publication(publication_authority["path"]) is None
+            actor = Principal.from_dict(store.read("root", limit=1).records[0].record.payload["principal"])
+            child_key = WrappedDataKey(
+                TENANT,
+                child_id,
+                *store._one("SELECT key_id,wrapped_key FROM sk_session_key WHERE session_id=%s", (child_id,)),
+            )
+            deletion = SessionDeletionStore(store, PostgresContentStore(store, provider))
+            for attempt in range(8):
+                try:
+                    forgotten = deletion.forget_session(TENANT, child_id, actor=actor)
+                    break
+                except (KeyUnavailable, ContentUnavailable) as exc:
+                    if attempt == 7 or str(exc) not in {
+                        "external persistence deadline expired",
+                        "external allocation policy request did not confirm success",
+                    }:
+                        raise
+                    assert _pending_publication(publication_authority["path"]).startswith('["session/retire-subtree",')
+            assert forgotten.session_ids == (child_id,)
+            assert deletion.read_skeleton(TENANT, child_id).chain_digest == store.verify_ledger(child_id)[1]
+            with pytest.raises(KeyUnavailable):
+                provider.unwrap(TENANT, child_id, child_key)
+            assert deletion.purge_session(TENANT, child_id, actor=actor).session_ids == (child_id,)
+            assert driver.read_input_content("root", delivered_id, parent_ref, slot=CHILD_RESULT) == child_reply
+            assert _pending_publication(publication_authority["path"]) is None
 
 
 @pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
