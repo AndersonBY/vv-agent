@@ -1010,9 +1010,16 @@ through `session.kernel.drive` after the lease expires. It reuses a committed
 model receipt from the bucket to complete the original turn. See the
 [process handoff test](../tests/session/test_sqlite_s3_worker_handoff.py).
 
-Child admission in this configuration rejects before reserving a child key or
-uploading child ciphertext. Existing inline sessions still read their SQL
-ciphertext. An uncertain upload can leave a journal entry after a primary rollback.
+The enrolled current primary with a signed ledger admits delegated children
+inside the parent's lease-fenced transaction. The child receives its own
+exact key. Its allocation intent binds the direct parent and the record ID of
+the original signed operation plan. An aborted transaction rolls back the
+parent dispatch, child sessions and host SQL writes together. Unsettled exact
+keys and object allocations remain in the independent journal for reconciliation,
+including when a ciphertext PUT reply is lost. An unenrolled SQLite/S3 host
+rejects child admission before reserving a child key or uploading its content.
+Existing inline sessions still read their SQL ciphertext.
+
 `collect_unbound_s3_reservations(limit=..., after=...)` raises
 `ContentCleanupUnavailable` and preserves the journal and object. A historical
 journal can show an expired unbound reservation while the current journal has

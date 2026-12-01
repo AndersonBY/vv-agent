@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Generator, Sequence
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from enum import Enum, auto
@@ -336,7 +337,9 @@ def admit_children(driver: CoreDriver, tx: SessionTx, request: AdmitChildren) ->
             attributes = copy_json(child.spec.attributes or {})
             attributes.setdefault("seed", {}).update(inherited)
             inherited_specs.append(replace(child, spec=replace(child.spec, attributes=attributes)))
-        handles = [create_child(tx, child, plan, generation) for child in inherited_specs]
+        authorize = getattr(tx, "_authorizing_child_admission", None)
+        with authorize(driver.scope.lease) if callable(authorize) else nullcontext():
+            handles = [create_child(tx, child, plan, generation) for child in inherited_specs]
         handle = handles[0]
         if len(handles) > 1:
             handle = handle | {"siblings": [{k: h[k] for k in ("session_id", "turn_id", "generation")} for h in handles[1:]]}

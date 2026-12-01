@@ -249,6 +249,7 @@ class SQLiteStore(CoreSQLiteStore, SQLStore):
                 S3CiphertextStore(transport, bucket=bucket, journal=journal, _issuer=issuer),
                 provider_id,
                 rollback_key_provider=key_provider if type(key_provider) is LocalKeyProvider else None,
+                registered_issuer=issuer if issuer is not None and issuer.policy_managed else None,
             )
             if provision:
                 store._provision_object_content(lambda database_id: objects.verify_installation(database_id, key_provider))

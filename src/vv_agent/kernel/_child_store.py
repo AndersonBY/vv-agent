@@ -210,6 +210,9 @@ def create_child(tx: SessionTx, child: ChildSession, plan: Record, generation: i
         requirements = normalize_requirements(child.spec.bootstrap)
     parent_writer = _content_writer(tx, tenant_id=tenant_id, session_id=plan.session_id)
     child_writer = _content_writer(tx, tenant_id=tenant_id, session_id=child.spec.session_id)
+    bind_child_admission = getattr(child_writer, "_bind_child_admission", None)
+    if callable(bind_child_admission):
+        bind_child_admission(plan, getattr(tx, "_child_admission_lease", None))
 
     def child_spec(writer):
         source_principal_attributes = parent_writer.assert_record(1, principal.attributes, SESSION_PRINCIPAL_ATTRIBUTES)

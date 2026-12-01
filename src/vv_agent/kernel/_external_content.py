@@ -116,6 +116,7 @@ class _KeyRetirementJournal(Protocol):
 
 
 class _SQLiteContentJournal(_ContentJournal, _KeyRetirementJournal, Protocol):
+    def _has_key_intent(self, tenant_id: str, session_id: str) -> bool: ...
     def finish_key_intent(self, retired: KeyIntent) -> bool: ...
 
 
@@ -181,13 +182,26 @@ class _ObjectContent[JournalT: _ContentJournal]:
         return key
 
     def allocate(
-        self, provider: KeyProvider, tenant_id: str, session_id: str, *, check_fence: Callable[[], None]
+        self,
+        provider: KeyProvider,
+        tenant_id: str,
+        session_id: str,
+        *,
+        check_fence: Callable[[], None],
+        child_admission: tuple[str, str] | None = None,
     ) -> WrappedDataKey:
         check_fence()
         if not callable(getattr(provider, "_allocate_exact_key", None)):
             raise KeyUnavailable("external content requires an exact key provider")
+        admission_root_id, admission_id = child_admission or (session_id, "session/create")
         with _journal_key_access():
-            pending = self.journal.key_intents_for_admission(tenant_id, session_id, session_id, "session/create")
+            if isinstance(self, _SQLiteObjectContent):
+                # A failed admission can leave an exact key for this child under an older plan.
+                pending = self.journal._has_key_intent(tenant_id, session_id)
+            elif child_admission is not None:
+                raise KeyUnavailable("external child key allocation requires its registered SQLite journal")
+            else:
+                pending = bool(self.journal.key_intents_for_admission(tenant_id, session_id, admission_root_id, admission_id))
         if pending:
             raise KeyUnavailable("external content key intent requires reconciliation")
         intent = _ExactKeyIntent(
@@ -195,8 +209,8 @@ class _ObjectContent[JournalT: _ContentJournal]:
             self.provider_instance_id,
             tenant_id,
             session_id,
-            session_id,
-            "session/create",
+            admission_root_id,
+            admission_id,
         )
         pin_until_ms = self.pin()
         with _journal_key_access():
@@ -333,6 +347,7 @@ class _PostgresObjectContent(_ObjectContent[_PostgresContentJournal]):
 @dataclass(frozen=True, slots=True)
 class _SQLiteObjectContent(_ObjectContent[_SQLiteContentJournal]):
     rollback_key_provider: _SQLiteRollbackProvider | None = None
+    registered_issuer: object | None = None
 
     def retire_rolled_back_key(
         self, provider: KeyProvider, tenant_id: str, session_id: str, key_id: str, *, check_fence: Callable[[], None]

@@ -673,6 +673,7 @@ class CoreSQLContentStore:
         self._write_memo: _ContentWriteMemo | None = None
         self._transaction_active: Callable[[], None] | None = None
         self._object_content: _SQLiteObjectContent | _PostgresObjectContent | None = None
+        self._object_child_admission: tuple[str, str] | None = None
         self._check_object_write: Callable[[], None] | None = None
         self._leased_read_budget: Callable[[str], _ObjectCallBudget | None] | None = None
         self._tx = None
@@ -897,7 +898,13 @@ class CoreSQLContentStore:
                 wrapped = self._key_provider.generate_data_key(tenant_id, session_id)
         else:
             with self._object_budget() as (_deadline, _clock, check_fence):
-                wrapped = self._object_content.allocate(self._key_provider, tenant_id, session_id, check_fence=check_fence)
+                wrapped = self._object_content.allocate(
+                    self._key_provider,
+                    tenant_id,
+                    session_id,
+                    check_fence=check_fence,
+                    child_admission=self._object_child_admission,
+                )
         if (wrapped.tenant_id, wrapped.session_id) != (tenant_id, session_id):
             raise ContentBindingMismatch("generated data key does not match the session binding")
         key = SessionKeyRecord(

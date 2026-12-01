@@ -494,6 +494,16 @@ class SQLiteAllocationJournal:
             )
             return tuple(self._key_intent(row) for row in rows)
 
+    def _has_key_intent(self, tenant_id: str, session_id: str) -> bool:
+        _require_text(tenant_id, session_id)
+        with self._transaction() as connection:
+            return (
+                connection.execute(
+                    "SELECT 1 FROM key_intent WHERE tenant_id=? AND session_id=? LIMIT 1", (tenant_id, session_id)
+                ).fetchone()
+                is not None
+            )
+
     def scoped_key_intents(
         self, tenant_id: str, session_ids: tuple[str, ...], *, owned_only: bool = False
     ) -> tuple[KeyIntent, ...]:

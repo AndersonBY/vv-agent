@@ -52,7 +52,7 @@ from ._content_publication import (
 from ._content_reader import _LinkValidatedContentStore, _OwnerBoundContentStore
 from ._content_sql import _EXTERNAL_COMMIT_RESERVE_NS, CoreSQLContentStore, _ContentWriteMemo
 from ._content_store import ContentCipher, DurableContentStore
-from ._external_content import _ObjectCallBudget, _PostgresObjectContent, _SQLiteObjectContent
+from ._external_content import _child_admission_id, _ObjectCallBudget, _PostgresObjectContent, _SQLiteObjectContent
 from ._postgres import CorePostgresContentStore, PostgresStore, _ObjectPublicationBusy
 from ._records import Record, SessionSpec
 from ._sql import SQLSessionTx, _TenantSQLStore
@@ -710,6 +710,7 @@ class SessionContentWriter:
         self.tenant_id = tenant_id
         self.session_id = session_id
         self._binding = binding
+        self._object_child_plan: Record | None = None
         self._key_provider = binding.key_provider
         self._durable: CoreSQLContentStore = durable
         self._write_memo = _write_memo if _write_memo is not None else _ContentWriteMemo()
@@ -873,6 +874,47 @@ class SessionContentWriter:
             record_seq=record_seq,
         )
 
+    def _bind_child_admission(self, plan: Record, lease: Lease | None) -> None:
+        objects = self._binding._object_content
+        if objects is None:
+            return
+        root = _root_store(self.tx.store)
+        configured, allow_unsigned, signer = self.tx.store._input_admission_policy()
+        if (
+            not isinstance(objects, _SQLiteObjectContent)
+            or objects.registered_issuer is None
+            or getattr(root, "_current_issuer", None) is not objects.registered_issuer
+            or not configured
+            or allow_unsigned
+            or signer is None
+            or lease is None
+            or (lease.tenant_id, lease.session_id) != (self.tenant_id, plan.session_id)
+            or plan.kind != "op_planned"
+            or plan.operation_id is None
+            or plan.attempt is None
+        ):
+            raise ContentRuntimeUnavailable("external content child admission is unavailable")
+        store = self.tx.store
+        row = store._lock(plan.session_id)
+        store._require_live_row(row)
+        store._check_lease(plan.session_id, lease, row, store._now())
+        state, _, _ = store.read_state(plan.session_id)
+        operation = state.operations.get(plan.operation_id)
+        attempt = operation.attempts.get(plan.attempt) if operation is not None else None
+        if (
+            state.active_turn_id != plan.turn_id
+            or operation is None
+            or operation.selected_attempt is not None
+            or plan.attempt != max(operation.attempts)
+            or attempt is None
+            or attempt.plan.record_id != plan.record_id
+            or not (
+                attempt.state == "planned" or (attempt.state == "parked" and attempt.approval in {"approve", "allow_session"})
+            )
+        ):
+            raise ContentRuntimeUnavailable("external child admission requires its signed parent plan")
+        self._object_child_plan = attempt.plan
+
     def create_session(
         self,
         spec_factory: Callable[[SessionContentWriter], SessionSpec],
@@ -896,9 +938,22 @@ class SessionContentWriter:
             factory_writer, deferred_backend = _deferred_content_writer(self)
 
         objects = self._binding._object_content
+        child_plan = self._object_child_plan
+        if child_plan is not None:
+            assert isinstance(objects, _SQLiteObjectContent)
+            admission = (child_plan.session_id, _child_admission_id(child_plan.record_id))
+            if existing:
+                key = self._durable._write_session_key(self.tenant_id, self.session_id)
+                with self._durable._object_budget():
+                    intent = objects._key(self.tenant_id, self.session_id, key.key_id).intent
+                if (intent.admission_root_id, intent.admission_id) != admission:
+                    raise ContentRuntimeUnavailable("external child key does not match its signed parent plan")
+            else:
+                factory_writer._durable._object_child_admission = admission
         attempt: AbstractContextManager[None] = nullcontext()
         if (
             deferred_backend is not None
+            and child_plan is None
             and isinstance(objects, _SQLiteObjectContent)
             and objects.rollback_key_provider is self._key_provider
         ):
@@ -911,7 +966,8 @@ class SessionContentWriter:
             return self._create_session(spec_factory, consumers, existing, factory_writer, deferred_backend)
 
     def _require_supported_creation(self, parent_session_id: str | None) -> None:
-        if self._binding._object_content is not None and parent_session_id is not None:
+        plan = self._object_child_plan
+        if self._binding._object_content is not None and parent_session_id != (plan.session_id if plan is not None else None):
             raise ContentRuntimeUnavailable("external content child admission is unavailable")
 
     def _retire_rolled_back_key(
@@ -945,6 +1001,8 @@ class SessionContentWriter:
         if spec.session_id != self.session_id:
             raise ValueError("session spec does not match the content writer binding")
         self._require_supported_creation(spec.parent_session_id)
+        if self._object_child_plan is not None and spec.parent_operation_id != self._object_child_plan.operation_id:
+            raise ContentRuntimeUnavailable("external child creation does not match its signed parent operation")
         principal = Principal.from_dict(spec.principal)
         if principal.tenant_id != self.tenant_id:
             raise ValueError("session principal must use the content writer tenant")
@@ -1009,6 +1067,15 @@ class _ContentSessionTxAdapter:
         self._check_publication = check_publication
         self._published_refs: set[ContentRef] = set()
         self._write_memo = _ContentWriteMemo()
+        self._child_admission_lease: Lease | None = None
+
+    @contextmanager
+    def _authorizing_child_admission(self, lease: Lease) -> Iterator[None]:
+        self._child_admission_lease = lease
+        try:
+            yield
+        finally:
+            self._child_admission_lease = None
 
     def content_writer(self, *, tenant_id: str, session_id: str):
         return SessionContentWriter(
