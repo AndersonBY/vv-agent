@@ -55,7 +55,7 @@ from vv_agent.session.surfaces import (
     _read_snapshot,
     _tenant_bound_sql_store,
 )
-from vv_agent.session.tracing import project_spans
+from vv_agent.session.tracing import deliver_spans, project_spans
 from vv_agent.session.worker import LocalWorker
 from vv_agent.tools.function import function_tool
 from vv_agent.types import AgentResult, LLMResponse, ToolCall
@@ -854,9 +854,7 @@ def test_session_kernel_fixtures_deterministic_and_revalidated(generated_fixture
         )
         assert projection["events"] == [expected_events[e["event_id"]] for e in projection["events"]]
         if projection["spans"]:
-            expected_spans = {
-                (seq, method, span.span_id): span.to_dict() for seq, method, span in project_spans(rows, hydration=hydration)
-            }
+            expected_spans = {(seq, method, span.span_id): span.to_dict() for seq, method, span in project_spans(rows)}
         source_by_seq = {row.seq: row.record for row in rows}
         for entry in projection["spans"]:
             span = entry["span"]
@@ -1997,7 +1995,7 @@ def test_projection_link_tamper_after_page_fails_closed(projection_frame_bundle)
         project_records(page, hydration=hydration)
 
 
-def test_unframed_event_and_span_batches_use_one_disposable_read_frame(projection_frame_bundle):
+def test_unframed_event_batches_use_one_disposable_read_frame(projection_frame_bundle):
     provider, _sessions, store, session_id, records = projection_frame_bundle
     hydration = hydration_for_session_store(store, session_id)
     planned = next(stored for stored in records if stored.record.kind == "op_planned")
@@ -2019,16 +2017,18 @@ def test_unframed_event_and_span_batches_use_one_disposable_read_frame(projectio
     assert reads.count((owner, "request")) == 1
     assert not any(read_owner == owner and slot == "messages" for read_owner, slot in reads)
 
-    reads.clear()
+
+def test_trace_projection_does_not_read_content(projection_frame_bundle):
+    provider, sessions, _store, session_id, records = projection_frame_bundle
     with (
-        patch.object(DurableContentReader, "read", counted_read),
-        patch.object(provider, "unwrap", wraps=provider.unwrap) as unwrap,
+        patch.object(DurableContentReader, "read") as read,
+        patch.object(provider, "unwrap") as unwrap,
     ):
-        spans = project_spans(records, hydration=hydration)
+        spans = project_spans(records)
+        assert deliver_spans(sessions.store, session_id, []) == len(spans)
     assert spans
-    assert unwrap.call_count == 1
-    assert reads.count((owner, "request")) == 1
-    assert not any(read_owner == owner and slot == "messages" for read_owner, slot in reads)
+    read.assert_not_called()
+    unwrap.assert_not_called()
 
 
 def test_op_prepared_projection_does_not_hydrate_request_messages(projection_frame_bundle):
@@ -2052,13 +2052,6 @@ def test_op_prepared_projection_does_not_hydrate_request_messages(projection_fra
     with patch.object(DurableContentReader, "read", counted_read):
         events = project_records(records, hydration=hydration)
     assert _canonical_event_bytes(events) == _canonical_event_bytes(expected_events)
-    assert reads.count((owner, "request")) == 1
-    assert not any(read_owner == owner and slot.startswith("request.messages") for read_owner, slot in reads)
-
-    reads.clear()
-    with patch.object(DurableContentReader, "read", counted_read):
-        spans = project_spans(records, hydration=hydration)
-    assert spans
     assert reads.count((owner, "request")) == 1
     assert not any(read_owner == owner and slot.startswith("request.messages") for read_owner, slot in reads)
 

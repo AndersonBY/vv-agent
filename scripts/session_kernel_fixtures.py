@@ -2622,10 +2622,7 @@ def generate(output: Path):
                             "events": [e.to_dict() for e in events],
                             "spans": [
                                 {"seq": seq, "method": method, "span": span.to_dict()}
-                                for seq, method, span in project_spans(
-                                    stored,
-                                    hydration=hydration_for_session_store(fixtures.kernel.store, sid),
-                                )
+                                for seq, method, span in project_spans(stored)
                             ],
                         }
                     )

@@ -1359,12 +1359,18 @@ class SessionDriver:
         sid: str,
         runtime: Runtime | _ProjectionRuntime,
     ) -> None:
+        observer_config = runtime.config
+        processors = trace_processors(observer_config)
+        if observer_config.event_store is None and observer_config.stream is None:
+            self._observer_cursors[sid] = store.lease_status(sid)[0]
+            if processors:
+                deliver_spans(store, sid, processors)
+            return
         with _read_snapshot(store):
             concrete = _tenant_bound_sql_store(store)
             prefix = concrete.projection_prefix(sid) if isinstance(concrete, SQLStore) else None
             through_seq = prefix.head_seq if prefix is not None else store.read(sid, limit=1).head_seq
         cursor = self._observer_cursors.get(sid, 0)
-        observer_config = runtime.config
         while cursor < through_seq:
             next_seq, events, _ = _project_record_page(
                 store,
@@ -1394,7 +1400,6 @@ class SessionDriver:
                     return
             cursor = next_seq
             self._observer_cursors[sid] = max(self._observer_cursors.get(sid, 0), cursor)
-        processors = trace_processors(runtime.config)
         if processors:
             deliver_spans(store, sid, processors)
 

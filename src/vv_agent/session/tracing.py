@@ -8,42 +8,24 @@ from dataclasses import replace
 from vv_agent.kernel._sql import SQLStore
 from vv_agent.tracing import Span, TraceProcessor
 
-from .projection import (
-    SessionHydration,
-    hydration_for_session_store,
-    projection_records_frame,
-)
-from .records import copy_json, digest
+from .records import digest
 from .store import SessionStore, StoredRecord
 
-_SPAN_CONTENT_KINDS = frozenset({"turn_started", "op_planned", "op_prepared", "op_completed", "turn_ended"})
 
-
-def project_spans(
-    records: tuple[StoredRecord, ...],
-    *,
-    hydration: SessionHydration | None = None,
-) -> list[tuple[int, str, Span]]:
-    with projection_records_frame(records, hydration, hydrate_kinds=_SPAN_CONTENT_KINDS) as hydrated:
-        return _project_hydrated_spans(hydrated)
-
-
-def _project_hydrated_spans(records: tuple[StoredRecord, ...]) -> list[tuple[int, str, Span]]:
-    spans, deliveries, plans = {}, [], {}
+def project_spans(records: tuple[StoredRecord, ...]) -> list[tuple[int, str, Span]]:
+    """Project telemetry only from the structural record prefix."""
+    spans, deliveries, operation_kinds = {}, [], {}
     for stored in records:
         r = stored.record
-        p = copy_json(r._payload)
         tid = r.turn_id
         if tid is None:
             continue
         if r.kind == "turn_started":
-            agent = p["definition"].get("agent_name", p["definition"]["task"].get("metadata", {}).get("agent_name"))
             run = Span(
                 "run",
                 tid,
                 span_id=f"sk/span/{digest([r.session_id, tid, 'run'])}",
                 started_at=stored.created_ms / 1000,
-                metadata={"agent_name": agent, "workflow_name": None},
             )
             agent_span = Span(
                 "agent",
@@ -51,16 +33,12 @@ def _project_hydrated_spans(records: tuple[StoredRecord, ...]) -> list[tuple[int
                 span_id=f"sk/span/{digest([r.session_id, tid, 'agent'])}",
                 parent_id=run.span_id,
                 started_at=stored.created_ms / 1000,
-                metadata={"agent_name": agent},
             )
             spans[(tid, "run")], spans[(tid, "agent")] = run, agent_span
             deliveries.extend([(stored.seq, "on_span_start", run), (stored.seq, "on_span_start", agent_span)])
         elif r.kind == "op_planned":
-            plans[(r.operation_id, r.attempt)] = p
-        elif r.kind == "op_prepared":
-            plans[(r.operation_id, r.attempt)] = plans[(r.operation_id, r.attempt)] | {"request": p["request"]}
-        elif r.kind == "op_started" and plans[(r.operation_id, r.attempt)]["op_kind"] != "model":
-            plan = plans[(r.operation_id, r.attempt)]
+            operation_kinds[(r.operation_id, r.attempt)] = r._payload["op_kind"]
+        elif r.kind == "op_started" and operation_kinds[(r.operation_id, r.attempt)] != "model":
             parent = spans[(tid, "agent")]
             span = Span(
                 "tool",
@@ -68,7 +46,6 @@ def _project_hydrated_spans(records: tuple[StoredRecord, ...]) -> list[tuple[int
                 span_id=f"sk/span/{digest([r.session_id, r.operation_id, r.attempt])}",
                 parent_id=parent.span_id,
                 started_at=stored.created_ms / 1000,
-                metadata={"tool_name": plan["request"]["name"], **parent.metadata},
             )
             spans[(tid, r.operation_id, r.attempt)] = span
             deliveries.append((stored.seq, "on_span_start", span))
@@ -82,7 +59,7 @@ def _project_hydrated_spans(records: tuple[StoredRecord, ...]) -> list[tuple[int
                         replace(
                             span,
                             ended_at=stored.created_ms / 1000,
-                            metadata=span.metadata | {"status": p["result"]["status_code"].lower()},
+                            metadata={"status": "completed"},
                         ),
                     )
                 )
@@ -94,7 +71,7 @@ def _project_hydrated_spans(records: tuple[StoredRecord, ...]) -> list[tuple[int
                         (
                             stored.seq,
                             "on_span_end",
-                            replace(span, ended_at=stored.created_ms / 1000, metadata=span.metadata | {"status": "abandoned"}),
+                            replace(span, ended_at=stored.created_ms / 1000, metadata={"status": "abandoned"}),
                         )
                     )
             for name in ("agent", "run"):
@@ -106,7 +83,7 @@ def _project_hydrated_spans(records: tuple[StoredRecord, ...]) -> list[tuple[int
                         replace(
                             span,
                             ended_at=stored.created_ms / 1000,
-                            metadata=span.metadata | {"status": p["status"], "final_output": copy_json(p["result"])},
+                            metadata={"status": r._payload["status"]},
                         ),
                     )
                 )
@@ -132,20 +109,16 @@ def deliver_spans(store: SessionStore, session_id: str, processors: list[TracePr
         if batch is None:
             return 0
         _, records, _ = store.read_state(session_id)
-        hydration = hydration_for_session_store(store, session_id)
         deliveries = [
             row
-            for row in project_spans(
-                tuple(r for r in records if r.seq <= batch.through_seq),
-                hydration=hydration,
-            )
+            for row in project_spans(tuple(r for r in records if r.seq <= batch.through_seq))
             if batch.from_seq <= row[0] <= batch.through_seq
         ]
         tx.ack(batch)
     for _, method, span in deliveries:
         for processor in processors:
             try:
-                getattr(processor, method)(span)
+                getattr(processor, method)(replace(span, metadata=dict(span.metadata)))
             except Exception:
                 continue
     for processor in processors:
