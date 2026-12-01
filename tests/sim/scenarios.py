@@ -71,6 +71,9 @@ class Provider:
         self.world = world
         self.store = world.connection("provider")
         with self.store.atomic():
+            if isinstance(world.database, str):
+                # Fixture DDL can wait for PostgreSQL I/O outside the simulated worker schedule.
+                self.store._rows("SET LOCAL statement_timeout = '1s'")
             self.store._rows("CREATE TABLE sim_effect (key text PRIMARY KEY, handle text, result text, usage text)")
         self.ready = False
         self.queries = []
