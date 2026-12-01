@@ -426,6 +426,8 @@ def read_record_json(
         reader = durable_content_reader(store, tenant_id=tenant_id, session_id=session_id)
         with reader._read_frame(record_seqs=(record_seq,)) as frame:
             return json.loads(frame.read(tenant_id, session_id, f"record:{record_seq}", slot, _content_ref(ref)))
+    if _uses_sqlite_objects(store):
+        return _read_sqlite_object_json(store, tenant_id, session_id, ref, slot, record_seq=record_seq)
     with store.atomic() as tx:
         writer = SessionContentWriter.bind(tx, tenant_id=tenant_id, session_id=session_id)
         verified = writer.assert_record(record_seq, ref, slot)
@@ -445,10 +447,49 @@ def read_input_json(
         reader = durable_content_reader(store, tenant_id=tenant_id, session_id=session_id)
         with reader._read_frame(input_ids=(input_id,)) as frame:
             return json.loads(frame.read(tenant_id, session_id, f"input:{input_id}", slot, _content_ref(ref)))
+    if _uses_sqlite_objects(store):
+        return _read_sqlite_object_json(store, tenant_id, session_id, ref, slot, input_id=input_id)
     with store.atomic() as tx:
         writer = SessionContentWriter.bind(tx, tenant_id=tenant_id, session_id=session_id)
         verified = writer.assert_input(input_id, ref, slot)
         return writer.get_json(verified)
+
+
+def _read_sqlite_object_json(
+    store: SessionStore,
+    tenant_id: str,
+    session_id: str,
+    ref: ContentRef | Mapping[str, Any],
+    slot: str,
+    *,
+    record_seq: int | None = None,
+    input_id: str | None = None,
+) -> Any:
+    store_tenant = getattr(store, "tenant_id", None)
+    if store_tenant is not None and store_tenant != tenant_id:
+        raise ValueError("content reader tenant must match the store tenant")
+    root = _root_store(store)
+    if isinstance(root, SQLiteStore):
+        with root._connection_lock:
+            if root.connection.in_transaction:
+                raise RuntimeError("retained SQLite object reads require a connection outside a caller transaction")
+    durable = cast(_ValidatedDurableContentStore, durable_content_store(store))
+    # The frame checks the link before GET and rechecks lifecycle before returning plaintext.
+    with durable._read_frame(
+        tenant_id,
+        session_id,
+        record_seqs=() if record_seq is None else (record_seq,),
+        input_ids=() if input_id is None else (input_id,),
+    ) as frame:
+        verified = frame.assert_link(tenant_id, session_id, _content_ref(ref), slot, record_seq=record_seq, input_id=input_id)
+        return _decode_content_json(frame.get(tenant_id, session_id, verified))
+
+
+def _decode_content_json(body: bytes) -> Any:
+    try:
+        return json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("stored content is not JSON") from exc
 
 
 def _root_store(store: object) -> object:
@@ -726,10 +767,7 @@ class SessionContentWriter:
         return self._durable.get(self.tenant_id, self.session_id, _content_ref(ref))
 
     def get_json(self, ref: ContentRef | Mapping[str, Any]) -> Any:
-        try:
-            return json.loads(self.get_bytes(ref))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ValueError("stored content is not JSON") from exc
+        return _decode_content_json(self.get_bytes(ref))
 
     def copy_json_from(self, source: ContentSessionWriter, ref: ContentRef | Mapping[str, Any]) -> ContentRef:
         parsed = _content_ref(ref)
@@ -1092,6 +1130,11 @@ def wrap_session_content_store(
 def _uses_postgres_objects(store: SessionStore) -> bool:
     binding = content_runtime_binding_for(store)
     return binding is not None and isinstance(binding._object_content, _PostgresObjectContent)
+
+
+def _uses_sqlite_objects(store: SessionStore) -> bool:
+    binding = content_runtime_binding_for(store)
+    return binding is not None and isinstance(binding._object_content, _SQLiteObjectContent)
 
 
 def _root_content_publication(store: SessionStore) -> AbstractContextManager[SessionTx]:

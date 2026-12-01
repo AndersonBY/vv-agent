@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import sqlite3
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from functools import partial
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 import pytest
@@ -73,6 +75,79 @@ def object_store_with_clock(tmp_path: Path):
     ):
         store.configure_input_admission(Ed25519LedgerSigner("fixture", Ed25519PrivateKey.generate()))
         yield store, transport, clock
+
+
+@pytest.mark.parametrize("read_kind", ["record", "input"])
+def test_retained_sqlite_s3_read_allows_renewal_during_get(object_store_with_clock, monkeypatch, read_kind):
+    store, transport, _clock = object_store_with_clock
+    with closing(SessionDriver(store=store)) as driver, store.heartbeat_store() as heartbeat:
+        driver.create("root", "/workspace")
+        if read_kind == "record":
+            created = store.read("root", limit=1).records[0].record
+            ref = ContentRef.from_dict(created.payload["workspace"])
+            read = partial(driver.read_record_content, "root", 1, ref, slot=SESSION_WORKSPACE)
+            expected = "/workspace"
+        else:
+            driver.push("root", InboxItem("input", "user", {"content": "retained input"}))
+            item = store.peek_inbox("root")[0].item
+            ref = ContentRef.from_dict(item.payload["content"])
+            read = partial(driver.read_input_content, "root", item.input_id, ref)
+            expected = "retained input"
+
+        lease = store.acquire("root", owner="driver", ttl_ms=60_000)
+        assert lease is not None
+        assert heartbeat.connection is not store.connection
+        execute = transport.execute
+        getting, release = Event(), Event()
+
+        def delay_get(request, **kwargs):
+            reply = execute(request, **kwargs)
+            if request.operation == "get_object":
+                getting.set()
+                assert release.wait(timeout=3)
+            return reply
+
+        monkeypatch.setattr(transport, "execute", delay_get)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            pending = executor.submit(read)
+            try:
+                assert getting.wait(timeout=3)
+                renewed = heartbeat.renew(lease, ttl_ms=120_000).lease
+                assert renewed.expires_at_ms > lease.expires_at_ms
+                assert not pending.done()
+            finally:
+                release.set()
+            assert pending.result(timeout=3) == expected
+
+
+def test_retained_sqlite_s3_read_rechecks_deletion_fence_after_get(object_store_with_clock, monkeypatch):
+    store, transport, _clock = object_store_with_clock
+    with closing(SessionDriver(store=store)) as driver, store.heartbeat_store() as deleting:
+        driver.create("root", "/workspace")
+        created = store.read("root", limit=1).records[0].record
+        ref = ContentRef.from_dict(created.payload["workspace"])
+        actor = Principal.from_dict(created.payload["principal"])
+        _, _, signer = store._input_admission_policy()
+        execute = transport.execute
+        gets = []
+
+        def fence_during_get(request, **kwargs):
+            reply = execute(request, **kwargs)
+            if request.operation == "get_object":
+                gets.append(request.key)
+                deleting.begin_forget("root", actor, bound_signer=signer.bind_key(), verifier=signer, allow_unsigned=False)
+            return reply
+
+        monkeypatch.setattr(transport, "execute", fence_during_get)
+        with pytest.raises(ContentUnavailable):
+            driver.read_record_content("root", 2, ref, slot=SESSION_WORKSPACE)
+        with driver.store.atomic(), pytest.raises(RuntimeError, match="outside a caller transaction"):
+            driver.read_record_content("root", 1, ref, slot=SESSION_WORKSPACE)
+        assert gets == []
+        with pytest.raises(ContentUnavailable, match="fenced for deletion"):
+            driver.read_record_content("root", 1, ref, slot=SESSION_WORKSPACE)
+        assert len(gets) == 1
+        assert store._one("SELECT deletion_state FROM sk_session WHERE session_id='root'") == ("forgetting",)
 
 
 @pytest.mark.parametrize("cut", ["before_dispatch", "timeout", "late_reply"])
