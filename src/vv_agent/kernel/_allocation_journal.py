@@ -189,6 +189,21 @@ class SQLiteAllocationJournal:
                 raise ContentUnavailable("allocation journal integrity check failed")
 
     @classmethod
+    def open(cls, path: Path) -> SQLiteAllocationJournal:
+        """Read the on-disk identity before the primary verifies its provisioned binding."""
+        path = path.absolute()
+        try:
+            _check_owner_only(path.parent, directory=True)
+            _check_owner_only(path)
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.25)) as connection:
+                rows = connection.execute("SELECT journal_id,database_id,namespace FROM journal_identity").fetchall()
+        except (OSError, sqlite3.Error) as exc:
+            raise ContentUnavailable("allocation journal identity is unavailable") from exc
+        if len(rows) != 1:
+            raise ContentUnavailable("allocation journal identity does not match")
+        return cls(path, JournalIdentity(*rows[0]))
+
+    @classmethod
     def provision(cls, path: Path, *, database_id: str, namespace: str) -> JournalIdentity:
         identity = JournalIdentity(secrets.token_hex(32), database_id, namespace)
         path = path.absolute()

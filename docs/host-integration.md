@@ -791,6 +791,30 @@ cleanup, while hydrating its content raises `ContentUnavailable`. Provider
 copies, host tables, logs, exports and backups remain outside this deletion
 boundary.
 
+### SQLite S3 development configuration
+
+Use `SQLiteStore.s3_standalone(...)` to open an explicitly bound SQLite
+development store. Pass a host-owned `S3ProcessTransport`, an unversioned
+bucket, the allocation journal path and namespace, and a `LocalKeyProvider`
+with its own durable state file. Set `provision=True` for the initial
+installation, then reopen it with the same endpoint, bucket, namespace, journal
+and key provider. Start the transport before opening the store and close it
+after closing the store and its `SessionDriver`.
+
+New root sessions put authenticated ciphertext in the object store. The
+SQLite transaction commits the ledger, reference links and opaque locators
+together. Existing inline sessions still read their SQL ciphertext. An
+uncertain upload can leave a journal entry after a primary rollback.
+`collect_unbound_s3_reservations(limit=..., after=...)` retries deletion of
+expired anonymous reservations and returns a cursor for the next page. It
+retains every cleanup claim because a delayed reservation can still arrive.
+
+An authorized forget or purge fences the session and retires its exact key.
+The tombstone and object inventory stay pending until terminal storage evidence
+is available. Restored primaries and their independently held journal and
+provider state require separate currentness evidence before activation. The
+development constructor supports local validation with a current primary.
+
 ## Model selection
 
 A user can switch the model for the next cycle while a session runs. The host

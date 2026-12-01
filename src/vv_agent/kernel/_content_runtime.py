@@ -49,6 +49,7 @@ from ._content_publication import (
 from ._content_reader import _LinkValidatedContentStore, _OwnerBoundContentStore
 from ._content_sql import CoreSQLContentStore, _ContentWriteMemo
 from ._content_store import ContentCipher, DurableContentStore
+from ._external_content import _SQLiteObjectContent
 from ._postgres import CorePostgresContentStore, PostgresStore
 from ._records import SessionSpec
 from ._sql import SQLSessionTx, _TenantSQLStore
@@ -89,6 +90,7 @@ class ContentRuntimeBinding:
 
     key_provider: KeyProvider
     cipher: ContentCipher
+    _object_content: _SQLiteObjectContent | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.key_provider, KeyProvider):
@@ -195,7 +197,7 @@ class _DeferredContentBackend:
             return 1
         if query.startswith("INSERT INTO sk_content("):
             values = self._insert_values(query, params)
-            values["object_locator"] = None
+            values.setdefault("object_locator", None)
             self._content[cast(str, values["content_id"])] = values
             self._mutations.append((query, params))
             return 1
@@ -203,7 +205,6 @@ class _DeferredContentBackend:
             _tenant, _session, content_id = params
             values = self._content[cast(str, content_id)]
             values["state"] = "live"
-            values["object_locator"] = None
             values["pin_until_ms"] = None
             self._mutations.append((query, params))
             return 1
@@ -240,6 +241,8 @@ def _deferred_content_writer(writer: SessionContentWriter) -> tuple[SessionConte
         provider_id=writer._durable._provider_id,
     )
     durable.bind_transaction(writer.tx, write_memo=writer._write_memo)
+    if writer._binding._object_content is not None:
+        durable._bind_object_content(writer._binding._object_content, check_write=writer._durable._check_object_write)
     deferred = SessionContentWriter(
         tx=writer.tx,
         tenant_id=writer.tenant_id,
@@ -302,15 +305,35 @@ def bind_content_runtime(
     *,
     key_provider: KeyProvider,
     cipher: ContentCipher,
+    _object_content: _SQLiteObjectContent | None = None,
 ) -> ContentRuntimeBinding:
     """Attach one explicit provider/cipher pair to a store's process-local root."""
 
-    binding = ContentRuntimeBinding(key_provider, cipher)
+    binding = ContentRuntimeBinding(key_provider, cipher, _object_content)
     root = _root_store(store)
+    _verify_content_binding(root, binding)
     setattr(root, CONTENT_RUNTIME_BINDING_ATTRIBUTE, binding)
     if store is not root:
         setattr(store, CONTENT_RUNTIME_BINDING_ATTRIBUTE, binding)
     return binding
+
+
+def _verify_content_binding(root: object, binding: ContentRuntimeBinding) -> None:
+    objects = binding._object_content
+    if not isinstance(root, SQLiteStore):
+        if objects is not None:
+            raise ContentRuntimeUnavailable("external content requires SQLite")
+        return
+    installation = root._object_installation()
+    if objects is None:
+        if installation is not None and installation[1] is not None:
+            raise ContentRuntimeUnavailable("SQLite installation requires its external content binding")
+        return
+    if installation is None or installation[1] is None:
+        raise ContentRuntimeUnavailable("SQLite external content binding has not been provisioned")
+    database_id, expected = installation
+    if objects.verify_installation(database_id, binding.key_provider) != expected:
+        raise ContentRuntimeUnavailable("external content binding does not match the SQLite installation")
 
 
 def content_runtime_binding_for(store: object) -> ContentRuntimeBinding | None:
@@ -339,6 +362,8 @@ def durable_content_store(
     selected = binding or content_runtime_binding_for(store)
     if selected is None:
         raise ContentRuntimeUnavailable("a content key provider must be explicitly bound to the session store")
+    if selected._object_content is not None:
+        _verify_content_binding(root, selected)
     if isinstance(root, SQLiteStore):
         source = store._store if isinstance(store, _ContentSessionStoreAdapter) else store
         if not isinstance(source, (SQLiteStore, _TenantSQLStore)):
@@ -348,6 +373,8 @@ def durable_content_store(
             selected.key_provider,
             selected.cipher,
         )
+        if selected._object_content is not None:
+            durable._bind_object_content(selected._object_content)
     elif isinstance(root, PostgresStore):
         source = store._store if isinstance(store, _ContentSessionStoreAdapter) else store
         if not isinstance(source, (PostgresStore, _TenantSQLStore)):
@@ -586,6 +613,16 @@ class SessionContentWriter:
         self._durable: CoreSQLContentStore = durable
         self._write_memo = _write_memo if _write_memo is not None else _ContentWriteMemo()
         self._durable.bind_transaction(tx, write_memo=self._write_memo)
+        if binding._object_content is not None:
+            root = _root_store(tx.store)
+            if not isinstance(root, SQLiteStore):
+                raise ContentRuntimeUnavailable("external content requires SQLite")
+            root._require_content_write_fence(tx)
+            if tx._persistence_deadline is None:
+                clock = root.clock.monotonic_ns
+                tx._bind_persistence_deadline(clock() + 5_000_000_000, clock)
+            _verify_content_binding(root, binding)
+            self._durable._bind_object_content(binding._object_content, check_write=lambda: root._require_content_write_fence(tx))
         self.durable = cast(DurableContentStore, _ValidatedDurableContentStore(durable))
         self._published_refs = _published_refs if _published_refs is not None else set()
 
@@ -755,6 +792,8 @@ class SessionContentWriter:
         spec = spec_factory(factory_writer)
         if spec.session_id != self.session_id:
             raise ValueError("session spec does not match the content writer binding")
+        if self._binding._object_content is not None and spec.parent_session_id is not None:
+            raise ContentRuntimeUnavailable("external content child admission is unavailable")
         principal = Principal.from_dict(spec.principal)
         if principal.tenant_id != self.tenant_id:
             raise ValueError("session principal must use the content writer tenant")

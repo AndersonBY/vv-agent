@@ -219,7 +219,7 @@ class S3CiphertextStore:
         if time.monotonic_ns() >= deadline_ns:
             raise CiphertextTemporarilyUnavailable("external ciphertext write deadline expired")
 
-    def get(self, owner: AllocationOwner, locator: bytes, *, ciphertext_size: int) -> bytes:
+    def _bound_allocation(self, owner: AllocationOwner, locator: bytes) -> Allocation:
         if not isinstance(locator, bytes) or len(locator) != 33 or not locator.startswith(_LOCATOR_VERSION):
             raise ContentBindingMismatch("external ciphertext locator is invalid")
         allocation_id = locator[1:]
@@ -228,11 +228,15 @@ class S3CiphertextStore:
             raise ContentUnavailable("external ciphertext allocation is unavailable")
         if current.owner != owner:
             raise ContentBindingMismatch("external ciphertext locator does not match its exact owner")
+        return current
+
+    def get(self, owner: AllocationOwner, locator: bytes, *, ciphertext_size: int) -> bytes:
+        allocation = self._bound_allocation(owner, locator)
         if type(ciphertext_size) is not int or ciphertext_size <= _MARKER_BYTES:
             raise ContentIntegrityError("external ciphertext size is invalid")
         try:
             reply = self._transport.execute(
-                _S3Request("get_object", self._bucket, self._key(allocation_id), ciphertext_size=ciphertext_size),
+                _S3Request("get_object", self._bucket, self._key(allocation.allocation_id), ciphertext_size=ciphertext_size),
                 deadline_ns=time.monotonic_ns() + _OPERATION_NS,
             )
         except _S3TransportError:

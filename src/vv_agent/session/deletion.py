@@ -11,9 +11,11 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
-from vv_agent.kernel._content import ForgetTombstone, Principal, TombstoneState
+from vv_agent.kernel._content import _EXACT_KEY_ID_PREFIX, ContentCleanupUnavailable, ForgetTombstone, Principal, TombstoneState
+from vv_agent.kernel._content_runtime import _root_store, _verify_content_binding, content_runtime_binding_for
 from vv_agent.kernel._content_sql import CoreSQLContentStore
 from vv_agent.kernel._sql import LedgerIntegrityError, LedgerSigner, SessionNotLive, SQLStore
+from vv_agent.kernel._sqlite import SQLiteStore
 from vv_agent.kernel._store import (
     SESSION_DELETION_INVENTORY,
     Conflict,
@@ -312,8 +314,50 @@ class SessionDeletionStore:
                 if count:
                     raise LedgerIntegrityError(f"complete deletion tombstone outlived {table} content")
         for member in pending:
+            if self._retire_pending_external_key(scoped, tenant_id, member):
+                raise ContentCleanupUnavailable("external ciphertext erasure is pending terminal storage evidence")
             with scoped._transaction():
                 self._content_store.forget_session(tenant_id, member)
+
+    def _retire_pending_external_key(self, scoped: SQLStore, tenant_id: str, session_id: str) -> bool:
+        binding = content_runtime_binding_for(scoped)
+        if binding is None or binding._object_content is None:
+            return False
+        objects = binding._object_content
+        root = _root_store(scoped)
+        if not isinstance(root, SQLiteStore):
+            raise ContentCleanupUnavailable("external erasure requires its bound SQLite primary")
+        clock = root.clock.monotonic_ns
+        args = (tenant_id, session_id)
+        with scoped.atomic() as tx:
+            row = scoped._one(
+                "SELECT k.key_id,s.parent_session_id,s.deletion_state FROM sk_session_key k "
+                "JOIN sk_session s ON s.tenant_id=k.tenant_id AND s.session_id=k.session_id "
+                "WHERE k.tenant_id=%s AND k.session_id=%s",
+                args,
+            )
+            if row is None or not row[0].startswith(_EXACT_KEY_ID_PREFIX):
+                return False
+            key_id, parent, state = row
+            if parent is not None or state not in {"forgetting", "purging"}:
+                raise ContentCleanupUnavailable("external key retirement requires a fenced root")
+
+            tx._bind_persistence_deadline(clock() + 5_000_000_000, clock)
+            with tx._external_call_budget(reserve_ns=250_000_000) as (deadline, deadline_clock):
+
+                def check_fence() -> None:
+                    root._require_content_write_fence(tx)
+                    tx._check_external_budget(deadline, deadline_clock)
+
+                check_fence()
+                _verify_content_binding(root, binding)
+                objects.retire_root_key(binding.key_provider, tenant_id, session_id, key_id, check_fence=check_fence)
+                scoped._rows(
+                    "UPDATE sk_session_key SET state='destroying' WHERE tenant_id=%s AND session_id=%s AND key_id=%s",
+                    (*args, key_id),
+                )
+                check_fence()
+        return True
 
     def _verify_forget_outcome(
         self,
