@@ -37,7 +37,7 @@ from vv_agent.session._postgres_allocation_journal import (
 from vv_agent.session._restore_generation import _RestoreEvidence, _RestoreGenerationRegister, _RestoreManifest
 from vv_agent.session._s3_transport import _S3TransportTimeout
 from vv_agent.session.content_runtime import SESSION_WORKSPACE, ContentRuntimeUnavailable
-from vv_agent.session.content_store import LocalKeyProvider
+from vv_agent.session.content_store import LocalKeyProvider, _restore_provider_digest
 from vv_agent.session.deletion import SessionDeletionStore
 from vv_agent.session.ledger import Ed25519LedgerSigner
 from vv_agent.session.postgres import PostgresContentStore, PostgresStore
@@ -479,12 +479,17 @@ def test_postgres_s3_activation_rejects_provider_snapshot_with_current_signed_he
             assert provider._verify_exact_retirement(intent.intent) is None
             with closing(sqlite3.connect(snapshot_path)) as snapshot:
                 provider._state_connection().backup(snapshot)
+            provider_id = objects.provider_instance_id
+            before_retirement = _restore_provider_digest(provider._state_path, provider_instance_id=provider_id)
 
             # An acknowledged provider retirement can precede journal confirmation.
             retired = provider._retire_exact_key(intent.intent)
             assert retired.evidence_id is not None
             assert provider._verify_exact_retirement(intent.intent) == retired.evidence_id
             assert store.verify_ledger("root", expected_head=expected_head) == expected_head
+            assert objects.journal.key_intents_for_admission(TENANT, "root", "root", "session/create") == (intent,)
+            assert _restore_provider_digest(snapshot_path, provider_instance_id=provider_id) == before_retirement
+            assert _restore_provider_digest(provider._state_path, provider_instance_id=provider_id) != before_retirement
             with pytest.raises(KeyUnavailable):
                 driver.read_record_content("root", 1, workspace, slot=SESSION_WORKSPACE)
             before = inspector.list_objects_v2(Bucket=bucket)["Contents"]

@@ -134,6 +134,13 @@ are included while their rows remain. Cleanup can remove those rows, so the
 digest attests to the observed snapshot and an independent authority still
 needs to retain lifecycle advances and hold the host restore fence.
 
+Under the same host fence, `session/content_store.py` collects the development
+key provider component from one read-only SQLite snapshot. It binds the expected
+instance and master fingerprint to the complete exact-key inventory, including
+owner bindings and terminal receipts. Exact-key owner bindings are opaque to
+this collector. The host supplies a dedicated provider and must match journal
+retirements to their exact provider evidence before sealing.
+
 ## Acceptance
 
 - Independently advance only the journal after a lost object acknowledgement
