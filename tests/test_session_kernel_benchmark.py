@@ -1,4 +1,5 @@
 import json
+from copy import deepcopy
 from hashlib import sha256
 from unittest.mock import patch
 
@@ -96,6 +97,32 @@ def test_a12_interface_rejects_partial_or_unscoped_cold_configuration():
         )
 
 
+@pytest.mark.parametrize(
+    "incompatible", [["--baseline-json", "previous.json"], ["--regression-tolerance", "1.1"], ["--sizes", "100"]]
+)
+def test_cross_major_cli_rejects_incompatible_modes(incompatible):
+    with pytest.raises(SystemExit):
+        benchmark.parse_args(
+            [
+                "--cross-major-pre-s1-root",
+                "/tmp/old",
+                "--turns",
+                "2",
+                "--history-mb-per-turn",
+                "1",
+                "--cold-mode",
+                "restart",
+                "--pg-ctl",
+                "pg_ctl",
+                "--pgdata",
+                "pgdata",
+                "--pg-log",
+                "pg.log",
+                *incompatible,
+            ]
+        )
+
+
 def _code(revision="current", *, dirty=False):
     fingerprint = sha256(revision.encode()).hexdigest()
     return {
@@ -184,6 +211,92 @@ def test_baseline_comparison_reports_workload_timing_and_reuse_regressions():
     assert not comparison["time_checks"]["warm_fold"]["median_not_greater"]
     assert not comparison["message_reuse"]["current_not_lower"]
     assert "timing regression: warm_append" in comparison["failures"]
+
+
+def _cross_major_pair():
+    current = _payload(cold_mode="restart", cold_samples=1)
+    current.update(
+        samples=1,
+        cross_major_protocol=benchmark._CROSS_MAJOR_PROTOCOL,
+        script_sha256="sampler",
+        python="3.12.16",
+        platform="linux",
+        cpu_affinity=[8, 9],
+        history=[],
+        runnable=[],
+        failures=[],
+        cleanup={"database_created": 1, "database_dropped": 1},
+    )
+    workload, timings, storage = (current.pop(name) for name in ("workload", "timings", "bytes_and_reuse"))
+    workload.update(history_sha256="a" * 64, seed_turns_per_commit=2)
+    timings.update(cold_read=_timing(40.0), cold_drive=_timing(40.0), postgres_restart_ms=[100.0, 100.0])
+    storage["sql_records"].update(rows=209, body_octet_bytes=1000)
+    storage["relations"] = {name: {"total_bytes": 10} for name in ("sk_record", "sk_content", "sk_content_link")}
+    storage["message_reuse"].update(
+        unique_content_rows=1,
+        link_rows=100,
+        physical_plaintext_size_sum=10 * benchmark.MIB,
+        linked_logical_plaintext_bytes=100 * 10 * benchmark.MIB,
+    )
+    current["a12"] = {
+        "storage_major": "S1",
+        "workload": workload,
+        "timings": timings,
+        "bytes_and_reuse": storage,
+        "cold_samples": 1,
+        "fixture_security": {
+            "ledger_signer": "vv_agent.session.ledger.Ed25519LedgerSigner",
+            "checkpoint_rows": 209,
+            "content_cipher": "AES-GCM",
+            "all_inputs_signed": True,
+            "all_content_encrypted": True,
+        },
+    }
+    baseline = deepcopy(current)
+    baseline.update(revision=benchmark._PRE_S1_REVISION, code=_code(benchmark._PRE_S1_REVISION))
+    baseline["a12"].update(
+        storage_major=1,
+        fixture_security={
+            "ledger_signer": None,
+            "checkpoint_relation": False,
+            "content_relation": False,
+            "content_link_relation": False,
+            "input_proof_columns": [],
+        },
+    )
+    baseline["a12"]["workload"]["protocol"] = "legacy-unsigned"
+    for name in ("content_dedup_key", "message_links_expected", "unique_messages_expected"):
+        del baseline["a12"]["workload"][name]
+    baseline["a12"]["timings"]["warm_fold"]["semantics"] = benchmark._PRE_S1_WARM_FOLD_SEMANTICS
+    baseline["a12"]["bytes_and_reuse"] = {"sql_records": storage["sql_records"]}
+    return current, baseline
+
+
+def test_cross_major_uses_actual_role_security_and_strict_timing():
+    current, baseline = _cross_major_pair()
+    baseline["a12"]["timings"]["cold_read"] = _timing(150_000.0)
+
+    result = benchmark.compare_a12_cross_major(current, baseline)
+
+    assert result["passed"] and result["tolerance"] == 1.0
+    current["a12"]["timings"]["warm_append"] = _timing(40.001)
+    comparison = benchmark.compare_a12_cross_major(current, baseline)
+    assert comparison["failures"] == ["timing:warm_append"]
+
+
+def test_cross_major_rejects_incompatible_provenance_shape_and_samples():
+    current, baseline = _cross_major_pair()
+    assert benchmark.compare_a12_cross_major(current, _payload())["failures"] == ["same_sampler"]
+    baseline["revision"] = "another-revision"
+    assert "exact_pre_s1" in benchmark.compare_a12_cross_major(current, baseline)["failures"]
+    baseline["revision"] = benchmark._PRE_S1_REVISION
+    baseline["a12"]["fixture_security"]["checkpoint_relation"] = True
+    assert "pre_s1_format" in benchmark.compare_a12_cross_major(current, baseline)["failures"]
+    baseline["a12"]["fixture_security"]["checkpoint_relation"] = False
+    baseline["a12"]["timings"]["cold_read"] = _timing(float("inf"))
+    assert "timing:cold_read" in benchmark.compare_a12_cross_major(current, baseline)["failures"]
+    del baseline["a12"]["timings"]["cold_read"]
+    assert "timing:cold_read" in benchmark.compare_a12_cross_major(current, baseline)["failures"]
 
 
 @pytest.mark.parametrize("legacy_semantics", [None, "fold_pre_hydrated_records"])

@@ -187,6 +187,39 @@ success as well as failure and returns nonzero on a rejected comparison.
 Disposable databases are dropped with
 `DROP DATABASE IF EXISTS ... WITH (FORCE)` in a `finally` path.
 
+### Comparing pre-S1 and S1
+
+For a cross-major comparison, use a clean pre-S1 checkout at
+`54a437d1298ddcf400d7ec83f72bf508385ff9aa` and a clean S1 checkout. The S1
+entry point runs the same script in the pre-S1 checkout using its locked
+dependencies, then measures S1. Point the administrator DSN and restart
+arguments at the same disposable PostgreSQL cluster.
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 taskset -c 8,9 uv run --locked --extra postgres python \
+  scripts/session_kernel_benchmark.py \
+  --cross-major-pre-s1-root /path/to/pre-s1 \
+  --turns 100 --history-mb-per-turn 10 --samples 7 \
+  --cold-mode restart --cold-samples 3 \
+  --pg-ctl /path/to/pg_ctl --pgdata /path/to/data --pg-log /tmp/a12-pg.log \
+  --output /tmp/a12-cross-major.json
+```
+
+Both sides commit two historical turns at a time and use the same warmup,
+sample boundaries and restart schedule. The old runtime folds inline records,
+and S1 hydrates and folds its stored references. The report includes both raw
+results, verifies the absence of S1 relations and input proof columns on the
+old side, and verifies signed and encrypted fixtures and message reuse on the
+S1 side. The comparison requires all seven timing metrics and compares their
+medians and observed maxima plus the shared `sk_record` storage metrics at a
+fixed `1.0` ratio. The S1 result also reports its separate content relations.
+The command returns nonzero if the capacity or cross-major comparison fails.
+
+The historical pre-S1 worker has used about 4.7 GiB RSS at full size. Leave
+room for PostgreSQL and other host processes. For a smoke run, use two turns,
+one MiB per turn, one warm sample and one cold sample. These samples exercise
+the same checks with a smaller workload.
+
 ## Seeded fault repetition
 
 ```bash
