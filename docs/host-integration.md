@@ -829,9 +829,31 @@ recovery.
 
 An authorized forget or purge fences the session and retires its exact key.
 The tombstone and object inventory stay pending until terminal storage evidence
-is available. Restored primaries and their independently held journal and
-provider state require separate currentness evidence before activation. The
-development constructor supports local validation with a current primary.
+is available. The SQL fence blocks new ledger publication and the exact key
+retirement prevents decryption. A PUT already dispatched to storage can still
+complete after both steps. An acknowledged DELETE and a subsequent missing
+object establish deletion at that point in time. Storage must also rule out
+every earlier PUT still reaching or committing to that allocation key. SDK
+deadlines, stopping its worker process, and an expired journal pin leave that
+storage-side question open.
+
+A completion path requires durable write retirement for the exact bucket,
+namespace, and allocation ID, followed by confirmed deletion under the same
+authority. That authority must control all authorized write routes to the key,
+finish or reject in-flight writes, and prevent subsequent use of their write
+authorization. A provider or a trusted write gateway must enforce this rule at
+write commit. Its evidence must survive retry and identify the current primary
+and journal binding before the SDK can release the allocation owner. Any
+write-retirement metadata retained after purge is part of the storage disposition
+contract. The current S3 transport exposes bounded requests and deletion
+acknowledgments. The
+[SQLite S3 deletion integration tests](../tests/session/test_sqlite_s3_deletion.py)
+exercise pending forget and purge against RustFS under delayed PUT and lost
+DELETE acknowledgment.
+
+Restored primaries and their independently held journal and provider state
+require separate currentness evidence before activation. The development
+constructor supports local validation with a current primary.
 
 ### PostgreSQL S3 development configuration
 

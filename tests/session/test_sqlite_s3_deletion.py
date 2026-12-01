@@ -1,0 +1,171 @@
+from __future__ import annotations
+
+import os
+from contextlib import closing
+from functools import partial
+from time import monotonic_ns
+from uuid import uuid4
+
+import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from vv_agent.kernel._content import ContentCleanupUnavailable, ContentRef, ContentUnavailable, KeyUnavailable, Principal
+from vv_agent.session._s3_transport import _S3Request, _S3TransportTimeout
+from vv_agent.session._sqlite_allocation_journal import SQLiteAllocationJournal
+from vv_agent.session.content_runtime import SESSION_WORKSPACE
+from vv_agent.session.content_store import LocalKeyProvider
+from vv_agent.session.deletion import SessionDeletionStore
+from vv_agent.session.ledger import Ed25519LedgerSigner
+from vv_agent.session.records import InboxItem
+from vv_agent.session.s3_content import CiphertextTemporarilyUnavailable, S3CiphertextStore, S3ProcessTransport
+from vv_agent.session.sqlite import SQLiteContentStore, SQLiteStore
+from vv_agent.session.store import Conflict
+from vv_agent.session.surfaces import SessionDriver
+
+from .test_postgres_s3_content import _client
+
+
+class _ObjectRequestCut:
+    def __init__(self, transport):
+        self.transport = transport
+        self.endpoint_url = transport.endpoint_url
+        self.delay_ciphertext = False
+        self.lose_delete_ack = False
+        self.ciphertext = None
+
+    def execute(self, request, *, deadline_ns, authorize=None):
+        if self.delay_ciphertext and request.operation == "put_object" and request.if_match is not None:
+            assert authorize is not None
+            authorize()
+            self.ciphertext = request
+            raise _S3TransportTimeout(may_have_dispatched=True)
+        reply = self.transport.execute(request, deadline_ns=deadline_ns, authorize=authorize)
+        if self.lose_delete_ack and request.operation == "delete_object":
+            assert reply.status == 204
+            raise _S3TransportTimeout(may_have_dispatched=True)
+        return reply
+
+
+@pytest.fixture
+def object_sqlite(tmp_path):
+    port = os.environ.get("VV_AGENT_TEST_LOOPBACK_RUSTFS_PORT")
+    if port is None:
+        pytest.skip("a disposable loopback RustFS server is required")
+    endpoint = f"http://127.0.0.1:{int(port)}"
+    factory = partial(_client, endpoint, os.environ["VV_AGENT_TEST_RUSTFS_ACCESS"], os.environ["VV_AGENT_TEST_RUSTFS_SECRET"])
+    bucket = f"w2d-sqlite-erase-{uuid4().hex}"
+    journal_path = tmp_path / "allocation.sqlite"
+    with (
+        closing(factory()) as inspector,
+        S3ProcessTransport(factory, endpoint_url=endpoint) as transport,
+        closing(LocalKeyProvider(b"s" * 32, state_path=tmp_path / "provider.sqlite")) as provider,
+    ):
+        inspector.create_bucket(Bucket=bucket)
+        cut = _ObjectRequestCut(transport)
+        try:
+            with SQLiteStore.s3_standalone(
+                str(tmp_path / "primary.sqlite"),
+                journal_path=journal_path,
+                namespace="deletion",
+                bucket=bucket,
+                transport=cut,
+                key_provider=provider,
+                provision=True,
+            ) as store:
+                signer = Ed25519LedgerSigner("deletion-fixture", Ed25519PrivateKey.generate())
+                store.configure_input_admission(signer)
+                journal = SQLiteAllocationJournal.open(journal_path)
+                objects = S3CiphertextStore(cut, bucket=bucket, journal=journal)
+                with closing(SessionDriver(store=store)) as driver:
+                    yield store, driver, provider, journal, objects, cut
+        finally:
+            for entry in inspector.list_objects_v2(Bucket=bucket).get("Contents", ()):
+                inspector.delete_object(Bucket=bucket, Key=entry["Key"])
+            inspector.delete_bucket(Bucket=bucket)
+
+
+def _deadline() -> int:
+    return monotonic_ns() + 5_000_000_000
+
+
+def _assert_pending(store, deletion, operation, actor) -> None:
+    action = getattr(deletion, f"{operation}_session")
+    with pytest.raises(ContentCleanupUnavailable, match="pending terminal storage evidence"):
+        action("default", "root", actor=actor)
+    state = {"forget": "forgetting", "purge": "purging"}[operation]
+    assert store._one("SELECT deletion_state FROM sk_session WHERE session_id='root'") == (state,)
+    assert store._one("SELECT state FROM sk_session_key WHERE session_id='root'") == ("destroying",)
+    tombstone = store._tombstone("root")
+    assert tombstone is not None and tombstone.state.value == "pending"
+    assert tombstone.actor == actor and tombstone.signature is not None
+    if operation == "forget":
+        assert deletion.read_skeleton("default", "root").tombstone == tombstone
+    else:
+        # Pending purge tombstones are authenticated on every retry.
+        with pytest.raises(Conflict, match="still pending"):
+            deletion.verify_tombstones("default", "root")
+
+
+@pytest.mark.parametrize("operation", ["forget", "purge"])
+def test_rustfs_delayed_put_and_acknowledged_delete_keep_erasure_pending(object_sqlite, operation):
+    store, driver, provider, journal, objects, cut = object_sqlite
+    driver.create("root", "/outside")
+    record = store.read("root", limit=1).records[0].record
+    workspace = ContentRef.from_dict(record.payload["workspace"])
+    actor = Principal.from_dict(record.payload["principal"])
+    content = SQLiteContentStore(store, provider)
+    wrapped = content._wrapped_key(content._session_key("default", "root"))
+    deletion = SessionDeletionStore(store, content)
+
+    cut.delay_ciphertext = True
+    with pytest.raises(CiphertextTemporarilyUnavailable) as interrupted:
+        driver.push("root", InboxItem("late", "user", {"content": "unconfirmed ciphertext publication"}))
+    assert interrupted.value.may_have_dispatched
+    ciphertext = cut.ciphertext
+    assert ciphertext is not None and ciphertext.key is not None and ciphertext.body is not None
+    allocation_id = bytes.fromhex(ciphertext.key.rsplit("/", 1)[1])
+    bound = journal.get(allocation_id)
+    assert bound is not None and bound.state == "bound" and bound.owner is not None
+    assert bound.reservation_etag == ciphertext.if_match
+    assert not store._rows("SELECT 1 FROM sk_content WHERE content_id=%s", (bound.owner.content_id,))
+    assert not store._rows("SELECT 1 FROM sk_inbox WHERE session_id='root'")
+
+    _assert_pending(store, deletion, operation, actor)
+    with pytest.raises(KeyUnavailable):
+        provider.unwrap("default", "root", wrapped)
+    with pytest.raises(ContentUnavailable):
+        driver.read_record_content("root", 1, workspace, slot=SESSION_WORKSPACE)
+
+    # Deliver the provider request held by the cut after the application fenced
+    # the session. Its real response can no longer authorize SQL publication.
+    probe = _S3Request("get_object", ciphertext.bucket, ciphertext.key, ciphertext_size=len(ciphertext.body))
+    late = cut.transport.execute(ciphertext, deadline_ns=_deadline())
+    assert late.status == 200
+    assert cut.transport.execute(probe, deadline_ns=_deadline()).body == ciphertext.body
+    _assert_pending(store, deletion, operation, actor)
+    assert not store._rows("SELECT 1 FROM sk_content WHERE content_id=%s", (bound.owner.content_id,))
+
+    # Observe the exact S3 DELETE in isolation. Its receipt has no write fence.
+    claim = journal.claim_bound(bound)
+    assert claim is not None
+    objects.delete_claimed(claim, check_fence=lambda: None)
+    assert cut.transport.execute(probe, deadline_ns=_deadline()).error == "missing"
+    _assert_pending(store, deletion, operation, actor)
+    assert journal.get(allocation_id) == claim and not claim.delete_confirmed
+
+
+def test_rustfs_delete_ack_loss_does_not_confirm_bound_deletion(object_sqlite):
+    store, driver, provider, journal, objects, cut = object_sqlite
+    driver.create("root", "/outside")
+    actor = Principal.from_dict(store.read("root", limit=1).records[0].record.payload["principal"])
+    deletion = SessionDeletionStore(store, SQLiteContentStore(store, provider))
+    _assert_pending(store, deletion, "forget", actor)
+
+    allocation = journal.scoped_allocations("default", ("root",))[0]
+    claim = journal.claim_bound(allocation)
+    assert claim is not None
+    cut.lose_delete_ack = True
+    with pytest.raises(ContentCleanupUnavailable, match="deletion did not confirm success"):
+        objects.delete_claimed(claim, check_fence=lambda: None)
+    assert journal.get(claim.allocation_id) == claim and not claim.delete_confirmed
+    _assert_pending(store, deletion, "forget", actor)
