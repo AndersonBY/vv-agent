@@ -96,10 +96,13 @@ The private opt-in for PostgreSQL S3 provisioning binds this register to the
 authenticated tenant, live schema owner, host process and exact database
 instance. Root creation and immediate user input take and retain the existing
 tenant advisory transaction lock. The SDK records the pending operation before
-any content publication and settles it after an acknowledged synchronous
-outer COMMIT. A savepoint, a PostgreSQL rollback or an unresolved external
-result leaves the operation pending. The active generation is checked again
-before the SQL commit, and draining cannot advance it while work is pending.
+the first bounded external operation, or before the outer COMMIT for SQL-only
+work, and settles it after an acknowledged synchronous outer COMMIT. A local
+rejection before reservation leaves the generation available. After reservation,
+a PostgreSQL rollback or an unresolved external result leaves the operation
+pending. Settlement requires the outer COMMIT, even after successful savepoints.
+The active generation is checked again before the SQL commit, and draining cannot
+advance it while work is pending.
 
 This opt-in provisions a fresh isolated primary. Enabling a recovered primary
 still requires complete evidence collection, live target attestation across

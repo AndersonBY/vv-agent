@@ -3134,17 +3134,21 @@ class SQLSessionTx:
         self._pending_lease_fence: tuple[str, Lease] | None = None
         self._owns_commit = owns_commit
         self._persistence_deadline: tuple[int, Callable[[], int]] | None = None
+        self._before_external_call: Callable[[], None] | None = None
         self._external_budget_used = False
         self._external_budget_expired = False
 
     def bind_lease_guard(self, guard: Callable[[], Lease]) -> None:
         self._lease_guard = guard
 
-    def _bind_persistence_deadline(self, deadline_ns: int, clock_ns: Callable[[], int]) -> None:
+    def _bind_persistence_deadline(
+        self, deadline_ns: int, clock_ns: Callable[[], int], *, before_external_call: Callable[[], None] | None = None
+    ) -> None:
         self._active()
         if self._persistence_deadline is not None:
             raise RuntimeError("session transaction persistence deadline is already bound")
         self._persistence_deadline = (deadline_ns, clock_ns)
+        self._before_external_call = before_external_call
 
     @contextmanager
     def _external_call_budget(self, *, reserve_ns: int) -> Iterator[tuple[int, Callable[[], int]]]:
@@ -3158,6 +3162,9 @@ class SQLSessionTx:
         cutoff_ns = deadline_ns - reserve_ns
         self._external_budget_used = True
         self._check_external_budget(cutoff_ns, clock_ns)
+        if self._before_external_call is not None:
+            self._before_external_call()
+            self._before_external_call = None
         try:
             yield cutoff_ns, clock_ns
         except BaseException:

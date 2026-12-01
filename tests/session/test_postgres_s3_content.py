@@ -378,6 +378,63 @@ def _pending_publication(path):
 
 
 @pytest.mark.parametrize("object_primary", ["generation"], indirect=True)
+def test_registered_postgres_local_rejections_leave_retry_available(object_primary, publication_authority, monkeypatch):
+    from psycopg import Rollback
+
+    _, dsn, _, provider, objects, _, inspector, bucket = object_primary
+    path = publication_authority["path"]
+    item = InboxItem("retry", "user", {"content": "signed fixture content"})
+    with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
+        store.configure_input_admission(Ed25519LedgerSigner("fixture", Ed25519PrivateKey.generate()))
+        with closing(SessionDriver(store=store)) as driver:
+            with pytest.raises(Conflict, match="session or cursor not found"):
+                driver.push("root", item)
+            assert _pending_publication(path) is None
+            assert inspector.list_objects_v2(Bucket=bucket)["KeyCount"] == 0
+
+            driver.create("root", "/fixture")
+            before = inspector.list_objects_v2(Bucket=bucket)["Contents"]
+
+            def rollback_before_external_work(*args, **kwargs):
+                raise Rollback()
+
+            with monkeypatch.context() as rejection:
+                rejection.setattr(driver, "_push_in_transaction", rollback_before_external_work)
+                with pytest.raises(ContentUnavailable, match="outer commit could not be confirmed"):
+                    driver.push("root", item)
+            assert _pending_publication(path) is None
+            assert not store.peek_inbox("root")
+            assert inspector.list_objects_v2(Bucket=bucket)["Contents"] == before
+
+            assert not driver.push("root", item).replayed
+            assert _pending_publication(path) is None
+
+
+@pytest.mark.parametrize("object_primary", ["generation"], indirect=True)
+def test_registered_postgres_rechecks_generation_before_external_work(object_primary, publication_authority, monkeypatch):
+    _, dsn, _, provider, objects, _, inspector, bucket = object_primary
+    register, active = publication_authority["generation"]
+    path = publication_authority["path"]
+    with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
+        store.configure_input_admission(Ed25519LedgerSigner("fixture", Ed25519PrivateKey.generate()))
+        with closing(SessionDriver(store=store)) as driver:
+            driver.create("root", "/fixture")
+            before = inspector.list_objects_v2(Bucket=bucket)["Contents"]
+            push = driver._push_in_transaction
+
+            def drain_after_sql_preflight(*args, **kwargs):
+                register.drain(active)
+                return push(*args, **kwargs)
+
+            monkeypatch.setattr(driver, "_push_in_transaction", drain_after_sql_preflight)
+            with pytest.raises(ContentUnavailable, match="unavailable for publication"):
+                driver.push("root", InboxItem("superseded", "user", {"content": "must stay fenced"}))
+            assert _pending_publication(path) is None
+            assert not store.peek_inbox("root")
+            assert inspector.list_objects_v2(Bucket=bucket)["Contents"] == before
+
+
+@pytest.mark.parametrize("object_primary", ["generation"], indirect=True)
 def test_registered_postgres_publication_settles_only_after_owning_commit(object_primary, publication_authority, monkeypatch):
     _, dsn, foreign_dsn, provider, objects, _, inspector, bucket = object_primary
     register, active = publication_authority["generation"]

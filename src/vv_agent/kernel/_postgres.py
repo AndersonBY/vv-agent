@@ -1057,23 +1057,32 @@ class PostgresStore(SQLStore):
                     raise Conflict("object publication is busy for this tenant")
                 if reserve_publication is not None:
                     self._rows("SELECT set_config('synchronous_commit','on',true)")
-                    settle = reserve_publication()
                 tx = SQLSessionTx(self, owns_commit=owns_commit)
-                tx._bind_persistence_deadline(deadline_ns, clock_ns)
 
                 def check_fence() -> None:
                     tx._active()
                     tx._check_external_budget(deadline_ns, clock_ns)
 
+                def reserve_if_needed() -> None:
+                    nonlocal settle
+                    if reserve_publication is not None and settle is None:
+                        settle = reserve_publication()
+                        tx._check_external_budget(deadline_ns, clock_ns)
+
+                tx._bind_persistence_deadline(
+                    deadline_ns, clock_ns, before_external_call=reserve_if_needed if reserve_publication is not None else None
+                )
                 check_fence()
                 yield tx, check_fence
                 check_activation()
                 check_fence()
                 tx._finalize_lease_fence()
+                # SQL-only work still needs the generation fence through COMMIT.
+                reserve_if_needed()
                 commit_ready = True
-            if settle is not None:
+            if reserve_publication is not None:
                 # psycopg may consume its explicit Rollback marker at the transaction boundary.
-                if not commit_ready or self.connection.info.transaction_status != TransactionStatus.IDLE:
+                if settle is None or not commit_ready or self.connection.info.transaction_status != TransactionStatus.IDLE:
                     raise ContentUnavailable("restore publication outer commit could not be confirmed")
                 settle()
         finally:
