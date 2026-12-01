@@ -5,11 +5,12 @@ from __future__ import annotations
 from base64 import b64decode, b64encode
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from functools import partial
 from hashlib import sha256
 from multiprocessing import get_context
+from os import _exit
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -34,6 +35,7 @@ from vv_agent.kernel._content import (
     KeyUnavailable,
     Principal,
     TombstoneState,
+    WrappedDataKey,
     _tombstone_message,
 )
 from vv_agent.kernel._postgres import SCHEMA_TABLES as POSTGRES_SCHEMA_TABLES
@@ -58,7 +60,7 @@ from vv_agent.session.records import digest
 from vv_agent.session.sqlite import SQLiteContentStore, SQLiteStore
 from vv_agent.workspace.local import LocalWorkspaceBackend
 
-from .conftest import open_store
+from .conftest import Database, open_store
 from .helpers import acquire_fixture_lease
 from .helpers import append_fixture_records as _append_fixture_records
 from .helpers import record as _record
@@ -66,6 +68,7 @@ from .test_app_server_fork import request, send
 
 TENANT = "tenant-a"
 MASTER_KEY = b"d" * 32
+PURGE_KEY_DESTROYED_EXIT = 73
 
 
 @pytest.fixture
@@ -78,8 +81,8 @@ def key_provider(tmp_path: Path) -> Iterator[LocalKeyProvider]:
 
 
 class Signer:
-    def __init__(self) -> None:
-        self.key = Ed25519PrivateKey.generate()
+    def __init__(self, key: Ed25519PrivateKey | None = None) -> None:
+        self.key = Ed25519PrivateKey.generate() if key is None else key
         self.key_id = "ledger-signing-key"
 
     def bind_key(self):
@@ -202,14 +205,14 @@ def _append_unknown_effect(store: SQLiteStore, provider: LocalKeyProvider, sessi
     _append_fixture_records(_fixture_store(store, provider), session_id, records, commit_id="unknown-effect")
 
 
-def _count(store: SQLiteStore, table: str, session_id: str) -> int:
+def _count(store: SQLStore, table: str, session_id: str) -> int:
     return store._one(
         f"SELECT COUNT(*) FROM {table} WHERE tenant_id=%s AND session_id=%s",
         (TENANT, session_id),
     )[0]
 
 
-def _tombstone(store: SQLiteStore, session_id: str):
+def _tombstone(store: SQLStore, session_id: str):
     return store._scoped(TENANT)._tombstone(session_id)
 
 
@@ -772,6 +775,83 @@ def test_forget_crash_after_content_erase_resumes_pending_tombstone(
         deletion.forget_session(TENANT, "session", actor=actor)
         assert store._one("SELECT deletion_state FROM sk_session WHERE session_id='session'") == ("forgotten",)
         assert store._one("SELECT state FROM sk_tombstone WHERE session_id='session'") == ("complete",)
+
+
+def _exit_after_purge_key_destroy(database: Database, key_state: Path, signing_key: bytes, actor: Principal) -> None:
+    class ExitAfterDestroy(LocalKeyProvider):
+        def destroy(self, tenant_id: str, key_id: str) -> KeyDestroyOutcome:
+            outcome = super().destroy(tenant_id, key_id)
+            assert outcome.status is KeyDestroyStatus.DESTROYED
+            # Exit before the SQL caller receives the committed destroy result.
+            _exit(PURGE_KEY_DESTROYED_EXIT)
+
+    with (
+        open_store(database, allow_unsigned=False) as store,
+        closing(ExitAfterDestroy(MASTER_KEY, state_path=key_state)) as provider,
+    ):
+        signer = Signer(Ed25519PrivateKey.from_private_bytes(signing_key))
+        store.configure_input_admission(signer)
+        adapter = durable_content_store(store, key_provider=provider)
+        SessionDeletionStore(store, adapter).purge_session(TENANT, "session", actor=actor)
+
+
+@pytest.mark.persistent_store
+def test_purge_recovers_after_process_exits_with_key_destroyed(database: Database, tmp_path: Path) -> None:
+    key_state = tmp_path / "content-keys.sqlite3"
+    signer = Signer()
+    with (
+        open_store(database, allow_unsigned=False) as store,
+        closing(LocalKeyProvider(MASTER_KEY, state_path=key_state)) as provider,
+    ):
+        store.install_schema()
+        store.configure_input_admission(signer)
+        _create_session(store, provider, "session")
+        adapter, ref = _publish_content(store, provider, "session")
+        assert adapter.get(TENANT, "session", ref) == b"secret:session"
+        actor = _principal(store, "session")
+        (wrapped_key,) = store._one("SELECT wrapped_key FROM sk_session_key WHERE key_id=%s", (ref.key_id,))
+        envelope = WrappedDataKey(TENANT, "session", ref.key_id, wrapped_key)
+
+    child = get_context("spawn").Process(
+        target=_exit_after_purge_key_destroy,
+        args=(database, key_state, signer.key.private_bytes_raw(), actor),
+    )
+    child.start()
+    try:
+        child.join(20)
+        assert child.exitcode == PURGE_KEY_DESTROYED_EXIT
+    finally:
+        if child.is_alive():
+            child.kill()
+            child.join(5)
+        child.close()
+
+    with (
+        open_store(database, allow_unsigned=False) as store,
+        closing(LocalKeyProvider(MASTER_KEY, state_path=key_state)) as provider,
+    ):
+        store.configure_input_admission(signer)
+        adapter = durable_content_store(store, key_provider=provider)
+        deletion = SessionDeletionStore(store, adapter)
+        pending = _tombstone(store, "session")
+        assert pending is not None and pending.state is TombstoneState.PENDING
+        assert pending.actor == actor
+        assert store._one("SELECT deletion_state FROM sk_session WHERE session_id='session'") == ("purging",)
+        assert _count(store, "sk_content", "session") > 0
+        assert _count(store, "sk_session_key", "session") == 1
+        with pytest.raises(KeyUnavailable, match="session data key is unavailable"):
+            provider.unwrap(TENANT, "session", envelope)
+        scoped = store.for_tenant(TENANT)
+        with pytest.raises(SessionNotLive, match="fenced for deletion"):
+            scoped.read("session")
+        with pytest.raises(ContentUnavailable, match="fenced for deletion"), scoped.atomic():
+            adapter.put(TENANT, "session", b"late publication", ContentLabels())
+
+        receipt = deletion.purge_session(TENANT, "session", actor=actor)
+        assert receipt.authenticity is DeletionAuthenticity.SIGNED
+        assert receipt == deletion.purge_session(TENANT, "session", actor=actor)
+        assert deletion.verify_tombstones(TENANT, "session") == (replace(pending, state=TombstoneState.COMPLETE),)
+        assert all(_count(store, table, "session") == 0 for table in PURGE_DELETE_TABLES)
 
 
 def test_unknown_effect_is_fenced_but_retained_for_skeleton(tmp_path, key_provider: LocalKeyProvider) -> None:
