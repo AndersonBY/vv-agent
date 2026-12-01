@@ -114,6 +114,27 @@ def test_restore_provider_requires_available_dedicated_state(tmp_path):
             _restore_provider_digest(current, provider_instance_id=instance)
 
 
+def test_restore_provider_rejects_rebuilt_inventory_without_its_primary_key(tmp_path):
+    current = tmp_path / "provider.sqlite"
+    backup = tmp_path / "backup.sqlite"
+    with closing(LocalKeyProvider(b"k" * 32, state_path=current)) as provider, closing(sqlite3.connect(backup)) as copy:
+        instance = provider._provision_exact_key_lifecycle()
+        intent = _ExactKeyIntent("s1-exact-key-" + "a" * 64, instance, _SCOPE["tenant_id"], "root", "root", "session/create")
+        provider._allocate_exact_key(intent)
+        provider._state_connection().backup(copy)
+        assert _restore_provider_digest(backup, provider_instance_id=instance) == _restore_provider_digest(
+            current, provider_instance_id=instance
+        )
+        before = copy.execute("SELECT * FROM local_exact_keys").fetchall()
+        with copy:
+            copy.execute("DROP TABLE local_exact_keys")
+            copy.execute("CREATE TABLE local_exact_keys (key_id TEXT, binding BLOB NOT NULL, evidence_id TEXT) STRICT")
+            copy.executemany("INSERT INTO local_exact_keys VALUES (?,?,?)", before)
+        assert copy.execute("SELECT * FROM local_exact_keys").fetchall() == before
+        with pytest.raises(ContentUnavailable, match="provider schema does not match"):
+            _restore_provider_digest(backup, provider_instance_id=instance)
+
+
 def _race_activation(path, public_bytes, manifest, ready, start, queue):
     register = _register(path, public_bytes)
     ready.set()
