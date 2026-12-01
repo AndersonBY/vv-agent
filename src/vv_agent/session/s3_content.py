@@ -109,10 +109,11 @@ class S3CiphertextStore:
         *,
         deadline_ns: int,
         clock_ns: Callable[[], int],
-    ) -> None:
+    ) -> tuple[Allocation, ...]:
         issuer, journal = self._issuer, self._journal
         if issuer is None or not issuer.policy_managed or not isinstance(journal, SQLiteAllocationJournal):
             raise ContentUnavailable("external allocation inventory requires its SQLite journal")
+        issuer.recover_open_confirmation(journal, deadline_ns=self._transport_deadline(deadline_ns, clock_ns))
         allocations = journal.scoped_allocations(tenant_id, (session_id,))
         if any(
             entry.owner is None
@@ -136,6 +137,30 @@ class S3CiphertextStore:
         issuer.require_retired_inventory(
             tenant_id, session_id, allocations, deadline_ns=self._transport_deadline(deadline_ns, clock_ns)
         )
+        return allocations
+
+    def _erase_retired_inventory(
+        self,
+        allocations: tuple[Allocation, ...],
+        *,
+        check_fence: Callable[[], None],
+        deadline_ns: int,
+        clock_ns: Callable[[], int],
+    ) -> None:
+        issuer, journal = self._issuer, self._journal
+        assert issuer is not None and isinstance(journal, SQLiteAllocationJournal)
+        self._require_unversioned(self._transport_deadline(deadline_ns, clock_ns))
+        for allocation in allocations:
+            check_fence()
+            if allocation.delete_confirmed:
+                continue
+            claim = journal.claim_bound(allocation)
+            if claim is None:
+                raise ContentUnavailable("retired allocation could not obtain its exact cleanup claim")
+            self._require_cleanup_claim(claim, check_fence)
+            issuer.erase_retired_object(claim.allocation_id, deadline_ns=self._transport_deadline(deadline_ns, clock_ns))
+            check_fence()
+            journal.confirm_bound_delete(claim)
 
     @staticmethod
     def _transport_deadline(deadline_ns: int | None, clock_ns: Callable[[], int]) -> int:
@@ -232,6 +257,8 @@ class S3CiphertextStore:
         check_fence()
         issuer = self._issuer
         try:
+            if issuer is not None and issuer.policy_managed and isinstance(self._journal, SQLiteAllocationJournal):
+                issuer.recover_open_confirmation(self._journal, deadline_ns=transport_deadline_ns)
             allocation_id = secrets.token_bytes(32) if issuer is None else issuer.issue(deadline_ns=transport_deadline_ns)
         except ContentUnavailable:
             raise CiphertextTemporarilyUnavailable("external ciphertext address issuer is unavailable") from None

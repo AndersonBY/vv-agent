@@ -343,5 +343,5 @@ class _SQLiteObjectContent(_ObjectContent[_SQLiteContentJournal]):
 
     def retire_root_key(
         self, provider: KeyProvider, tenant_id: str, session_id: str, key_id: str, *, check_fence: Callable[[], None]
-    ) -> None:
-        self._retire_root_key(provider, tenant_id, session_id, key_id, journal=self.journal, check_fence=check_fence)
+    ) -> KeyIntent:
+        return self._retire_root_key(provider, tenant_id, session_id, key_id, journal=self.journal, check_fence=check_fence)

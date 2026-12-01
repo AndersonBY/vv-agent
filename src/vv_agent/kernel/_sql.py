@@ -102,6 +102,7 @@ class _RoutingCache:
 class _TransactionState:
     depth: int = 0
     epoch: int = 0
+    commit_fence: Callable[[], None] | None = None
 
 
 class InputAdmissionProofError(Conflict):
@@ -1846,7 +1847,10 @@ class SQLStore:
         with self._transaction() as owns_commit:
             tx = SQLSessionTx(self, owns_commit=owns_commit)
             yield tx
-            tx._finalize_lease_fence()
+            self._finalize_transaction(tx)
+
+    def _finalize_transaction(self, tx: SQLSessionTx) -> None:
+        tx._finalize_lease_fence()
 
     def _lock(self, session_id: str) -> tuple[Any, ...]:
         return self._session_row(session_id, for_update=True)

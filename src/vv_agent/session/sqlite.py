@@ -5,8 +5,11 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 
+from vv_agent.kernel._allocation_journal import _require_id
 from vv_agent.kernel._content import ContentCleanupUnavailable, ContentUnavailable, KeyProvider
 from vv_agent.kernel._external_content import _SQLiteObjectContent
 from vv_agent.kernel._sql import SQLSessionTx, _TenantSQLStore
@@ -20,9 +23,14 @@ from ._sqlite_allocation_issuer import _SQLiteAllocationIssuer
 from ._sqlite_allocation_journal import SQLiteAllocationJournal
 from .content_store import AESGCMCipher, LocalKeyProvider
 from .reducer import Fold
-from .s3_content import S3CiphertextStore, _allocation_root
+from .s3_content import _LOCATOR_VERSION, S3CiphertextStore, _allocation_root
 from .sql import SQLStore
 from .timing import Clock, SystemClock
+
+
+@dataclass(slots=True)
+class _PrimaryImageCache:
+    snapshot: tuple[tuple[int, int], bytes] | None = None
 
 
 class SQLiteStore(CoreSQLiteStore, SQLStore):
@@ -34,6 +42,8 @@ class SQLiteStore(CoreSQLiteStore, SQLStore):
         busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
         heartbeat_busy_timeout_ms: int = DEFAULT_HEARTBEAT_BUSY_TIMEOUT_MS,
     ):
+        self._current_issuer: _SQLiteAllocationIssuer | None = None
+        self._primary_image = _PrimaryImageCache()
         super().__init__(
             path,
             fold_factory=Fold,
@@ -41,6 +51,68 @@ class SQLiteStore(CoreSQLiteStore, SQLStore):
             busy_timeout_ms=busy_timeout_ms,
             heartbeat_busy_timeout_ms=heartbeat_busy_timeout_ms,
         )
+
+    def _primary_digest(self) -> bytes:
+        return sha256(self.connection.serialize()).digest()
+
+    def _primary_image_stamp(self) -> tuple[int, int]:
+        (version,) = self.connection.execute("PRAGMA data_version").fetchone()
+        return version, self.connection.total_changes
+
+    def _current_primary_digest(self, stamp: tuple[int, int]) -> bytes:
+        cached = self._primary_image.snapshot
+        if cached is not None and cached[0] == stamp:
+            return cached[1]
+        digest = self._primary_digest()
+        self._primary_image.snapshot = (stamp, digest)
+        return digest
+
+    def _finalize_transaction(self, tx: SQLSessionTx) -> None:
+        if self._current_issuer is not None and tx._owns_commit:
+            self._transaction_state.commit_fence = tx._finalize_lease_fence
+        else:
+            super()._finalize_transaction(tx)
+
+    @contextmanager
+    def _transaction(self) -> Iterator[bool]:
+        issuer = self._current_issuer
+        if issuer is None:
+            with super()._transaction() as outer:
+                yield outer
+            return
+        path = Path(self.path)
+        previous = prepared = None
+        with self._connection_lock, issuer._primary_transactions:
+            if self._transaction_state.depth == 0 and self.connection.in_transaction:
+                raise ContentUnavailable("enrolled SQLite writes require a store-owned primary transaction")
+
+            def record_commit_dispatch() -> None:
+                if previous is not None and prepared is not None:
+                    issuer.mark_primary_commit(previous, prepared)
+
+            def settle_rollback() -> None:
+                if previous is not None and prepared is not None:
+                    if self._primary_digest() != previous:
+                        raise ContentUnavailable("rolled-back SQLite image did not match its prior checkpoint")
+                    issuer.discard_primary(previous, prepared)
+                    self._primary_image.snapshot = ((stamp[0], self.connection.total_changes), previous)
+
+            with super()._transaction(before_commit=record_commit_dispatch, after_rollback=settle_rollback) as outer:
+                if outer:
+                    stamp = self._primary_image_stamp()
+                    previous = self._current_primary_digest(stamp)
+                    issuer.verify_primary(path, previous)
+                yield outer
+                if outer and self.connection.total_changes != stamp[1]:
+                    assert previous is not None
+                    candidate = self._primary_digest()
+                    if candidate != previous:
+                        prepared = candidate
+                        issuer.prepare_primary(previous, candidate)
+            if previous is not None:
+                if prepared is not None:
+                    issuer.settle_primary(previous, prepared)
+                self._primary_image.snapshot = ((stamp[0], self.connection.total_changes), prepared or previous)
 
     @classmethod
     @contextmanager
@@ -62,15 +134,33 @@ class SQLiteStore(CoreSQLiteStore, SQLStore):
         ) as store:
             yield store
 
-    def _heartbeat_connection(self):
-        return self._inherit_runtime_configuration(
+    @contextmanager
+    def _configured_connection(self, *, busy_timeout_ms: int) -> Iterator[SQLiteStore]:
+        with self._inherit_runtime_configuration(
             SQLiteStore.standalone(
                 self.path,
                 clock=self.clock,
-                busy_timeout_ms=self.heartbeat_busy_timeout_ms,
+                busy_timeout_ms=busy_timeout_ms,
                 heartbeat_busy_timeout_ms=self.heartbeat_busy_timeout_ms,
             )
-        )
+        ) as store:
+            assert isinstance(store, SQLiteStore)
+            store._current_issuer = self._current_issuer
+            yield store
+
+    def _heartbeat_connection(self):
+        return self._configured_connection(busy_timeout_ms=self.heartbeat_busy_timeout_ms)
+
+    def drive_store_factory(self):
+        if self._current_issuer is None:
+            return super().drive_store_factory()
+
+        @contextmanager
+        def open_store():
+            with self._configured_connection(busy_timeout_ms=self.busy_timeout_ms) as store:
+                yield store if self.claims_all_tenants else store.for_tenant(self.tenant_id)
+
+        return open_store
 
     @classmethod
     @contextmanager
@@ -127,6 +217,7 @@ class SQLiteStore(CoreSQLiteStore, SQLStore):
                     policy=(
                         None if allocation_policy_transport is None else _S3AllocationPolicy(allocation_policy_transport, bucket)
                     ),
+                    sqlite_primary=allocation_policy_transport is not None,
                 )
             objects = _SQLiteObjectContent(
                 journal,
@@ -136,14 +227,88 @@ class SQLiteStore(CoreSQLiteStore, SQLStore):
             )
             if provision:
                 store._provision_object_content(lambda database_id: objects.verify_installation(database_id, key_provider))
-            bind_content_runtime(store, key_provider=key_provider, cipher=AESGCMCipher(), _object_content=objects)
-            yield store
+            if issuer is not None and issuer.policy_managed:
+                initial = store._current_primary_digest(store._primary_image_stamp())
+                with issuer.activate_primary(Path(path), initial, provision=provision):
+                    store._current_issuer = issuer
+                    bind_content_runtime(store, key_provider=key_provider, cipher=AESGCMCipher(), _object_content=objects)
+                    yield store
+            else:
+                bind_content_runtime(store, key_provider=key_provider, cipher=AESGCMCipher(), _object_content=objects)
+                yield store
 
     def collect_unbound_s3_reservations(self, *, limit: int = 8, after: tuple[int, bytes] = (0, b"")) -> tuple[int, bytes] | None:
         """Reject cleanup until current ownership can be verified independently."""
         if type(limit) is not int or not 1 <= limit <= 64:
             raise ValueError("S3 reservation cleanup limit must be between 1 and 64")
         raise ContentCleanupUnavailable("S3 reservation cleanup requires independent current ownership evidence")
+
+    def collect_s3_orphan(self, tenant_id: str, allocation_id: bytes) -> bool:
+        """Reclaim one expired confirmed upload for an active root of this enrolled primary."""
+        from vv_agent.kernel._content_runtime import _verify_content_binding, content_runtime_binding_for
+
+        _require_id(allocation_id)
+        issuer = self._current_issuer
+        binding = content_runtime_binding_for(self)
+        objects = binding._object_content if binding is not None else None
+        if issuer is None or binding is None or not isinstance(objects, _SQLiteObjectContent):
+            raise ContentCleanupUnavailable("orphan collection requires the active enrolled SQLite primary")
+        journal, adapter = objects.journal, objects.objects
+        if (
+            not isinstance(journal, SQLiteAllocationJournal)
+            or not isinstance(adapter, S3CiphertextStore)
+            or adapter._issuer is not issuer
+        ):
+            raise ContentCleanupUnavailable("orphan collection requires the enrolled SQLite object binding")
+
+        with self.atomic() as tx:
+            self._require_content_write_fence(tx)
+            _verify_content_binding(self, binding)
+            candidate = journal.expired_confirmed_bound(allocation_id)
+            owner = candidate.owner if candidate is not None else None
+            if candidate is None or owner is None or owner.tenant_id != tenant_id:
+                return False
+            scope = (tenant_id, owner.session_id)
+            if owner.admission_session_id != owner.session_id or owner.admission_id != "session/create":
+                return False
+            if self._rows(
+                "SELECT k.key_id,k.state,s.deletion_state,s.parent_session_id FROM sk_session_key k "
+                "JOIN sk_session s ON s.tenant_id=k.tenant_id AND s.session_id=k.session_id "
+                "WHERE k.tenant_id=%s AND k.session_id=%s",
+                scope,
+            ) != [(owner.key_id, "active", "live", None)]:
+                return False
+            if self._rows(
+                "SELECT 1 FROM sk_content WHERE object_locator=%s OR (tenant_id=%s AND session_id=%s AND content_id=%s) LIMIT 1",
+                (_LOCATOR_VERSION + allocation_id, *scope, owner.content_id),
+            ):
+                return False
+            clock = self.clock.monotonic_ns
+            tx._bind_persistence_deadline(clock() + 5_000_000_000, clock)
+            with tx._external_call_budget(reserve_ns=250_000_000) as (deadline, deadline_clock):
+                transport_deadline = adapter._transport_deadline(deadline, deadline_clock)
+                try:
+                    absent = issuer.require_retired_allocation(candidate, deadline_ns=transport_deadline)
+                except ContentUnavailable as exc:
+                    raise ContentCleanupUnavailable("S3 orphan deletion could not verify the retired write grant") from exc
+                tx._check_external_budget(deadline, deadline_clock)
+                if candidate.delete_confirmed:
+                    if not absent:
+                        raise ContentCleanupUnavailable("orphan deletion lacks its independent absence receipt")
+                    return True
+                claim = journal.claim_bound(candidate, require_expired_pin=True)
+                if claim is None:
+                    return False
+                if not absent:
+                    try:
+                        adapter._require_unversioned(transport_deadline)
+                        tx._check_external_budget(deadline, deadline_clock)
+                        issuer.erase_retired_object(allocation_id, deadline_ns=transport_deadline)
+                    except ContentUnavailable as exc:
+                        raise ContentCleanupUnavailable("S3 orphan deletion could not verify terminal storage evidence") from exc
+                tx._check_external_budget(deadline, deadline_clock)
+                journal.confirm_bound_delete(claim)
+            return True
 
 
 class SQLiteContentStore(CoreSQLiteContentStore):
