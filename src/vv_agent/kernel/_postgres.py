@@ -641,6 +641,7 @@ class PostgresStore(SQLStore):
         "WHERE required.value NOT IN (SELECT jsonb_array_elements_text(%s::jsonb)))"
     )
     clock_sql = CLOCK
+    _initial_object_pin: bool | None = None
 
     def __init__(
         self,
@@ -664,7 +665,15 @@ class PostgresStore(SQLStore):
         if _schema_status(connection) == "invalid":
             raise ValueError("unsupported PostgreSQL session schema version")
         installation = self._object_installation() if binding.mode != "unbound-internal" else None
-        self._object_content_pinned = installation is not None and installation[1] is not None
+        self._initial_object_pin = installation is not None and installation[1] is not None
+
+    @property
+    def _object_content_pinned(self) -> bool:
+        if self._initial_object_pin is not None:
+            return self._initial_object_pin
+        # Host subclasses may supply their own connection without calling this constructor.
+        installation = self._object_installation()
+        return installation is not None and installation[1] is not None
 
     @property
     def runtime_binding(self) -> RuntimeBinding:

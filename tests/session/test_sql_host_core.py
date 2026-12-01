@@ -7,6 +7,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from vv_agent.kernel import _driver_dispatch
+from vv_agent.kernel._content import ContentUnavailable
 from vv_agent.session import kernel
 from vv_agent.session.children import ChildSession, ChildTool, InvalidChildBatch
 from vv_agent.session.ledger import Ed25519LedgerSigner
@@ -46,6 +47,19 @@ def store(store):
 
 def rows(store, sid="s", kind=None):
     return [r for r in read_fixture_state(store, sid)[1] if kind is None or r.record.kind == kind]
+
+
+@pytest.mark.postgres
+def test_host_transaction_checks_its_current_object_binding(store):
+    host = HostPostgresStore(store.connection)
+    host.configure_input_admission(allow_unsigned=True)
+    with host.atomic():
+        pass
+    store.connection.execute("UPDATE sk_settings SET object_journal_binding=%s WHERE singleton=1", ("a" * 64,))
+    with pytest.raises(ContentUnavailable, match="fenced root publication"), host.atomic():
+        pytest.fail("object-backed host transaction opened without publication authority")
+    with pytest.raises(ContentUnavailable, match="worker activation"):
+        host.claim_runnable(owner="host", ttl_ms=1000, limit=1)
 
 
 @pytest.mark.postgres
