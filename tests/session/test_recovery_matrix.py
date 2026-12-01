@@ -42,6 +42,7 @@ from .helpers import (
 from .helpers import item as helper_item
 
 MODEL_USAGE = {"prompt_tokens": 12000, "completion_tokens": 300, "prompt_tokens_details": {"cached_tokens": 0}}
+WORKER_STARTUP_TIMEOUT = 45
 
 
 def runtime(database, steps, tools=(), **kwargs):
@@ -127,6 +128,7 @@ def worker(
     two_tools=False,
     stop_tool=None,
     retain_model=False,
+    signal_ready=False,
 ):
     provider = ControlledProvider(database, mode, idempotent=idempotent)
 
@@ -182,7 +184,14 @@ def worker(
         providers={} if long_tool else {"effect": provider},
     )
     try:
+        if signal_ready:
+            from vv_agent.memory.token_utils import count_messages_tokens
+
+            # Keep cold tokenizer and provider imports outside the leased fault window.
+            count_messages_tokens([{"role": "user", "content": "recovery worker warmup"}], model=rt.resolved.model_id)
         with open_store(database) as raw_store:
+            if signal_ready:
+                pipe.send(("ready", None))
             drive(wrap_fixture_store(raw_store), "s", runtime=rt)
         pipe.send(("done", None))
     except LeaseLost:
@@ -930,8 +939,9 @@ def test_late_first_model_result_respects_retry_dispatch_boundary(store, databas
     provider = ControlledProvider(database)
     provider.install()
     start(store)
-    proc, pipe = spawn_worker(database, stop_point="after_external_call", stop_tool=False, retain_model=True)
+    proc, pipe = spawn_worker(database, stop_point="after_external_call", stop_tool=False, retain_model=True, signal_ready=True)
     try:
+        receive(pipe, "ready", WORKER_STARTUP_TIMEOUT)
         receive(pipe, "barrier")
         kill(proc, pipe, database)
         pushed = False
@@ -975,6 +985,7 @@ def test_late_first_model_result_respects_retry_dispatch_boundary(store, databas
     finally:
         if proc.is_alive():
             kill(proc, pipe, database)
+        pipe.close()
 
 
 @pytest.mark.persistent_store
