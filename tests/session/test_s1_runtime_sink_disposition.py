@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import logging
 import tempfile
+from collections.abc import Iterator
 from contextlib import ExitStack, closing
 from pathlib import Path
+from typing import Never
 from unittest.mock import patch
 
 import pytest
@@ -23,7 +25,9 @@ from vv_agent import (
     function_tool,
 )
 from vv_agent.kernel._content import ExportContentMode, Principal
+from vv_agent.llm.base import LlmRequest
 from vv_agent.llm.errors import ModelRequestRejected
+from vv_agent.llm.scripted import ScriptStep
 from vv_agent.session.content_store import LocalKeyProvider
 from vv_agent.session.export import export_session
 from vv_agent.session.sqlite import SQLiteStore
@@ -96,13 +100,13 @@ def test_s1_real_driver_content_disposition(store, tmp_path: Path, monkeypatch, 
     def produce_workspace_artifact() -> str:
         return PRODUCT_TEXT
 
-    def reject_request(_request):
+    def reject_request(_request: LlmRequest) -> Never:
         try:
             raise ValueError(MARKERS["model_cause"])
         except ValueError as exc:
             raise ModelRequestRejected(400, MARKERS["model_error"]) from exc
 
-    primary_steps = iter(
+    primary_steps: Iterator[ScriptStep] = iter(
         [
             reject_request,
             LLMResponse("", [ToolCall("guarded", MARKERS["tool_name"], {"value": MARKERS["tool_args"]})]),
@@ -112,11 +116,11 @@ def test_s1_real_driver_content_disposition(store, tmp_path: Path, monkeypatch, 
         ]
     )
 
-    def scripted_model(request):
+    def scripted_model(request: LlmRequest) -> LLMResponse:
         if request.metadata["purpose"] == "session_memory":
             return LLMResponse(json.dumps([{"category": "key_fact", "content": MARKERS["memory"], "importance": 8}]))
         step = next(primary_steps)
-        return step(request) if callable(step) else step
+        return step if isinstance(step, LLMResponse) else step(request)
 
     trace_path = tmp_path / "telemetry.jsonl"
     exporter = JsonlTraceExporter(trace_path)
