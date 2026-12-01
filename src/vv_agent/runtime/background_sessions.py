@@ -6,10 +6,9 @@ import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from threading import Event, RLock, Thread
+from threading import Event, Lock, Thread
 from typing import TYPE_CHECKING, Any
 
-from vv_agent.runtime.local_environment import ExecutionEnvironmentPort, LocalEnvironment
 from vv_agent.runtime.processes import (
     kill_process_tree,
     process_tree_is_running,
@@ -18,13 +17,6 @@ from vv_agent.runtime.processes import (
     start_captured_process,
 )
 from vv_agent.runtime.shell import prepare_shell_execution
-from vv_agent.session.environments import (
-    InvalidLookupBinding,
-    LookupBinding,
-    LookupStatus,
-    ProviderLookupResult,
-)
-from vv_agent.session.providers import Accepted, Definitive, Unknown
 from vv_agent.types import ToolArtifactRef
 from vv_agent.workspace.artifacts import (
     BoundedTextPreview,
@@ -38,12 +30,6 @@ if TYPE_CHECKING:
 _WATCH_POLL_INTERVAL_SECONDS = 0.05
 _TERMINAL_STATUSES = frozenset({"completed", "failed", "timeout", "stopped"})
 BackgroundSessionListener = Callable[[dict[str, Any]], None]
-
-
-class BackgroundExecutionConflict(InvalidLookupBinding):
-    """An idempotency key is already bound to a different execution identity."""
-
-    code = "background_execution_conflict"
 
 
 @dataclass(slots=True)
@@ -71,89 +57,16 @@ class _SessionState:
     artifact_backend: WorkspaceBackend | None = None
     artifact_task_id: str = ""
     artifact_tool_call_id: str = ""
-    execution_id: str | None = None
-    command_digest: str | None = None
-    idempotency_key: str | None = None
-    binding: LookupBinding | None = None
-    lookup_evidence: tuple[str, ...] = ()
-    lock: Any = field(default_factory=RLock)
+    lock: Any = field(default_factory=Lock)
     done: Event = field(default_factory=Event)
 
 
 class BackgroundSessionManager:
     """Process-local handles. Tool access is checked before touching a session."""
 
-    def __init__(self, environment: ExecutionEnvironmentPort | None = None) -> None:
+    def __init__(self) -> None:
         self._sessions: dict[str, _SessionState] = {}
-        self._identity_sessions: dict[tuple[str, str], str] = {}
-        self._lock = RLock()
-        self._environment = environment or LocalEnvironment(process_starter=start_captured_process)
-
-    @staticmethod
-    def _new_session_id() -> str:
-        return f"bg_{uuid.uuid4().hex[:12]}"
-
-    @staticmethod
-    def _stable_binding_fields(binding: LookupBinding) -> tuple[Any, ...]:
-        """Return the operation binding that must remain immutable across attempts."""
-        return (
-            binding.tenant_id,
-            binding.session_id,
-            binding.operation_id,
-            binding.idempotency_key,
-            binding.execution_id,
-            binding.command_digest,
-            binding.environment_id,
-            binding.generation,
-            binding.provider_id,
-        )
-
-    @staticmethod
-    def _require_binding(binding: object) -> LookupBinding:
-        if not isinstance(binding, LookupBinding):
-            raise InvalidLookupBinding("binding must be a frozen LookupBinding")
-        return binding
-
-    def _validate_binding(self, binding: LookupBinding) -> None:
-        binding = self._require_binding(binding)
-        capabilities = self._environment.capabilities
-        if binding.environment_id != capabilities.environment_id or binding.generation != capabilities.generation:
-            raise InvalidLookupBinding("lookup binding does not match the manager environment")
-        if binding.provider_id != self._environment.provider_id:
-            raise InvalidLookupBinding("lookup binding does not match the manager provider")
-
-    def _existing_session_id_locked(self, binding: LookupBinding) -> str | None:
-        key = (binding.tenant_id, binding.idempotency_key)
-        session_id = self._identity_sessions.get(key)
-        if session_id is None:
-            return None
-        session = self._sessions.get(session_id)
-        if session is None:
-            raise BackgroundExecutionConflict(
-                "execution identity conflicts with lost process-local session state; refusing to start another process"
-            )
-        if session.binding is None or self._stable_binding_fields(session.binding) != self._stable_binding_fields(binding):
-            raise BackgroundExecutionConflict("idempotency key is already bound to a different command or environment identity")
-        return session_id
-
-    @staticmethod
-    def _cleanup_rejected_process(process: subprocess.Popen[str], output_path: Path) -> str | None:
-        try:
-            stopped = kill_process_tree(process)
-        except Exception as exc:
-            return str(exc) or type(exc).__name__
-        if not stopped:
-            return "kill_process_tree did not confirm process-tree termination"
-        remove_captured_output(output_path)
-        return None
-
-    def _rollback_session_locked(self, session_id: str, session: _SessionState) -> None:
-        if self._sessions.get(session_id) is session:
-            del self._sessions[session_id]
-        if session.binding is not None:
-            identity_key = (session.binding.tenant_id, session.binding.idempotency_key)
-            if self._identity_sessions.get(identity_key) == session_id:
-                del self._identity_sessions[identity_key]
+        self._lock = Lock()
 
     def _register_session(
         self,
@@ -170,14 +83,10 @@ class BackgroundSessionManager:
         artifact_backend: WorkspaceBackend | None = None,
         artifact_task_id: str = "",
         artifact_tool_call_id: str = "",
-        binding: LookupBinding | None = None,
-        session_id: str | None = None,
     ) -> str:
         if timeout_seconds is not None and (type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 86400):
             raise ValueError("timeout_seconds must be an integer from 1 through 86400")
-        if binding is not None:
-            binding = self._require_binding(binding)
-        session_id = self._new_session_id() if session_id is None else session_id
+        session_id = f"bg_{uuid.uuid4().hex[:12]}"
         session = _SessionState(
             session_id=session_id,
             command=command,
@@ -192,59 +101,22 @@ class BackgroundSessionManager:
             artifact_backend=artifact_backend,
             artifact_task_id=artifact_task_id,
             artifact_tool_call_id=artifact_tool_call_id,
-            execution_id=None if binding is None else binding.execution_id,
-            command_digest=None if binding is None else binding.command_digest,
-            idempotency_key=None if binding is None else binding.idempotency_key,
-            binding=binding,
         )
         with self._lock:
-            if binding is not None:
-                identity_key = (binding.tenant_id, binding.idempotency_key)
-                existing_session_id = self._identity_sessions.get(identity_key)
-                if existing_session_id is not None:
-                    existing = self._sessions.get(existing_session_id)
-                    if existing is None:
-                        conflict = BackgroundExecutionConflict(
-                            "execution identity conflicts with lost process-local session state; "
-                            "refusing to adopt another process"
-                        )
-                    elif existing.binding is None or self._stable_binding_fields(existing.binding) != self._stable_binding_fields(
-                        binding
-                    ):
-                        conflict = BackgroundExecutionConflict(
-                            "idempotency key is already bound to a different command or environment identity"
-                        )
-                        if existing.process is process:
-                            raise conflict
-                    elif existing.process is process:
-                        return existing_session_id
-                    else:
-                        conflict = BackgroundExecutionConflict("execution identity is already owned by a different process")
-
-                    cleanup_error = self._cleanup_rejected_process(process, output_path)
-                    if cleanup_error is not None:
-                        raise BackgroundExecutionConflict(
-                            f"{conflict}; rejected process cleanup failed: {cleanup_error}"
-                        ) from conflict
-                    raise conflict
-                try:
-                    self._validate_binding(binding)
-                except Exception as exc:
-                    cleanup_error = self._cleanup_rejected_process(process, output_path)
-                    if cleanup_error is not None:
-                        raise RuntimeError(f"binding validation failed and process cleanup failed: {cleanup_error}") from exc
-                    raise
             self._sessions[session_id] = session
-            if binding is not None:
-                self._identity_sessions[(binding.tenant_id, binding.idempotency_key)] = session_id
+        try:
+            self._start_watch_thread(session_id)
+        except Exception as exc:
+            with self._lock:
+                del self._sessions[session_id]
             try:
-                self._start_watch_thread(session_id)
-            except Exception as exc:
-                self._rollback_session_locked(session_id, session)
-                cleanup_error = self._cleanup_rejected_process(process, output_path)
-                if cleanup_error is not None:
-                    raise RuntimeError(f"background watcher failed to start and process cleanup failed: {cleanup_error}") from exc
-                raise
+                cleaned = kill_process_tree(process)
+            except Exception as cleanup_error:
+                raise RuntimeError("background watcher failed to start and process cleanup failed") from cleanup_error
+            if not cleaned:
+                raise RuntimeError("background watcher failed to start and process termination is unconfirmed") from exc
+            remove_captured_output(output_path)
+            raise
         return session_id
 
     def start(
@@ -263,12 +135,9 @@ class BackgroundSessionManager:
         artifact_backend: WorkspaceBackend | None = None,
         artifact_task_id: str = "",
         artifact_tool_call_id: str = "",
-        binding: LookupBinding | None = None,
     ) -> str:
         if timeout_seconds is not None and (type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 86400):
             raise ValueError("timeout_seconds must be an integer from 1 through 86400")
-        if binding is not None:
-            binding = self._require_binding(binding)
         shell_command, prepared_stdin = prepare_shell_execution(
             command,
             auto_confirm=auto_confirm,
@@ -276,41 +145,7 @@ class BackgroundSessionManager:
             shell=shell,
             windows_shell_priority=windows_shell_priority,
         )
-        if binding is not None:
-            # Reserve the logical execution before process creation so concurrent
-            # duplicate starts cannot spawn a second process.
-            with self._lock:
-                existing_session_id = self._existing_session_id_locked(binding)
-                if existing_session_id is not None:
-                    return existing_session_id
-                self._validate_binding(binding)
-                expected_capabilities = self._environment.capabilities
-                started = self._environment.start_process(
-                    shell_command,
-                    cwd=cwd,
-                    stdin_text=prepared_stdin,
-                    env=env,
-                    expected_capabilities=expected_capabilities,
-                    expected_environment_id=binding.environment_id,
-                    expected_generation=binding.generation,
-                )
-                return self._register_session(
-                    command=command,
-                    cwd=cwd,
-                    timeout_seconds=timeout_seconds,
-                    process=started.process,
-                    output_path=started.output_path,
-                    shell=shell,
-                    started_at=started.started_at,
-                    owner_task_id=owner_task_id,
-                    owner_workspace=owner_workspace,
-                    artifact_backend=artifact_backend,
-                    artifact_task_id=artifact_task_id,
-                    artifact_tool_call_id=artifact_tool_call_id,
-                    binding=binding,
-                    session_id=self._new_session_id(),
-                )
-        started = self._environment.start_process(shell_command, cwd=cwd, stdin_text=prepared_stdin, env=env)
+        started = start_captured_process(shell_command, cwd=cwd, stdin_text=prepared_stdin, env=env)
         return self.adopt_running_process(
             command=command,
             cwd=cwd,
@@ -341,7 +176,6 @@ class BackgroundSessionManager:
         artifact_backend: WorkspaceBackend | None = None,
         artifact_task_id: str = "",
         artifact_tool_call_id: str = "",
-        binding: LookupBinding | None = None,
     ) -> str:
         return self._register_session(
             command=command,
@@ -356,101 +190,7 @@ class BackgroundSessionManager:
             artifact_backend=artifact_backend,
             artifact_task_id=artifact_task_id,
             artifact_tool_call_id=artifact_tool_call_id,
-            binding=binding,
         )
-
-    def lookup(
-        self,
-        execution_id: str,
-        binding: LookupBinding,
-        *,
-        feature_level: int = 1,
-    ) -> ProviderLookupResult:
-        """Look up one trusted local execution without adopting a process by PID."""
-        self._validate_binding(binding)
-        if binding.execution_id != execution_id:
-            raise InvalidLookupBinding("execution_id does not match the authenticated lookup binding")
-        with self._lock:
-            session_id = self._identity_sessions.get((binding.tenant_id, binding.idempotency_key))
-        if session_id is None:
-            return ProviderLookupResult(
-                binding,
-                LookupStatus.UNKNOWN,
-                Unknown("process-local execution registry is unavailable"),
-                ("process-local:registry-unavailable",),
-                feature_level=feature_level,
-            )
-        session = self._get(session_id)
-        if session is None:
-            return ProviderLookupResult(
-                binding,
-                LookupStatus.UNKNOWN,
-                Unknown("process-local execution state is unavailable"),
-                ("process-local:session-missing",),
-                feature_level=feature_level,
-            )
-        if session.binding is None or self._stable_binding_fields(session.binding) != self._stable_binding_fields(binding):
-            raise InvalidLookupBinding("lookup binding does not match the committed execution binding")
-        with session.lock:
-            self._advance(session)
-            if session.status == "running":
-                status = LookupStatus.RUNNING
-                evidence = (f"process-local:{session_id}:running",)
-                session.lookup_evidence = evidence
-                outcome = Accepted(self._accepted_handle(session_id, binding, evidence, feature_level))
-            elif session.status in _TERMINAL_STATUSES:
-                observation = replace(session)
-                from vv_agent.tools.handlers.background import background_command_result
-
-                result = background_command_result(self._snapshot(observation))
-                result.tool_call_id = observation.artifact_tool_call_id
-                status = LookupStatus.EXITED
-                accepted_handle = self._accepted_handle(
-                    session_id,
-                    binding,
-                    (f"process-local:{session_id}:running",),
-                    feature_level,
-                )
-                accepted_evidence = tuple(accepted_handle["evidence"])
-                retained_evidence = session.lookup_evidence or accepted_evidence
-                evidence = tuple(dict.fromkeys((*retained_evidence, f"process-local:{session_id}:terminal")))
-                outcome = Definitive(
-                    result=result.to_dict(),
-                    evidence=evidence,
-                    usage={},
-                )
-            else:
-                status = LookupStatus.UNKNOWN
-                outcome = Unknown("process status does not prove a running or terminal execution")
-                evidence = (f"process-local:{session_id}:{session.status}",)
-        return ProviderLookupResult(binding, status, outcome, evidence, feature_level=feature_level)
-
-    @staticmethod
-    def _accepted_handle(
-        session_id: str,
-        binding: LookupBinding,
-        evidence: tuple[str, ...],
-        feature_level: int,
-    ) -> dict[str, Any]:
-        handle = {
-            "kind": "provider",
-            "provider": binding.provider_id,
-            "job_id": session_id,
-            "operation_id": binding.operation_id,
-            "attempt": binding.attempt,
-            "request_digest": binding.request_digest,
-            "execution_id": binding.execution_id,
-            "command_digest": binding.command_digest,
-            "environment_id": binding.environment_id,
-            "generation": binding.generation,
-            "query_ref": f"process-local:{session_id}:check",
-            "cancel_ref": f"process-local:{session_id}:stop",
-            "evidence": list(evidence),
-        }
-        if feature_level != 3:
-            for field_name in ("execution_id", "command_digest", "environment_id", "generation"):
-                handle.pop(field_name)
-        return handle
 
     def _get(self, session_id: str) -> _SessionState | None:
         with self._lock:

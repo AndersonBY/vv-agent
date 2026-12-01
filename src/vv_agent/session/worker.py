@@ -12,6 +12,7 @@ from time import monotonic
 from typing import Protocol
 from uuid import uuid4
 
+from vv_agent.kernel._sql import MAX_WORKER_FEATURE_LEVEL, UnsupportedFeatureLevel
 from vv_agent.kernel._store import ProjectionConsumers, WorkKind
 
 from .store import Lease, LeaseLost, SessionStore
@@ -46,6 +47,12 @@ class WorkerSupport:
     handler_versions: tuple[str, ...] = ("1",)
     capabilities: tuple[str, ...] = ()
     all_tenants: bool = False
+
+    def __post_init__(self) -> None:
+        if type(self.level) is not int or self.level < 1:
+            raise ValueError("worker level must be a positive integer")
+        if self.level > MAX_WORKER_FEATURE_LEVEL:
+            raise UnsupportedFeatureLevel(f"worker feature level {self.level} exceeds supported level {MAX_WORKER_FEATURE_LEVEL}")
 
 
 @dataclass(frozen=True, slots=True)

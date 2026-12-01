@@ -24,13 +24,11 @@ from vv_agent.model import ScriptedModelProvider
 from vv_agent.run_handle import RunHandle
 from vv_agent.session.bindings import MissingHostBinding
 from vv_agent.session.children import ChildSession, InvalidChildBatch
-from vv_agent.session.content_runtime import bind_content_key_provider
+from vv_agent.session.content_runtime import SessionContentWriter, bind_content_key_provider
 from vv_agent.session.content_store import LocalKeyProvider
 from vv_agent.session.deletion import SessionDeletionStore
-from vv_agent.session.environments import EnvironmentCapabilities, IsolationMode, NetworkMode
 from vv_agent.session.records import InboxItem, SessionSpec
 from vv_agent.session.runtime import (
-    TrustedEnvironmentBinding,
     static_session_requirements,
     static_worker_supports,
 )
@@ -46,6 +44,7 @@ from .helpers import (
     content_ref,
     create_fixture_session,
     fixture_key_provider,
+    push_fixture_input,
     record,
     wrap_fixture_store,
 )
@@ -64,28 +63,6 @@ class _HostAdapter:
 
     def execute(self, sql: str, params: tuple[object, ...] = ()) -> None:
         self.store._rows(sql, params)
-
-
-def _trusted_environment_binding() -> TrustedEnvironmentBinding:
-    return TrustedEnvironmentBinding(
-        capabilities=EnvironmentCapabilities.create(
-            environment_id="environment/level-three-child-parent",
-            generation=1,
-            isolation=IsolationMode.CONTAINER,
-            network=NetworkMode.NONE,
-            enforces_network_policy=True,
-            enforces_resource_limits=True,
-            persistent=False,
-            environment_capabilities=("command.execute",),
-            network_policy_ref_digest="1" * 64,
-            isolation_policy_ref_digest="2" * 64,
-        ),
-        descriptor={"provider": "test-host", "workspace": "workspace"},
-        operational_policy={
-            "network_policy_digest": "3" * 64,
-            "isolation_policy_digest": "4" * 64,
-        },
-    )
 
 
 def _wait_for(predicate, timeout: float = 8.0) -> None:
@@ -262,45 +239,38 @@ def test_persisted_bootstrap_level_never_raises_worker_feature_level(tmp_path: P
         producer_store._rows("UPDATE sk_settings SET write_level=3 WHERE singleton=1")
         consumer_store = stack.enter_context(SQLiteStore.standalone(str(database)))
         consumer_store.configure_input_admission(allow_unsigned=True)
-        explicit_store = stack.enter_context(SQLiteStore.standalone(str(database)))
-        explicit_store.configure_input_admission(allow_unsigned=True)
 
         def unexpected_factory(*_args):
             factory_calls.append(object())
             raise AssertionError("incompatible format must not construct a Runtime")
 
-        producer = SessionDriver(
-            store=producer_store,
-            content_key_provider=key_provider,
-            worker_level=3,
-        )
-        producer._configure_static_worker(
-            level=3,
-            capabilities=static_worker_supports(agent, config, resolved=None),
-            requirements=raised_bootstrap,
-        )
         consumer = SessionDriver(
             store=consumer_store,
             content_key_provider=key_provider,
             worker_level=2,
             runtime_factory=unexpected_factory,
         )
-        explicit = SessionDriver(
-            store=explicit_store,
-            content_key_provider=key_provider,
-            worker_level=3,
-            runtime_factory=unexpected_factory,
-        )
         try:
-            producer.create("format-bound", str(tmp_path))
+            producer = wrap_fixture_store(producer_store, key_provider)
+            with producer.atomic() as tx:
+                writer = SessionContentWriter.bind(tx, tenant_id=producer.tenant_id, session_id="format-bound")
+
+                def spec(content):
+                    actor, _ = content.service_principal("fixture/host")
+                    return SessionSpec(
+                        "format-bound",
+                        actor,
+                        content.put_json(str(tmp_path)).to_dict(),
+                        attributes={"seed": {"messages": [], "shared_state": {}}},
+                        bootstrap=raised_bootstrap.to_dict(),
+                        feature_level=2,
+                    )
+
+                writer.create_session(spec, consumers=("events",))
             producer_store.configure_reader(level=3)
-            created = producer.store.read("format-bound", limit=1).records[0].record
-            assert created.feature_level == 2
+            created = producer.read("format-bound", limit=1).records[0].record
             assert created._payload["bootstrap"]["level"] == 3
-            producer.push(
-                "format-bound",
-                InboxItem("format-3-input", "user", {"content": "go"}),
-            )
+            push_fixture_input(producer, "format-bound", InboxItem("format-3-input", "user", {"content": "go"}))
 
             assert consumer._worker.support.level == 2
             assert consumer._worker.support.handler_versions == ("1",)
@@ -328,32 +298,11 @@ def test_persisted_bootstrap_level_never_raises_worker_feature_level(tmp_path: P
             _, epoch, remaining_ms = consumer.store.lease_status("format-bound")
             assert epoch == 0 and remaining_ms == 0
 
-            explicit_store.configure_reader(level=3)
-            explicit._static_registration(
-                "format-bound",
-                agent,
-                config,
-                None,
-                handler_version="1",
-            )
-            assert explicit._worker.support.level == 3
-            claimed = explicit.store.claim_runnable(
-                owner="explicit-level-three-worker",
-                ttl_ms=10_000,
-                limit=1,
-                work_kinds=("drive",),
-                projection_consumers=(),
-            )
-            assert len(claimed) == 1 and claimed[0].lease is not None
-            assert explicit.store.release(claimed[0].lease)
-
             assert factory_calls == []
             assert model_calls == []
             assert tool_calls == []
         finally:
-            producer.close()
             consumer.close()
-            explicit.close()
 
 
 def test_static_requirements_resolve_model_without_constructing_client() -> None:
@@ -510,18 +459,17 @@ def test_runtime_factory_binds_host_admission_to_worker_transaction(tmp_path: Pa
             driver.close()
 
 
-def test_level_three_child_reconstruction_uses_host_factory_and_hook(tmp_path: Path) -> None:
+def test_level_two_child_reconstruction_uses_host_factory_and_hook(tmp_path: Path) -> None:
     key_provider = LocalKeyProvider(b"h" * 32)
     factory_calls: list[tuple[str, Any]] = []
     hook_calls: list[tuple[str, str]] = []
     holder: dict[str, SessionDriver] = {}
-    trusted_environment_binding = _trusted_environment_binding()
 
     with SQLiteStore.standalone(str(tmp_path / "child-hook.sqlite")) as store:
         store.configure_input_admission(allow_unsigned=True)
         store.install_schema()
-        store._rows("UPDATE sk_settings SET write_level=3 WHERE singleton=1")
-        store.configure_reader(level=3)
+        store._rows("UPDATE sk_settings SET write_level=2 WHERE singleton=1")
+        store.configure_reader(level=2)
 
         def host_hook(session_id: str):
             def hook(point: str, _record: Any) -> None:
@@ -537,11 +485,9 @@ def test_level_three_child_reconstruction_uses_host_factory_and_hook(tmp_path: P
                 task,
                 session_id=session_id,
                 store=drive_store,
-                handler_version="handler/v3",
+                handler_version="handler/v2",
             )
             runtime.hook = host_hook(session_id)
-            if session_id == "parent":
-                runtime.trusted_environment_binding = trusted_environment_binding
             return runtime
 
         provider = ScriptedModelProvider.new(
@@ -573,35 +519,35 @@ def test_level_three_child_reconstruction_uses_host_factory_and_hook(tmp_path: P
             agent,
             config,
             resolved=None,
-            handler_version="handler/v3",
+            handler_version="handler/v2",
         )
         driver = SessionDriver(
             store=store,
             content_key_provider=key_provider,
             runtime_factory=runtime_factory,
-            worker_level=3,
-            handler_versions=("handler/v3",),
+            worker_level=2,
+            handler_versions=("handler/v2",),
         )
         holder["driver"] = driver
         try:
             driver._configure_static_worker(
-                level=3,
+                level=2,
                 capabilities=static_worker_supports(agent, config, resolved=None),
                 requirements=SessionRequirements(
-                    level=3,
-                    handler_version="handler/v3",
+                    level=2,
+                    handler_version="handler/v2",
                     capabilities=static_requirements.capabilities,
                 ),
             )
             driver.create("parent", str(tmp_path), {"seed": {"messages": [], "shared_state": {}}})
             created = store.read("parent", limit=1).records[0].record
-            assert created._payload["bootstrap"]["level"] == 3
+            assert created._payload["bootstrap"]["level"] == 2
             handle = driver.start(
                 "parent",
                 agent,
                 config,
                 "go",
-                handler_version="handler/v3",
+                handler_version="handler/v2",
             )
             assert handle.result(timeout=8).final_output == "parent done"
 

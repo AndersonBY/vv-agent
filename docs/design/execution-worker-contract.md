@@ -1,6 +1,6 @@
 # Execution environments and workers
 
-Status: P1 review artifact. Some W3 command identity and lookup bindings, W4 worker/tick seams, and local process, container validation and remote HTTP seams are present in the current Python worktree. Full provider-backed container/remote execution, lookup-driven recovery, cross-worker acceptance, contract 41 adoption, and P1/P2/P3 completion remain open.
+Status: P1 review artifact. W3 implementation and producer test references below describe the separate preparation branch. The Python 0.40.0 release tree retains Contract 41 level-3 decoding and exercises worker routing and drive support through level 2. Formal W3 completion requires the acceptance evidence below.
 Authority: approved plan `vv-agent-trusted-distributed-harness-plan-2026-11-11.md` (2026-11-11 v3), sections 1.4, W1, W3, W4, W6a, W9 and 8.
 S1 contract baseline: `vv-agent` pins the published contract 41.0.0 snapshot through `contract.lock.json` (revision `65358c783d9ebf3ef3895e062e8bcf72861b2658`, fixture manifest SHA-256 `ed0a1ffb0514c535437d856ee9c5d4d79abc8b5f7ad82e12de9e79278b50fabf`). The release asset digest matches the lock. GitHub reports the release as mutable, and the central `support-matrix.json` still records Python adoption as `in-progress` with `verified_revision: null`. Rust remains frozen at contract 23 / 0.21.x.
 P1 verification baseline: the pre-S1 campaign ran `vv-agent` at `c7d3fbe` with canonical contract 39 at `ec154627` selected through `VV_AGENT_CONTRACT_SOURCE`. The historical worktree's vendored lock remains at contract 38.

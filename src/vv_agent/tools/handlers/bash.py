@@ -4,17 +4,11 @@ import os
 from typing import Any
 
 from vv_agent.runtime.background_sessions import background_session_manager
-from vv_agent.runtime.local_environment import (
-    LocalEnvironment,
-    LocalEnvironmentError,
-    expected_capabilities_for,
-    local_environment_for,
-)
 from vv_agent.runtime.processes import start_captured_process
 from vv_agent.runtime.shell import prepare_shell_execution
 from vv_agent.tools.base import ToolContext
 from vv_agent.tools.handlers.background import background_command_result
-from vv_agent.tools.handlers.common import builtin_error
+from vv_agent.tools.handlers.common import builtin_error, explicit_environment_requested
 from vv_agent.types import ToolExecutionResult
 
 _DANGEROUS_SNIPPETS = (
@@ -115,6 +109,8 @@ def _bounded_integer(raw: Any, name: str, minimum: int, maximum: int) -> int:
 
 
 def run_bash_command(context: ToolContext, arguments: dict[str, Any]) -> ToolExecutionResult:
+    if explicit_environment_requested(context):
+        return builtin_error("Execution environment bindings are unavailable", "local_environment_rejected")
     command = str(arguments.get("command", "")).strip()
     if not command:
         return builtin_error("`command` is required", "command_required")
@@ -152,19 +148,7 @@ def run_bash_command(context: ToolContext, arguments: dict[str, Any]) -> ToolExe
     except ValueError as exc:
         return builtin_error(str(exc), "invalid_shell_config")
     try:
-        environment = local_environment_for(
-            context,
-            default=LocalEnvironment(process_starter=start_captured_process),
-        )
-        started = environment.start_process(
-            shell_command,
-            cwd=exec_dir,
-            stdin_text=prepared_stdin,
-            env=_build_process_env(bash_env),
-            expected_capabilities=expected_capabilities_for(context),
-        )
-    except LocalEnvironmentError as exc:
-        return builtin_error(str(exc), exc.code)
+        started = start_captured_process(shell_command, cwd=exec_dir, stdin_text=prepared_stdin, env=_build_process_env(bash_env))
     except OSError as exc:
         return builtin_error(f"Failed to start {shell or 'shell'}: {exc}", "command_failed")
     session_id = background_session_manager.adopt_running_process(

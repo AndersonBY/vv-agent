@@ -13,16 +13,12 @@ from vv_agent import Agent, RunConfig
 from vv_agent.budget import RunBudgetLimits
 from vv_agent.llm.errors import ModelRequestRejected
 from vv_agent.runtime.cancellation import CancellationToken
-from vv_agent.runtime.remote_environment import RemoteBindingError, RemoteProtocolError
 from vv_agent.session import _recovery_phase, kernel
 from vv_agent.session.app_server import ThreadStatus, _KernelThreadStore, thread_status
 from vv_agent.session.content_runtime import durable_content_reader
 from vv_agent.session.delegation import ChildTasks
 from vv_agent.session.environments import (
     InvalidProviderLookupResult,
-    LookupBinding,
-    execution_id_for,
-    stable_operation_key,
 )
 from vv_agent.session.providers import Definitive, Outcome, ProviderResultInvalid, Unknown
 from vv_agent.session.records import InboxItem
@@ -416,8 +412,6 @@ def test_thread_invoker_preserves_worker_and_exception_receipts():
         TimeoutError("lookup timed out"),
         InvalidProviderLookupResult("invalid lookup"),
         ProviderResultInvalid(),
-        RemoteBindingError("binding generation does not match"),
-        RemoteProtocolError("invalid remote receipt"),
     ],
 )
 def test_provider_call_failures_pass_through_thread_and_catch_all_synchronous_invokers(error: Exception):
@@ -469,54 +463,6 @@ def _provider_host(provider, invoker):
     host = _recovery_phase._Host(SimpleNamespace(scope=scope))
     host.provider = provider
     return host
-
-
-def _provider_binding():
-    tenant_id, session_id, operation_id = "tenant-a", "session-a", "operation-a"
-    environment_id = "environment-a"
-    operation_key = stable_operation_key(session_id, operation_id)
-    return LookupBinding(
-        tenant_id=tenant_id,
-        session_id=session_id,
-        operation_id=operation_id,
-        attempt=1,
-        request_digest="1" * 64,
-        idempotency_key=operation_key,
-        execution_id=execution_id_for(tenant_id, environment_id, operation_key),
-        command_digest="2" * 64,
-        environment_id=environment_id,
-        generation=0,
-        provider_id="provider-a",
-    )
-
-
-@pytest.mark.parametrize("invoker_type", [ThreadInvoker, CatchAllSynchronousInvoker])
-def test_remote_binding_failures_have_invoker_independent_fail_closed_mapping(invoker_type):
-    failure = RemoteBindingError("binding generation does not match")
-
-    class FailingProvider:
-        def lookup(self, execution_id, binding):
-            del execution_id, binding
-            raise failure
-
-        def query(self, handle):
-            del handle
-            raise failure
-
-        def cancel(self, handle):
-            del handle
-            raise failure
-
-    host = _provider_host(FailingProvider(), invoker_type())
-
-    with pytest.raises(InvalidProviderLookupResult) as lookup:
-        host.handle(_recovery_phase.core.ProviderCall("lookup", _provider_binding(), 1))
-    assert lookup.value.__cause__ is failure
-
-    for method in ("query", "cancel"):
-        with pytest.raises(ProviderResultInvalid) as invalid:
-            host.handle(_recovery_phase.core.ProviderCall(method, {}, 1))
-        assert invalid.value.__cause__ is failure
 
 
 @pytest.mark.parametrize("invoker_type", [ThreadInvoker, CatchAllSynchronousInvoker])

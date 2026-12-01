@@ -222,7 +222,10 @@ convenience entry requires a CPU-only counter; the default SDK drives
 `extend_steps` outside core. Model execution and other SDK effects remain on
 the host side. Local public surfaces enter the kernel through `SessionDriver`
 and its `LocalWorker`. Worker support tags select sessions a worker is allowed
-to claim; they do not by themselves provide a remote execution environment.
+to claim. The Python 0.40.0 worker accepts feature levels 1 and 2. A store
+configured with `configure_reader(level=3)` can decode the Contract 41 level-3
+allocation for inspection. The execution-environment adapters and provider
+lookup belong to the W3 preparation branch.
 
 Lease ownership, renewal confirmation, expiry checks, heartbeat error-budget
 decisions and control matching live in `kernel/_lease_scope.py`. Core uses the

@@ -26,7 +26,6 @@ from vv_agent.session.environments import (
     execution_id_for,
     stable_operation_key,
 )
-from vv_agent.session.providers import lookup_provider
 from vv_agent.types import ToolExecutionResult
 
 REQUEST_DIGEST = "5" * 64
@@ -133,35 +132,22 @@ def test_canonical_level_three_binding_and_handle_validate_together() -> None:
         tuple(vector["evidence"]),
         feature_level=3,
     )
-    assert (
-        lookup_provider(
-            SimpleNamespace(lookup=lambda execution_id, authenticated: result),
-            binding.execution_id,
-            binding,
-            feature_level=3,
-        )
-        is result
-    )
+    assert result.binding.to_dict() == vector["binding"]
+    assert result.status.value == vector["status"]
+    assert list(result.evidence) == vector["evidence"]
 
 
 def test_cross_execution_handle_is_rejected_at_the_lookup_boundary() -> None:
     vector = _w3_result("running_reuses_original_execution")
     binding = LookupBinding.from_dict(vector["binding"])
     handle = dict(vector["outcome"]["handle"])
-    result = ProviderLookupResult(
-        binding,
-        LookupStatus.RUNNING,
-        Accepted(handle, vector["outcome"]["yield_on_steer"]),
-        tuple(vector["evidence"]),
-        feature_level=3,
-    )
-    result.outcome.handle["execution_id"] = "f" * 64
-
-    with pytest.raises(InvalidProviderLookupResult, match="provider lookup result is invalid") as caught:
-        lookup_provider(
-            SimpleNamespace(lookup=lambda execution_id, authenticated: result),
-            binding.execution_id,
+    handle["execution_id"] = "f" * 64
+    with pytest.raises(InvalidProviderLookupResult) as caught:
+        ProviderLookupResult(
             binding,
+            LookupStatus.RUNNING,
+            Accepted(handle, vector["outcome"]["yield_on_steer"]),
+            tuple(vector["evidence"]),
             feature_level=3,
         )
 

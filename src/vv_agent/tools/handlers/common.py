@@ -38,6 +38,15 @@ def builtin_error(
     )
 
 
+def explicit_environment_requested(context: ToolContext) -> bool:
+    # A request for a binding must not silently execute on the host.
+    return any(
+        isinstance(source, dict)
+        and (source.get("local_environment") is not None or source.get("local_environment_capabilities") is not None)
+        for source in (context.metadata, context.task_metadata, getattr(context.ctx, "metadata", None))
+    )
+
+
 def select_metadata(payload: dict[str, Any], *keys: str) -> dict[str, Any]:
     return {key: payload[key] for key in keys if key in payload and payload[key] is not None}
 

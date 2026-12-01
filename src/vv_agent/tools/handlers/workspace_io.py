@@ -4,14 +4,14 @@ import hashlib
 import os
 import posixpath
 import shutil
+import subprocess
 import sysconfig
 from pathlib import Path
 from typing import Any
 
-from vv_agent.runtime import local_environment as local_environment_runtime
-from vv_agent.runtime.local_environment import LocalEnvironmentError, expected_capabilities_for, local_environment_for
+from vv_agent.runtime.processes import start_local_search_process
 from vv_agent.tools.base import ToolContext
-from vv_agent.tools.handlers.common import to_json
+from vv_agent.tools.handlers.common import explicit_environment_requested, to_json
 from vv_agent.tools.handlers.sensitive_paths import is_sensitive_path
 from vv_agent.types import ToolExecutionResult, ToolResultCursor, ToolResultStatus
 from vv_agent.workspace.artifacts import is_artifact_namespace_path
@@ -54,9 +54,6 @@ LIST_FILES_IGNORED_ROOTS = frozenset(
     }
 )
 _RG_EXECUTABLE_CACHE: str | None | bool = None
-
-# Retain the historical test seam without keeping a direct Popen in the handler.
-subprocess = local_environment_runtime.subprocess
 
 
 def _is_workspace_root(path: str) -> bool:
@@ -245,14 +242,7 @@ def _find_files_local_rg(
     command.append(".")
 
     try:
-        environment = local_environment_for(context)
-        process = environment.start_search(
-            command,
-            cwd=base_path,
-            text=False,
-            capture_stderr=True,
-            expected_capabilities=expected_capabilities_for(context),
-        )
+        process = start_local_search_process(command, cwd=base_path, text=False, capture_stderr=True)
     except OSError:
         return None
 
@@ -311,7 +301,7 @@ def _find_files_local_rg(
 
     try:
         process.wait(timeout=1)
-    except TimeoutError:
+    except (subprocess.TimeoutExpired, TimeoutError):
         process.kill()
         process.wait(timeout=1)
 
@@ -451,13 +441,13 @@ def _sort_find_files(context: ToolContext, files: list[str], sort: str) -> list[
 
 
 def find_files(context: ToolContext, arguments: dict[str, Any]) -> ToolExecutionResult:
+    if explicit_environment_requested(context):
+        return _workspace_error("Execution environment bindings are unavailable", error_code="local_environment_rejected")
     with matching_request():
         try:
             result = _find_files(context, arguments)
             check_matching_budget()
             return result
-        except LocalEnvironmentError as exc:
-            return _workspace_error(str(exc), error_code=exc.code)
         except TimeoutError as exc:
             return _workspace_error(f"{exc} during file enumeration", error_code="regex_timeout")
 
@@ -512,8 +502,6 @@ def _find_files(context: ToolContext, arguments: dict[str, Any]) -> ToolExecutio
                 max_results=scan_limit,
                 scan_limit=scan_limit,
             )
-        except LocalEnvironmentError:
-            raise
         except ValueError as exc:
             message = str(exc)
             if message.startswith("path not found:"):

@@ -219,25 +219,27 @@ def test_file_heartbeat_and_tenant_facades_share_runtime_configuration(tmp_path)
     path = tmp_path / "runtime-config.sqlite"
     with SQLiteStore.standalone(str(path)) as store:
         store.install_schema()
-        store.configure_worker(level=2)
+        store.configure_worker(level=1)
         store.configure_input_admission(allow_unsigned=True)
 
         tenant = store.for_tenant("tenant-a")
         assert isinstance(tenant, _TenantSQLStore)
-        assert tenant.worker_level == 2
-        tenant.configure_worker(level=3)
-        assert store.worker_level == 3
+        assert tenant.worker_level == 1
+        tenant.configure_worker(level=2)
+        with pytest.raises(UnsupportedFeatureLevel, match="level 3"):
+            tenant.configure_worker(level=3)
+        assert store.worker_level == 2
 
         with store.heartbeat_store() as heartbeat:
             assert isinstance(heartbeat, SQLiteStore)
             assert heartbeat.connection is not store.connection
-            assert heartbeat.worker_level == 3
+            assert heartbeat.worker_level == 2
             assert heartbeat._input_admission_policy() == (True, True, None)
 
         with tenant.heartbeat_store() as heartbeat:
             assert isinstance(heartbeat, _TenantSQLStore)
             assert heartbeat.tenant_id == "tenant-a"
-            assert heartbeat.worker_level == 3
+            assert heartbeat.worker_level == 2
             assert heartbeat._input_admission_policy() == (True, True, None)
 
 

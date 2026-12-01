@@ -179,7 +179,7 @@ def test_drive_store_factory_opens_configured_content_runtime_connections(
     _provider, _cipher, binding = _binding(tmp_path)
     with open_store(database) as raw_store:
         raw_store.install_schema()
-        raw_store.configure_worker(level=3, handler_versions=("1", "2", "3"), capabilities=("child-admission",))
+        raw_store.configure_worker(level=2, handler_versions=("1", "2", "3"), capabilities=("child-admission",))
         raw_store.configure_input_admission(allow_unsigned=True)
         store = _create_session(raw_store, binding)
         input_ref, _record_ref, _record_seq = _publish_input_and_record(store)

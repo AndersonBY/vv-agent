@@ -90,6 +90,9 @@ class LedgerIntegrityError(Conflict):
     """Stored ledger bytes, chain positions, commit metadata or checkpoints do not agree."""
 
 
+MAX_WORKER_FEATURE_LEVEL = 2
+
+
 class UnsupportedFeatureLevel(Conflict):
     """A producer cannot publish work above the database's write-level ceiling."""
 
@@ -458,6 +461,10 @@ class SQLStore:
         if all_tenants and self._root_store is not None:
             raise ValueError("cross-tenant worker policy must be configured on the root store")
         worker_level = _level(level, "worker level")
+        if worker_level > MAX_WORKER_FEATURE_LEVEL:
+            raise UnsupportedFeatureLevel(
+                f"worker feature level {worker_level} exceeds supported level {MAX_WORKER_FEATURE_LEVEL}"
+            )
         root._worker_supports = WorkerSupports(
             max_level=worker_level,
             handler_versions=handler_versions,

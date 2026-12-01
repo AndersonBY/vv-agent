@@ -740,7 +740,7 @@ def test_idle_cache_uses_later_ready_user_before_existing_queued_follow_up(store
     bootstrap = _requirements("family:agent", "tool:bootstrap")
     bound = _create_session(store, "idle-order", bootstrap=bootstrap)
     bound.configure_worker(
-        level=3,
+        level=2,
         handler_versions=("handler/h2", "handler/h3"),
         capabilities=(
             "family:agent",
@@ -817,9 +817,9 @@ def test_idle_cache_uses_later_ready_user_before_existing_queued_follow_up(store
         assert bound.release(lease)
 
     assert _cache(bound, "idle-order") == (2, "handler/h3", ("tool:user",), None)
-    bound.configure_worker(level=3, handler_versions=("handler/h2",), capabilities=("tool:follow",))
+    bound.configure_worker(level=2, handler_versions=("handler/h2",), capabilities=("tool:follow",))
     assert bound.claim_runnable(owner="old-route", ttl_ms=10_000, limit=1) == ()
-    bound.configure_worker(level=3, handler_versions=("handler/h3",), capabilities=("tool:user",))
+    bound.configure_worker(level=2, handler_versions=("handler/h3",), capabilities=("tool:user",))
     claimed = bound.claim_runnable(owner="new-route", ttl_ms=10_000, limit=1)
     assert len(claimed) == 1 and claimed[0].lease is not None
     assert bound.release(claimed[0].lease)

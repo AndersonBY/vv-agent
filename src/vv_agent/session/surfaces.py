@@ -50,6 +50,7 @@ from vv_agent.kernel._requirements import (
 )
 from vv_agent.kernel._sql import (
     _DRIVE_RUNNABLE_SQL,
+    MAX_WORKER_FEATURE_LEVEL,
     LedgerIntegrityError,
     SessionNotLive,
     SQLStore,
@@ -669,6 +670,10 @@ class SessionDriver:
             raise TypeError("open_store must be callable or None")
         if isinstance(worker_level, bool) or not isinstance(worker_level, int) or worker_level < 1:
             raise ValueError("worker_level must be a positive integer")
+        if worker_level > MAX_WORKER_FEATURE_LEVEL:
+            raise UnsupportedFeatureLevel(
+                f"worker feature level {worker_level} exceeds supported level {MAX_WORKER_FEATURE_LEVEL}"
+            )
         normalized_handlers = tuple(sorted(set(handler_versions)))
         if not normalized_handlers or any(not isinstance(value, str) or not value for value in normalized_handlers):
             raise ValueError("handler_versions must contain non-empty strings")
@@ -877,6 +882,8 @@ class SessionDriver:
     ) -> None:
         """Bind a session's complete static support to this worker before claims."""
 
+        if level > MAX_WORKER_FEATURE_LEVEL:
+            raise UnsupportedFeatureLevel(f"worker feature level {level} exceeds supported level {MAX_WORKER_FEATURE_LEVEL}")
         current = self._worker.support
         if level >= 2 and self._owns_store and isinstance(self._root_store, CoreSQLiteStore):
             write_level = self._root_store.max_feature_level

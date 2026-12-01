@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sysconfig
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath
@@ -12,10 +13,9 @@ from typing import Any
 
 import regex as regex_engine
 
-from vv_agent.runtime import local_environment as local_environment_runtime
-from vv_agent.runtime.local_environment import LocalEnvironmentError, expected_capabilities_for, local_environment_for
+from vv_agent.runtime.processes import start_local_search_process
 from vv_agent.tools.base import ToolContext
-from vv_agent.tools.handlers.common import builtin_error
+from vv_agent.tools.handlers.common import builtin_error, explicit_environment_requested
 from vv_agent.tools.handlers.sensitive_paths import is_sensitive_path
 from vv_agent.types import ToolExecutionResult, ToolResultStatus
 from vv_agent.workspace.artifacts import is_artifact_namespace_path
@@ -84,8 +84,6 @@ _MAX_STRUCTURED_ITEMS = 200
 _MAX_STRUCTURED_CHARS = 20_000
 _RG_EXECUTABLE_CACHE: str | None | bool = None
 
-# Retain the historical test seam without keeping a direct Popen in the handler.
-subprocess = local_environment_runtime.subprocess
 _COMMON_IGNORED_ROOTS = frozenset(
     {
         ".venv",
@@ -372,14 +370,7 @@ def _search_files_local_rg(
     command.extend(["--regexp", pattern, "."])
 
     try:
-        environment = local_environment_for(context)
-        process = environment.start_search(
-            command,
-            cwd=base_path,
-            text=True,
-            capture_stderr=False,
-            expected_capabilities=expected_capabilities_for(context),
-        )
+        process = start_local_search_process(command, cwd=base_path, text=True, capture_stderr=False)
     except OSError:
         return None
 
@@ -502,7 +493,7 @@ def _search_files_local_rg(
     finally:
         try:
             process.wait(timeout=1)
-        except TimeoutError:
+        except (subprocess.TimeoutExpired, TimeoutError):
             process.kill()
             process.wait(timeout=1)
 
@@ -596,11 +587,11 @@ def _cap_structured_items(
 
 
 def search_files(context: ToolContext, arguments: dict[str, Any]) -> ToolExecutionResult:
+    if explicit_environment_requested(context):
+        return builtin_error("Execution environment bindings are unavailable", "local_environment_rejected")
     with matching_request():
         try:
             return _search_files(context, arguments)
-        except LocalEnvironmentError as exc:
-            return builtin_error(str(exc), exc.code)
         except TimeoutError as exc:
             return _result_error(f"{exc} during file enumeration")
 

@@ -36,6 +36,8 @@ from vv_agent.kernel._hydration import DefinitionContent, HydrationError
 from vv_agent.kernel._record_codec import RecordError
 from vv_agent.kernel._reducer import Fold as CoreFold
 from vv_agent.kernel._reducer import logical_operation_payloads
+from vv_agent.kernel._requirements import normalize_requirements
+from vv_agent.kernel._sql import MAX_WORKER_FEATURE_LEVEL, UnsupportedFeatureLevel
 from vv_agent.kernel._tool_values import ToolExecutionResult
 from vv_agent.tools.base import ToolContext
 from vv_agent.tools.handlers.sub_agents import create_sub_task
@@ -198,11 +200,25 @@ class _Driver(CoreDriver):
 
     def load_state(self) -> None:
         super().load_state()
+        if self.records and self.records[0].record.feature_level == 2:
+            created = self.records[0].record
+            bootstrap_level = normalize_requirements(created._payload["bootstrap"]).level
+            if bootstrap_level > MAX_WORKER_FEATURE_LEVEL:
+                raise UnsupportedFeatureLevel(f"session feature level {bootstrap_level} exceeds supported execution level")
+        self._require_executable_records(self.records)
         self._load_state_version += 1
         self._invalidate_logical_view()
         self._raw_prefix_changed()
 
+    @staticmethod
+    def _require_executable_records(records: tuple[StoredRecord, ...]) -> None:
+        for stored in records:
+            record = stored.record
+            if record.feature_level > MAX_WORKER_FEATURE_LEVEL:
+                raise UnsupportedFeatureLevel(f"record feature level {record.feature_level} exceeds supported execution level")
+
     def extend(self, records: tuple[StoredRecord, ...]) -> None:
+        self._require_executable_records(records)
         super().extend(records)
         if records:
             if self._active_logical_fold is not None:

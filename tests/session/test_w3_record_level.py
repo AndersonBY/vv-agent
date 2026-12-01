@@ -199,7 +199,7 @@ def _publish_provider_lookup(tmp_path: Path, result: dict[str, Any]) -> Path:
         raw_store.configure_input_admission(allow_unsigned=True)
         raw_store._rows("UPDATE sk_settings SET write_level=3 WHERE singleton=1")
         raw_store.configure_reader(level=3)
-        with closing(SessionDriver(store=raw_store, tenant_id=_TENANT, content_key_provider=provider, worker_level=3)) as driver:
+        with closing(SessionDriver(store=raw_store, tenant_id=_TENANT, content_key_provider=provider, worker_level=2)) as driver:
             driver.create(_SESSION, "/workspace")
             with driver.store.atomic() as tx:
                 writer = SessionContentWriter.bind(tx, tenant_id=_TENANT, session_id=_SESSION)
@@ -418,21 +418,21 @@ def test_decrypted_lookup_must_name_the_session_that_owns_the_inbox(tmp_path: Pa
     with SQLiteStore.standalone(str(database)) as raw_store:
         raw_store.configure_input_admission(allow_unsigned=True)
         raw_store.configure_reader(level=3)
-        with closing(SessionDriver(store=raw_store, tenant_id=_TENANT, content_key_provider=provider, worker_level=3)) as driver:
+        with closing(SessionDriver(store=raw_store, tenant_id=_TENANT, content_key_provider=provider, worker_level=2)) as driver:
             item = driver.store.peek_inbox(_SESSION)[0].item
             hydration = SessionHydration.from_store(driver.store, tenant_id=_TENANT, session_id=_SESSION)
             with pytest.raises(RecordError, match="lookup session does not match"):
                 hydrate_session_input_payload(item, hydration)
 
 
-def test_provider_lookup_reopens_through_original_inbox_owner_and_slot(tmp_path: Path) -> None:
+def test_provider_lookup_reopens_through_original_inbox_owner_and_slot(tmp_path: Path, monkeypatch) -> None:
     w3 = _fixture(_contract_source(), "execution_worker_w3.json")
     result = w3["lookup_storage_boundary"]["content"]["logical_result"]
     database = _publish_provider_lookup(tmp_path, result)
     provider = LocalKeyProvider(_MASTER_KEY, state_path=tmp_path / "provider-lookup-keys.sqlite3")
     with SQLiteStore.standalone(str(database)) as raw_store:
         raw_store.configure_input_admission(allow_unsigned=True)
-        with closing(SessionDriver(store=raw_store, tenant_id=_TENANT, content_key_provider=provider, worker_level=3)) as driver:
+        with closing(SessionDriver(store=raw_store, tenant_id=_TENANT, content_key_provider=provider, worker_level=2)) as driver:
             raw_store.configure_reader(level=2)
             with pytest.raises(UnsupportedFeatureLevel):
                 driver.store.peek_inbox(_SESSION)
@@ -462,20 +462,26 @@ def test_provider_lookup_reopens_through_original_inbox_owner_and_slot(tmp_path:
                     "position": "between_actions",
                 },
             )
-            lease = driver.store.acquire(_SESSION, owner="lookup-validation", ttl_ms=10_000)
-            assert lease is not None
-            with driver.store.atomic() as tx:
-                writer = SessionContentWriter.bind(tx, tenant_id=_TENANT, session_id=_SESSION)
-                publication = publish_record_content(writer, (applied,))
-                receipt = tx.append(
-                    _SESSION,
-                    lease=lease,
-                    expected_seq=1,
-                    commit_id="apply-lookup-validation",
-                    records=publication.records,
-                    consume_input_ids=(item.input_id,),
-                )
-                link_declared_record_content(writer, resolve_record_content_links(publication.links, receipt.record_sequences))
+            assert driver.store.acquire(_SESSION, owner="thin-reader", ttl_ms=10_000) is None
+            # Seed a retained record as a future producer would, then reopen it with the reader.
+            with monkeypatch.context() as fixture:
+                fixture.setattr(raw_store, "_worker_supports", replace(raw_store.worker_supports, max_level=3))
+                lease = driver.store.acquire(_SESSION, owner="lookup-validation", ttl_ms=10_000)
+                assert lease is not None
+                with driver.store.atomic() as tx:
+                    writer = SessionContentWriter.bind(tx, tenant_id=_TENANT, session_id=_SESSION)
+                    publication = publish_record_content(writer, (applied,))
+                    receipt = tx.append(
+                        _SESSION,
+                        lease=lease,
+                        expected_seq=1,
+                        commit_id="apply-lookup-validation",
+                        records=publication.records,
+                        consume_input_ids=(item.input_id,),
+                    )
+                    link_declared_record_content(
+                        writer, resolve_record_content_links(publication.links, receipt.record_sequences)
+                    )
             stored = driver.store.read(_SESSION, after_seq=1).records[0]
             assert stored.record.payload["input"] == item.to_dict()
             assert {link.slot for link in publication.links} == {"input.actor.attributes"}

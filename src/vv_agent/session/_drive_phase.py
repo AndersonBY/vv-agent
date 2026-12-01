@@ -22,6 +22,7 @@ from vv_agent.kernel._drive import (
     DriveStep,
     drive_core,
 )
+from vv_agent.kernel._sql import UnsupportedFeatureLevel
 
 from ._driver_scope import _LeaseHeartbeat, _Scope
 from .runtime import Runtime, RuntimeNotReady
@@ -75,8 +76,15 @@ def drive_with_runtime(
 ) -> bool:
     """Bind SDK Runtime, synchronization and the real Driver to the core lifecycle."""
 
+    def require_supported_runtime(selected: Runtime) -> Runtime:
+        if getattr(selected, "trusted_environment_binding", None) is not None:
+            raise UnsupportedFeatureLevel("trusted execution environment bindings require worker feature level 3")
+        return selected
+
     def make_binding() -> DriveBinding:
         direct = isinstance(runtime, Runtime)
+        if direct:
+            require_supported_runtime(runtime)
         selected_clock = clock if clock is not None else runtime.clock if direct else SystemClock()
         selected_keeper = lease_keeper if lease_keeper is not None else runtime.lease_keeper if direct else ThreadLeaseKeeper()
 
@@ -157,7 +165,7 @@ def drive_with_runtime(
             ttl_ms=runtime.ttl_ms if direct else FACTORY_LEASE_TTL_MS,
             runtime=runtime if direct else None,
             make_factory_heartbeat=None if direct else make_factory_heartbeat,
-            make_runtime=None if direct else lambda: runtime(session_id),
+            make_runtime=None if direct else lambda: require_supported_runtime(runtime(session_id)),
             factory_retry_after_ms=factory_retry_after_ms,
             make_scope=make_scope,
             make_driver=make_driver,
