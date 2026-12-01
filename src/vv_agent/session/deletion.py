@@ -35,7 +35,7 @@ from vv_agent.kernel._store import (
 )
 from vv_agent.session._authorization import SessionResourceAuthorization, authorize_session_resource_access
 from vv_agent.session.content_store import LocalKeyProvider
-from vv_agent.session.s3_content import S3CiphertextStore
+from vv_agent.session.s3_content import _LOCATOR_VERSION, S3CiphertextStore
 
 SESSION_DELETION_TABLES = SESSION_DELETION_INVENTORY
 
@@ -494,6 +494,27 @@ class SessionDeletionStore:
             (key_id, _, _) = rows[0]
             if not key_id.startswith(objects._key_prefix()):
                 raise ContentCleanupUnavailable("external key retirement requires its matching journal")
+            sql_content = scoped._rows(
+                "SELECT content_id,key_id,object_locator FROM sk_content WHERE tenant_id=%s AND session_id=%s", args
+            )
+            with _journal_key_access():
+                allocations = journal.scoped_allocations(tenant_id, (session_id,))
+            confirmed_locators = set()
+            for allocation in allocations:
+                owner = allocation.owner
+                if owner is None or (
+                    owner.tenant_id,
+                    owner.session_id,
+                    owner.admission_session_id,
+                    owner.admission_id,
+                    owner.provider_instance_id,
+                    owner.key_id,
+                ) != (tenant_id, session_id, session_id, "session/create", objects.provider_instance_id, key_id):
+                    raise ContentCleanupUnavailable("PostgreSQL deletion inventory has an inconsistent owner")
+                if allocation.put_confirmed:
+                    confirmed_locators.add((owner.content_id, owner.key_id, _LOCATOR_VERSION + allocation.allocation_id))
+            if not set(sql_content).issubset(confirmed_locators):
+                raise ContentCleanupUnavailable("PostgreSQL deletion inventory is missing a confirmed primary locator")
             with tx._external_call_budget(reserve_ns=250_000_000) as (deadline, deadline_clock):
 
                 def check_fence() -> None:
@@ -515,6 +536,8 @@ class SessionDeletionStore:
                 ) != [(key_id,)]:
                     raise ContentCleanupUnavailable("PostgreSQL exact key retirement lost its owned SQL key")
                 check_fence()
+        if any(not allocation.put_confirmed for allocation in allocations):
+            raise ContentCleanupUnavailable("PostgreSQL deletion inventory has an unconfirmed ciphertext PUT")
         raise ContentCleanupUnavailable("external ciphertext erasure is pending terminal storage evidence")
 
     def _verify_forget_outcome(

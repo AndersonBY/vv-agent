@@ -34,7 +34,8 @@ to all of the following evidence.
   public keys.
 - The journal identity, namespace and authoritative state digest or
   non-regressing checkpoint. Evidence covers allocation ownership, anonymous
-  reservations and deletion claims, key intents, and terminal outcomes.
+  reservations, ciphertext PUT confirmations, deletion claims, key intents,
+  and terminal outcomes.
 - The provider instance and authoritative inventory or non-regressing
   checkpoint for exact-key allocation and retirement. Retirements recorded in
   the journal must match the provider's terminal evidence for the same key and

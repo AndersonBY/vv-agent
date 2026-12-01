@@ -572,6 +572,10 @@ def test_registered_postgres_retires_only_the_exact_fenced_session_key(
             object_rows = "SELECT content_id,object_locator FROM sk_content WHERE session_id=%s ORDER BY content_id"
             sql_objects = store._rows(object_rows, (session_id,))
             assert sql_objects
+            scoped_allocations = objects.journal._key_retirement_journal.scoped_allocations(TENANT, (session_id,))
+            assert {entry.owner.content_id for entry in scoped_allocations if entry.put_confirmed} == {
+                content_id for content_id, _ in sql_objects
+            }
             deletion = SessionDeletionStore(store, PostgresContentStore(store, provider))
             request = deletion.forget_session if operation == "forget" else deletion.purge_session
             retire = provider._retire_exact_key
@@ -629,6 +633,59 @@ def test_registered_postgres_retires_only_the_exact_fenced_session_key(
             assert store._rows(object_rows, (session_id,)) == sql_objects
             assert inspector.list_objects_v2(Bucket=bucket)["Contents"] == before
             register.drain(active)
+
+
+@pytest.mark.parametrize("object_primary", ["retirement"], indirect=True)
+@pytest.mark.parametrize("cut", ["grafted_locator", "unconfirmed_orphan"])
+def test_signed_postgres_deletion_preserves_uncertain_object_inventory(object_primary, publication_authority, cut):
+    owner, dsn, _, provider, objects, _, inspector, bucket = object_primary
+    path = publication_authority["path"]
+    journal = objects.journal
+    signer = Ed25519LedgerSigner("fixture", Ed25519PrivateKey.generate())
+    with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
+        store.configure_input_admission(signer)
+        with closing(SessionDriver(store=store)) as driver:
+            driver.create("root", "/fixture")
+            driver.create("neighbor", "/neighbor")
+            actor = Principal.from_dict(store.read("root").records[0].record.payload["principal"])
+            key = WrappedDataKey(
+                TENANT, "root", *store._one("SELECT key_id,wrapped_key FROM sk_session_key WHERE session_id='root'")
+            )
+            locate = "SELECT content_id,object_locator FROM sk_content WHERE session_id=%s ORDER BY content_id LIMIT 1"
+            content_id, original = store._one(locate, ("root",))
+            graft = "UPDATE sk_content SET object_locator=%s WHERE tenant_id=%s AND session_id='root' AND content_id=%s"
+            if cut == "grafted_locator":
+                _, foreign_locator = store._one(locate, ("neighbor",))
+                owner.connection.execute(graft, (foreign_locator, TENANT, content_id))
+            else:
+                (intent,) = journal.key_intents_for_admission(TENANT, "root", "root", "session/create")
+                orphan_id = uuid4().bytes + uuid4().bytes
+                assert journal.reserve(orphan_id, pin_until_ms=journal._pin_until_ms(5000))
+                orphan_owner = objects._owner(intent.intent, "orphan")
+                assert journal.bind(orphan_id, orphan_owner, reservation_etag='"uncertain-marker"')
+                assert journal.get_owned(orphan_id, orphan_owner, published=True) is None
+
+            before = inspector.list_objects_v2(Bucket=bucket)["Contents"]
+            deletion = SessionDeletionStore(store, PostgresContentStore(store, provider))
+            for _ in range(2):
+                expected = "missing a confirmed primary locator" if cut == "grafted_locator" else "unconfirmed ciphertext PUT"
+                with pytest.raises(ContentCleanupUnavailable, match=expected):
+                    deletion.forget_session(TENANT, "root", actor=actor)
+                tombstone = store._tombstone("root")
+                assert tombstone is not None and tombstone.state is TombstoneState.PENDING
+                store._verify_tombstone_object(tombstone, signer, allow_unsigned=False)
+                assert inspector.list_objects_v2(Bucket=bucket)["Contents"] == before
+                assert _pending_publication(path) is None
+            if cut == "grafted_locator":
+                assert len(provider.unwrap(TENANT, "root", key)) == 32
+                owner.connection.execute(graft, (original, TENANT, content_id))
+                with pytest.raises(ContentCleanupUnavailable, match="pending terminal storage evidence"):
+                    deletion.forget_session(TENANT, "root", actor=actor)
+            else:
+                orphan = journal.get_owned(orphan_id, orphan_owner)
+                assert orphan is not None and not orphan.put_confirmed and not orphan.delete_confirmed
+            with pytest.raises(KeyUnavailable):
+                provider.unwrap(TENANT, "root", key)
 
 
 @pytest.mark.parametrize("object_primary", ["retirement"], indirect=True)
@@ -836,6 +893,8 @@ def test_registered_postgres_publication_keeps_unconfirmed_operation_pending(
             assert _pending_publication(path) == '["session/input","root","interrupted"]'
             assert not store.peek_inbox("root")
             assert inspector.list_objects_v2(Bucket=bucket)["KeyCount"] > retained
+            scope = objects.journal._scope.scoped_allocations(TENANT, ("root",))
+            assert sum(not entry.put_confirmed for entry in scope) == int(cut == "lost_ack")
             with pytest.raises(ContentUnavailable, match="still owns publication"):
                 register.drain(active)
             if cut != "owner_exit":

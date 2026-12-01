@@ -134,7 +134,11 @@ def test_restore_journal_digest_tracks_reservations_claims_and_terminal_evidence
     assert binder.bind(allocation_id, owner, reservation_etag=ETAG)
     observe_change()
     allocation = scope.get(allocation_id)
-    assert allocation is not None
+    assert allocation is not None and not allocation.put_confirmed
+    assert binder._complete_put(allocation) is not None
+    observe_change()
+    allocation = scope.get(allocation_id)
+    assert allocation is not None and allocation.put_confirmed
     deletion = cleanup.claim_bound(allocation)
     assert deletion is not None
     observe_change()
@@ -291,7 +295,8 @@ def test_object_store_reconciles_lost_journal_commit_reply(provisioned, monkeypa
         keys=PostgresAllocationJournal(logins[keys_a], identity, keys_a),
     )
     row = reopened.get_owned(locator[1:], owner)
-    assert row is not None and row.owner == owner and row.state == "bound"
+    assert row is not None and row.owner == owner and row.state == "bound" and row.put_confirmed
+    assert reopened.get_owned(locator[1:], owner, published=True) == row
     assert reopened.get_owned(locator[1:], replace(owner, admission_id="different")) is None
     assert reopened.get_anonymous(locator[1:]) is None
     assert foreign.get_owned(locator[1:], replace(owner, tenant_id="tenant-b")) is None
@@ -439,9 +444,12 @@ def test_database_grants_and_rls_limit_authenticated_logins(provisioned):
     with psycopg.connect(logins[binder_role], autocommit=True) as connection:
         rows = connection.execute(f"SELECT allocation_id FROM {TABLE} ORDER BY allocation_id").fetchall()
         assert rows == [(bound,), (pending,)]
-        assert connection.execute(f"UPDATE {TABLE} SET tenant_id='tenant-b' WHERE allocation_id=%s", (bound,)).rowcount == 0
-        with pytest.raises(psycopg.errors.InsufficientPrivilege):
-            connection.execute(f"SELECT tenant_id FROM {TABLE}")
+        with pytest.raises(psycopg.errors.InsufficientPrivilege, match="bound allocation owner is immutable"):
+            connection.execute(f"UPDATE {TABLE} SET tenant_id='tenant-b' WHERE allocation_id=%s", (bound,))
+        with pytest.raises(psycopg.errors.InsufficientPrivilege, match="bound allocation owner is immutable"):
+            connection.execute(f"UPDATE {TABLE} SET content_id='different',put_confirmed=true WHERE allocation_id=%s", (bound,))
+        with pytest.raises(psycopg.errors.InsufficientPrivilege, match="invalid ciphertext PUT confirmation"):
+            connection.execute(f"UPDATE {TABLE} SET put_confirmed=true WHERE allocation_id=%s", (pending,))
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             connection.execute(f"DELETE FROM {TABLE}")
     with psycopg.connect(logins[scope_role], autocommit=True) as connection:
@@ -470,6 +478,46 @@ def test_database_grants_and_rls_limit_authenticated_logins(provisioned):
         assert connection.execute(f"DELETE FROM {TABLE} WHERE allocation_id=%s", (bound,)).rowcount == 1
     with pytest.raises(ContentUnavailable, match="role"):
         PostgresAllocationJournal(logins[scope_role], identity, JournalRole("scope", "tenant-b"))
+
+
+def test_put_acknowledgment_requires_the_exact_live_tenant_binding(provisioned):
+    admin, _, journals, _, _ = provisioned
+    anonymous = journals[JournalRole("anonymous")]
+    binder, scope, keys, cleanup = (
+        journals[JournalRole(mode, OWNER.tenant_id)] for mode in ("binder", "scope", "key-intent", "cleanup")
+    )
+    foreign = journals[JournalRole("binder", "tenant-b")]
+    journal = PostgresObjectJournal(anonymous=anonymous, binder=binder, scope=scope, keys=keys)
+    assert anonymous.reserve(bytes(32), pin_until_ms=_now(admin) + 10_000)
+    assert binder.bind(bytes(32), OWNER, reservation_etag=ETAG)
+    bound = scope.get(bytes(32))
+    assert bound is not None and not bound.put_confirmed
+    assert journal.get_owned(bound.allocation_id, OWNER, published=True) is None
+    for mismatch in (
+        replace(bound, owner=replace(OWNER, admission_id="different")),
+        replace(bound, reservation_etag='"wrong"'),
+        replace(bound, pin_until_ms=bound.pin_until_ms - 1),
+    ):
+        assert binder._complete_put(mismatch) is None
+    for unauthorized in (anonymous, scope, cleanup, foreign):
+        assert unauthorized._complete_put(bound) is None
+    assert scope.get(bound.allocation_id) == bound
+    expired_id = bytes([1]) * 32
+    assert anonymous.reserve(expired_id, pin_until_ms=_now(admin) + 10_000)
+    assert binder.bind(expired_id, OWNER, reservation_etag=ETAG)
+    admin.execute(f"UPDATE {TABLE} SET pin_until_ms=%s WHERE allocation_id=%s", (_now(admin) - 1, expired_id))
+    expired = scope.get(expired_id)
+    assert expired is not None and binder._complete_put(expired) is None
+    assert scope.get(expired_id) == expired
+    assert binder._complete_put(bound) is not None
+    confirmed = replace(bound, put_confirmed=True)
+    assert journal.get_owned(bound.allocation_id, OWNER, published=True) == confirmed
+    assert binder._complete_put(bound) is None
+    assert binder._complete_put(confirmed) is None
+    claim = cleanup.claim_bound(confirmed)
+    assert claim is not None
+    with pytest.raises(ContentCleanupUnavailable, match="claim changed"):
+        cleanup.confirm_bound_delete(replace(claim, put_confirmed=False))
 
 
 def test_tenant_binder_reads_only_anonymous_and_own_allocations(provisioned):
@@ -674,7 +722,7 @@ def test_exact_bind_rejects_mismatched_admission(provisioned, field):
             (*astuple(wrong), ETAG, allocation_id),
         )
     assert binder.bind(allocation_id, owner, reservation_etag=ETAG)
-    with pytest.raises(psycopg.errors.ForeignKeyViolation):
+    with pytest.raises(psycopg.errors.InsufficientPrivilege, match="bound allocation owner is immutable"):
         admin.execute(f"UPDATE {TABLE} SET {field}=%s WHERE allocation_id=%s", ("wrong", allocation_id))
     assert scope.scoped_allocations("tenant-a", ("parent",))[0].owner == owner
 
@@ -719,7 +767,7 @@ def test_exact_bind_waits_for_key_cleanup_claim(provisioned):
 def test_obsolete_journal_revision_fails_closed(provisioned):
     admin, identity, journals, logins, _ = provisioned
     role = JournalRole("key-intent", "tenant-a")
-    admin.execute("UPDATE vv_allocation_journal.identity SET revision=5")
+    admin.execute("UPDATE vv_allocation_journal.identity SET revision=7")
     with pytest.raises(ContentUnavailable, match="identity or policy"):
         PostgresAllocationJournal(logins[role], identity, role)
     with pytest.raises(ContentUnavailable, match="identity or policy"):

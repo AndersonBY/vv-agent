@@ -999,10 +999,12 @@ constructor supports local validation with a current primary.
 Before installing tenant RLS, use a quiesced, empty S1 schema and its owner
 connection to call `provision_s3_content(...)`. After installing the primary
 schema, read its installation ID from `sk_settings.database_id`. Provision the
-journal in a separate database using that ID and the bucket namespace. Give
-each journal role a separate login. The anonymous role handles reservations.
-The binder, scope and key-intent roles are each bound to the tenant. Construct
-`PostgresObjectJournal` with these four connections and pass it as the
+journal in a separate database using that ID and the bucket namespace. The
+private PostgreSQL journal uses revision 8. Provision a fresh development
+journal for this layout. Give each role a separate login. The anonymous role
+handles reservations. The binder, scope and key-intent roles are each bound to
+the tenant. The binder records exact, one-shot ciphertext PUT acknowledgments.
+Construct `PostgresObjectJournal` with these four connections and pass it as the
 `journal` argument. The [PostgreSQL and S3 integration fixture](../tests/session/test_postgres_s3_content.py)
 shows the provisioning order and role bindings. Pass the returned activation to
 `PostgresStore.s3_tenant_standalone(...)` after installing the matching tenant
@@ -1017,7 +1019,8 @@ independent activation authority. See the
 
 The supported producer paths are signed level-one root creation and immediate
 root user input. Ciphertext publication uses a tenant advisory lock and the
-owning SQL transaction's persistence deadline. Retained reads use store-owned
+owning SQL transaction's persistence deadline. It requires a durable journal
+acknowledgment before publishing a locator. Retained reads use store-owned
 SQL snapshots to check the owner and key lifecycle, with no SQL transaction
 held during the ciphertext fetch. The final read snapshot also rechecks
 activation. Worker, child, and generic host transaction writes reject object mode.
@@ -1036,9 +1039,12 @@ The restore register holds the operation through provider and journal
 confirmation and the synchronous SQL commit. Under that live generation, an
 authorized retry of the same operation, session and actor can finish fencing
 after a rollback. If the fence committed, the retry verifies its signed
-pending tombstone before continuing to exact-key retirement. The tombstone,
-ciphertext, and allocation ownership remain pending until terminal storage
-evidence becomes available.
+pending tombstone before continuing to exact-key retirement. Under the same
+primary fence it checks the journal's owner and verifies a durable PUT
+acknowledgment for every primary ciphertext locator. A bound allocation with
+an uncertain PUT stays in the journal. The tombstone, ciphertext and
+allocation ownership remain pending until terminal storage evidence becomes
+available.
 
 ## Model selection
 

@@ -37,15 +37,18 @@ _TABLE = f"{_SCHEMA}.allocation"
 _IDENTITY = f"{_SCHEMA}.identity"
 _KEY_TABLE = f"{_SCHEMA}.key_intent"
 _OWNER = "tenant_id,session_id,content_id,admission_session_id,admission_id,provider_instance_id,key_id"
-_COLUMNS = f"allocation_id,state,pin_until_ms,reservation_etag,delete_confirmed,{_OWNER}"
+_COLUMNS = f"allocation_id,state,pin_until_ms,reservation_etag,delete_confirmed,put_confirmed,{_OWNER}"
 _KEY_OWNER = "key_id,provider_instance_id,tenant_id,session_id,admission_root_id,admission_id"
 _KEY_COLUMNS = f"{_KEY_OWNER},state,pin_until_ms,evidence_id"
-_VERSION = 7
+_VERSION = 8
 _BOUND_PAGE_LIMIT = 8
 _OWNER_MATCH = " AND ".join(f"{column} IS NOT DISTINCT FROM %s" for column in _OWNER.split(","))
 _CLAIM_MATCH = (
-    f"allocation_id=%s AND state='reaping' AND pin_until_ms=%s AND reservation_etag IS NOT DISTINCT FROM %s AND {_OWNER_MATCH}"
+    f"allocation_id=%s AND state='reaping' AND pin_until_ms=%s AND reservation_etag IS NOT DISTINCT FROM %s "
+    f"AND put_confirmed=%s AND {_OWNER_MATCH}"
 )
+_OLD_OWNER = ",".join(f"OLD.{column}" for column in _OWNER.split(","))
+_NEW_OWNER = ",".join(f"NEW.{column}" for column in _OWNER.split(","))
 
 _DDL = (
     f"""CREATE TABLE {_IDENTITY} (
@@ -71,6 +74,7 @@ _DDL = (
         delete_confirmed boolean NOT NULL DEFAULT false CHECK (
             NOT delete_confirmed OR (state='reaping' AND tenant_id IS NOT NULL)
         ),
+        put_confirmed boolean NOT NULL DEFAULT false CHECK (NOT put_confirmed OR tenant_id IS NOT NULL),
         CHECK (
             (state IN ('unbound','reaping') AND num_nonnulls({_OWNER},reservation_etag) = 0)
             OR
@@ -120,7 +124,16 @@ _DDL = (
     f"""CREATE FUNCTION {_SCHEMA}.validate_exact_binding() RETURNS trigger
         LANGUAGE plpgsql SET search_path=pg_catalog AS $$
         BEGIN
-            IF OLD.state='unbound' AND NEW.state='bound' AND starts_with(NEW.key_id,'{_EXACT_KEY_ID_PREFIX}') THEN
+            IF OLD.tenant_id IS NOT NULL AND
+               ROW({_OLD_OWNER},OLD.reservation_etag) IS DISTINCT FROM ROW({_NEW_OWNER},NEW.reservation_etag) THEN
+                RAISE EXCEPTION 'bound allocation owner is immutable' USING ERRCODE='42501';
+            END IF;
+            IF OLD.put_confirmed IS DISTINCT FROM NEW.put_confirmed AND
+               (OLD.put_confirmed OR OLD.state<>'bound' OR NEW.state<>'bound' OR NEW.pin_until_ms<={CLOCK}) THEN
+                RAISE EXCEPTION 'invalid ciphertext PUT confirmation' USING ERRCODE='42501';
+            END IF;
+            IF ((OLD.state='unbound' AND NEW.state='bound') OR (NOT OLD.put_confirmed AND NEW.put_confirmed))
+               AND starts_with(NEW.key_id,'{_EXACT_KEY_ID_PREFIX}') THEN
                 IF NOT EXISTS (
                     SELECT 1 FROM {_KEY_TABLE}
                     WHERE provider_instance_id=NEW.provider_instance_id AND key_id=NEW.key_id
@@ -370,14 +383,20 @@ def _install_role(connection: Connection[Any], login: str, role: JournalRole, id
             # FOR SHARE needs an UPDATE grant. The false WITH CHECK blocks every key update.
             (("SELECT", tenant_scope, None), ("UPDATE", tenant_scope + sql.SQL(" AND state='allocating'"), sql.SQL("false"))),
         )
-        grants = ("SELECT(allocation_id,state,pin_until_ms)", f"UPDATE(state,reservation_etag,{_OWNER})")
+        grants = (
+            f"SELECT(allocation_id,state,pin_until_ms,reservation_etag,put_confirmed,{_OWNER})",
+            f"UPDATE(state,reservation_etag,put_confirmed,{_OWNER})",
+        )
         visible = authority + sql.SQL(" AND (tenant_id IS NULL OR tenant_id = {})").format(sql.Literal(role.tenant_id))
         # PostgreSQL checks SELECT visibility on the new row as well as the old one.
         transitions = (
             ("SELECT", visible, None),
             (
                 "UPDATE",
-                authority + sql.SQL(f" AND tenant_id IS NULL AND state='unbound' AND pin_until_ms>{CLOCK}"),
+                sql.SQL("({} AND tenant_id IS NULL AND state='unbound' OR {} AND state='bound' AND NOT put_confirmed)").format(
+                    authority, tenant_scope
+                )
+                + sql.SQL(f" AND pin_until_ms>{CLOCK}"),
                 tenant_scope + sql.SQL(f" AND state='bound' AND pin_until_ms>{CLOCK}"),
             ),
         )
@@ -517,8 +536,9 @@ class PostgresAllocationJournal:
                 AllocationOwner(*owner) if owner[0] is not None else None,
                 etag,
                 delete_confirmed,
+                put_confirmed,
             )
-            for allocation_id, state, pin, etag, delete_confirmed, *owner in rows
+            for allocation_id, state, pin, etag, delete_confirmed, put_confirmed, *owner in rows
         )
 
     def _get(self, connection: Connection[Any], allocation_id: bytes, *, lock: bool = False) -> Allocation | None:
@@ -557,6 +577,29 @@ class PostgresAllocationJournal:
             if remaining_ms <= 0 or self._allocations([row[:-1]])[0] != expected:
                 return None
             return remaining_ms
+
+    def _complete_put(self, expected: Allocation) -> int | None:
+        """Persist a ciphertext acknowledgment for the exact live binding."""
+        _require_id(expected.allocation_id)
+        owner = expected.owner
+        if (
+            owner is None
+            or self._role != JournalRole("binder", owner.tenant_id)
+            or expected.journal_id != self._identity.journal_id
+            or expected.state != "bound"
+            or expected.put_confirmed
+            or expected.delete_confirmed
+        ):
+            return None
+        with self._transaction() as connection:
+            rows = _query_rows(
+                connection,
+                f"UPDATE {_TABLE} SET put_confirmed=true WHERE allocation_id=%s AND state='bound' "
+                f"AND pin_until_ms=%s AND pin_until_ms>{CLOCK} AND reservation_etag=%s "
+                f"AND NOT put_confirmed AND {_OWNER_MATCH} RETURNING pin_until_ms-({CLOCK})",
+                (expected.allocation_id, expected.pin_until_ms, expected.reservation_etag, *astuple(owner)),
+            )
+            return rows[0][0] if rows and rows[0][0] > 0 else None
 
     def reserve(self, allocation_id: bytes, *, pin_until_ms: int) -> bool:
         _require_id(allocation_id)
@@ -749,7 +792,14 @@ class PostgresAllocationJournal:
                 f"UPDATE {_TABLE} SET delete_confirmed=true WHERE {_CLAIM_MATCH} "
                 "AND NOT delete_confirmed AND NOT %s "
                 f"RETURNING {_COLUMNS}",
-                (claim.allocation_id, claim.pin_until_ms, claim.reservation_etag, *astuple(claim.owner), claim.delete_confirmed),
+                (
+                    claim.allocation_id,
+                    claim.pin_until_ms,
+                    claim.reservation_etag,
+                    claim.put_confirmed,
+                    *astuple(claim.owner),
+                    claim.delete_confirmed,
+                ),
             )
             if rows:
                 return self._allocations(rows)[0]
@@ -775,7 +825,14 @@ class PostgresAllocationJournal:
             return (
                 connection.execute(
                     f"DELETE FROM {_TABLE} WHERE {_CLAIM_MATCH} AND delete_confirmed=%s",
-                    (claim.allocation_id, claim.pin_until_ms, claim.reservation_etag, *owner, claim.delete_confirmed),
+                    (
+                        claim.allocation_id,
+                        claim.pin_until_ms,
+                        claim.reservation_etag,
+                        claim.put_confirmed,
+                        *owner,
+                        claim.delete_confirmed,
+                    ),
                 ).rowcount
                 == 1
             )
@@ -1006,10 +1063,11 @@ class PostgresObjectJournal:
         return row if row is not None and row.owner is None else None
 
     def get_owned(self, allocation_id: bytes, owner: AllocationOwner, *, published: bool = False) -> Allocation | None:
-        """Look up the exact owner using PostgreSQL's existing publication rules."""
+        """Look up the exact owner and require its durable acknowledgment for retained reads."""
         if owner.tenant_id != self._tenant_id:
             return None
-        return self._scope._get_owned(allocation_id, owner)
+        row = self._scope._get_owned(allocation_id, owner)
+        return row if row is not None and (not published or row.put_confirmed) else None
 
     def _live_allocation_ms(self, expected: Allocation) -> int | None:
         if expected.owner is None:
@@ -1019,5 +1077,4 @@ class PostgresObjectJournal:
         return self._scope._live_allocation_ms(expected)
 
     def _complete_put(self, expected: Allocation) -> int | None:
-        """Recheck the existing publication fence. PostgreSQL has no durable PUT receipt."""
-        return self._live_allocation_ms(expected)
+        return self._binder._complete_put(expected)
