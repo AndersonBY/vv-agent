@@ -73,6 +73,7 @@ _LOGICAL_PREFLIGHT_KINDS = frozenset(
         "context_compacted",
     }
 )
+_CANONICAL_JSON_MEMO_MIN_BYTES = 64 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -247,8 +248,18 @@ class SessionHydration:
             raise TypedSchemaFailure(f"{slot} is not valid canonical JSON") from exc
         validated_refs = self._validated_json_refs
         if decoded is not None or validated_refs is None or ref not in validated_refs:
-            if canonical_json_bytes(value, slot) != body:
-                raise TypedSchemaFailure(f"{slot} is not canonical JSON")
+            reader = self.reader
+            macs = (
+                reader._canonical_json_macs
+                if type(reader) is DurableContentReader and reader._framed and len(body) >= _CANONICAL_JSON_MEMO_MIN_BYTES
+                else None
+            )
+            # Every frame authenticates the exact bytes with the current tenant/session MAC before this lookup.
+            if macs is None or ref.mac not in macs:
+                if canonical_json_bytes(value, slot) != body:
+                    raise TypedSchemaFailure(f"{slot} is not canonical JSON")
+                if macs is not None:
+                    macs.append(ref.mac)
             if validated_refs is not None:
                 validated_refs.add(ref)
         if decoded is not None:

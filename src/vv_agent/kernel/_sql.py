@@ -6,6 +6,7 @@ import base64
 import hmac
 import json
 import re
+from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from copy import copy
@@ -441,6 +442,7 @@ class SQLStore:
         self._commit_parse_cache: dict[tuple[bytes, bytes], _CommitPayload] = {}
         self._stored_input_body_cache: dict[tuple[str, str, int], bytes] = {}
         self._stored_input_digest_cache: dict[tuple[str, str, int], str] = {}
+        self._canonical_json_macs: deque[str] = deque(maxlen=16)
 
     @property
     def tenant_id(self) -> str:

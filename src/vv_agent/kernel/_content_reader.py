@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from typing import Any, Protocol, cast
@@ -111,6 +112,7 @@ class DurableContentReader:
         tenant_id: str,
         session_id: str,
         _framed: bool = False,
+        _canonical_json_macs: deque[str] | None = None,
     ) -> None:
         if not callable(getattr(store, "assert_link", None)) or not callable(getattr(store, "get", None)):
             raise TypeError("store must implement DurableContentStore")
@@ -118,6 +120,7 @@ class DurableContentReader:
         self.tenant_id = _non_empty(tenant_id, "tenant_id")
         self.session_id = _non_empty(session_id, "session_id")
         self._framed = _framed
+        self._canonical_json_macs = _canonical_json_macs
 
     @property
     def binding(self) -> tuple[str, str]:
@@ -147,7 +150,13 @@ class DurableContentReader:
             input_ids=input_ids,
             validate_each_read=validate_each_read,
         ) as store:
-            yield DurableContentReader(store, tenant_id=self.tenant_id, session_id=self.session_id, _framed=True)
+            yield DurableContentReader(
+                store,
+                tenant_id=self.tenant_id,
+                session_id=self.session_id,
+                _framed=True,
+                _canonical_json_macs=self._canonical_json_macs,
+            )
 
     def read(
         self,

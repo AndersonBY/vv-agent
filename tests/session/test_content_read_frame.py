@@ -402,6 +402,61 @@ def test_frame_reuses_canonical_json_proof_without_sharing_mutable_values(
     assert second == {"items": [1], "shared": True}
 
 
+def test_large_json_canonical_proof_reuses_only_authenticated_bytes_across_frames(
+    content_setup,
+    database: Database,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, _wrapped, _reader, provider, cipher = content_setup
+    value = {"body": "x" * (64 * 1024), "items": [1]}
+    with store.atomic() as tx:
+        writer = SessionContentWriter.bind(tx, tenant_id=store.tenant_id, session_id=SESSION)
+        ref = writer.put_json(value)
+        noncanonical = writer.put_bytes(
+            json.dumps({"items": value["items"], "body": value["body"]}, separators=(",", ":")).encode()
+        )
+        writer.link_record(1, ref, "request.messages[0]")
+        writer.link_record(1, noncanonical, "request.messages[1]")
+
+    canonical = Mock(wraps=_boundary_hydration.canonical_json_bytes)
+    authenticate = Mock(wraps=_content_sql._content_mac)
+    monkeypatch.setattr(_boundary_hydration, "canonical_json_bytes", canonical)
+    monkeypatch.setattr(_content_sql, "_content_mac", authenticate)
+    decrypt_before = cipher.decrypt_calls
+    unwrap_before = provider.unwrap_calls
+
+    def read(current_store, slot: str, selected: ContentRef) -> Any:
+        reader = durable_content_reader(current_store, tenant_id=store.tenant_id, session_id=SESSION)
+        with reader._read_frame(record_seqs=(1,)) as frame_reader:
+            hydration = SessionHydration(frame_reader, tenant_id=store.tenant_id, session_id=SESSION)
+            return hydration.read(record_owner(1), slot, selected)
+
+    first = read(store, "request.messages[0]", ref)
+    first["items"].append(2)
+    assert read(store, "request.messages[0]", ref) == value
+    assert canonical.call_count == 1
+    assert cipher.decrypt_calls == decrypt_before + 2
+    assert provider.unwrap_calls == unwrap_before + 2
+    assert authenticate.call_count == 2
+    assert list(store._canonical_json_macs) == [ref.mac]
+
+    with pytest.raises(MissingContentLink):
+        read(store, "request.messages[2]", ref)
+    with pytest.raises(TypedSchemaFailure, match="is not canonical JSON"):
+        read(store, "request.messages[1]", noncanonical)
+    assert list(store._canonical_json_macs) == [ref.mac]
+
+    with open_store(database) as fresh:
+        bind_content_runtime(fresh, key_provider=provider, cipher=cipher)
+        assert read(fresh, "request.messages[0]", ref) == value
+    assert canonical.call_count == 3
+
+    assert provider.destroy(store.tenant_id, ref.key_id).accepted
+    with pytest.raises(KeyUnavailable):
+        read(store, "request.messages[0]", ref)
+    assert canonical.call_count == 3
+
+
 @pytest.mark.sqlite_file
 @pytest.mark.parametrize("failure", [None, "missing-link", "revoked-key"])
 def test_record_batch_reuses_only_authorized_nested_json(
