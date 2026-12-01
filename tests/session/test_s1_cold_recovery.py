@@ -108,6 +108,45 @@ def test_closed_receipt_projection_matches_full_recovery_on_one_signed_prefix(da
         assert store.verify_ledger(SID) == captured_head
 
 
+@pytest.mark.postgres
+def test_closed_receipt_projection_defers_an_earlier_real_model_turn(database, store_backend, monkeypatch):
+    del store_backend
+    assert isinstance(database, str)
+    with benchmark._open_store(database, install_schema=True) as store:
+        create_fixture_session(store, SID)
+        push_fixture_input(store, SID, InboxItem("initial", "user", {"content": "first question"}))
+        reader = fixture_content_reader(store, SID)
+        drive(store, SID, runtime=benchmark._benchmark_runtime(database, [LLMResponse("first answer")], content_reader=reader))
+        assert store.read_state(SID)[0].active_turn_id is None
+
+        def after_receipt(point, record):
+            if point == "after_commit" and record is not None and record.kind == "op_completed":
+                raise benchmark.ReceiptCut
+
+        push_fixture_input(store, SID, InboxItem("next", "user", {"content": "second question"}))
+        runtime = benchmark._benchmark_runtime(
+            database, [LLMResponse("second answer")], content_reader=reader, hook=after_receipt
+        )
+        with pytest.raises(benchmark.ReceiptCut):
+            drive(store, SID, runtime=runtime)
+
+    selected = []
+    select_archive = SessionDriver._archived_receipt_prefix
+
+    def capture(driver, hydration):
+        archive = select_archive(driver, hydration)
+        selected.extend(row.record.kind for row in archive)
+        return archive
+
+    with benchmark._open_store(database) as store:
+        monkeypatch.setattr(SessionDriver, "_archived_receipt_prefix", capture)
+        benchmark._drive_only(store, database)
+        state, rows, _ = store.read_state(SID)
+        assert state.active_turn_id is None
+        assert "op_completed" in selected
+        assert hydrate_record_payload(rows[-1], hydration_for_session_store(store, SID))["result"] == "second answer"
+
+
 @pytest.mark.persistent_store
 def test_cold_approval_and_tool_result_resume_on_reopened_store(database, store_backend, monkeypatch: pytest.MonkeyPatch) -> None:
     del store_backend

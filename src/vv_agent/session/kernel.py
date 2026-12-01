@@ -29,6 +29,7 @@ from vv_agent.kernel._budget import BudgetObservation, HostCostObservation, _Bud
 from vv_agent.kernel._budget_values import BudgetUnavailableReason
 from vv_agent.kernel._cancellation import Cancellation
 from vv_agent.kernel._content import SESSION_ATTRIBUTES, ContentRef, KeyUnavailable, SessionHead
+from vv_agent.kernel._content_publication import _REFERENCE_DIGESTS
 from vv_agent.kernel._driver import CoreDriver
 from vv_agent.kernel._driver_planning import ProviderAvailable, _PlanningStopIteration
 from vv_agent.kernel._execution_values import SubTaskOutcome
@@ -61,7 +62,7 @@ from .providers import (
     Definitive,
 )
 from .records import InboxItem, Record, copy_json
-from .reducer import Attempt, ExecutionState, _fold_factory_for
+from .reducer import Attempt, ExecutionState, Operation, _fold_factory_for
 from .runtime import Runtime
 from .runtime import RuntimeNotReady as RuntimeNotReady
 from .store import Lease, SessionStore, StoredRecord
@@ -116,6 +117,20 @@ def _is_content_ref(value: Any) -> bool:
     except (TypeError, ValueError):
         return False
     return True
+
+
+def _single_primary_receipt(operation: Operation) -> Attempt | None:
+    if operation.kind != "model" or operation.selected_attempt != 1 or len(operation.attempts) != 1:
+        return None
+    attempt = operation.attempts[1]
+    if (
+        attempt.state != "completed"
+        or attempt.result is None
+        or attempt.context != "normal"
+        or attempt.plan._payload["purpose"] != "primary"
+    ):
+        return None
+    return attempt
 
 
 def _project_configured_child_results(
@@ -357,29 +372,28 @@ class _Driver(CoreDriver):
         self._discard_active_logical_view()
 
     def _archived_receipt_prefix(self, hydration: SessionHydration) -> tuple[StoredRecord, ...]:
-        """Identify closed turns without operations that cannot affect a retained receipt."""
+        """Identify independent closed model turns that cannot affect a retained receipt."""
 
         ledger_mode = getattr(self.store, "_ledger_integrity_mode", None)
         if not callable(ledger_mode) or ledger_mode() != "signed":
             return ()
         state = self.fold.state
         active = state.active_turn_id
-        if active is None or len(state.turns) < 2 or len(state.operations) != 1:
+        if active is None or len(state.turns) < 2:
             return ()
         turn = state.turns[active]
-        operation = next(iter(state.operations.values()))
-        if (
-            turn.cancelled
-            or turn.suspended
-            or turn.wait is not None
-            or operation.turn_id != active
-            or operation.kind != "model"
-            or operation.selected_attempt != 1
-            or len(operation.attempts) != 1
-        ):
+        if turn.cancelled or turn.suspended or turn.wait is not None:
             return ()
-        attempt = operation.attempts[1]
-        if attempt.result is None or attempt.context != "normal" or attempt.plan._payload["purpose"] != "primary":
+        operation_turns = set()
+        attempt = None
+        for operation in state.operations.values():
+            selected = _single_primary_receipt(operation)
+            if selected is None or operation.turn_id in operation_turns:
+                return ()
+            operation_turns.add(operation.turn_id)
+            if operation.turn_id == active:
+                attempt = selected
+        if attempt is None or attempt.result is None:
             return ()
         assert_link = getattr(hydration.reader, "assert_link", None)
         if not callable(assert_link) or self.runtime.hooks.has_hooks() or self.runtime.config.after_cycle_hooks:
@@ -387,11 +401,23 @@ class _Driver(CoreDriver):
         agent = self.runtime.agent
         if agent.output_guardrails or agent.output_type is not None or agent.output_validation_enabled:
             return ()
-        archived = tuple(row for row in self.records if row.record.turn_id in state.turns and row.record.turn_id != active)
-        if len(archived) != 2 * (len(state.turns) - 1) or any(
-            row.record.feature_level != 1 or row.record.kind not in {"turn_started", "turn_ended"} for row in archived
-        ):
-            return ()
+        deferred_kinds = {"turn_started", "turn_ended", "op_planned", "op_started", "op_completed", "usage_observed"}
+        archived = []
+        for row in self.records:
+            record = row.record
+            if record.turn_id not in state.turns or record.turn_id == active:
+                continue
+            if record.feature_level != 1:
+                return ()
+            if record.kind == "input_applied":
+                if record._payload["input"]["kind"] != "user" or record._payload["target_wait_id"] is not None:
+                    return ()
+                continue
+            if record.kind not in deferred_kinds:
+                return ()
+            if record.kind == "turn_ended" and record._payload["status"] != "completed":
+                return ()
+            archived.append(row)
 
         created = self.records[0]
         attributes = created.record._payload["attributes"]
@@ -408,14 +434,12 @@ class _Driver(CoreDriver):
         # The signed skeleton still binds the archived owners. A transcript or
         # historical projection materializes their contents through its own frame.
         for row in archived:
-            if row.record.kind == "turn_started":
-                payload = row.record._payload
-                definition = declared_content_ref(payload["definition"])
-                if definition is None or reference_digest(definition) != payload["definition_digest"]:
+            for owner, slot, ref in logical_owner_links((row,)):
+                digest_field = _REFERENCE_DIGESTS.get((row.record.kind, slot))
+                if digest_field is not None and reference_digest(ref) != row.record._payload[digest_field]:
                     return ()
-        for owner, slot, ref in logical_owner_links(archived):
-            assert_link(hydration.tenant_id, hydration.session_id, owner, slot, ref)
-        return archived
+                assert_link(hydration.tenant_id, hydration.session_id, owner, slot, ref)
+        return tuple(archived)
 
     def _logical_view(self, *, recovering_receipt: bool = False) -> HydratedFoldResult:
         if self._active_logical_fold is not None and len(self._active_logical_fold.history) == len(self.records):
