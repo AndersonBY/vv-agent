@@ -1065,7 +1065,12 @@ The issuer records exact PUT acknowledgments and closes each grant before
 the locator can commit. Signed forget or purge checks that independent owner
 inventory and the settled bucket policy, retires the exact key, and verifies
 physical absence for each retired address. Unconfirmed PUTs remain pending.
-An interrupted delete can retry its exact retired address. The independent
+Each retry checks the complete root inventory against both authorities within
+the existing query and transaction deadlines. A partial inventory cannot
+authorize terminal completion.
+The bounded object pass skips an address once the issuer and journal both
+confirm erasure, and obtains fresh absence evidence for a one-sided result.
+An incomplete pass leaves the tombstone pending. The independent
 issuer retains the signed scope digest, retired key ID and provider receipt
 to distinguish retries after an unknown PostgreSQL commit. The journal
 releases its confirmed claims and key intent, and the issuer releases its

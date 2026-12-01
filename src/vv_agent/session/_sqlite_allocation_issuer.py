@@ -234,7 +234,7 @@ class _SQLiteAllocationIssuer:
 
     def require_retired_inventory(
         self, tenant_id: str, session_id: str, allocations: tuple[Allocation, ...], *, deadline_ns: int
-    ) -> None:
+    ) -> frozenset[bytes]:
         policy = self._policy
         if policy is None:
             raise ContentUnavailable("external content requires an independent allocation inventory")
@@ -244,7 +244,8 @@ class _SQLiteAllocationIssuer:
             (address,) = connection.execute("SELECT high_water FROM issuer").fetchone()
             recorded = set(
                 connection.execute(
-                    "SELECT allocation_id,session_scope,admission_scope,owner_digest,put_confirmed FROM allocation_owner "
+                    "SELECT allocation_id,session_scope,admission_scope,owner_digest,put_confirmed,absence_confirmed "
+                    "FROM allocation_owner "
                     "WHERE session_scope=? OR admission_scope=?",
                     (scope, scope),
                 )
@@ -254,7 +255,7 @@ class _SQLiteAllocationIssuer:
                 for entry in allocations
                 if entry.owner is not None
             }
-            if len(supplied) != len(allocations) or supplied != recorded:
+            if len(supplied) != len(allocations) or supplied != {row[:-1] for row in recorded}:
                 raise ContentUnavailable("external allocation inventory does not match its independent owner evidence")
             limit = self._allocation_id(address)
             if any(
@@ -263,6 +264,7 @@ class _SQLiteAllocationIssuer:
             ):
                 raise ContentUnavailable("external allocation inventory has unconfirmed write retirement")
             policy.require(self._object_key(address) if state == "open" else None, deadline_ns=deadline_ns)
+            return frozenset(row[0] for row in recorded if row[-1] == 1)
 
     def close_confirmed_grant(self, allocation_id: bytes, *, deadline_ns: int) -> None:
         if self._policy is None:

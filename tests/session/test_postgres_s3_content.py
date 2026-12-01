@@ -875,6 +875,65 @@ def test_private_postgres_terminal_erasure_retires_only_the_signed_root(
 
 
 @pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
+def test_private_postgres_erasure_resumes_after_two_budget_exhaustions(object_primary, publication_authority, monkeypatch):
+    _, dsn, _, provider, objects, _, _, _ = object_primary
+    journal = objects.journal._key_retirement_journal
+    policy = publication_authority["policy"]
+    path = publication_authority["path"]
+    clock = objects.clock_ns
+    offset = 0
+    interruptions = 2
+    objects = replace(objects, clock_ns=lambda: clock() + offset)
+    signer = Ed25519LedgerSigner("fixture", Ed25519PrivateKey.generate())
+    confirm = journal.confirm_bound_delete
+    execute = policy.execute
+    outcomes = []
+    probes = []
+
+    def expire_after_confirmation(claim):
+        nonlocal offset, interruptions
+        confirmed = confirm(claim)
+        outcomes.append(claim.allocation_id)
+        if interruptions:
+            interruptions -= 1
+            offset += 5_000_000_000
+        return confirmed
+
+    def record_probe(request, **kwargs):
+        if request.operation == "get_object":
+            probes.append(request.key)
+        return execute(request, **kwargs)
+
+    with (
+        PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store,
+        closing(SessionDriver(store=store)) as driver,
+    ):
+        store.configure_input_admission(signer)
+        driver.create("root", "/root")
+        actor = Principal.from_dict(store.read("root").records[0].record.payload["principal"])
+        inventory = journal.scoped_allocations(TENANT, ("root",))
+        assert len(inventory) >= 3
+        deletion = SessionDeletionStore(store, PostgresContentStore(store, provider))
+        monkeypatch.setattr(journal, "confirm_bound_delete", expire_after_confirmation)
+        monkeypatch.setattr(policy, "execute", record_probe)
+
+        for completed in (1, 2):
+            with pytest.raises(KeyUnavailable, match="external persistence deadline expired"):
+                deletion.purge_session(TENANT, "root", actor=actor)
+            assert store._tombstone("root").state is TombstoneState.PENDING
+            assert _pending_publication(path).startswith('["session/retire-key","root",')
+            assert sum(entry.delete_confirmed for entry in journal.scoped_allocations(TENANT, ("root",))) == completed
+            assert len(outcomes) == completed
+
+        receipt = deletion.purge_session(TENANT, "root", actor=actor)
+        assert receipt.authenticity == "signed"
+        assert store._tombstone("root").state is TombstoneState.COMPLETE
+        assert _pending_publication(path) is None
+        assert outcomes == [entry.allocation_id for entry in inventory]
+        assert probes == [objects.objects._key(entry.allocation_id) for entry in inventory for _ in range(2)]
+
+
+@pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
 @pytest.mark.parametrize("cut", ["lost_put", "policy_changed", "issuer_replaced"])
 def test_private_postgres_requires_current_provider_and_issuer_evidence(object_primary, publication_authority, cut):
     _, dsn, _, provider, objects, transport, inspector, bucket = object_primary

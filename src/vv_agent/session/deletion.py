@@ -553,11 +553,14 @@ class SessionDeletionStore:
 
                 check_fence()
                 issuer_deadline = None
+                proven_absent: frozenset[bytes] = frozenset()
                 if issuer is not None and not unknown_put and (evidence is None or allocations):
                     assert isinstance(adapter, S3CiphertextStore)
                     issuer_deadline = adapter._transport_deadline(deadline, deadline_clock)
                     try:
-                        issuer.require_retired_inventory(tenant_id, session_id, allocations, deadline_ns=issuer_deadline)
+                        proven_absent = issuer.require_retired_inventory(
+                            tenant_id, session_id, allocations, deadline_ns=issuer_deadline
+                        )
                         adapter._require_unversioned(issuer_deadline)
                     except ContentUnavailable as exc:
                         raise ContentCleanupUnavailable("PostgreSQL ciphertext retirement is unconfirmed") from exc
@@ -574,11 +577,12 @@ class SessionDeletionStore:
                         assert retired.evidence_id is not None
                         try:
                             for allocation in allocations:
+                                if allocation.delete_confirmed and allocation.allocation_id in proven_absent:
+                                    continue
                                 check_fence()
                                 claim = journal.claim_bound(allocation)
                                 if claim is None:
                                     raise ContentCleanupUnavailable("PostgreSQL deletion lost its exact object claim")
-                                # Independently verify absence even if the journal already recorded the terminal claim.
                                 issuer.erase_retired_object(claim.allocation_id, deadline_ns=issuer_deadline)
                                 check_fence()
                                 journal.confirm_bound_delete(claim)
