@@ -8,9 +8,9 @@ from typing import Any
 
 import pytest
 
-from vv_agent.kernel import _allocation_journal
-from vv_agent.kernel._allocation_journal import SQLiteAllocationJournal
 from vv_agent.kernel._content import ContentCleanupUnavailable, ContentRef, ContentUnavailable, KeyUnavailable, Principal
+from vv_agent.session import _sqlite_allocation_journal
+from vv_agent.session._sqlite_allocation_journal import SQLiteAllocationJournal
 from vv_agent.session.content_runtime import SESSION_WORKSPACE, ContentRuntimeUnavailable
 from vv_agent.session.content_store import LocalKeyProvider
 from vv_agent.session.deletion import SessionDeletionStore
@@ -92,7 +92,7 @@ def test_host_sqlite_s3_store_publishes_and_preserves_pending_cleanup(tmp_path: 
                 with pytest.raises(CiphertextTemporarilyUnavailable):
                     driver.create("unbound", "/outside")
                 with monkeypatch.context() as scope:
-                    scope.setattr(_allocation_journal, "_NOW_MS", str(reopened._pin_until_ms(10_000)))
+                    scope.setattr(_sqlite_allocation_journal, "_NOW_MS", str(reopened._pin_until_ms(10_000)))
                     assert store.collect_unbound_s3_reservations(limit=1) is not None
                     (claim,) = reopened.anonymous_candidates(limit=1)
                     assert claim.state == "reaping" and not claim.delete_confirmed

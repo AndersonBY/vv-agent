@@ -6,8 +6,8 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import cast
 
-from vv_agent.kernel._allocation_journal import SQLiteAllocationJournal
 from vv_agent.kernel._content import ContentCleanupUnavailable, ContentUnavailable, KeyProvider
 from vv_agent.kernel._external_content import _SQLiteObjectContent
 from vv_agent.kernel._sql import SQLSessionTx
@@ -16,6 +16,7 @@ from vv_agent.kernel._sqlite import DEFAULT_BUSY_TIMEOUT_MS, DEFAULT_HEARTBEAT_B
 from vv_agent.kernel._sqlite import SQLiteStore as CoreSQLiteStore
 
 from ._s3_transport import _S3Transport
+from ._sqlite_allocation_journal import SQLiteAllocationJournal
 from .content_store import AESGCMCipher, LocalKeyProvider
 from .reducer import Fold
 from .s3_content import S3CiphertextStore
@@ -128,10 +129,11 @@ class SQLiteStore(CoreSQLiteStore, SQLStore):
                     tx._check_external_budget(deadline, deadline_clock)
 
                 _verify_content_binding(self, binding)
-                candidates = objects.journal.anonymous_candidates(limit=limit, after=after)
+                journal = cast(SQLiteAllocationJournal, objects.journal)
+                candidates = journal.anonymous_candidates(limit=limit, after=after)
                 for candidate in candidates:
                     check_fence()
-                    claim = objects.journal.claim_anonymous(candidate.allocation_id)
+                    claim = journal.claim_anonymous(candidate.allocation_id)
                     if claim is not None:
                         objects.objects.delete_claimed(
                             claim, check_fence=check_fence, deadline_ns=deadline, clock_ns=deadline_clock

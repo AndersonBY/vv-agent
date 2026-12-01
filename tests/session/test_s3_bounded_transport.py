@@ -11,9 +11,9 @@ from typing import Any
 
 import pytest
 
-from vv_agent.kernel._allocation_journal import SQLiteAllocationJournal
 from vv_agent.kernel._content import ContentCleanupUnavailable
 from vv_agent.session._s3_transport import _S3ProcessTransport, _S3Request, _S3TransportError, _S3TransportTimeout
+from vv_agent.session._sqlite_allocation_journal import SQLiteAllocationJournal
 from vv_agent.session.s3_content import CiphertextTemporarilyUnavailable, S3CiphertextStore
 
 from .test_s3_reservation_adapter import _OWNER, _pin

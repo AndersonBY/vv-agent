@@ -2,16 +2,16 @@ from __future__ import annotations
 
 import os
 from contextlib import closing
+from dataclasses import replace
 from functools import partial
 from uuid import uuid4
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from vv_agent.kernel import _content_runtime
 from vv_agent.kernel._content import ContentCleanupUnavailable, ContentRef, ContentUnavailable, KeyUnavailable, Principal
-from vv_agent.kernel._postgres_allocation_journal import JournalRole, PostgresAllocationJournal, PostgresObjectJournal
 from vv_agent.kernel._store import Conflict
+from vv_agent.session._postgres_allocation_journal import JournalRole, PostgresAllocationJournal, PostgresObjectJournal
 from vv_agent.session._s3_transport import _S3TransportTimeout
 from vv_agent.session.content_runtime import SESSION_WORKSPACE, ContentRuntimeUnavailable
 from vv_agent.session.content_store import LocalKeyProvider
@@ -147,6 +147,9 @@ def test_signed_postgres_s3_root_publication_retained_read_and_failure_guards(ob
     owner, dsn, foreign_dsn, provider, objects, transport, inspector, bucket = object_primary
     journal = objects.journal
     signer = Ed25519LedgerSigner("fixture", Ed25519PrivateKey.generate())
+    host_clock = objects.clock_ns
+    clock: int | None = None
+    objects = replace(objects, clock_ns=lambda: host_clock() if clock is None else clock)
     open_store = partial(PostgresStore.s3_tenant_standalone, objects=objects, key_provider=provider)
     with pytest.raises((ContentUnavailable, ValueError)), open_store(foreign_dsn):
         pytest.fail("a foreign role acquired the journal tenant's object runtime")
@@ -177,19 +180,20 @@ def test_signed_postgres_s3_root_publication_retained_read_and_failure_guards(ob
             with pytest.raises(ContentRuntimeUnavailable, match="fenced root publication"), driver.store.atomic():
                 pytest.fail("an unfenced transaction acquired the object runtime")
 
-            clock = [1]
+            clock = 1
             push = driver._push_in_transaction
 
             def expire_after_staging(*args, **kwargs):
+                nonlocal clock
                 receipt = push(*args, **kwargs)
-                clock[0] += 5_000_000_001
+                clock = 5_000_000_002
                 return receipt
 
             with monkeypatch.context() as patch:
-                patch.setattr(_content_runtime, "monotonic_ns", lambda: clock[0])
                 patch.setattr(driver, "_push_in_transaction", expire_after_staging)
                 with pytest.raises(KeyUnavailable, match="external persistence deadline expired"):
                     driver.push("root", InboxItem("expired", "user", {"content": "synthetic PostgreSQL S3 content"}))
+            clock = None
             assert tuple(row.item.input_id for row in store.peek_inbox("root")) == ("input",)
 
             transport.fail = True

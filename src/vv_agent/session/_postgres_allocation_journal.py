@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from dataclasses import astuple, dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, LiteralString
 
-from ._allocation_journal import (
+from vv_agent.kernel._allocation_journal import (
     Allocation,
     AllocationOwner,
     JournalIdentity,
@@ -18,7 +18,7 @@ from ._allocation_journal import (
     _require_id,
     _require_text,
 )
-from ._content import (
+from vv_agent.kernel._content import (
     _EXACT_KEY_ID_PREFIX,
     ContentCleanupUnavailable,
     ContentUnavailable,
@@ -26,7 +26,7 @@ from ._content import (
     KeyDestroyStatus,
     _ExactKeyIntent,
 )
-from ._postgres import CLOCK, _query_rows
+from vv_agent.kernel._postgres import CLOCK, _query_rows
 
 if TYPE_CHECKING:
     from psycopg import Connection

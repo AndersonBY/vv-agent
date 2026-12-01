@@ -8,8 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from vv_agent.kernel import _allocation_journal
-from vv_agent.kernel._allocation_journal import AllocationOwner, SQLiteAllocationJournal
+from vv_agent.kernel._allocation_journal import AllocationOwner
 from vv_agent.kernel._content import (
     ContentCleanupUnavailable,
     KeyDestroyOutcome,
@@ -17,6 +16,8 @@ from vv_agent.kernel._content import (
     KeyUnavailable,
     _ExactKeyIntent,
 )
+from vv_agent.session import _sqlite_allocation_journal
+from vv_agent.session._sqlite_allocation_journal import SQLiteAllocationJournal
 from vv_agent.session.content_store import LocalKeyProvider
 
 _PIN = 2_000_000_000_000
@@ -69,7 +70,7 @@ def test_unknown_provider_response_reconciles_exact_key_after_primary_rollback(
         current = journal.get_key_intent(intent.provider_instance_id, intent.key_id)
         assert current == allocation
         assert journal.claim_key_intent(allocation) is None
-        monkeypatch.setattr(_allocation_journal, "_NOW_MS", str(_PIN))
+        monkeypatch.setattr(_sqlite_allocation_journal, "_NOW_MS", str(_PIN))
         claim = journal.claim_key_intent(allocation)
         assert claim is not None and claim.state == "reaping"
         with pytest.raises(ContentCleanupUnavailable):
@@ -185,7 +186,7 @@ def test_expired_unstarted_dispatch_can_be_terminally_retired(
         assert journal.reserve_key_intent(intent, pin_until_ms=time.time_ns() // 1_000_000 - 1) is None
         reservation = journal.reserve_key_intent(intent, pin_until_ms=_PIN)
         assert reservation is not None
-        monkeypatch.setattr(_allocation_journal, "_NOW_MS", str(_PIN))
+        monkeypatch.setattr(_sqlite_allocation_journal, "_NOW_MS", str(_PIN))
         assert journal.claim_key_allocation(reservation) is None
         claim = journal.claim_key_intent(reservation)
         assert claim is not None

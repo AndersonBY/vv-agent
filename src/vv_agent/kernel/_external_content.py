@@ -14,7 +14,6 @@ from ._allocation_journal import (
     AllocationOwner,
     JournalIdentity,
     KeyIntent,
-    SQLiteAllocationJournal,
     _JournalTemporarilyUnavailable,
 )
 from ._canonical_json import canonical_json_bytes
@@ -92,6 +91,12 @@ class _ContentJournal(Protocol):
 class _PostgresContentJournal(_ContentJournal, Protocol):
     @property
     def tenant_id(self) -> str: ...
+
+
+class _SQLiteContentJournal(_ContentJournal, Protocol):
+    def scoped_key_intents(self, tenant_id: str, session_ids: tuple[str, ...]) -> tuple[KeyIntent, ...]: ...
+    def claim_key_intent(self, expected: KeyIntent, *, require_expired_pin: bool) -> KeyIntent | None: ...
+    def record_key_retirement(self, claim: KeyIntent, outcome: KeyDestroyOutcome) -> KeyIntent | None: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -233,10 +238,11 @@ class _ObjectContent[JournalT: _ContentJournal]:
 @dataclass(frozen=True, slots=True)
 class _PostgresObjectContent(_ObjectContent[_PostgresContentJournal]):
     check_activation: Callable[[PostgresStore], None]
+    clock_ns: Callable[[], int]
 
 
 @dataclass(frozen=True, slots=True)
-class _SQLiteObjectContent(_ObjectContent[SQLiteAllocationJournal]):
+class _SQLiteObjectContent(_ObjectContent[_SQLiteContentJournal]):
     def retire_root_key(
         self, provider: KeyProvider, tenant_id: str, session_id: str, key_id: str, *, check_fence: Callable[[], None]
     ) -> None:

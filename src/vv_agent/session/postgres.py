@@ -5,6 +5,7 @@ from __future__ import annotations
 import secrets
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from time import monotonic_ns
 from typing import TYPE_CHECKING, Any, Literal
 
 from vv_agent.kernel._content import ContentUnavailable, KeyProvider
@@ -25,7 +26,7 @@ from .sql import SQLSessionTx, SQLStore
 if TYPE_CHECKING:
     from psycopg import Connection
 
-    from vv_agent.kernel._postgres_allocation_journal import PostgresObjectJournal
+    from ._postgres_allocation_journal import PostgresObjectJournal
 
 
 _SETTINGS_LOCK_VIEW = "vv_settings_ceiling"
@@ -168,7 +169,7 @@ class PostgresStore(CorePostgresStore, SQLStore):
                 raise ContentUnavailable("PostgreSQL object activation requires the original current primary")
 
         objects = _PostgresObjectContent(
-            journal, S3CiphertextStore(transport, bucket=bucket, journal=journal), provider_id, check_activation
+            journal, S3CiphertextStore(transport, bucket=bucket, journal=journal), provider_id, check_activation, monotonic_ns
         )
         digest = objects.verify_installation(installation[0], key_provider)
         self._provision_object_journal(journal, content_digest=digest, owner_key=owner_key)

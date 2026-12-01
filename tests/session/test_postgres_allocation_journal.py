@@ -16,7 +16,7 @@ from vv_agent.kernel._content import (
     _ExactKeyIntent,
 )
 from vv_agent.kernel._postgres import CLOCK
-from vv_agent.kernel._postgres_allocation_journal import JournalRole, PostgresAllocationJournal, PostgresObjectJournal
+from vv_agent.session._postgres_allocation_journal import JournalRole, PostgresAllocationJournal, PostgresObjectJournal
 from vv_agent.session.s3_content import CiphertextTemporarilyUnavailable, S3CiphertextStore
 
 from .test_s3_reservation_adapter import _CIPHERTEXT, _Client, _pin

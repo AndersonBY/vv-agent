@@ -7,7 +7,6 @@ import re
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, replace
-from time import monotonic_ns
 from types import MappingProxyType
 from typing import Any, Protocol, cast
 
@@ -1000,11 +999,12 @@ class _ContentSessionStoreAdapter:
         configured, allow_unsigned, signer = root._input_admission_policy()
         if not configured or allow_unsigned or signer is None:
             raise ContentRuntimeUnavailable("PostgreSQL object publication requires signed ledger admission")
+        clock_ns = objects.clock_ns
         with root._object_publication_atomic(
             objects.journal,
             content_digest=objects._binding_digest(),
-            deadline_ns=monotonic_ns() + 5_000_000_000,
-            clock_ns=monotonic_ns,
+            deadline_ns=clock_ns() + 5_000_000_000,
+            clock_ns=clock_ns,
             check_activation=lambda: objects.check_activation(root),
         ) as (tx, fence):
             adapter = _ContentSessionTxAdapter(tx, self._binding, check_publication=fence)

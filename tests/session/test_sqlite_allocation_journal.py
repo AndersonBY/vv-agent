@@ -10,8 +10,9 @@ from pathlib import Path
 
 import pytest
 
-from vv_agent.kernel._allocation_journal import AllocationOwner, SQLiteAllocationJournal, _JournalTemporarilyUnavailable
+from vv_agent.kernel._allocation_journal import AllocationOwner, _JournalTemporarilyUnavailable
 from vv_agent.kernel._content import ContentCleanupUnavailable, ContentUnavailable
+from vv_agent.session._sqlite_allocation_journal import SQLiteAllocationJournal
 
 _OWNER = AllocationOwner("tenant", "child", "content", "parent", "admission", "provider", "key")
 _ETAG = '"marker-etag"'

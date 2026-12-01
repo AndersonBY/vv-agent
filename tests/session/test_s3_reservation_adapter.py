@@ -12,9 +12,9 @@ from typing import Any
 
 import pytest
 
-from vv_agent.kernel import _allocation_journal
-from vv_agent.kernel._allocation_journal import Allocation, AllocationOwner, SQLiteAllocationJournal
+from vv_agent.kernel._allocation_journal import Allocation, AllocationOwner
 from vv_agent.kernel._content import ContentBindingMismatch, ContentCleanupUnavailable, ContentIntegrityError, ContentUnavailable
+from vv_agent.session import _sqlite_allocation_journal
 from vv_agent.session._s3_transport import (
     _configure_client,
     _S3ProcessTransport,
@@ -22,6 +22,7 @@ from vv_agent.session._s3_transport import (
     _S3Request,
     _sdk_request,
 )
+from vv_agent.session._sqlite_allocation_journal import SQLiteAllocationJournal
 from vv_agent.session.s3_content import CiphertextTemporarilyUnavailable, S3CiphertextStore, _disable_region_redirect
 
 _OWNER = AllocationOwner("tenant", "child", "content", "parent", "admission", "provider", "key")
@@ -140,7 +141,7 @@ def test_s3_marker_then_bound_upload_and_exact_read(adapter) -> None:
 def test_s3_allocation_pin_uses_storage_clock_when_client_is_ahead(adapter, monkeypatch: pytest.MonkeyPatch) -> None:
     journal, client, store = adapter
     storage_now_ms = _pin() - 20_000
-    monkeypatch.setattr(_allocation_journal, "_NOW_MS", str(storage_now_ms))
+    monkeypatch.setattr(_sqlite_allocation_journal, "_NOW_MS", str(storage_now_ms))
     locator = store.put(_OWNER, _CIPHERTEXT, pin_until_ms=journal._pin_until_ms(5_000), check_fence=client.fence)
     assert len(client.calls) == 2
     assert store.get(_OWNER, locator, ciphertext_size=len(_CIPHERTEXT)) == _CIPHERTEXT
@@ -157,7 +158,7 @@ def test_s3_requires_live_storage_pin_after_journal_mutation(
 
     def expire_after_commit(allocation_id: bytes, *args: Any, **kwargs: Any) -> bool:
         assert original(allocation_id, *args, **kwargs)
-        monkeypatch.setattr(_allocation_journal, "_NOW_MS", str(pin_until_ms))
+        monkeypatch.setattr(_sqlite_allocation_journal, "_NOW_MS", str(pin_until_ms))
         if lost_ack:
             raise ContentUnavailable("journal reply lost")
         return True
@@ -195,7 +196,7 @@ def test_s3_does_not_return_locator_when_pin_expires_during_upload(
     elapsed_ns = 0
     storage_now_ms = _pin() - 10_000
     pin_until_ms = storage_now_ms + 5_000
-    monkeypatch.setattr(_allocation_journal, "_NOW_MS", str(storage_now_ms))
+    monkeypatch.setattr(_sqlite_allocation_journal, "_NOW_MS", str(storage_now_ms))
     store = S3CiphertextStore(client, bucket="fixture", journal=journal, monotonic_ns=lambda: elapsed_ns)
     put_object = client.put_object
 
@@ -204,7 +205,7 @@ def test_s3_does_not_return_locator_when_pin_expires_during_upload(
         reply = put_object(**request)
         if "IfMatch" in request:
             if expired_clock == "storage":
-                monkeypatch.setattr(_allocation_journal, "_NOW_MS", str(pin_until_ms))
+                monkeypatch.setattr(_sqlite_allocation_journal, "_NOW_MS", str(pin_until_ms))
             else:
                 elapsed_ns += 5_000_000_000
         return reply
@@ -280,7 +281,7 @@ def test_anonymous_delete_ack_keeps_claim_for_late_marker(adapter, monkeypatch: 
         store.put(_OWNER, _CIPHERTEXT, pin_until_ms=deadline, check_fence=client.fence)
     request = client.calls[0]
     allocation_id = bytes.fromhex(request["Key"].rsplit("/", maxsplit=1)[1])
-    monkeypatch.setattr(_allocation_journal, "_NOW_MS", str(deadline))
+    monkeypatch.setattr(_sqlite_allocation_journal, "_NOW_MS", str(deadline))
     claim = journal.claim_anonymous(allocation_id)
     assert claim is not None and claim.owner is None
     store.delete_claimed(claim, check_fence=client.fence)
