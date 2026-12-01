@@ -32,6 +32,7 @@ from ._content import (
 
 _AES_GCM_TAG_BYTES = 16
 _ALLOCATION_PIN_MS = 5_000
+type _ObjectCallBudget = tuple[int, Callable[[], int], Callable[[], None]]
 
 if TYPE_CHECKING:
     from ._postgres import PostgresStore
@@ -62,7 +63,9 @@ class _ObjectStore(Protocol):
         clock_ns: Callable[[], int],
     ) -> bytes: ...
 
-    def get(self, owner: AllocationOwner, locator: bytes, *, ciphertext_size: int) -> bytes: ...
+    def get(
+        self, owner: AllocationOwner, locator: bytes, *, ciphertext_size: int, budget: _ObjectCallBudget | None = None
+    ) -> bytes: ...
 
     def _bound_allocation(self, owner: AllocationOwner, locator: bytes) -> Allocation: ...
 
@@ -226,11 +229,21 @@ class _ObjectContent[JournalT: _ContentJournal]:
             owner, ciphertext, pin_until_ms=pin_until_ms, check_fence=check_fence, deadline_ns=deadline_ns, clock_ns=clock_ns
         )
 
-    def get(self, tenant_id: str, session_id: str, content_id: str, key_id: str, locator: bytes, *, size: int) -> bytes:
+    def get(
+        self,
+        tenant_id: str,
+        session_id: str,
+        content_id: str,
+        key_id: str,
+        locator: bytes,
+        *,
+        size: int,
+        budget: _ObjectCallBudget | None = None,
+    ) -> bytes:
         key = self._key(tenant_id, session_id, key_id).intent
         owner = self._owner(key, content_id)
         ciphertext_size = size + _AES_GCM_TAG_BYTES
-        result = self.objects.get(owner, locator, ciphertext_size=ciphertext_size)
+        result = self.objects.get(owner, locator, ciphertext_size=ciphertext_size, budget=budget)
         if not isinstance(result, bytes) or len(result) != ciphertext_size:
             raise ContentUnavailable("external ciphertext is incomplete")
         return result

@@ -811,6 +811,11 @@ uncertain upload can leave a journal entry after a primary rollback.
 expired anonymous reservations and returns a cursor for the next page. It
 retains every cleanup claim because a delayed reservation can still arrive.
 
+Object reads by the transaction's content writer share its persistence
+deadline with writes. Root input admission uses the SQLite transaction
+deadline. A worker's leased write uses the last confirmed lease's safety
+deadline, including the reserve for final SQL validation and commit.
+
 After an acknowledged local key allocation, a root creation whose savepoint
 rolls back under its original SQLite writer lock can retire that exact key. A
 later create can use a fresh key once the journal confirms the retired key

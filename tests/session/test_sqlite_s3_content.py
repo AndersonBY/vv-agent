@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+import time
 from contextlib import closing
 from functools import partial
 from pathlib import Path
@@ -11,9 +12,11 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from vv_agent import Agent, RunConfig
 from vv_agent.kernel._content import ContentCleanupUnavailable, ContentRef, ContentUnavailable, KeyUnavailable, Principal
-from vv_agent.kernel._content_runtime import SessionContentWriter
+from vv_agent.kernel._content_runtime import SessionContentWriter, durable_content_reader
+from vv_agent.kernel._sql import SQLSessionTx
 from vv_agent.model import ScriptedModelProvider
-from vv_agent.session import _sqlite_allocation_journal
+from vv_agent.session import _sqlite_allocation_journal, kernel
+from vv_agent.session._s3_transport import _S3TransportTimeout
 from vv_agent.session._sqlite_allocation_journal import SQLiteAllocationJournal
 from vv_agent.session.children import ChildSession
 from vv_agent.session.content_runtime import SESSION_WORKSPACE, ContentRuntimeUnavailable
@@ -27,7 +30,9 @@ from vv_agent.session.surfaces import SessionDriver
 from vv_agent.tools.function import function_tool
 from vv_agent.types import LLMResponse, ToolCall
 
+from .test_recovery_matrix import runtime
 from .test_s3_reservation_adapter import _Client
+from .test_sim_injection import ManualClock
 
 
 class JournalTransport(_Client):
@@ -46,6 +51,129 @@ class JournalTransport(_Client):
         if self.fail == "ciphertext":
             raise TimeoutError
         return {"ResponseMetadata": {"HTTPStatusCode": 200}}
+
+
+@pytest.fixture
+def object_store_with_clock(tmp_path: Path):
+    journal_path = tmp_path / "journal.sqlite"
+    transport = JournalTransport(journal_path)
+    clock = ManualClock()
+    with (
+        closing(LocalKeyProvider(b"s" * 32, state_path=tmp_path / "provider.sqlite")) as key_provider,
+        SQLiteStore.s3_standalone(
+            str(tmp_path / "primary.sqlite"),
+            journal_path=journal_path,
+            namespace="fixture",
+            bucket="fixture",
+            transport=transport,
+            key_provider=key_provider,
+            provision=True,
+            clock=clock,
+        ) as store,
+    ):
+        store.configure_input_admission(Ed25519LedgerSigner("fixture", Ed25519PrivateKey.generate()))
+        yield store, transport, clock
+
+
+@pytest.mark.parametrize("cut", ["before_dispatch", "timeout", "late_reply"])
+def test_root_input_object_read_shares_transaction_deadline(object_store_with_clock, monkeypatch, cut):
+    store, transport, clock = object_store_with_clock
+    execute = transport.execute
+    dispatched_gets = []
+
+    def cut_get(request, *, deadline_ns, authorize=None):
+        if request.operation != "get_object":
+            reply = execute(request, deadline_ns=deadline_ns, authorize=authorize)
+            if request.operation == "put_object" and request.if_match is not None:
+                clock.advance(3_000)
+            return reply
+
+        assert 0 < deadline_ns - time.monotonic_ns() <= 1_750_000_000
+        assert authorize is not None
+        if cut == "before_dispatch":
+            clock.advance(1_750)
+        assert time.monotonic_ns() < authorize()
+        dispatched_gets.append(request.key)
+        if cut == "timeout":
+            raise _S3TransportTimeout(may_have_dispatched=True)
+        reply = execute(request, deadline_ns=deadline_ns, authorize=authorize)
+        clock.advance(1_750)
+        return reply
+
+    with closing(SessionDriver(store=store)) as driver:
+        driver.create("root", "/fixture")
+        item = InboxItem("input", "user", {"content": "bounded root input"})
+        rows_before = store._rows("SELECT content_id,ciphertext,object_locator FROM sk_content ORDER BY content_id")
+        head_before = driver.store.read("root").head_seq
+        error = CiphertextTemporarilyUnavailable if cut == "timeout" else KeyUnavailable
+        with monkeypatch.context() as patch, pytest.raises(error):
+            patch.setattr(transport, "execute", cut_get)
+            driver.push("root", item)
+
+        assert len(dispatched_gets) == int(cut != "before_dispatch")
+        assert store._rows("SELECT 1 FROM sk_inbox") == []
+        assert store._rows("SELECT 1 FROM sk_content_link WHERE input_id IS NOT NULL") == []
+        assert store._rows("SELECT content_id,ciphertext,object_locator FROM sk_content ORDER BY content_id") == rows_before
+        assert driver.store.read("root").head_seq == head_before
+
+        assert not driver.push("root", item).replayed
+        (body,) = store._one("SELECT body FROM sk_inbox WHERE input_id=%s", (item.input_id,))
+        ref = ContentRef.from_dict(InboxItem.parse(body).payload["content"])
+        assert driver.read_input_content("root", item.input_id, ref) == "bounded root input"
+        assert store._one(
+            "SELECT ciphertext IS NULL, length(object_locator) FROM sk_content WHERE content_id=%s", (ref.content_id,)
+        ) == (
+            1,
+            33,
+        )
+
+
+def test_sqlite_transactional_object_read_preserves_frozen_lease_deadline(object_store_with_clock, monkeypatch):
+    store, _, clock = object_store_with_clock
+    with closing(SessionDriver(store=store)) as surface:
+        surface.create("root", "/fixture")
+        created = surface.store.read("root", limit=1).records[0].record
+        ref = ContentRef.from_dict(created.payload["workspace"])
+        selected = runtime(store.path, [], ttl_ms=4_000)
+        selected.clock = clock
+        selected.content_reader = durable_content_reader(surface.store, tenant_id="default", session_id="root")
+        lease = surface.store.acquire("root", owner="driver", ttl_ms=4_000)
+        assert lease is not None
+        scope = kernel._Scope(lease, selected, now_ms=store._now())
+        scope.poll(surface.store)
+        deadline = scope.safety_deadline
+        driver = kernel._Driver(surface.store, "root", selected, scope)
+        record = driver.record(
+            "usage_observed",
+            dict(meter_id="host", observation=1, mode="cumulative", usage={"elapsed_ms": 7}, source="host"),
+        )
+
+        def prepare(tx):
+            writer = SessionContentWriter.bind(tx, tenant_id="default", session_id="root")
+            checked = writer.assert_record(1, ref, SESSION_WORKSPACE)
+            assert not tx._tx._external_budget_used
+            assert writer.get_json(checked) == "/fixture"
+            assert tx._tx._external_budget_used
+            return []
+
+        finalize = SQLSessionTx._finalize_lease_fence
+        lock = type(store)._lock
+
+        def slow_fence(tx):
+            def cross_deadline(sql_store, session_id):
+                row = lock(sql_store, session_id)
+                clock.advance(round((deadline - clock.monotonic()) * 1_000))
+                assert clock.monotonic() < scope.expires_deadline
+                return row
+
+            with monkeypatch.context() as patch:
+                patch.setattr(type(store), "_lock", cross_deadline)
+                finalize(tx)
+
+        monkeypatch.setattr(SQLSessionTx, "_finalize_lease_fence", slow_fence)
+        with pytest.raises(KeyUnavailable, match="external persistence deadline expired"):
+            driver.commit([record], prepare=prepare)
+        assert surface.store.read("root").head_seq == 1
 
 
 def test_sqlite_s3_child_admission_rejects_before_allocating_external_content(tmp_path: Path) -> None:

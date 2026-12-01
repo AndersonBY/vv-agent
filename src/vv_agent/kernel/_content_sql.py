@@ -13,7 +13,7 @@ import hashlib
 import hmac
 import json
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from typing import Any, Protocol, cast, runtime_checkable
 
@@ -42,7 +42,7 @@ from ._content_store import (
     SessionKeyRecord,
     SessionKeyState,
 )
-from ._external_content import _PostgresObjectContent, _SQLiteObjectContent
+from ._external_content import _ObjectCallBudget, _PostgresObjectContent, _SQLiteObjectContent
 
 _DATA_KEY_BYTES = 32
 _NONCE_BYTES = 12
@@ -272,11 +272,13 @@ def _read_ciphertext(
     nonce: bytes,
     ciphertext: bytes | None,
     locator: bytes | None,
+    *,
+    budget: _ObjectCallBudget | None = None,
 ) -> bytes:
     if len(nonce) != _NONCE_BYTES:
         raise ContentIntegrityError("content nonce is malformed")
     if locator is not None and objects is not None:
-        return objects.get(tenant_id, session_id, ref.content_id, ref.key_id, locator, size=ref.size)
+        return objects.get(tenant_id, session_id, ref.content_id, ref.key_id, locator, size=ref.size, budget=budget)
     if isinstance(objects, _PostgresObjectContent):
         raise ContentUnavailable("PostgreSQL object content requires an exact object locator")
     if ref.key_id.startswith(_EXACT_KEY_ID_PREFIX):
@@ -673,7 +675,7 @@ class CoreSQLContentStore:
         self._tx = tx
 
     @contextmanager
-    def _object_budget(self) -> Iterator[tuple[int, Callable[[], int], Callable[[], None]]]:
+    def _object_budget(self) -> Iterator[_ObjectCallBudget]:
         tx = self._tx
         check_write = self._check_object_write
         if tx is None or check_write is None:
@@ -1251,7 +1253,11 @@ class CoreSQLContentStore:
             binding = self._bound_content(tenant_id, session_id, ref)
             key, _row, stored, _state, nonce, ciphertext, locator = binding
 
-        encrypted = _read_ciphertext(self._object_content, tenant_id, session_id, ref, nonce, ciphertext, locator)
+        object_read = self._tx is not None and self._object_content is not None and locator is not None
+        with self._object_budget() if object_read else nullcontext() as budget:
+            encrypted = _read_ciphertext(
+                self._object_content, tenant_id, session_id, ref, nonce, ciphertext, locator, budget=budget
+            )
         data_key = self._unwrap(tenant_id, session_id, key)
         plaintext = self._cipher.decrypt(
             data_key,

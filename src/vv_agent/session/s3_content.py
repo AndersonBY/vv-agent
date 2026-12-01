@@ -17,6 +17,7 @@ from vv_agent.kernel._content import (
     ContentUnavailable,
     KeyUnavailable,
 )
+from vv_agent.kernel._external_content import _ObjectCallBudget
 
 from ._s3_transport import _disable_region_redirect as _disable_region_redirect
 from ._s3_transport import _S3ProcessTransport, _S3Reply, _S3Request, _S3Transport, _S3TransportError, _S3TransportTimeout
@@ -231,14 +232,28 @@ class S3CiphertextStore:
             raise ContentBindingMismatch("external ciphertext locator does not match its exact owner")
         return current
 
-    def get(self, owner: AllocationOwner, locator: bytes, *, ciphertext_size: int) -> bytes:
+    def get(
+        self, owner: AllocationOwner, locator: bytes, *, ciphertext_size: int, budget: _ObjectCallBudget | None = None
+    ) -> bytes:
         allocation = self._bound_allocation(owner, locator)
         if type(ciphertext_size) is not int or ciphertext_size <= _MARKER_BYTES:
             raise ContentIntegrityError("external ciphertext size is invalid")
+        authorize = None
+        if budget is None:
+            deadline_ns = time.monotonic_ns() + _OPERATION_NS
+        else:
+            deadline, clock, check_fence = budget
+
+            def authorize() -> int:
+                check_fence()
+                return self._transport_deadline(deadline, clock)
+
+            deadline_ns = authorize()
         try:
             reply = self._transport.execute(
                 _S3Request("get_object", self._bucket, self._key(allocation.allocation_id), ciphertext_size=ciphertext_size),
-                deadline_ns=time.monotonic_ns() + _OPERATION_NS,
+                deadline_ns=deadline_ns,
+                authorize=authorize,
             )
         except _S3TransportError:
             raise CiphertextTemporarilyUnavailable("external ciphertext read did not confirm success") from None
