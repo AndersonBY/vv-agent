@@ -401,6 +401,11 @@ def test_active_cut_requires_the_tokenizer_and_lower_next_turn_hands_off(store, 
     monkeypatch.setattr(counting, "_replayable_deepseek_tokenizer", lambda: None)
     with open_store(database, allow_unsigned=False) as cold:
         cold.configure_input_admission(signer)
+        cold.configure_worker(level=2, capabilities=plain)
+        before = cold.lease_status("s")
+        assert cold.acquire("s", owner="older", ttl_ms=30_000) is None
+        assert cold.claim_runnable(owner="older", ttl_ms=30_000, work_kinds=("drive",)) == ()
+        assert cold.lease_status("s") == before
         cold.configure_worker(level=4, capabilities=plain, _draft_compaction_counting=True)
         thin = wrap_fixture_store(cold)
         assert cold._one("SELECT level FROM sk_session WHERE session_id='s'")[0] == 4
@@ -435,6 +440,12 @@ def test_noncompacting_turn_retains_admission_floor_for_lower_follow_up(store, d
             routing = cold._require_routing_cache("s", row)
         assert routing.route_level == 2 and routing.requirements == SessionRequirements(4, "1", ())
         assert cold._one("SELECT level FROM sk_session WHERE session_id='s'")[0] == 4
+        cold.configure_worker(level=2)
+        cold.configure_reader(level=2)
+        before = cold.lease_status("s")
+        assert cold.acquire("s", owner="older", ttl_ms=30_000) is None
+        assert cold.claim_runnable(owner="older", ttl_ms=30_000, work_kinds=("drive",)) == ()
+        assert cold.lease_status("s") == before
 
 
 def test_warm_reuse_rejects_changed_counting_ciphertext_before_dispatch(store, database, signed_workspace, monkeypatch):

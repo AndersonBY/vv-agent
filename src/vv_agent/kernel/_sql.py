@@ -796,19 +796,21 @@ class SQLStore:
         session_alias: str = "s",
         inbox_alias: str = "candidate",
         clock_alias: str = "t",
+        new_turn_only: bool = False,
     ) -> tuple[str, tuple[Any, ...]]:
         """Match a due route-defining inbox row from its body-free projection."""
 
         handlers, capabilities = self._worker_filter_params()
         handler_sql = self._worker_handler_filter_sql.replace("s.", f"{inbox_alias}.routing_")
         capability_sql = self._worker_capability_filter_sql.replace("s.", f"{inbox_alias}.routing_")
+        kinds = "'user','follow_up'" if new_turn_only else "'user','follow_up','model_selection','control'"
         sql = (
             f"EXISTS (SELECT 1 FROM sk_inbox {inbox_alias} "
             f"WHERE {inbox_alias}.tenant_id={session_alias}.tenant_id "
             f"AND {inbox_alias}.session_id={session_alias}.session_id "
             f"AND {inbox_alias}.consumed_seq IS NULL "
             f"AND {inbox_alias}.available_ms<={clock_alias}.ms "
-            f"AND {inbox_alias}.kind IN ('user','follow_up','model_selection','control') "
+            f"AND {inbox_alias}.kind IN ({kinds}) "
             f"AND {inbox_alias}.routing_level<=%s AND {handler_sql} AND {capability_sql})"
         )
         return sql, (self.worker_level, handlers, capabilities)
@@ -821,17 +823,23 @@ class SQLStore:
         capability_sql = self._worker_capability_filter_sql.replace("s.", f"{session_alias}.")
         inbox_sql, inbox_params = self._worker_inbox_candidate_predicate(session_alias=session_alias)
         sql = f"{session_alias}.level<=%s AND (({handler_sql} AND {capability_sql}) OR {inbox_sql})"
-        return sql, (self.worker_level, handlers, capabilities, *inbox_params)
+        params: tuple[Any, ...] = (self.worker_level, handlers, capabilities, *inbox_params)
+        if self.worker_level == 2:
+            # A ready typed input can replace an idle level-4 bootstrap route. The locked check still owns admission.
+            ready, ready_params = self._worker_inbox_candidate_predicate(session_alias=session_alias, new_turn_only=True)
+            sql = f"(({sql}) OR ({session_alias}.level=4 AND {session_alias}.active_turn_id IS NULL AND {ready}))"
+            params += ready_params
+        return sql, params
 
     def _worker_accepts_ready_inbox(self, session_id: str) -> bool:
-        predicate, params = self._worker_inbox_candidate_predicate()
+        predicate, params = self._worker_candidate_predicate()
         return bool(
             self._rows(
                 f"WITH clock AS MATERIALIZED (SELECT {self.clock_sql} AS ms) "
                 "SELECT 1 FROM sk_session s CROSS JOIN clock t "
                 "WHERE s.tenant_id=%s AND s.session_id=%s AND s.deletion_state='live' "
-                f"AND s.level<=%s AND {predicate}",
-                (self.tenant_id, session_id, self.worker_level, *params),
+                f"AND {predicate}",
+                (self.tenant_id, session_id, *params),
             )
         )
 
@@ -1228,6 +1236,44 @@ class SQLStore:
             self._bootstrap_requirements(prefix).level == 3
             or any(_w3_record(stored.record) for stored in prefix.records)
             or any(_w3_declaration(stored.item.feature_level, stored.item.requirements) for stored in prefix.stored_inputs)
+            or self._draft_has_w3_child_result(prefix)
+        )
+
+    def _draft_has_w3_child_result(self, prefix: _Prefix) -> bool:
+        child_ids = {stored.item.payload["session_id"] for stored in prefix.stored_inputs if stored.item.kind == "child_result"}
+        if not child_ids:
+            return False
+        placeholders = ",".join("%s" for _ in child_ids)
+        return bool(
+            self._rows(
+                "SELECT 1 FROM sk_session WHERE tenant_id=%s AND parent_session_id=%s AND deletion_state='live' "
+                f"AND level=3 AND session_id IN ({placeholders}) LIMIT 1",
+                (self.tenant_id, prefix.session_id, *sorted(child_ids)),
+            )
+        )
+
+    def _locked_worker_accepts_route(self, session_id: str, row: tuple[Any, ...]) -> bool:
+        try:
+            prefix = self._prefix(session_id, row, require_worker=False) if self.worker_level == 4 else None
+            if prefix is not None and self._draft_worker_rejects_w3(prefix):
+                return False
+            routing = self._require_routing_cache(session_id, row, prefix=prefix)
+        except UnsupportedFeatureLevel:
+            if self.worker_level == 2 and row[6] == 4:
+                return False
+            raise
+        requirements = routing.requirements
+        return self.worker_supports.accepts(
+            level=requirements.level, handler_version=requirements.handler_version, capabilities=requirements.capabilities
+        )
+
+    def _draft_bootstrap_handoff(self, session_id: str) -> bool:
+        return self.worker_level == 2 and bool(
+            self._rows(
+                "SELECT 1 FROM sk_session WHERE tenant_id=%s AND session_id=%s AND deletion_state='live' "
+                "AND active_turn_id IS NULL AND level=4",
+                (self.tenant_id, session_id),
+            )
         )
 
     def _require_draft_input_publication(self, item: InboxItem, input_level: int) -> None:
@@ -2438,15 +2484,7 @@ class SQLStore:
             self._require_live_row(row)
             if not self._worker_accepts_row(row) and not self._worker_accepts_ready_inbox(session_id):
                 return None
-            prefix = self._prefix(session_id, row, require_worker=False) if self.worker_level == 4 else None
-            if prefix is not None and self._draft_worker_rejects_w3(prefix):
-                return None
-            routing = self._require_routing_cache(session_id, row, prefix=prefix)
-            if not self.worker_supports.accepts(
-                level=routing.requirements.level,
-                handler_version=routing.requirements.handler_version,
-                capabilities=routing.requirements.capabilities,
-            ):
+            if not self._locked_worker_accepts_route(session_id, row):
                 return None
             # Explicit-session drives may inspect idle state; runnable scans apply due-work readiness.
             now = self._now()  # Must be read after the row lock.
@@ -2784,15 +2822,7 @@ class SQLStore:
         if len(rows) != 1:
             return None
         row = rows[0]
-        prefix = self._prefix(session_id, row, require_worker=False) if self.worker_level == 4 else None
-        if prefix is not None and self._draft_worker_rejects_w3(prefix):
-            return None
-        routing = self._require_routing_cache(session_id, row, prefix=prefix)
-        if not self.worker_supports.accepts(
-            level=routing.requirements.level,
-            handler_version=routing.requirements.handler_version,
-            capabilities=routing.requirements.capabilities,
-        ):
+        if not self._locked_worker_accepts_route(session_id, row):
             return None
         previous_epoch = row[2]
         now = row[11]

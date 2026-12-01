@@ -202,15 +202,23 @@ class _Driver(CoreDriver):
 
     def load_state(self) -> None:
         super().load_state()
+        self._counting_bootstrap_handoff = None
         if self.records and self.records[0].record.feature_level == 2:
             created = self.records[0].record
             bootstrap_level = normalize_requirements(created._payload["bootstrap"]).level
-            if not self._supports_execution_level(bootstrap_level):
+            # The locked SQL route may select a typed lower-level input in place of the counting bootstrap.
+            if bootstrap_level == 4:
+                self._counting_bootstrap_handoff = getattr(self.store, "_draft_bootstrap_handoff", None)
+            if not callable(self._counting_bootstrap_handoff) and not self._supports_execution_level(bootstrap_level):
                 raise UnsupportedFeatureLevel(f"session feature level {bootstrap_level} exceeds supported execution level")
         self._require_executable_records(self.records)
         self._load_state_version += 1
         self._invalidate_logical_view()
         self._raw_prefix_changed()
+
+    def _draft_handoff_after_turn(self) -> bool:
+        handoff = self._counting_bootstrap_handoff
+        return callable(handoff) and handoff(self.sid)
 
     def _supports_execution_level(self, level: int) -> bool:
         return level <= MAX_WORKER_FEATURE_LEVEL or (level == 4 and getattr(self.store, "worker_level", None) == 4)
