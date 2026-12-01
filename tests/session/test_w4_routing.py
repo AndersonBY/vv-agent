@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
@@ -12,8 +13,10 @@ from typing import Any, cast
 from uuid import uuid4
 
 import pytest
+from support.contract import fixture_root
 
 from tests.sim.world import SimClock, SimWorld
+from vv_agent.kernel import _content_runtime
 from vv_agent.kernel._requirements import SessionRequirements
 from vv_agent.kernel._sql import InputAdmissionProofError, LedgerIntegrityError, UnsupportedFeatureLevel
 from vv_agent.session import postgres as session_postgres
@@ -23,7 +26,7 @@ from vv_agent.session.store import Conflict, Lease, LeaseLost
 from vv_agent.session.worker import LocalWorker, WorkerSupport
 
 from .conftest import open_store
-from .helpers import acquire_fixture_lease, content_ref, wrap_fixture_store
+from .helpers import acquire_fixture_lease, content_ref, record, wrap_fixture_store
 
 
 def _requirements(*capabilities: str, handler: str = "handler/h2", level: int = 2) -> SessionRequirements:
@@ -357,6 +360,98 @@ def test_future_pending_level_two_input_raises_floor_before_becoming_ready(store
     assert bound.acquire("future-input", owner="level-one-worker", ttl_ms=10_000) is None
     assert bound.claim_runnable(owner="level-one-worker", ttl_ms=10_000, limit=1) == ()
     assert _lease_row(bound, "future-input")[:2] == (0, None)
+
+
+@pytest.mark.persistent_store
+@pytest.mark.parametrize(
+    "case",
+    json.loads((fixture_root() / "worker_compatibility.json").read_text(encoding="utf-8"))["format_floor_cases"],
+    ids=lambda case: case["name"],
+)
+def test_contract_format_floor_cases(store, case, monkeypatch) -> None:
+    assert not case["content_hydrated"]
+
+    def hydration_must_not_run(*_args, **_kwargs):
+        pytest.fail("format-floor admission attempted content hydration")
+
+    monkeypatch.setattr(_content_runtime, "durable_content_reader", hydration_must_not_run)
+    session_id = "format-floor-vector"
+    bootstrap = SessionRequirements.from_dict(case["bootstrap_requirements"])
+    route = SessionRequirements.from_dict(case["current_routing_requirements"])
+    assert bootstrap.handler_version is not None and route.handler_version is not None
+    bound = _create_session(store, session_id, bootstrap=bootstrap)
+    created = bound.read(session_id).records[0].record
+    assert created.feature_level == case["bootstrap_container_feature_level"]
+    assert created.payload["bootstrap"] == bootstrap.to_dict()
+    assert _cache(bound, session_id) == (
+        max(created.feature_level, bootstrap.level),
+        bootstrap.handler_version,
+        bootstrap.capabilities,
+        None,
+    )
+
+    (inbox_level,) = case["activated_inbox_feature_levels"]
+    if case["boundary"] == "turn_end_idle":
+        bound.configure_worker(level=2, handler_versions=(bootstrap.handler_version,), capabilities=bootstrap.capabilities)
+        lease = bound.acquire(session_id, owner="active-driver", ttl_ms=10_000)
+        assert lease is not None
+        started = record("turn_started", sid=session_id, handler_version=route.handler_version, requirements=route.to_dict())
+        _append(bound, session_id, lease, "start", (started,))
+        assert _cache(bound, session_id) == (
+            max(created.feature_level, route.level),
+            route.handler_version,
+            route.capabilities,
+            started.turn_id,
+        )
+        item = _input("next", "follow_up", route)
+        _push(bound, session_id, item)
+        _append(bound, session_id, lease, "end", (record("turn_ended", sid=session_id),))
+        assert bound.release(lease)
+        assert bound.read(session_id).records[1].record.encode() == started.encode()
+    elif inbox_level == 1:
+        item = _level_one_input("next")
+        _push(bound, session_id, item)
+    else:
+        future_route = _requirements("tool:future", handler="handler/future")
+        item = replace(_input("next", "user", future_route), available_ms=store._now() + 60_000)
+        _push(bound, session_id, item)
+        assert bound.peek_inbox(session_id) == ()
+
+    history = bound.read(session_id).records
+    assert history[0].record.encode() == created.encode()
+    assert [stored.record.feature_level for stored in history] == case["stored_record_feature_levels"]
+    (published,) = bound.peek_inbox(session_id, ready_only=False)
+    assert published.item.feature_level == inbox_level
+    assert published.item.encode() == item.encode()
+
+    expected = case["expected_cache"]
+    assert _cache(bound, session_id) == (
+        expected["level"],
+        expected["handler_version"],
+        tuple(expected["required_capabilities"]),
+        expected["active_turn_id"],
+    )
+
+    wrapped = wrap_fixture_store(bound)
+    epoch = _lease_row(bound, session_id)[0]
+    wrapped.configure_worker(level=1, handler_versions=(route.handler_version,), capabilities=route.capabilities)
+    lease = wrapped.acquire(session_id, owner="level-one-worker", ttl_ms=10_000)
+    assert (lease is not None) == case["level1_executor_accepted"]
+    assert _lease_row(bound, session_id)[:2] == (epoch, None)
+    wrapped.configure_reader(level=1)
+    assert not case["level1_reader_accepted"]
+    with pytest.raises(UnsupportedFeatureLevel, match="exceeds reader feature level 1"):
+        wrapped.read(session_id)
+
+    wrapped.configure_worker()
+    wrapped.configure_reader(level=2)
+    assert case["level2_reader_without_execution_supports_accepted"]
+    assert wrapped.read(session_id).records == history
+    wrapped.configure_worker(level=2, handler_versions=(route.handler_version,), capabilities=route.capabilities)
+    lease = wrapped.acquire(session_id, owner="level-two-worker", ttl_ms=10_000)
+    assert (lease is not None) == case["level2_executor_accepted"]
+    assert lease is not None and lease.epoch == epoch + 1
+    assert wrapped.release(lease)
 
 
 @pytest.mark.sqlite_file
