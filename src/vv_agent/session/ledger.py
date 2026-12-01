@@ -1,12 +1,54 @@
 """Local Ed25519 signing and public-key verification for S1 ledgers."""
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from functools import cache, lru_cache
+from operator import call
+from types import BuiltinMethodType
 
-from cryptography.exceptions import InvalidSignature
+from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
-from vv_agent.kernel._sql import LedgerIntegrityError
+from vv_agent.kernel._sql import _CHECKPOINT_DOMAIN, _INPUT_ADMISSION_DOMAIN, LedgerIntegrityError
+
+_VERIFIED_SIGNATURE_LIMIT = 1024
+_CACHEABLE_MESSAGE_BYTES = 1024
+_PROOF_ID = rb'"[A-Za-z0-9._:/-]+"'
+_PROOF_UINT = rb"(?:0|[1-9][0-9]{0,15})"
+_PROOF_DIGEST = rb'"[0-9a-f]{64}"'
+
+# Only closed checkpoint and admission metadata with simple identifiers may be retained.
+_CACHEABLE_PROOFS = (
+    re.compile(
+        rb'\{"chain_digest":%s,"domain":"%s","key_id":%s,"seq":%s,"session_id":%s,"signed_ms":%s,"tenant_id":%s\}'
+        % (_PROOF_DIGEST, re.escape(_CHECKPOINT_DOMAIN.encode()), _PROOF_ID, _PROOF_UINT, _PROOF_ID, _PROOF_UINT, _PROOF_ID)
+    ),
+    re.compile(
+        rb'\{"body_digest":%s,"domain":"%s","input_id":%s,"input_seq":%s,"key_id":%s,"received_ms":%s,'
+        rb'"session_id":%s,"signed_ms":%s,"tenant_id":%s\}'
+        % (
+            _PROOF_DIGEST,
+            re.escape(_INPUT_ADMISSION_DOMAIN.encode()),
+            _PROOF_ID,
+            _PROOF_UINT,
+            _PROOF_ID,
+            _PROOF_UINT,
+            _PROOF_ID,
+            _PROOF_UINT,
+            _PROOF_ID,
+        )
+    ),
+)
+
+
+@cache
+def _native_public_key_type() -> type[Ed25519PublicKey] | None:
+    try:
+        # Use the encoded base point to discover the backend type via the public factory.
+        return type(Ed25519PublicKey.from_public_bytes(b"\x58" + b"\x66" * 31))
+    except UnsupportedAlgorithm:
+        return None
 
 
 @dataclass(frozen=True)
@@ -27,6 +69,7 @@ class Ed25519LedgerVerifier:
             raise ValueError("ledger verification requires nonempty key identifiers")
         if any(not isinstance(key, Ed25519PublicKey) for key in self._public_keys.values()):
             raise ValueError("ledger verification requires Ed25519 public keys")
+        self._verified_signature = lru_cache(maxsize=_VERIFIED_SIGNATURE_LIMIT)(call)
 
     def bind_key(self) -> _Ed25519KeyBinding:
         raise LedgerIntegrityError("public-key ledger verification cannot sign")
@@ -36,7 +79,21 @@ class Ed25519LedgerVerifier:
         if public_key is None:
             return False
         try:
-            public_key.verify(signature, message)
+            verify_signature = public_key.verify
+            # Custom key implementations may enforce their own live policy.
+            if (
+                type(message) is bytes
+                and len(message) <= _CACHEABLE_MESSAGE_BYTES
+                and type(signature) is bytes
+                and len(signature) == 64
+                and type(public_key) is _native_public_key_type()
+                and type(verify_signature) is BuiltinMethodType
+                and verify_signature.__self__ is public_key
+                and any(pattern.fullmatch(message) for pattern in _CACHEABLE_PROOFS)
+            ):
+                self._verified_signature(verify_signature, signature, message)
+            else:
+                verify_signature(signature, message)
         except InvalidSignature:
             return False
         return True

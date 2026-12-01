@@ -11,7 +11,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from vv_agent.kernel._canonical_json import canonical_json_bytes
 from vv_agent.kernel._content import ContentBindingMismatch
 from vv_agent.kernel._records import InboxItem
-from vv_agent.kernel._sql import InputAdmissionProofError, LedgerIntegrityError
+from vv_agent.kernel._sql import InputAdmissionProofError, LedgerIntegrityError, SQLStore
+from vv_agent.session.ledger import Ed25519LedgerSigner
 from vv_agent.session.records import SessionSpec
 from vv_agent.session.sqlite import SQLiteContentStore, SQLiteStore
 
@@ -56,7 +57,7 @@ class Signer:
         return True
 
 
-def create(store: SQLiteStore) -> None:
+def create(store: SQLStore) -> None:
     with store.atomic() as tx:
         tx.create(
             SessionSpec("s", principal(), content_ref("workspace"), attributes=content_ref("attributes")),
@@ -140,27 +141,56 @@ def test_cached_record_body_requires_matching_fresh_sql_identity(tmp_path, colum
         ("commit", "commit body digest mismatch"),
     ],
 )
-def test_warm_record_bytes_still_revalidate_chain_checkpoints_and_commits(tmp_path, target, message):
-    signer = Signer()
-    with SQLiteStore.standalone(str(tmp_path / f"warm-{target}.sqlite")) as store:
-        store.install_schema()
-        store.configure_input_admission(signer)
-        create(store)
-        lease = store.acquire("s", owner="worker", ttl_ms=10_000)
-        assert lease is not None
-        with store.atomic() as tx:
-            tx.append("s", lease=lease, expected_seq=1, commit_id="turn", records=(record("turn_started", sid="s"),))
-        assert store.read("s").head_seq == 2
+def test_warm_record_bytes_still_revalidate_chain_checkpoints_and_commits(store, target, message):
+    signer = Ed25519LedgerSigner("ledger-key", Ed25519PrivateKey.generate())
+    store.configure_input_admission(signer)
+    create(store)
+    lease = store.acquire("s", owner="worker", ttl_ms=10_000)
+    assert lease is not None
+    with store.atomic() as tx:
+        tx.append("s", lease=lease, expected_seq=1, commit_id="turn", records=(record("turn_started", sid="s"),))
+    assert store.read("s").head_seq == 2
+    assert signer._verified_signature.cache_info().hits > 0
 
-        if target == "chain":
-            store.connection.execute("UPDATE sk_record SET chain_digest=? WHERE seq=2", ("0" * 64,))
-        elif target == "checkpoint":
-            store.connection.execute("UPDATE sk_checkpoint SET signature=? WHERE seq=2", (b"forged",))
-        else:
-            store.connection.execute("UPDATE sk_commit SET body=? WHERE commit_id='turn'", (b"{}",))
+    if target == "chain":
+        store._rows("UPDATE sk_record SET chain_digest=%s WHERE seq=2", ("0" * 64,))
+    elif target == "checkpoint":
+        store._rows("UPDATE sk_checkpoint SET signature=%s WHERE seq=2", (b"forged",))
+    else:
+        store._rows("UPDATE sk_commit SET body=%s WHERE commit_id='turn'", (b"{}",))
 
-        with pytest.raises(LedgerIntegrityError, match=message):
-            store.read("s")
+    with pytest.raises(LedgerIntegrityError, match=message):
+        store.read("s")
+
+
+def test_native_signature_cache_rejects_changed_warm_proofs_and_distrusted_keys(store) -> None:
+    old, new = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
+    store.configure_input_admission(Ed25519LedgerSigner("old", old))
+    create(store)
+    signer = Ed25519LedgerSigner("new", new, retired_keys={"old": old.public_key()})
+    store.configure_input_admission(signer)
+    with store.atomic() as tx:
+        tx.push("s", item("rotation-proof"))
+    head = store.verify_ledger("s")
+    hits = signer._verified_signature.cache_info().hits
+    assert store.verify_ledger("s", expected_head=head) == head
+    assert signer._verified_signature.cache_info().hits == hits + 2
+
+    original_signature = store._one("SELECT signature FROM sk_checkpoint WHERE seq=1")[0]
+    wrong_signature = old.sign(b"wrong checkpoint")
+    store._rows("UPDATE sk_checkpoint SET signature=%s WHERE seq=1", (wrong_signature,))
+    with pytest.raises(LedgerIntegrityError, match="checkpoint signature is invalid"):
+        store.verify_ledger("s", expected_head=head)
+    store._rows("UPDATE sk_checkpoint SET signature=%s WHERE seq=1", (original_signature,))
+
+    store._rows("UPDATE sk_inbox SET admission_signed_ms=admission_signed_ms+1 WHERE input_seq=1")
+    with pytest.raises(InputAdmissionProofError, match="admission signature is invalid"):
+        store.verify_ledger("s", expected_head=head)
+    store._rows("UPDATE sk_inbox SET admission_signed_ms=admission_signed_ms-1 WHERE input_seq=1")
+
+    store.configure_input_admission(Ed25519LedgerSigner("new", new))
+    with pytest.raises(LedgerIntegrityError, match="checkpoint signature is invalid"):
+        store.verify_ledger("s", expected_head=head)
 
 
 def test_signed_checkpoint_rejects_recomputed_keyless_chain(tmp_path):

@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import base64
 import json
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
+from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
@@ -17,8 +20,9 @@ from support.s1_fixture_values import (
 )
 
 import vv_agent.cli as cli
-from vv_agent.kernel._content import Principal
-from vv_agent.kernel._sql import LedgerIntegrityError
+import vv_agent.session.ledger as ledger
+from vv_agent.kernel._content import Principal, _tombstone_message
+from vv_agent.kernel._sql import LedgerIntegrityError, _checkpoint_message
 from vv_agent.kernel._store import DEFAULT_TENANT_ID
 from vv_agent.session.content_runtime import durable_content_store
 from vv_agent.session.content_store import LocalKeyProvider
@@ -29,6 +33,78 @@ from vv_agent.session.sqlite import SQLiteStore
 
 def _signer() -> Ed25519LedgerSigner:
     return Ed25519LedgerSigner("ledger/test-key", Ed25519PrivateKey.generate())
+
+
+def _checkpoint(seq: int, *, session_id: str = "session") -> bytes:
+    return _checkpoint_message("tenant", session_id, seq, "a" * 64, "current", 1)
+
+
+def test_verified_signature_cache_binds_exact_native_key_message_and_signature() -> None:
+    key = Ed25519PrivateKey.generate()
+    message = _checkpoint(1)
+    signature = key.sign(message)
+    verifier = Ed25519LedgerVerifier({"current": key.public_key()})
+
+    assert verifier.verify("current", message, signature)
+    assert verifier.verify("current", bytes(bytearray(message)), bytes(bytearray(signature)))
+    assert verifier._verified_signature.cache_info().hits == 1
+
+    assert not verifier.verify("current", _checkpoint(2), signature)
+    assert not verifier.verify("current", message, key.sign(_checkpoint(2)))
+    verifier._public_keys["current"] = Ed25519PrivateKey.generate().public_key()
+    assert not verifier.verify("current", message, signature)
+    del verifier._public_keys["current"]
+    assert not verifier.verify("current", message, signature)
+    assert verifier._verified_signature.cache_info().currsize == 1
+
+
+def test_verified_signature_cache_bounds_entries_and_message_size(monkeypatch) -> None:
+    monkeypatch.setattr(ledger, "_VERIFIED_SIGNATURE_LIMIT", 2)
+    key = Ed25519PrivateKey.generate()
+    verifier = Ed25519LedgerVerifier({"current": key.public_key()})
+    for seq in (1, 2, 3):
+        message = _checkpoint(seq)
+        assert verifier.verify("current", message, key.sign(message))
+    assert verifier._verified_signature.cache_info().currsize == 2
+
+    assert verifier.verify("current", _checkpoint(1), key.sign(_checkpoint(1)))
+    before = verifier._verified_signature.cache_info()
+    assert before.hits == 0 and before.misses == 4
+    large_message = _checkpoint(1, session_id="x" * (1024 * 1024))
+    large_signature = key.sign(large_message)
+    assert verifier.verify("current", large_message, large_signature)
+    assert not verifier.verify("current", large_message + b"x", large_signature)
+    assert verifier._verified_signature.cache_info() == before
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        b"caller-provided plaintext",
+        b'{"domain":"another/signing/domain","text":"caller-provided plaintext"}',
+        _checkpoint(1)[:-1] + b',"text":"caller-provided plaintext"}',
+        _checkpoint(1, session_id='a quoted "session"'),
+    ],
+)
+def test_verified_signature_cache_keeps_only_closed_ledger_metadata(message: bytes) -> None:
+    key = Ed25519PrivateKey.generate()
+    verifier = Ed25519LedgerVerifier({"current": key.public_key()})
+    signature = key.sign(message)
+    assert verifier.verify("current", message, signature)
+    assert verifier.verify("current", message, signature)
+    assert not verifier.verify("current", message + b"x", signature)
+    assert verifier._verified_signature.cache_info().misses == 0
+
+
+def test_custom_public_key_verification_rechecks_live_policy() -> None:
+    custom_key = Mock(spec=Ed25519PublicKey)
+    verifier = Ed25519LedgerVerifier({"current": custom_key})
+    signature = b"x" * 64
+    assert verifier.verify("current", _checkpoint(1), signature)
+    custom_key.verify.side_effect = InvalidSignature
+    assert not verifier.verify("current", _checkpoint(1), signature)
+    assert custom_key.verify.call_count == 2
+    custom_key.public_bytes_raw.assert_not_called()
 
 
 def _create_hash_only_session(path: Path, session_id: str = "session-1") -> tuple[int, str]:
@@ -161,10 +237,19 @@ def test_signed_ledger_verifies_forgotten_session_with_public_keys(tmp_path, cap
         created = store.read("session-1", limit=1).records[0].record
         actor = Principal.from_dict(created.payload["principal"])
 
-        store.configure_input_admission(Ed25519LedgerSigner("new", new, retired_keys={"old": old_public}))
+        signer = Ed25519LedgerSigner("new", new, retired_keys={"old": old_public})
+        store.configure_input_admission(signer)
         deletion = SessionDeletionStore(store, durable_content_store(wrapped))
         deletion.forget_session(DEFAULT_TENANT_ID, "session-1", actor=actor)
         assert store.connection.execute("SELECT count(*) FROM sk_content").fetchone() == (0,)
+        tombstone = store._tombstone("session-1")
+        assert tombstone is not None
+        before = signer._verified_signature.cache_info()
+        signature = base64.b64decode(tombstone.signature)
+        message = _tombstone_message(tombstone)
+        assert signer.verify(tombstone.key_id, message, signature)
+        assert signer.verify(tombstone.key_id, message, signature)
+        assert signer._verified_signature.cache_info() == before
 
     old_arg = _write_public_key(tmp_path, "old", old_public)
     new_arg = _write_public_key(tmp_path, "new", new_public)
