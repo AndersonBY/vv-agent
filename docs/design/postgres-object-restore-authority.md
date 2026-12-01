@@ -133,8 +133,10 @@ Managed root publishers on the owning host share a slot through generation
 settlement. An append, deferral or release can wait up to 250 ms for a short
 publication by the heartbeat, within the operation's persistence budget.
 
-The private child producer uses the signed parent plan as the admission owner
-for each child key and allocation. A native child retains its existing
+The registered child producer uses the signed parent plan as the admission owner
+for each child key and allocation. The live generation, policy-managed issuer,
+tenant cleanup journal and subtree retirement authority enable the child path.
+A native child retains its existing
 level-two bootstrap and requires an explicit level-two write ceiling and worker.
 The atomic admission batch has a 15-second persistence window, capped by the
 lease safety deadline. Each upload keeps its own dispatch deadline and pin.
@@ -191,8 +193,7 @@ envelopes. Missing, unmatched and unresolved receipts reject.
 For a live child, the PostgreSQL collector matches its SQL parent and operation
 to the signed creation record. The signed parent ledger must identify exactly
 one original operation plan whose parked batch contains the child. The exact
-key and all its objects carry that direct parent and plan identity. The
-registered PostgreSQL producer still admits root sessions only. Restoring
+key and all its objects carry that direct parent and plan identity. Restoring
 purged child scopes requires independently retained admission ownership
 evidence because a purge removes creation records and can remove the parent
 ledger that established membership.

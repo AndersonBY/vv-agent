@@ -661,54 +661,13 @@ def test_postgres_collects_only_expired_confirmed_orphans(object_primary, public
             assert not driver.push("root", InboxItem("next", "user", {"content": "still writable"})).replayed
 
 
-@pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
-def test_signed_postgres_s3_root_model_turn_reopens_with_authenticated_content(object_primary, publication_authority):
+@contextmanager
+def _reopen_fixture_primary(object_primary, publication_authority, verifier):
     import psycopg
 
-    owner, dsn, _, provider, objects, transport, inspector, bucket = object_primary
-    ledger_key = Ed25519PrivateKey.generate()
-    signer = Ed25519LedgerSigner("object-model-ledger", ledger_key)
-    verifier = Ed25519LedgerVerifier({"object-model-ledger": ledger_key.public_key()})
+    owner, dsn, _, provider, objects, transport, _, bucket = object_primary
     register, active = publication_authority["generation"]
     authority_key = publication_authority["signing_key"]
-    request = "unique-managed-object-model-request"
-    response = "unique-managed-object-model-response"
-    tool_result = "unique-managed-object-tool-result"
-    calls = []
-
-    @function_tool
-    def report_fixture() -> str:
-        calls.append("called")
-        return tool_result
-
-    model = ScriptedModelProvider.new(
-        "scripted", "m", [LLMResponse("", [ToolCall("fetch", "report_fixture", {})]), LLMResponse(response)]
-    )
-    agent = Agent("fixture", "Call the tool, then respond.", model="m", tools=[report_fixture])
-    with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
-        store.configure_input_admission(signer)
-        with closing(SessionDriver(store=store)) as driver:
-            driver.create("root", "/fixture")
-            assert isinstance(driver.store, _ContentSessionStoreAdapter)
-            stale = Lease("root", "expired-owner", 0, 1, TENANT)
-            with (
-                pytest.raises(LeaseLost),
-                driver.store._leased_object_publication(stale, 1, monotonic_ns() + 5_000_000_000, monotonic_ns),
-            ):
-                pytest.fail("an expired lease acquired object publication")
-            assert _pending_publication(publication_authority["path"]) is None
-            handle = driver.start("root", agent, RunConfig(model_provider=model), request)
-            assert handle.result(timeout=60).final_output == response
-        assert calls == ["called"]
-        head = store.verify_ledger("root")
-        epoch, lease_owner = store._one("SELECT lease_epoch,lease_owner FROM sk_session WHERE session_id='root'")
-        assert epoch > 0 and lease_owner is None
-        assert _pending_publication(publication_authority["path"]) is None
-        assert store._one("SELECT count(*) FROM sk_checkpoint WHERE session_id='root'") == (head[0],)
-        assert store._rows("SELECT DISTINCT ciphertext IS NULL,octet_length(object_locator) FROM sk_content") == [(True, 33)]
-        bodies = store._rows("SELECT body FROM sk_record UNION ALL SELECT body FROM sk_inbox")
-        assert all(marker.encode() not in body for (body,) in bodies for marker in (request, response, tool_result))
-        assert inspector.list_objects_v2(Bucket=bucket)["KeyCount"] == store._one("SELECT count(*) FROM sk_content")[0]
 
     def sign(manifest):
         return replace(manifest, signature=authority_key.sign(manifest.signing_bytes()))
@@ -761,14 +720,64 @@ def test_signed_postgres_s3_root_model_turn_reopens_with_authenticated_content(o
             )
             with PostgresStore.s3_tenant_standalone(dsn, objects=reopened_objects, key_provider=reopened_provider) as reopened:
                 reopened.configure_input_admission(verifier)
-                assert reopened.verify_ledger("root", expected_head=head) == head
-                records = reopened.read("root", limit=256).records
-                hydration = hydration_for_session_store(reopened, "root")
-                planned = [hydrate_record_payload(row, hydration) for row in records if row.record.kind == "op_planned"]
-                completed = [hydrate_record_payload(row, hydration) for row in records if row.record.kind == "op_completed"]
-                assert request in json.dumps(planned)
-                assert response in json.dumps(completed)
-                assert tool_result in json.dumps(completed)
+                assert reopened_objects.supports_child_turns
+                yield reopened
+
+
+@pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
+def test_signed_postgres_s3_root_model_turn_reopens_with_authenticated_content(object_primary, publication_authority):
+    _, dsn, _, provider, objects, _, inspector, bucket = object_primary
+    ledger_key = Ed25519PrivateKey.generate()
+    signer = Ed25519LedgerSigner("object-model-ledger", ledger_key)
+    verifier = Ed25519LedgerVerifier({"object-model-ledger": ledger_key.public_key()})
+    request = "unique-managed-object-model-request"
+    response = "unique-managed-object-model-response"
+    tool_result = "unique-managed-object-tool-result"
+    calls = []
+
+    @function_tool
+    def report_fixture() -> str:
+        calls.append("called")
+        return tool_result
+
+    model = ScriptedModelProvider.new(
+        "scripted", "m", [LLMResponse("", [ToolCall("fetch", "report_fixture", {})]), LLMResponse(response)]
+    )
+    agent = Agent("fixture", "Call the tool, then respond.", model="m", tools=[report_fixture])
+    with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
+        store.configure_input_admission(signer)
+        with closing(SessionDriver(store=store)) as driver:
+            driver.create("root", "/fixture")
+            assert isinstance(driver.store, _ContentSessionStoreAdapter)
+            stale = Lease("root", "expired-owner", 0, 1, TENANT)
+            with (
+                pytest.raises(LeaseLost),
+                driver.store._leased_object_publication(stale, 1, monotonic_ns() + 5_000_000_000, monotonic_ns),
+            ):
+                pytest.fail("an expired lease acquired object publication")
+            assert _pending_publication(publication_authority["path"]) is None
+            handle = driver.start("root", agent, RunConfig(model_provider=model), request)
+            assert handle.result(timeout=60).final_output == response
+        assert calls == ["called"]
+        head = store.verify_ledger("root")
+        epoch, lease_owner = store._one("SELECT lease_epoch,lease_owner FROM sk_session WHERE session_id='root'")
+        assert epoch > 0 and lease_owner is None
+        assert _pending_publication(publication_authority["path"]) is None
+        assert store._one("SELECT count(*) FROM sk_checkpoint WHERE session_id='root'") == (head[0],)
+        assert store._rows("SELECT DISTINCT ciphertext IS NULL,octet_length(object_locator) FROM sk_content") == [(True, 33)]
+        bodies = store._rows("SELECT body FROM sk_record UNION ALL SELECT body FROM sk_inbox")
+        assert all(marker.encode() not in body for (body,) in bodies for marker in (request, response, tool_result))
+        assert inspector.list_objects_v2(Bucket=bucket)["KeyCount"] == store._one("SELECT count(*) FROM sk_content")[0]
+
+    with _reopen_fixture_primary(object_primary, publication_authority, verifier) as reopened:
+        assert reopened.verify_ledger("root", expected_head=head) == head
+        records = reopened.read("root", limit=256).records
+        hydration = hydration_for_session_store(reopened, "root")
+        planned = [hydrate_record_payload(row, hydration) for row in records if row.record.kind == "op_planned"]
+        completed = [hydrate_record_payload(row, hydration) for row in records if row.record.kind == "op_completed"]
+        assert request in json.dumps(planned)
+        assert response in json.dumps(completed)
+        assert tool_result in json.dumps(completed)
 
 
 @pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
@@ -778,12 +787,15 @@ def test_signed_postgres_s3_native_child_delivery_reencrypts_the_result(
     from vv_agent.kernel._driver import CoreDriver
 
     owner, dsn, _, provider, objects, _, _, _ = object_primary
-    objects = replace(objects, _child_model_turns=True)
+    assert objects.supports_child_turns
     owner._rows("UPDATE sk_settings SET write_level=2 WHERE singleton=1")
     child = Agent("worker", "Return the child fixture result.", model="m")
     parent = Agent("parent", "Delegate, then answer from the result.", model="m", tools=[child.as_tool()])
     child_reply = "signed child fixture result"
     final_reply = "parent received the fixture result"
+    ledger_key = Ed25519PrivateKey.generate()
+    signer = Ed25519LedgerSigner("object-child-ledger", ledger_key)
+    verifier = Ed25519LedgerVerifier({"object-child-ledger": ledger_key.public_key()})
     publication_errors = []
     commit = CoreDriver.commit
 
@@ -809,7 +821,7 @@ def test_signed_postgres_s3_native_child_delivery_reencrypts_the_result(
         workspace=tmp_path,
     )
     with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
-        store.configure_input_admission(Ed25519LedgerSigner("object-child-ledger", Ed25519PrivateKey.generate()))
+        store.configure_input_admission(signer)
         with closing(SessionDriver(store=store, worker_level=2)) as driver:
             driver.create("root", str(tmp_path))
             handle = driver.start("root", parent, config, "Delegate once.")
@@ -871,6 +883,53 @@ def test_signed_postgres_s3_native_child_delivery_reencrypts_the_result(
             assert deletion.purge_session(TENANT, child_id, actor=actor).session_ids == (child_id,)
             assert driver.read_input_content("root", delivered_id, parent_ref, slot=CHILD_RESULT) == child_reply
             assert _pending_publication(publication_authority["path"]) is None
+            parent_head = store.verify_ledger("root")
+            child_tombstone = store._tombstone(child_id)
+
+    with _reopen_fixture_primary(object_primary, publication_authority, verifier) as reopened:
+        assert reopened.verify_ledger("root", expected_head=parent_head) == parent_head
+        assert reopened.list_sessions() == ("root",)
+        assert reopened._tombstone(child_id) == child_tombstone
+        with closing(SessionDriver(store=reopened)) as reopened_driver:
+            assert reopened_driver.read_input_content("root", delivered_id, parent_ref, slot=CHILD_RESULT) == child_reply
+            with pytest.raises(KeyUnavailable):
+                reopened_driver.content_key_provider.unwrap(TENANT, child_id, child_key)
+
+
+@pytest.mark.parametrize("object_primary", ["plain", "retirement", "terminal"], indirect=True)
+def test_postgres_s3_child_admission_requires_a_registered_retirement_scope(object_primary):
+    owner, dsn, _, provider, objects, _, _, _ = object_primary
+    root_turns = objects.root_model_turns
+    if root_turns:
+        assert objects.supports_child_turns
+        objects = replace(objects, reserve_subtree_retirement=None)
+    assert not objects.supports_child_turns
+    owner._rows("UPDATE sk_settings SET write_level=2 WHERE singleton=1")
+    child = Agent("worker", "Return a result.", model="m")
+    parent = Agent("parent", "Delegate once.", model="m", tools=[child.as_tool()])
+    calls = []
+
+    def call(request):
+        calls.append(request)
+        return LLMResponse("", [ToolCall("delegate", "worker", {"task_description": "Work"})])
+
+    config = RunConfig(model_provider=ScriptedModelProvider.from_callback("fixture", "m", call))
+    with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
+        store.configure_input_admission(Ed25519LedgerSigner("object-child-ledger", Ed25519PrivateKey.generate()))
+        with closing(SessionDriver(store=store)) as driver:
+            driver.create("root", "/fixture")
+            if root_turns:
+                with pytest.raises(ContentRuntimeUnavailable, match="external content child admission is unavailable"):
+                    driver.start("root", parent, config, "Delegate once.").result(timeout=60)
+                assert len(calls) == 1
+                intents = objects.journal._key_retirement_journal.scoped_key_intents(TENANT, ("root",))
+                assert [item.intent.session_id for item in intents] == ["root"]
+            else:
+                with pytest.raises(ContentRuntimeUnavailable, match="PostgreSQL object worker activation is unavailable"):
+                    driver.start("root", parent, config, "Delegate once.")
+                assert not calls and not store.peek_inbox("root")
+            assert store.list_sessions() == ("root",)
+            assert all(row.record.kind != "op_parked" for row in store.read("root").records)
 
 
 @pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
@@ -881,7 +940,7 @@ def test_postgres_s3_child_batch_preserves_atomicity_on_publication_failure(
     from psycopg import sql
 
     owner, dsn, _, provider, objects, upload, _, _ = object_primary
-    objects = replace(objects, _child_model_turns=True)
+    assert objects.supports_child_turns
     child_ids = ("batch/one", "batch/two")
     journal = objects.journal._key_retirement_journal
     called, reached_cut = [], Event()

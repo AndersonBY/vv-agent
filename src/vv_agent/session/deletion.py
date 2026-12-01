@@ -732,7 +732,7 @@ class SessionDeletionStore:
         ):
             raise ContentCleanupUnavailable("PostgreSQL exact key retirement requires a signed tenant root")
 
-        if retention is None and objects.root_model_turns and objects._child_model_turns:
+        if retention is None and objects.supports_child_turns:
             if not isinstance(root, SDKPostgresStore) or issuer is None or not isinstance(journal, PostgresAllocationJournal):
                 raise ContentCleanupUnavailable("PostgreSQL subtree erasure requires its registered object primary")
             if issuer.has_subtree_erasure(tenant_id, session_id) or scoped._rows(

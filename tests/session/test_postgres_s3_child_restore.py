@@ -272,7 +272,7 @@ def test_registered_postgres_restore_proves_child_ownership_after_subtree_purge(
     import psycopg
 
     owner, dsn, _, provider, objects, _, inspector, bucket = object_primary
-    objects = replace(objects, _child_model_turns=True)
+    assert objects.supports_child_turns
     journal = objects.journal._key_retirement_journal
     issuer = objects.objects._issuer
     assert journal is not None and issuer is not None

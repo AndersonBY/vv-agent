@@ -887,10 +887,7 @@ class SessionContentWriter:
             and getattr(root, "_current_issuer", None) is objects.registered_issuer
         )
         postgres_registered = (
-            isinstance(objects, _PostgresObjectContent)
-            and objects.root_model_turns
-            and objects._child_model_turns
-            and plan.feature_level <= 2
+            isinstance(objects, _PostgresObjectContent) and objects.supports_child_turns and plan.feature_level <= 2
         )
         if (
             not (sqlite_registered or postgres_registered)
@@ -1330,7 +1327,7 @@ class _ContentSessionStoreAdapter:
     def _require_object_execution_session(self, sid: str) -> None:
         root = self._root
         objects = self._binding._object_content
-        if not isinstance(objects, _PostgresObjectContent) or not objects._child_model_turns:
+        if not isinstance(objects, _PostgresObjectContent) or not objects.supports_child_turns:
             root._require_object_root_session(sid)
             return
         seen: set[str] = set()
@@ -1423,7 +1420,7 @@ def _supports_postgres_root_turns(store: object) -> bool:
 def _supports_postgres_child_turns(store: object) -> bool:
     binding = content_runtime_binding_for(store)
     objects = None if binding is None else binding._object_content
-    return isinstance(objects, _PostgresObjectContent) and objects.root_model_turns and objects._child_model_turns
+    return isinstance(objects, _PostgresObjectContent) and objects.supports_child_turns
 
 
 def _uses_sqlite_objects(store: SessionStore) -> bool:

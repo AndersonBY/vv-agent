@@ -1150,7 +1150,7 @@ time, tenant, journal, endpoint and bucket. Recovery or restart requires an
 independent activation authority. See the
 [restore authority proposal](design/postgres-object-restore-authority.md).
 
-The supported producer paths are signed level-one root creation and immediate
+The base configuration supports signed level-one root creation and immediate
 root user input. Ciphertext publication uses a tenant advisory lock and the
 owning SQL transaction's persistence deadline. It requires a durable journal
 acknowledgment before publishing a locator. If the journal commit reply is
@@ -1161,8 +1161,7 @@ connection and before issuing its query. A synchronous PostgreSQL call already
 in progress can return after the cutoff. Retained reads
 use store-owned SQL snapshots to check the owner and key lifecycle, with no SQL
 transaction held during the ciphertext fetch. The final read snapshot also
-rechecks activation. Worker, child, and generic host transaction writes reject
-object mode.
+rechecks activation. Generic host transactions cannot publish object content.
 
 If root creation fails after allocating an exact key, PostgreSQL retains the
 key intent even after a confirmed SQL rollback. A retry with the same root ID
@@ -1196,6 +1195,14 @@ retries, and reserve policy administration and physical deletion for
 the independent policy transport. Keep the bucket unversioned and its
 storage and issuer files outside rollback and replication workflows for
 the duration of this activation.
+
+The fully registered profile supports native child admission, execution and
+delivery through the SDK's `SessionDriver`. The live generation, policy-managed
+issuer, tenant cleanup journal and signed subtree retirement authority are
+required. Install an explicit level-two SQL write ceiling and configure
+`SessionDriver(worker_level=2)` for the native child's frozen bootstrap.
+The child result and consumer acknowledgement commit together, with the result
+encrypted under the parent session's key.
 
 The issuer records exact PUT acknowledgments and closes each grant before
 the locator can commit. Signed forget or purge checks that independent owner

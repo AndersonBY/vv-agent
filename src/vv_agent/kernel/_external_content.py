@@ -341,7 +341,17 @@ class _PostgresObjectContent(_ObjectContent[_PostgresContentJournal]):
     pending_key_retirement: Callable[[], tuple[str, str] | None] | None = None
     _publication_lock: LockType = field(default_factory=allocate_lock, repr=False, compare=False)
     reserve_subtree_retirement: Callable[[str, str, str], Callable[[], None]] | None = None
-    _child_model_turns: bool = False
+
+    @property
+    def supports_child_turns(self) -> bool:
+        return (
+            self.root_model_turns
+            and self.reserve_publication is not None
+            and self.reserve_deletion_fence is not None
+            and self.reserve_key_retirement is not None
+            and self.reserve_subtree_retirement is not None
+            and self.journal._key_retirement_journal is not None
+        )
 
 
 @dataclass(frozen=True, slots=True)
