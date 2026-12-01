@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 import pytest
@@ -20,6 +21,7 @@ from vv_agent import (
     TraceProcessor,
 )
 from vv_agent.config import EndpointConfig, EndpointOption, ResolvedModelConfig
+from vv_agent.events import RunFailedEvent
 from vv_agent.llm import ScriptedLLM
 from vv_agent.model import ModelRef
 from vv_agent.types import LLMResponse, ToolCall
@@ -132,36 +134,66 @@ def test_runner_closes_trace_spans_when_provider_resolution_fails(tmp_path: Path
     assert processor.started == processor.ended == []
 
 
-def test_typed_output_failure_is_a_retained_failed_terminal(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("response", "status", "terminal_event"),
+    [
+        pytest.param('{"answer":"ok"}', "completed", RunCompletedEvent, id="valid"),
+        pytest.param("[]", "failed", RunFailedEvent, id="invalid"),
+    ],
+)
+def test_typed_output_terminal_and_trace(tmp_path: Path, response: str, status: str, terminal_event: type[RunEvent]) -> None:
     from support.kernel_runtime import start_runner
 
-    from vv_agent.events import RunFailedEvent
     from vv_agent.session.surfaces import SessionDriver
 
-    processor = CapturingTraceProcessor()
+    ending = Event()
+    release_end = Event()
+    ended = Event()
+
+    class PausedTraceProcessor(CapturingTraceProcessor):
+        def on_span_end(self, span: Span) -> None:
+            if span.name == "agent":
+                ending.set()
+                release_end.wait()
+            super().on_span_end(span)
+            if span.name == "run":
+                ended.set()
+
+    processor = PausedTraceProcessor()
     event_store = RecordingRunEventStore()
     driver = SessionDriver()
     try:
-        result = start_runner(
+        handle = start_runner(
             driver,
             "typed-output-session",
             Agent("assistant", "Return JSON.", model="m", output_type=dict),
             "go",
             run_config=RunConfig(
                 workspace=tmp_path,
-                model_provider=FixedModelProvider(ScriptedLLM([LLMResponse("[]")]), _resolved()),
+                model_provider=FixedModelProvider(ScriptedLLM([LLMResponse(response)]), _resolved()),
                 event_store=event_store,
                 tracing={"processors": [processor]},
             ),
-        ).result()
-        assert result.status.value == "failed"
-        assert "Expected final output JSON object" in result.raw_result.error["message"]
+        )
+        assert ending.wait(30)
+        # The business result and its event are observable while tracing is still in flight.
+        result = handle.result(timeout=15)
+        assert processor.ended == []
+        assert result.status.value == status
+        if status == "failed":
+            assert result.error_code == "output_type_invalid"
+            assert result.raw_result.error is not None
+            assert "Expected final output JSON object" in result.raw_result.error["message"]
+        else:
+            assert result.final_output == {"answer": "ok"}
         records = driver.store.read_state(result.raw_result.session_id)[1]
-        assert [r.record.payload["status"] for r in records if r.record.kind == "turn_ended"] == ["failed"]
-        assert any(isinstance(e, RunFailedEvent) for e in event_store.events)
-        assert not any(isinstance(e, RunCompletedEvent) for e in event_store.events)
-        assert processor.ended[-1].metadata["status"] == "failed"
+        assert [r.record.payload["status"] for r in records if r.record.kind == "turn_ended"] == [status]
+        assert [type(e) for e in event_store.events if isinstance(e, (RunFailedEvent, RunCompletedEvent))] == [terminal_event]
+        release_end.set()
+        assert ended.wait(15)
+        assert [(span.name, span.metadata["status"]) for span in processor.ended] == [("agent", status), ("run", status)]
     finally:
+        release_end.set()
         driver.close()
 
 
