@@ -1295,17 +1295,18 @@ def test_trace_processors_cannot_mutate_durable_output(store, database, tmp_path
     agent, config = Agent("test", "test", output_type=dict), RunConfig(workspace=tmp_path)
     rt = runtime(store, database, agent, config, ScriptedLLM([LLMResponse('{"items":[1]}')]))
     drive(store, "control", runtime=rt)
+    ended = []
 
     class Processor:
         def on_span_start(self, span):
             pass
 
         def on_span_end(self, span):
-            value = span.metadata.get("final_output")
-            if isinstance(value, dict):
-                value["items"].clear()
+            ended.append(dict(span.metadata))
+            span.metadata["status"] = "mutated"
 
     assert deliver_spans(store, "control", [Processor()]) == 4
+    assert ended == [{"status": "completed"}] * 2
     assert project_result(store, "control", "control/turn/initial", runtime=rt).final_output == {"items": [1]}
     store._fold_cache = None
     assert project_result(store, "control", "control/turn/initial", runtime=rt).final_output == {"items": [1]}
