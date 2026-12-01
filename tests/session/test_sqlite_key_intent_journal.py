@@ -159,7 +159,8 @@ def test_key_reaping_fences_existing_object_reservations_and_preserves_replaceme
         assert retired is not None and not journal.finish_key_intent(retired)
         assert journal._complete_put(pending) is None
         assert journal.get_owned(existing_id, owner, published=True) is None
-        assert journal.get(existing_id).put_confirmed
+        retained = journal.get(existing_id)
+        assert retained is not None and retained.put_confirmed
         for bound in journal.scoped_allocations("tenant", ("parent",)):
             reaping = journal.claim_bound(bound)
             assert reaping is not None and not journal.finish_key_intent(retired)
