@@ -327,6 +327,13 @@ content lifecycle values, error classes and store protocols.
 operations; `session/sqlite.py` and `session/postgres.py` bind those operations
 to their driver-specific connections. Kernel hydration imports the content
 contract errors directly and has no dependency on a concrete content backend.
+
+The SQLite and PostgreSQL allocation journals live in
+`src/vv_agent/session/_sqlite_allocation_journal.py` and
+`src/vv_agent/session/_postgres_allocation_journal.py`. The kernel uses shared
+journal values and calls the journals through structural protocols. The SDK
+supplies the monotonic clock for PostgreSQL object publication.
+
 S1 key wrapping, content AAD and content HMAC use canonical JSON framing with a
 version, domain, purpose, tenant and session where applicable. The AAD also
 binds content identity, key, size and labels. `SQLContentStore` can hydrate

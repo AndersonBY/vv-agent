@@ -19,6 +19,7 @@ from typing import Any, Protocol, cast, runtime_checkable
 
 from ._canonical_json import canonical_json_bytes, validate_sha256
 from ._content import (
+    _EXACT_KEY_ID_PREFIX,
     ContentBindingMismatch,
     ContentCleanupUnavailable,
     ContentIntegrityError,
@@ -41,10 +42,12 @@ from ._content_store import (
     SessionKeyRecord,
     SessionKeyState,
 )
+from ._external_content import _PostgresObjectContent, _SQLiteObjectContent
 
 _DATA_KEY_BYTES = 32
 _NONCE_BYTES = 12
 _STAGING_PIN_MS = 5 * 60 * 1000
+_EXTERNAL_COMMIT_RESERVE_NS = 250_000_000
 _CONTENT_COLUMNS = "content_id,key_id,mac,size,labels,state,nonce,ciphertext,object_locator"
 _READ_FRAME_OWNER_BATCH = 256
 _CONTENT_LINK_INSERT_BATCH = 128
@@ -261,6 +264,33 @@ def _require_inline_ciphertext(ciphertext: bytes | None, locator: bytes | None) 
     return ciphertext
 
 
+def _read_ciphertext(
+    objects: _SQLiteObjectContent | _PostgresObjectContent | None,
+    tenant_id: str,
+    session_id: str,
+    ref: ContentRef,
+    nonce: bytes,
+    ciphertext: bytes | None,
+    locator: bytes | None,
+) -> bytes:
+    if len(nonce) != _NONCE_BYTES:
+        raise ContentIntegrityError("content nonce is malformed")
+    if locator is not None and objects is not None:
+        return objects.get(tenant_id, session_id, ref.content_id, ref.key_id, locator, size=ref.size)
+    if isinstance(objects, _PostgresObjectContent):
+        raise ContentUnavailable("PostgreSQL object content requires an exact object locator")
+    if ref.key_id.startswith(_EXACT_KEY_ID_PREFIX):
+        raise ContentUnavailable("external content requires its bound object runtime")
+    inline = _require_inline_ciphertext(ciphertext, locator)
+    if len(inline) < 16:
+        raise ContentIntegrityError("content ciphertext is malformed")
+    return inline
+
+
+class _SessionKeyMissing(ContentUnavailable):
+    pass
+
+
 def _key_from_row(tenant_id: str, session_id: str, row: tuple[Any, ...]) -> SessionKeyRecord:
     key_id, provider_id, wrapped_key, state_value = row
     try:
@@ -315,6 +345,7 @@ class _ContentReadFrame:
         cipher: ContentCipher,
         provider_id: str,
         validate_each_read: bool,
+        object_content: _SQLiteObjectContent | _PostgresObjectContent | None = None,
     ) -> None:
         self.tenant_id = _text(tenant_id, "tenant_id")
         self.session_id = _text(session_id, "session_id")
@@ -335,6 +366,7 @@ class _ContentReadFrame:
         self._key_provider = key_provider
         self._cipher = cipher
         self._provider_id = provider_id
+        self._object_content = object_content
         self._validate_each_read = validate_each_read
         self._session_key: SessionKeyRecord | None = None
         self._parsed_content: dict[str, tuple[ContentRef, ContentState, bytes, bytes | None, bytes | None]] = {}
@@ -495,12 +527,10 @@ class _ContentReadFrame:
                 key, _state, nonce, ciphertext, locator = self._validated_content(tenant_id, session_id, ref)
         else:
             key, _state, nonce, ciphertext, locator = self._validated_content(tenant_id, session_id, ref)
-        ciphertext = _require_inline_ciphertext(ciphertext, locator)
-        if len(nonce) != _NONCE_BYTES or len(ciphertext) < 16:
-            raise ContentIntegrityError("content metadata or ciphertext is malformed")
         cached = self._plaintext.get(ref)
         if cached is not None:
             return cached
+        encrypted = _read_ciphertext(self._object_content, tenant_id, session_id, ref, nonce, ciphertext, locator)
 
         if self._data_key is None:
             data_key = self._key_provider.unwrap(
@@ -514,7 +544,7 @@ class _ContentReadFrame:
         plaintext = self._cipher.decrypt(
             self._data_key,
             nonce,
-            ciphertext,
+            encrypted,
             _content_aad(
                 tenant_id,
                 session_id,
@@ -565,7 +595,7 @@ class _ContentReadFrame:
         key: SessionKeyRecord,
         state: ContentState,
         nonce: bytes,
-        ciphertext: bytes,
+        ciphertext: bytes | None,
         locator: bytes | None = None,
     ) -> bytes:
         if self._validate_each_read:
@@ -625,12 +655,38 @@ class CoreSQLContentStore:
         self._object_locator_cleaner = object_locator_cleaner
         self._write_memo: _ContentWriteMemo | None = None
         self._transaction_active: Callable[[], None] | None = None
+        self._object_content: _SQLiteObjectContent | _PostgresObjectContent | None = None
+        self._check_object_write: Callable[[], None] | None = None
+        self._tx = None
+
+    def _bind_object_content(
+        self, objects: _SQLiteObjectContent | _PostgresObjectContent, *, check_write: Callable[[], None] | None = None
+    ) -> None:
+        self._object_content = objects
+        self._check_object_write = check_write
 
     def bind_transaction(self, tx: Any, *, write_memo: _ContentWriteMemo | None = None) -> None:
         """Bind caches to one caller-owned transaction and its active guard."""
 
         self._write_memo = write_memo if write_memo is not None else _ContentWriteMemo()
         self._transaction_active = tx._active
+        self._tx = tx
+
+    @contextmanager
+    def _object_budget(self) -> Iterator[tuple[int, Callable[[], int], Callable[[], None]]]:
+        tx = self._tx
+        check_write = self._check_object_write
+        if tx is None or check_write is None:
+            raise KeyUnavailable("external content requires a verified object write transaction")
+        with tx._external_call_budget(reserve_ns=_EXTERNAL_COMMIT_RESERVE_NS) as (deadline, clock):
+
+            def check_fence() -> None:
+                check_write()
+                tx._check_external_budget(deadline, clock)
+
+            check_fence()
+            yield deadline, clock, check_fence
+            check_fence()
 
     def close(self) -> None:
         if self._write_memo is not None:
@@ -696,7 +752,7 @@ class CoreSQLContentStore:
     def _session_key(self, tenant_id: str, session_id: str, *, for_update: bool = False) -> SessionKeyRecord:
         row = self._key_row(tenant_id, session_id, for_update=for_update)
         if row is None:
-            raise ContentUnavailable("content session is unavailable")
+            raise _SessionKeyMissing("content session is unavailable")
         return _key_from_row(tenant_id, session_id, row)
 
     def _active_session_key(self, tenant_id: str, session_id: str, *, for_update: bool = False) -> SessionKeyRecord:
@@ -725,7 +781,16 @@ class CoreSQLContentStore:
             self._discard_session_memo(tenant_id, session_id)
             raise
         try:
-            self._restore_key(key)
+            if key.key_id.startswith(_EXACT_KEY_ID_PREFIX):
+                if self._object_content is None:
+                    raise KeyUnavailable("external content requires its bound object runtime")
+                with self._object_budget():
+                    self._object_content._key(tenant_id, session_id, key.key_id)
+                    self._restore_key(key)
+            else:
+                if isinstance(self._object_content, _PostgresObjectContent):
+                    raise KeyUnavailable("PostgreSQL object content requires an exact object key")
+                self._restore_key(key)
         except BaseException:
             self._discard_session_memo(tenant_id, session_id)
             raise
@@ -754,7 +819,11 @@ class CoreSQLContentStore:
         memo = self._write_memo
         data_key = memo.data_keys.get(binding) if memo is not None else None
         if data_key is None:
-            data_key = self._unwrap(tenant_id, session_id, key)
+            if key.key_id.startswith(_EXACT_KEY_ID_PREFIX):
+                with self._object_budget():
+                    data_key = self._unwrap(tenant_id, session_id, key)
+            else:
+                data_key = self._unwrap(tenant_id, session_id, key)
             if memo is not None:
                 memo.data_keys[binding] = data_key
         return data_key
@@ -771,10 +840,14 @@ class CoreSQLContentStore:
     def _ensure_write_session_key(self, tenant_id: str, session_id: str) -> SessionKeyRecord:
         try:
             return self._write_session_key(tenant_id, session_id)
-        except ContentUnavailable:
+        except _SessionKeyMissing:
             pass
 
-        wrapped = self._key_provider.generate_data_key(tenant_id, session_id)
+        if self._object_content is None:
+            wrapped = self._key_provider.generate_data_key(tenant_id, session_id)
+        else:
+            with self._object_budget() as (_deadline, _clock, check_fence):
+                wrapped = self._object_content.allocate(self._key_provider, tenant_id, session_id, check_fence=check_fence)
         if (wrapped.tenant_id, wrapped.session_id) != (tenant_id, session_id):
             raise ContentBindingMismatch("generated data key does not match the session binding")
         key = SessionKeyRecord(
@@ -827,7 +900,7 @@ class CoreSQLContentStore:
         tenant_id: str,
         session_id: str,
         ref: ContentRef,
-    ) -> tuple[SessionKeyRecord, tuple[Any, ...], ContentRef, ContentState, bytes, bytes]:
+    ) -> tuple[SessionKeyRecord, tuple[Any, ...], ContentRef, ContentState, bytes, bytes | None, bytes | None]:
         self._require_live(tenant_id, session_id)
         key = self._active_session_key(tenant_id, session_id)
         row = self._backend.fetchone(
@@ -843,10 +916,7 @@ class CoreSQLContentStore:
             raise ContentIntegrityError("content metadata does not match its reference")
         if state is ContentState.GC_PENDING:
             raise ContentUnavailable("content ciphertext is unavailable")
-        ciphertext = _require_inline_ciphertext(ciphertext, locator)
-        if len(nonce) != _NONCE_BYTES or len(ciphertext) < 16:
-            raise ContentIntegrityError("content metadata or ciphertext is malformed")
-        return key, row, stored, state, nonce, ciphertext
+        return key, row, stored, state, nonce, ciphertext, locator
 
     def _dense_frame_content_rows(
         self, tenant_id: str, session_id: str, first: int, last: int, inputs: tuple[str, ...]
@@ -948,6 +1018,7 @@ class CoreSQLContentStore:
             cipher=self._cipher,
             provider_id=self._provider_id,
             validate_each_read=validate_each_read,
+            object_content=self._object_content,
         )
         try:
             yield frame
@@ -1057,7 +1128,7 @@ class CoreSQLContentStore:
             existing, existing_state, _nonce, existing_ciphertext, locator = _content_from_row(existing_row)
             if existing.mac != mac or existing.labels != labels or existing.size != len(plaintext):
                 raise ContentIntegrityError("deduplicated content metadata is inconsistent")
-            _require_inline_ciphertext(existing_ciphertext, locator)
+            self._require_publication_placement(tenant_id, session_id, existing, existing_ciphertext, locator)
             return self._reuse_content(
                 tenant_id,
                 session_id,
@@ -1078,9 +1149,25 @@ class CoreSQLContentStore:
         )
         ref = ContentRef(content_id=content_id, mac=mac, size=size, key_id=wrapped.key_id, labels=labels)
         now_ms = self._backend.now_ms()
+        locator = None
+        if key.key_id.startswith(_EXACT_KEY_ID_PREFIX):
+            if self._object_content is None:
+                raise KeyUnavailable("external content requires its bound object runtime")
+            with self._object_budget() as (deadline, clock, check_fence):
+                locator = self._object_content.put(
+                    tenant_id,
+                    session_id,
+                    content_id,
+                    key.key_id,
+                    ciphertext,
+                    plaintext_size=size,
+                    check_fence=check_fence,
+                    deadline_ns=deadline,
+                    clock_ns=clock,
+                )
         inserted = self._backend.run(
             "INSERT INTO sk_content(tenant_id,session_id,content_id,key_id,mac,size,labels,nonce,created_ms,state,"
-            "pin_until_ms,ciphertext) VALUES ({p},{p},{p},{p},{p},{p},{p},{p},{p},{p},{p},{p}) "
+            "pin_until_ms,ciphertext,object_locator) VALUES ({p},{p},{p},{p},{p},{p},{p},{p},{p},{p},{p},{p},{p}) "
             "ON CONFLICT(tenant_id,session_id,key_id,mac,labels) DO NOTHING",
             (
                 tenant_id,
@@ -1094,7 +1181,8 @@ class CoreSQLContentStore:
                 now_ms,
                 content_state.value,
                 now_ms + _STAGING_PIN_MS if content_state is ContentState.STAGED else None,
-                ciphertext,
+                ciphertext if locator is None else None,
+                locator,
             ),
         )
         if inserted:
@@ -1112,7 +1200,7 @@ class CoreSQLContentStore:
         if row is None:
             raise ContentUnavailable("content insertion did not produce a row")
         existing, existing_state, _nonce, existing_ciphertext, locator = _content_from_row(row)
-        _require_inline_ciphertext(existing_ciphertext, locator)
+        self._require_publication_placement(tenant_id, session_id, existing, existing_ciphertext, locator)
         return self._reuse_content(
             tenant_id,
             session_id,
@@ -1161,13 +1249,14 @@ class CoreSQLContentStore:
             raise TypeError("ref must be ContentRef")
         with self._read_snapshot():
             binding = self._bound_content(tenant_id, session_id, ref)
-            key, _row, stored, _state, nonce, ciphertext = binding
+            key, _row, stored, _state, nonce, ciphertext, locator = binding
 
+        encrypted = _read_ciphertext(self._object_content, tenant_id, session_id, ref, nonce, ciphertext, locator)
         data_key = self._unwrap(tenant_id, session_id, key)
         plaintext = self._cipher.decrypt(
             data_key,
             nonce,
-            ciphertext,
+            encrypted,
             _content_aad(
                 tenant_id,
                 session_id,
@@ -1338,12 +1427,23 @@ class CoreSQLContentStore:
         if stored != ref:
             raise ContentIntegrityError("content metadata does not match its reference")
         if for_update:
-            _require_inline_ciphertext(ciphertext, locator)
+            self._require_publication_placement(tenant_id, session_id, ref, ciphertext, locator)
         if state is ContentState.GC_PENDING:
             raise ContentUnavailable("content is unavailable")
         if state is ContentState.STAGED and (not for_update or row[-1] is None or row[-1] <= self._backend.now_ms()):
             raise ContentUnavailable("content staging pin is expired")
         return state
+
+    def _require_publication_placement(
+        self, tenant_id: str, session_id: str, ref: ContentRef, ciphertext: bytes | None, locator: bytes | None
+    ) -> None:
+        if locator is not None and self._object_content is not None and ref.key_id.startswith(_EXACT_KEY_ID_PREFIX):
+            with self._object_budget():
+                self._object_content.require_bound(tenant_id, session_id, ref.content_id, ref.key_id, locator)
+            return
+        if ref.key_id.startswith(_EXACT_KEY_ID_PREFIX):
+            raise ContentUnavailable("external content requires its bound object runtime")
+        _require_inline_ciphertext(ciphertext, locator)
 
     def _link(
         self,
@@ -1432,7 +1532,7 @@ class CoreSQLContentStore:
                         raise ContentBindingMismatch("content key does not belong to the session binding")
                     if stored != ref:
                         raise ContentIntegrityError("content metadata does not match its reference")
-                    _require_inline_ciphertext(ciphertext, locator)
+                    self._require_publication_placement(tenant_id, session_id, ref, ciphertext, locator)
                     if state is ContentState.GC_PENDING:
                         raise ContentUnavailable("content is unavailable")
                     if state is ContentState.STAGED and (row[-1] is None or row[-1] <= now_ms):
@@ -1600,6 +1700,9 @@ class CoreSQLContentStore:
         session_id = _text(session_id, "session_id")
         self._require_transaction()
         self._require_live(tenant_id, session_id)
+        key = self._key_row(tenant_id, session_id)
+        if key is not None and key[0].startswith(_EXACT_KEY_ID_PREFIX):
+            raise ContentCleanupUnavailable("external content collection requires the allocation journal")
         self._discard_session_memo(tenant_id, session_id, content_only=True)
         now_ms = self._backend.now_ms()
         candidates = self._backend.fetchall(
@@ -1668,6 +1771,8 @@ class CoreSQLContentStore:
 
         self._assert_backend_tenant_context(tenant_id)
         key = self._session_key(tenant_id, session_id)
+        if key.key_id.startswith(_EXACT_KEY_ID_PREFIX):
+            raise ContentCleanupUnavailable("external content erasure requires its exact owner and allocation journal")
         if key.provider_id != self._provider_id:
             raise KeyUnavailable("session data key provider does not match")
         if key.state is SessionKeyState.ACTIVE:

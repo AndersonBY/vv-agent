@@ -791,6 +791,51 @@ cleanup, while hydrating its content raises `ContentUnavailable`. Provider
 copies, host tables, logs, exports and backups remain outside this deletion
 boundary.
 
+### SQLite S3 development configuration
+
+Use `SQLiteStore.s3_standalone(...)` to open an explicitly bound SQLite
+development store. Pass a host-owned `S3ProcessTransport`, an unversioned
+bucket, the allocation journal path and namespace, and a `LocalKeyProvider`
+with its own durable state file. Set `provision=True` for the initial
+installation, then reopen it with the same endpoint, bucket, namespace, journal
+and key provider. Start the transport before opening the store and close it
+after closing the store and its `SessionDriver`.
+
+New root sessions put authenticated ciphertext in the object store. The
+SQLite transaction commits the ledger, reference links and opaque locators
+together. Existing inline sessions still read their SQL ciphertext. An
+uncertain upload can leave a journal entry after a primary rollback.
+`collect_unbound_s3_reservations(limit=..., after=...)` retries deletion of
+expired anonymous reservations and returns a cursor for the next page. It
+retains every cleanup claim because a delayed reservation can still arrive.
+
+An authorized forget or purge fences the session and retires its exact key.
+The tombstone and object inventory stay pending until terminal storage evidence
+is available. Restored primaries and their independently held journal and
+provider state require separate currentness evidence before activation. The
+development constructor supports local validation with a current primary.
+
+### PostgreSQL S3 development configuration
+
+Before installing tenant RLS, use a quiesced, empty S1 schema and its owner
+connection to call `provision_s3_content(...)`. The journal uses a separate
+database and authenticated tenant-scoped roles. Pass the returned activation to
+`PostgresStore.s3_tenant_standalone(...)` after installing the matching tenant
+login. Keep the original owner connection open during this isolated development
+run. Each activation check verifies the provisioning backend still holds its
+session advisory lock. Publication checks it again after staging and before
+commit. The binding also checks the primary database and schema, server start
+time, tenant, journal, endpoint, bucket and exact key provider. Recovery or restart
+requires a separately verified activation procedure.
+
+The supported producer paths are signed level-one root creation and immediate
+root user input. Ciphertext publication uses a tenant advisory lock and the
+owning SQL transaction's persistence deadline. Retained content reads verify
+their SQL owner under the pinned binding. Worker, child, and generic host
+transaction writes reject object mode. Authorized forget and purge requests
+retain the SQL deletion fence and pending tombstone until storage currentness
+and terminal deletion evidence become available.
+
 ## Model selection
 
 A user can switch the model for the next cycle while a session runs. The host

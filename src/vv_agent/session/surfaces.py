@@ -40,6 +40,7 @@ from vv_agent.kernel._content_publication import (
     link_declared_input_content,
     publish_session_created_content,
 )
+from vv_agent.kernel._content_runtime import _root_content_publication, _uses_postgres_objects
 from vv_agent.kernel._driver_inputs import _pending_batch_in_state, _steer_held_in_state
 from vv_agent.kernel._postgres import PostgresStore as CorePostgresStore
 from vv_agent.kernel._postgres import _bind_tenant_context
@@ -75,6 +76,7 @@ from ._driver_scope import _sqlite_lock_error
 from .children import child_delivery, child_handles
 from .content_runtime import (
     INPUT_CONTENT,
+    ContentRuntimeUnavailable,
     SessionContentWriter,
     _ContentSessionStoreAdapter,
     bind_content_key_provider,
@@ -2463,7 +2465,9 @@ class SessionDriver:
         if bootstrap is not None and bootstrap.level == 1:
             # L1 static capabilities bind the worker; only L2/L3 requirements are durable bootstrap.
             bootstrap = None
-        with self.store.atomic() as tx:
+        if _uses_postgres_objects(self.store) and bootstrap is not None:
+            raise ContentRuntimeUnavailable("PostgreSQL object creation supports level-one root sessions")
+        with _root_content_publication(self.store) as tx:
             writer = SessionContentWriter.bind(tx, tenant_id=self.tenant_id, session_id=sid)
 
             def session_spec(content: SessionContentWriter) -> SessionSpec:
@@ -2565,6 +2569,8 @@ class SessionDriver:
     ) -> RunHandle:
         if self._closed:
             raise RuntimeError("SessionDriver is closed")
+        if _uses_postgres_objects(self.store):
+            raise ContentRuntimeUnavailable("PostgreSQL object worker activation is unavailable")
         state, source_records, inbox_seq = self.store.read_state(sid)
         if state.closed or state.archived:
             raise RuntimeError("session is closed or archived")
@@ -2855,7 +2861,13 @@ class SessionDriver:
         actor: PrincipalInput | None = None,
         actor_subject_id: str = "local",
     ):
-        with self.store.atomic() as tx:
+        if _uses_postgres_objects(self.store) and (
+            item.kind != "user" or item.target_turn_id is not None or item.generation is not None or item.available_ms != 0
+        ):
+            raise ContentRuntimeUnavailable("PostgreSQL object publication supports immediate root user input")
+        with _root_content_publication(self.store) as tx:
+            if _uses_postgres_objects(self.store):
+                cast(Any, self._root_store)._require_object_root_session(sid)
             receipt = self._push_in_transaction(
                 tx,
                 sid,

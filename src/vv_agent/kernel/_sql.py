@@ -17,6 +17,7 @@ from vv_agent.kernel._canonical_json import _stdlib_compatible, canonical_json_b
 from vv_agent.kernel._content import (
     ContentBindingMismatch,
     ForgetTombstone,
+    KeyUnavailable,
     Principal,
     SessionHead,
     TombstoneState,
@@ -563,7 +564,7 @@ class SQLStore:
     def _rows(self, query: str, params: tuple[Any, ...] = ()) -> list[tuple[Any, ...]]:
         raise NotImplementedError
 
-    def _transaction(self) -> AbstractContextManager[None]:
+    def _transaction(self) -> AbstractContextManager[bool]:
         raise NotImplementedError
 
     def _transaction_in_progress(self) -> bool:
@@ -1634,8 +1635,8 @@ class SQLStore:
 
     @contextmanager
     def atomic(self) -> Iterator[SQLSessionTx]:
-        with self._transaction():
-            tx = SQLSessionTx(self)
+        with self._transaction() as owns_commit:
+            tx = SQLSessionTx(self, owns_commit=owns_commit)
             yield tx
             tx._finalize_lease_fence()
 
@@ -3082,21 +3083,59 @@ class _TenantSQLStore:
 
 
 class SQLSessionTx:
-    def __init__(self, store: SQLStore):
+    def __init__(self, store: SQLStore, *, owns_commit: bool = False):
         self.store = store
         self.transaction_id = store._transaction_id()
         self.batches: dict[tuple[str, str], ConsumerBatch] = {}
         self._lease_guard: Callable[[], Lease] | None = None
         self._pending_lease_fence: tuple[str, Lease] | None = None
+        self._owns_commit = owns_commit
+        self._persistence_deadline: tuple[int, Callable[[], int]] | None = None
+        self._external_budget_used = False
+        self._external_budget_expired = False
 
     def bind_lease_guard(self, guard: Callable[[], Lease]) -> None:
         self._lease_guard = guard
+
+    def _bind_persistence_deadline(self, deadline_ns: int, clock_ns: Callable[[], int]) -> None:
+        self._active()
+        if self._persistence_deadline is not None:
+            raise RuntimeError("session transaction persistence deadline is already bound")
+        self._persistence_deadline = (deadline_ns, clock_ns)
+
+    @contextmanager
+    def _external_call_budget(self, *, reserve_ns: int) -> Iterator[tuple[int, Callable[[], int]]]:
+        """Supply a monotonic cutoff to a bounded transport and keep SQL commit time in reserve."""
+        self._active()
+        if not self._owns_commit or self._persistence_deadline is None:
+            raise KeyUnavailable("external persistence requires a deadline-bound outer transaction")
+        if reserve_ns <= 0:
+            raise ValueError("external persistence requires a positive commit reserve")
+        deadline_ns, clock_ns = self._persistence_deadline
+        cutoff_ns = deadline_ns - reserve_ns
+        self._external_budget_used = True
+        self._check_external_budget(cutoff_ns, clock_ns)
+        try:
+            yield cutoff_ns, clock_ns
+        except BaseException:
+            if clock_ns() >= cutoff_ns:
+                self._external_budget_expired = True
+            raise
+        self._check_external_budget(cutoff_ns, clock_ns)
+
+    def _check_external_budget(self, deadline_ns: int, clock_ns: Callable[[], int]) -> None:
+        if self._external_budget_expired or clock_ns() >= deadline_ns:
+            self._external_budget_expired = True
+            raise KeyUnavailable("external persistence deadline expired")
 
     def _active(self) -> None:
         if self.store._transaction_id() != self.transaction_id:
             raise RuntimeError("SessionTx must be used within its original caller transaction")
 
     def _finalize_lease_fence(self) -> None:
+        deadline = self._persistence_deadline if self._external_budget_used else None
+        if deadline is not None:
+            self._check_external_budget(*deadline)
         pending = self._pending_lease_fence
         if pending is None:
             return
@@ -3104,6 +3143,8 @@ class SQLSessionTx:
         session_id, lease = pending
         row = self.store._lock(session_id)
         self.store._check_lease(session_id, lease, row, self.store._now())
+        if deadline is not None:
+            self._check_external_budget(*deadline)
 
     def _commit(
         self,

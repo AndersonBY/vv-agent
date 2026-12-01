@@ -50,6 +50,7 @@ from ._content_publication import (
 from ._content_reader import _LinkValidatedContentStore, _OwnerBoundContentStore
 from ._content_sql import CoreSQLContentStore, _ContentWriteMemo
 from ._content_store import ContentCipher, DurableContentStore
+from ._external_content import _PostgresObjectContent, _SQLiteObjectContent
 from ._postgres import CorePostgresContentStore, PostgresStore
 from ._records import Record, SessionSpec
 from ._sql import SQLSessionTx, _TenantSQLStore
@@ -90,6 +91,7 @@ class ContentRuntimeBinding:
 
     key_provider: KeyProvider
     cipher: ContentCipher
+    _object_content: _SQLiteObjectContent | _PostgresObjectContent | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.key_provider, KeyProvider):
@@ -196,7 +198,7 @@ class _DeferredContentBackend:
             return 1
         if query.startswith("INSERT INTO sk_content("):
             values = self._insert_values(query, params)
-            values["object_locator"] = None
+            values.setdefault("object_locator", None)
             self._content[cast(str, values["content_id"])] = values
             self._mutations.append((query, params))
             return 1
@@ -204,7 +206,6 @@ class _DeferredContentBackend:
             _tenant, _session, content_id = params
             values = self._content[cast(str, content_id)]
             values["state"] = "live"
-            values["object_locator"] = None
             values["pin_until_ms"] = None
             self._mutations.append((query, params))
             return 1
@@ -241,6 +242,8 @@ def _deferred_content_writer(writer: SessionContentWriter) -> tuple[SessionConte
         provider_id=writer._durable._provider_id,
     )
     durable.bind_transaction(writer.tx, write_memo=writer._write_memo)
+    if writer._binding._object_content is not None:
+        durable._bind_object_content(writer._binding._object_content, check_write=writer._durable._check_object_write)
     deferred = SessionContentWriter(
         tx=writer.tx,
         tenant_id=writer.tenant_id,
@@ -248,6 +251,7 @@ def _deferred_content_writer(writer: SessionContentWriter) -> tuple[SessionConte
         binding=writer._binding,
         _published_refs=writer._published_refs,
         _write_memo=writer._write_memo,
+        _check_publication=writer._durable._check_object_write,
     )
     deferred._durable = durable
     deferred.durable = cast(DurableContentStore, _ValidatedDurableContentStore(durable))
@@ -303,15 +307,49 @@ def bind_content_runtime(
     *,
     key_provider: KeyProvider,
     cipher: ContentCipher,
+    _object_content: _SQLiteObjectContent | _PostgresObjectContent | None = None,
 ) -> ContentRuntimeBinding:
     """Attach one explicit provider/cipher pair to a store's process-local root."""
 
-    binding = ContentRuntimeBinding(key_provider, cipher)
+    binding = ContentRuntimeBinding(key_provider, cipher, _object_content)
     root = _root_store(store)
+    _verify_content_binding(root, binding)
     setattr(root, CONTENT_RUNTIME_BINDING_ATTRIBUTE, binding)
     if store is not root:
         setattr(store, CONTENT_RUNTIME_BINDING_ATTRIBUTE, binding)
     return binding
+
+
+def _verify_content_binding(root: object, binding: ContentRuntimeBinding) -> None:
+    objects = binding._object_content
+    if isinstance(root, PostgresStore):
+        if isinstance(objects, _PostgresObjectContent):
+            objects.check_activation(root)
+            digest = objects.verify_installation(objects.journal.identity.database_id, binding.key_provider)
+            root._verify_object_journal(objects.journal, digest)
+        elif objects is not None:
+            raise ContentRuntimeUnavailable("PostgreSQL requires its tenant-scoped object journal")
+        else:
+            installation = root._object_installation()
+            if installation is not None and installation[1] is not None:
+                raise ContentRuntimeUnavailable("PostgreSQL installation requires its external content binding")
+        return
+    if not isinstance(root, SQLiteStore):
+        if objects is not None:
+            raise ContentRuntimeUnavailable("external content requires SQLite")
+        return
+    installation = root._object_installation()
+    if isinstance(objects, _PostgresObjectContent):
+        raise ContentRuntimeUnavailable("SQLite requires its SQLite object journal")
+    if objects is None:
+        if installation is not None and installation[1] is not None:
+            raise ContentRuntimeUnavailable("SQLite installation requires its external content binding")
+        return
+    if installation is None or installation[1] is None:
+        raise ContentRuntimeUnavailable("SQLite external content binding has not been provisioned")
+    database_id, expected = installation
+    if objects.verify_installation(database_id, binding.key_provider) != expected:
+        raise ContentRuntimeUnavailable("external content binding does not match the SQLite installation")
 
 
 def content_runtime_binding_for(store: object) -> ContentRuntimeBinding | None:
@@ -340,6 +378,8 @@ def durable_content_store(
     selected = binding or content_runtime_binding_for(store)
     if selected is None:
         raise ContentRuntimeUnavailable("a content key provider must be explicitly bound to the session store")
+    if selected._object_content is not None:
+        _verify_content_binding(root, selected)
     if isinstance(root, SQLiteStore):
         source = store._store if isinstance(store, _ContentSessionStoreAdapter) else store
         if not isinstance(source, (SQLiteStore, _TenantSQLStore)):
@@ -349,11 +389,15 @@ def durable_content_store(
             selected.key_provider,
             selected.cipher,
         )
+        if selected._object_content is not None:
+            durable._bind_object_content(selected._object_content)
     elif isinstance(root, PostgresStore):
         source = store._store if isinstance(store, _ContentSessionStoreAdapter) else store
         if not isinstance(source, (PostgresStore, _TenantSQLStore)):
             raise ContentRuntimeUnavailable("PostgreSQL tenant view must retain its concrete runtime binding")
         durable = CorePostgresContentStore(source, selected.key_provider, selected.cipher)
+        if selected._object_content is not None:
+            durable._bind_object_content(selected._object_content)
     else:
         raise ContentRuntimeUnavailable("content reads require a durable SQLite or PostgreSQL store")
     return cast(DurableContentStore, _ValidatedDurableContentStore(durable))
@@ -378,6 +422,10 @@ def read_record_json(
     ref: ContentRef | Mapping[str, Any],
     slot: str,
 ) -> Any:
+    if _uses_postgres_objects(store):
+        reader = durable_content_reader(store, tenant_id=tenant_id, session_id=session_id)
+        with reader._read_frame(record_seqs=(record_seq,)) as frame:
+            return json.loads(frame.read(tenant_id, session_id, f"record:{record_seq}", slot, _content_ref(ref)))
     with store.atomic() as tx:
         writer = SessionContentWriter.bind(tx, tenant_id=tenant_id, session_id=session_id)
         verified = writer.assert_record(record_seq, ref, slot)
@@ -393,6 +441,10 @@ def read_input_json(
     ref: ContentRef | Mapping[str, Any],
     slot: str,
 ) -> Any:
+    if _uses_postgres_objects(store):
+        reader = durable_content_reader(store, tenant_id=tenant_id, session_id=session_id)
+        with reader._read_frame(input_ids=(input_id,)) as frame:
+            return json.loads(frame.read(tenant_id, session_id, f"input:{input_id}", slot, _content_ref(ref)))
     with store.atomic() as tx:
         writer = SessionContentWriter.bind(tx, tenant_id=tenant_id, session_id=session_id)
         verified = writer.assert_input(input_id, ref, slot)
@@ -558,6 +610,7 @@ class SessionContentWriter:
         binding: ContentRuntimeBinding,
         _published_refs: set[ContentRef] | None = None,
         _write_memo: _ContentWriteMemo | None = None,
+        _check_publication: Callable[[], None] | None = None,
     ) -> None:
         if not isinstance(tenant_id, str) or not tenant_id:
             raise ValueError("tenant_id must be a non-empty string")
@@ -587,6 +640,21 @@ class SessionContentWriter:
         self._durable: CoreSQLContentStore = durable
         self._write_memo = _write_memo if _write_memo is not None else _ContentWriteMemo()
         self._durable.bind_transaction(tx, write_memo=self._write_memo)
+        if isinstance(binding._object_content, _PostgresObjectContent):
+            if _check_publication is None:
+                raise ContentRuntimeUnavailable("PostgreSQL object writes require a fenced root publication transaction")
+            _check_publication()
+            self._durable._bind_object_content(binding._object_content, check_write=_check_publication)
+        elif binding._object_content is not None:
+            root = _root_store(tx.store)
+            if not isinstance(root, SQLiteStore):
+                raise ContentRuntimeUnavailable("external content requires SQLite")
+            root._require_content_write_fence(tx)
+            if tx._persistence_deadline is None:
+                clock = root.clock.monotonic_ns
+                tx._bind_persistence_deadline(clock() + 5_000_000_000, clock)
+            _verify_content_binding(root, binding)
+            self._durable._bind_object_content(binding._object_content, check_write=lambda: root._require_content_write_fence(tx))
         self.durable = cast(DurableContentStore, _ValidatedDurableContentStore(durable))
         self._published_refs = _published_refs if _published_refs is not None else set()
 
@@ -757,6 +825,8 @@ class SessionContentWriter:
         spec = spec_factory(factory_writer)
         if spec.session_id != self.session_id:
             raise ValueError("session spec does not match the content writer binding")
+        if self._binding._object_content is not None and spec.parent_session_id is not None:
+            raise ContentRuntimeUnavailable("external content child admission is unavailable")
         principal = Principal.from_dict(spec.principal)
         if principal.tenant_id != self.tenant_id:
             raise ValueError("session principal must use the content writer tenant")
@@ -811,11 +881,14 @@ class SessionContentWriter:
 class _ContentSessionTxAdapter:
     """Expose the session writer as an explicit kernel transaction capability."""
 
-    def __init__(self, tx: SessionTx, binding: ContentRuntimeBinding) -> None:
+    def __init__(
+        self, tx: SessionTx, binding: ContentRuntimeBinding, *, check_publication: Callable[[], None] | None = None
+    ) -> None:
         if not isinstance(tx, SQLSessionTx):
             raise ContentRuntimeUnavailable("content capability requires a caller-owned SQL transaction")
         self._tx = tx
         self._binding = binding
+        self._check_publication = check_publication
         self._published_refs: set[ContentRef] = set()
         self._write_memo = _ContentWriteMemo()
 
@@ -827,6 +900,7 @@ class _ContentSessionTxAdapter:
             binding=self._binding,
             _published_refs=self._published_refs,
             _write_memo=self._write_memo,
+            _check_publication=self._check_publication,
         )
 
     def lock_session(self, session_id: str) -> None:
@@ -834,6 +908,12 @@ class _ContentSessionTxAdapter:
 
     def bind_lease_guard(self, guard: Callable[[], Lease]) -> None:
         self._tx.bind_lease_guard(guard)
+
+    def _bind_persistence_deadline(self, deadline_ns: int, clock_ns: Callable[[], int]) -> None:
+        self._tx._bind_persistence_deadline(deadline_ns, clock_ns)
+
+    def _external_call_budget(self, *, reserve_ns: int) -> AbstractContextManager[tuple[int, Callable[[], int]]]:
+        return self._tx._external_call_budget(reserve_ns=reserve_ns)
 
     def create(self, spec: SessionSpec, *, consumers: tuple[str, ...]) -> CreateReceipt:
         return self._tx.create(spec, consumers=consumers)
@@ -913,8 +993,34 @@ class _ContentSessionStoreAdapter:
 
     @contextmanager
     def atomic(self) -> Iterator[SessionTx]:
+        if isinstance(self._binding._object_content, _PostgresObjectContent):
+            raise ContentRuntimeUnavailable("PostgreSQL object writes require a fenced root publication transaction")
         with self._store.atomic() as tx:
             adapter = _ContentSessionTxAdapter(tx, self._binding)
+            try:
+                yield cast(SessionTx, adapter)
+            finally:
+                adapter._write_memo.clear()
+                adapter._published_refs.clear()
+
+    @contextmanager
+    def _root_publication(self) -> Iterator[SessionTx]:
+        root = self._root
+        objects = self._binding._object_content
+        if not isinstance(root, PostgresStore) or not isinstance(objects, _PostgresObjectContent):
+            raise ContentRuntimeUnavailable("PostgreSQL root publication requires its object binding")
+        configured, allow_unsigned, signer = root._input_admission_policy()
+        if not configured or allow_unsigned or signer is None:
+            raise ContentRuntimeUnavailable("PostgreSQL object publication requires signed ledger admission")
+        clock_ns = objects.clock_ns
+        with root._object_publication_atomic(
+            objects.journal,
+            content_digest=objects._binding_digest(),
+            deadline_ns=clock_ns() + 5_000_000_000,
+            clock_ns=clock_ns,
+            check_activation=lambda: objects.check_activation(root),
+        ) as (tx, fence):
+            adapter = _ContentSessionTxAdapter(tx, self._binding, check_publication=fence)
             try:
                 yield cast(SessionTx, adapter)
             finally:
@@ -934,6 +1040,17 @@ def wrap_session_content_store(
         raise ContentRuntimeUnavailable("a content key provider must be explicitly bound to the session store")
     base = store._store if isinstance(store, _ContentSessionStoreAdapter) else store
     return cast(SessionStore, _ContentSessionStoreAdapter(base, selected))
+
+
+def _uses_postgres_objects(store: SessionStore) -> bool:
+    binding = content_runtime_binding_for(store)
+    return binding is not None and isinstance(binding._object_content, _PostgresObjectContent)
+
+
+def _root_content_publication(store: SessionStore) -> AbstractContextManager[SessionTx]:
+    if isinstance(store, _ContentSessionStoreAdapter) and _uses_postgres_objects(store):
+        return store._root_publication()
+    return store.atomic()
 
 
 def _content_ref(value: ContentRef | Mapping[str, Any]) -> ContentRef:

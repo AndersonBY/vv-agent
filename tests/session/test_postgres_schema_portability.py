@@ -86,9 +86,14 @@ def test_postgres_store_keeps_runtime_binding_checks(monkeypatch):
     def verify_tenant_connection(_cls, connection, tenant_id):
         calls.append(("tenant", (connection, tenant_id)))
 
+    def object_installation(store):
+        calls.append(("object installation", store.connection))
+        return None
+
     monkeypatch.setattr(_postgres, "_schema_status", schema_status)
     monkeypatch.setattr(_postgres, "_verified_role_binding", verified_role_binding)
     monkeypatch.setattr(_postgres.PostgresStore, "_verify_bound_policy", staticmethod(verify_bound_policy))
+    monkeypatch.setattr(_postgres.PostgresStore, "_object_installation", object_installation)
     monkeypatch.setattr(
         _postgres.PostgresStore,
         "verify_tenant_connection",
@@ -104,8 +109,10 @@ def test_postgres_store_keeps_runtime_binding_checks(monkeypatch):
         ("role", worker_binding),
         ("policy", worker_binding),
         ("schema", worker_connection),
+        ("object installation", worker_connection),
         ("tenant", (tenant_connection, "tenant-a")),
         ("schema", tenant_connection),
+        ("object installation", tenant_connection),
     ]
     assert worker.runtime_binding == worker_binding
     assert tenant.runtime_binding == tenant_binding
@@ -113,12 +120,13 @@ def test_postgres_store_keeps_runtime_binding_checks(monkeypatch):
 
 
 @pytest.mark.postgres
-def test_postgres_fingerprint_accepts_both_captures_and_current_schema(monkeypatch, database):
+def test_postgres_fingerprint_rejects_prior_captures_and_accepts_current_schema(monkeypatch, database):
     import psycopg
 
     pg16 = _load_catalog("pg16_catalog_manifest.json")
     pg18 = _load_catalog("pg18_catalog_manifest.json")
     with psycopg.connect(database, autocommit=True, connect_timeout=3) as connection:
+        prior_fingerprints = set()
         for manifest in (pg16, pg18):
             captured = deepcopy(manifest)
             monkeypatch.setattr(
@@ -126,7 +134,9 @@ def test_postgres_fingerprint_accepts_both_captures_and_current_schema(monkeypat
                 "_catalog_manifest",
                 lambda _connection, manifest=captured: manifest,
             )
-            assert _postgres._schema_fingerprint(connection) == _postgres.SCHEMA_FINGERPRINT
+            prior_fingerprints.add(_postgres._schema_fingerprint(connection))
+        assert len(prior_fingerprints) == 1
+        assert _postgres.SCHEMA_FINGERPRINT not in prior_fingerprints
 
         monkeypatch.undo()
         _postgres.PostgresStore(connection, fold_factory=_fold_factory).install_schema()

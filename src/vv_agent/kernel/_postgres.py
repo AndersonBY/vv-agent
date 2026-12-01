@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import secrets
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, suppress
 from dataclasses import dataclass
@@ -11,21 +12,25 @@ from hashlib import sha256
 from threading import RLock
 from typing import TYPE_CHECKING, Any, Literal, LiteralString, cast
 
-from vv_agent.kernel._content import KeyProvider
+from vv_agent.kernel._allocation_journal import JournalIdentity
+from vv_agent.kernel._canonical_json import canonical_json_bytes, validate_sha256
+from vv_agent.kernel._content import ContentUnavailable, KeyProvider, KeyUnavailable
 from vv_agent.kernel._content_sql import _CONTENT_COLUMNS, CoreSQLContentStore
 from vv_agent.kernel._content_store import ContentCipher
 from vv_agent.kernel._reducer import Fold
 from vv_agent.kernel._sql import SQLSessionTx, SQLStore, _TenantSQLStore
-from vv_agent.kernel._store import Lease, SessionStore
+from vv_agent.kernel._store import Conflict, Lease, SessionStore
 
 if TYPE_CHECKING:
     from psycopg import Connection
 
+    from vv_agent.kernel._external_content import _PostgresContentJournal
+
 CLOCK = "floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint"
 STORAGE_MAJOR = "S1"
-SCHEMA_FINGERPRINT_VERSION = "S1-postgres-schema-v2"
+SCHEMA_FINGERPRINT_VERSION = "S1-postgres-schema-v3"
 # Update this digest with intentional DDL or fingerprint-shape changes and contract review.
-SCHEMA_FINGERPRINT = "5518c19df3a7476dc81f476188fee796036198b7ab3316347a2a661ba41c3b20"
+SCHEMA_FINGERPRINT = "e19ae9287545c500edc810238875b1c008d8f8d4e9f4c48aa836766316aabc38"
 RLS_ISOLATION = "explicit-tenant-credentials"
 RLS_INSTALL_REASON = "The base DDL is unisolated. Runtime tenant access requires install_tenant_rls() and tenant_standalone()."
 RLS_SHARED_GATEWAY_REASON = (
@@ -97,7 +102,9 @@ DDL = """
 CREATE TABLE sk_settings (
     singleton integer PRIMARY KEY CHECK (singleton = 1),
     storage_major text NOT NULL CHECK (storage_major = 'S1'),
-    write_level integer NOT NULL CHECK (write_level >= 1)
+    write_level integer NOT NULL CHECK (write_level >= 1),
+    database_id text NOT NULL CHECK (database_id ~ '^[0-9a-f]{64}$'),
+    object_journal_binding text CHECK (object_journal_binding ~ '^[0-9a-f]{64}$')
 );
 CREATE TABLE sk_session (
     tenant_id text NOT NULL, session_id text NOT NULL,
@@ -656,6 +663,8 @@ class PostgresStore(SQLStore):
         self._runtime_binding = binding
         if _schema_status(connection) == "invalid":
             raise ValueError("unsupported PostgreSQL session schema version")
+        installation = self._object_installation() if binding.mode != "unbound-internal" else None
+        self._object_content_pinned = installation is not None and installation[1] is not None
 
     @property
     def runtime_binding(self) -> RuntimeBinding:
@@ -700,6 +709,15 @@ class PostgresStore(SQLStore):
         # compatibility; production tenant and shared-gateway bindings cannot claim.
         if self.runtime_mode not in {"worker", "unbound-internal"}:
             raise PermissionError("PostgreSQL drive leases can only be claimed by a worker binding")
+        if self._object_content_pinned:
+            raise ContentUnavailable("PostgreSQL object worker activation is unavailable")
+
+    @contextmanager
+    def atomic(self) -> Iterator[SQLSessionTx]:
+        if self._object_content_pinned:
+            raise ContentUnavailable("PostgreSQL object writes require a fenced root publication transaction")
+        with super().atomic() as tx:
+            yield tx
 
     def heartbeat_store(self):
         return self.heartbeat_store_factory()()
@@ -889,17 +907,18 @@ class PostgresStore(SQLStore):
             cursor.execute(query)
 
     @contextmanager
-    def _transaction(self) -> Iterator[None]:
+    def _transaction(self) -> Iterator[bool]:
         from psycopg.pq import TransactionStatus
 
         try:
             with self._connection_lock:
                 self._read_snapshot_prefix = None
                 context_tenant = self.tenant_context_id
+                owns_commit = self.connection.info.transaction_status == TransactionStatus.IDLE
                 with self.connection.transaction():
                     if self.connection.info.transaction_status == TransactionStatus.INTRANS:
                         _bind_tenant_context(self.connection, context_tenant)
-                    yield
+                    yield owns_commit
         except BaseException:
             self._fold_cache = None
             self._previous_prefix = None
@@ -916,6 +935,178 @@ class PostgresStore(SQLStore):
         from psycopg.pq import TransactionStatus
 
         return self.connection.info.transaction_status != TransactionStatus.IDLE
+
+    @staticmethod
+    def _object_journal_digest(identity: JournalIdentity, content_digest: str) -> str:
+        validate_sha256(content_digest, "PostgreSQL object content binding")
+        binding = canonical_json_bytes(
+            [
+                "vv-agent/S1/postgres-object-journal/v1",
+                identity.database_id,
+                identity.journal_id,
+                identity.namespace,
+                content_digest,
+            ]
+        )
+        return sha256(binding).hexdigest()
+
+    def _provision_object_journal(
+        self, journal: _PostgresContentJournal, *, content_digest: str, owner_key: tuple[int, int]
+    ) -> None:
+        """Pin the authenticated journal installation on a quiesced primary."""
+
+        from psycopg import sql
+        from psycopg.rows import tuple_row
+
+        with self._connection_lock:
+            if self._transaction_in_progress() or self.runtime_mode != "unbound-internal":
+                raise ContentUnavailable("object journal provisioning requires an idle PostgreSQL schema owner")
+            with self._transaction():
+                if not _schema_is_current(self.connection):
+                    raise ContentUnavailable("object journal provisioning requires a current PostgreSQL S1 installation")
+                (schema,) = self._one("SELECT pg_catalog.current_schema()")
+                owner = self._rows(
+                    "SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace "
+                    "WHERE n.nspname=%s AND c.relname='sk_settings' AND session_user=current_user "
+                    "AND pg_catalog.pg_get_userbyid(c.relowner)=session_user "
+                    "AND pg_catalog.pg_has_role(session_user,n.nspowner,'USAGE')",
+                    (schema,),
+                )
+                if owner != [(1,)]:
+                    raise ContentUnavailable("object journal provisioning requires the PostgreSQL schema owner")
+                if self._one(
+                    "SELECT pg_catalog.pg_is_in_recovery(), c.relrowsecurity FROM pg_catalog.pg_class c "
+                    "JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace "
+                    "WHERE n.nspname=%s AND c.relname='sk_session'",
+                    (schema,),
+                ) != (False, False):
+                    raise ContentUnavailable("PostgreSQL object provisioning requires a fresh writable primary before RLS")
+                if self._rows("SELECT 1 FROM sk_session LIMIT 1"):
+                    raise ContentUnavailable("PostgreSQL object provisioning requires an empty primary")
+                bind = sql.SQL(
+                    "UPDATE {}.sk_settings SET object_journal_binding=%s "
+                    "WHERE singleton=1 AND database_id=%s AND object_journal_binding IS NULL RETURNING singleton"
+                ).format(sql.Identifier(schema))
+                with self.connection.cursor(row_factory=tuple_row) as cursor:
+                    identity = journal.identity
+                    cursor.execute(bind, (self._object_journal_digest(identity, content_digest), identity.database_id))
+                    rows = cursor.fetchall()
+                if rows != [(1,)]:
+                    raise ContentUnavailable("object journal does not match an unbound PostgreSQL installation")
+                # PostgreSQL releases session locks as soon as the provisioning backend exits.
+                if self._one("SELECT pg_catalog.pg_try_advisory_lock(%s::int, %s::int)", owner_key) != (True,):
+                    raise ContentUnavailable("PostgreSQL object activation lock is unavailable")
+
+    @contextmanager
+    def _object_publication_atomic(
+        self,
+        journal: _PostgresContentJournal,
+        *,
+        content_digest: str,
+        deadline_ns: int,
+        clock_ns: Callable[[], int],
+        check_activation: Callable[[], None],
+    ) -> Iterator[tuple[SQLSessionTx, Callable[[], None]]]:
+        """Own the isolated root producer's transaction and tenant advisory fence."""
+        if clock_ns() >= deadline_ns:
+            raise KeyUnavailable("external persistence deadline expired")
+        if not self._connection_lock.acquire(blocking=False):
+            raise Conflict("object publication connection is busy")
+        try:
+            if self._transaction_in_progress():
+                raise ContentUnavailable("object publication requires a store-owned outer PostgreSQL transaction")
+            tenant_id = self.credential_tenant_id
+            if tenant_id is None or tenant_id != journal.tenant_id or self.tenant_id != tenant_id:
+                raise ContentUnavailable("object publication requires the authenticated journal tenant")
+            with self._transaction() as owns_commit:
+                if not owns_commit:
+                    raise ContentUnavailable("object publication requires a store-owned outer PostgreSQL transaction")
+                remaining_ms = (deadline_ns - clock_ns()) // 1_000_000
+                if remaining_ms <= 0:
+                    raise KeyUnavailable("external persistence deadline expired")
+                self._rows(
+                    "SELECT set_config('statement_timeout',%s,true),set_config('lock_timeout','250ms',true)",
+                    (f"{remaining_ms}ms",),
+                )
+                settings = self._one(
+                    "SELECT current_setting('transaction_isolation'), current_setting('transaction_read_only'), "
+                    "current_setting('vv.tenant_id',true)"
+                )
+                if settings != ("read committed", "off", tenant_id):
+                    raise ContentUnavailable("object publication requires the authenticated READ COMMITTED write transaction")
+                check_activation()
+                self._verify_object_journal(journal, content_digest)
+                frame = canonical_json_bytes(
+                    ["vv-agent/S1/postgres-object-publication/v1", journal.identity.namespace, tenant_id]
+                )
+                lock_id = int.from_bytes(sha256(frame).digest()[:8], "big", signed=True)
+                if self._one("SELECT pg_catalog.pg_try_advisory_xact_lock(%s::bigint)", (lock_id,)) != (True,):
+                    raise Conflict("object publication is busy for this tenant")
+                tx = SQLSessionTx(self, owns_commit=owns_commit)
+                tx._bind_persistence_deadline(deadline_ns, clock_ns)
+
+                def check_fence() -> None:
+                    tx._active()
+                    tx._check_external_budget(deadline_ns, clock_ns)
+
+                check_fence()
+                yield tx, check_fence
+                check_activation()
+                check_fence()
+                tx._finalize_lease_fence()
+        finally:
+            self._connection_lock.release()
+
+    def _require_object_root_session(self, session_id: str) -> None:
+        if self._one(
+            "SELECT parent_session_id FROM sk_session WHERE tenant_id=%s AND session_id=%s",
+            (self.tenant_id, session_id),
+        ) != (None,):
+            raise ContentUnavailable("PostgreSQL object publication requires a root session")
+
+    def _verify_object_journal(self, journal: _PostgresContentJournal, content_digest: str) -> None:
+        if self.credential_tenant_id != journal.tenant_id or self.tenant_id != journal.tenant_id:
+            raise ContentUnavailable("object publication requires the authenticated journal tenant")
+        self.verify_tenant_connection(self.connection, journal.tenant_id)
+        identity = journal.identity
+        if self._object_installation() != (identity.database_id, self._object_journal_digest(identity, content_digest)):
+            raise ContentUnavailable("object journal binding does not match the PostgreSQL installation")
+
+    def _object_installation(self) -> tuple[str, str | None] | None:
+        from psycopg import sql
+        from psycopg.rows import tuple_row
+
+        with self._connection_lock, _read_only_probe(self.connection):
+            (schema,) = _query_rows(self.connection, "SELECT pg_catalog.current_schema()")[0]
+            qualified_table = sql.Identifier(schema, "sk_settings")
+            if not _query_rows(
+                self.connection, "SELECT pg_catalog.to_regclass(%s)", (qualified_table.as_string(self.connection),)
+            )[0][0]:
+                return None
+            pinned_settings = sql.SQL("SELECT database_id,object_journal_binding FROM {} WHERE singleton=1").format(
+                qualified_table
+            )
+            with self.connection.cursor(row_factory=tuple_row) as cursor:
+                cursor.execute(pinned_settings)
+                return cursor.fetchone()
+
+    def _object_primary_epoch(self) -> tuple[Any, ...]:
+        with self._connection_lock, _read_only_probe(self.connection):
+            return self._one(
+                "SELECT d.oid, n.oid, pg_catalog.pg_postmaster_start_time(), pg_catalog.pg_is_in_recovery() "
+                "FROM pg_catalog.pg_database d, pg_catalog.pg_namespace n "
+                "WHERE d.datname=pg_catalog.current_database() AND n.nspname=pg_catalog.current_schema()"
+            )
+
+    def _object_owner_active(self, pid: int, owner_key: tuple[int, int]) -> bool:
+        with self._connection_lock, _read_only_probe(self.connection):
+            return self._one(
+                "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_locks WHERE locktype='advisory' AND granted "
+                "AND mode='ExclusiveLock' AND database=(SELECT oid FROM pg_catalog.pg_database "
+                "WHERE datname=pg_catalog.current_database()) AND pid=%s AND classid=%s::oid AND objid=%s::oid "
+                "AND objsubid=2)",
+                (pid, *owner_key),
+            ) == (True,)
 
     def _schema_tables(self) -> set[str]:
         return _schema_tables(self.connection)
@@ -1088,8 +1279,8 @@ class PostgresStore(SQLStore):
                 raise ValueError("unsupported PostgreSQL session schema version")
             self._rows(DDL)
             self._rows(
-                "INSERT INTO sk_settings(singleton,storage_major,write_level) VALUES (1,%s,1)",
-                (STORAGE_MAJOR,),
+                "INSERT INTO sk_settings(singleton,storage_major,write_level,database_id) VALUES (1,%s,1,%s)",
+                (STORAGE_MAJOR, secrets.token_hex(32)),
             )
             if not _schema_is_current(self.connection):
                 raise ValueError("PostgreSQL session schema fingerprint does not match this runtime")

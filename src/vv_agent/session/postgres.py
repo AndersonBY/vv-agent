@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import secrets
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from time import monotonic_ns
 from typing import TYPE_CHECKING, Any, Literal
 
-from vv_agent.kernel._content import KeyProvider
+from vv_agent.kernel._content import ContentUnavailable, KeyProvider
+from vv_agent.kernel._external_content import _PostgresObjectContent
 from vv_agent.kernel._postgres import CLOCK as CLOCK
 from vv_agent.kernel._postgres import DDL as DDL
 from vv_agent.kernel._postgres import UNBOUND_INTERNAL_BINDING, CorePostgresContentStore, RuntimeBinding, _read_runtime_binding
@@ -14,12 +17,16 @@ from vv_agent.kernel._postgres import PostgresStore as CorePostgresStore
 from vv_agent.kernel._postgres import _connection_conninfo as _connection_conninfo
 from vv_agent.kernel._sql import LedgerIntegrityError, _level
 
-from .content_store import AESGCMCipher
+from ._s3_transport import _S3Transport
+from .content_store import AESGCMCipher, LocalKeyProvider
 from .reducer import Fold
+from .s3_content import S3CiphertextStore
 from .sql import SQLSessionTx, SQLStore
 
 if TYPE_CHECKING:
     from psycopg import Connection
+
+    from ._postgres_allocation_journal import PostgresObjectJournal
 
 
 _SETTINGS_LOCK_VIEW = "vv_settings_ceiling"
@@ -133,6 +140,53 @@ class PostgresStore(CorePostgresStore, SQLStore):
         with cls._connect(conninfo) as connection:
             yield cls(connection, tenant_id=tenant_id, fold_factory=fold_factory)
 
+    def provision_s3_content(
+        self,
+        *,
+        journal: PostgresObjectJournal,
+        transport: _S3Transport,
+        bucket: str,
+        key_provider: LocalKeyProvider,
+    ) -> _PostgresObjectContent:
+        """Pin a fresh development primary and keep its original process as the activation boundary."""
+        installation = self._object_installation()
+        if installation is None or installation != (journal.identity.database_id, None):
+            raise ContentUnavailable("PostgreSQL object provisioning requires its fresh unbound primary")
+        provider_id = key_provider._provision_exact_key_lifecycle()
+        epoch = self._object_primary_epoch()
+        if epoch[-1] is not False:
+            raise ContentUnavailable("PostgreSQL object provisioning requires a writable primary")
+
+        owner_pid = self.connection.info.backend_pid
+        owner_key = (secrets.randbits(31), secrets.randbits(31))
+
+        def check_activation(store: CorePostgresStore) -> None:
+            if (
+                self.connection.closed
+                or store._object_primary_epoch() != epoch
+                or not store._object_owner_active(owner_pid, owner_key)
+            ):
+                raise ContentUnavailable("PostgreSQL object activation requires the original current primary")
+
+        objects = _PostgresObjectContent(
+            journal, S3CiphertextStore(transport, bucket=bucket, journal=journal), provider_id, check_activation, monotonic_ns
+        )
+        digest = objects.verify_installation(installation[0], key_provider)
+        self._provision_object_journal(journal, content_digest=digest, owner_key=owner_key)
+        return objects
+
+    @classmethod
+    @contextmanager
+    def s3_tenant_standalone(
+        cls, conninfo: str, *, objects: _PostgresObjectContent, key_provider: LocalKeyProvider
+    ) -> Iterator[PostgresStore]:
+        """Attach a tenant connection to a live development activation."""
+        from vv_agent.kernel._content_runtime import bind_content_runtime
+
+        with cls.tenant_standalone(conninfo, tenant_id=objects.journal.tenant_id) as store:
+            bind_content_runtime(store, key_provider=key_provider, cipher=AESGCMCipher(), _object_content=objects)
+            yield store
+
     @classmethod
     @contextmanager
     def worker_standalone(cls, conninfo: str, *, fold_factory: Callable[[], Fold] = Fold) -> Iterator[PostgresStore]:
@@ -170,7 +224,10 @@ def join_transaction(connection: Connection[Any]) -> SQLSessionTx:
     if connection.info.transaction_status != TransactionStatus.INTRANS:
         raise RuntimeError("join_transaction requires an open INTRANS PostgreSQL transaction")
     binding = _read_runtime_binding(connection, allow_unbound_internal=False)
-    return SQLSessionTx(PostgresStore(connection, runtime_binding=binding))
+    store = PostgresStore(connection, runtime_binding=binding)
+    if store._object_content_pinned:
+        raise ContentUnavailable("PostgreSQL object publication cannot join a host-owned transaction")
+    return SQLSessionTx(store)
 
 
 class PostgresContentStore(CorePostgresContentStore):
