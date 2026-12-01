@@ -183,10 +183,7 @@ class SessionHydration:
             except ValueError as exc:
                 raise TypedSchemaFailure(f"{slot} nested content inventory is invalid") from exc
             if selected is HydrationSlot.DEFINITION:
-                # The decoded container is private to this read. Only the task needs normalization.
-                task = _parse_definition(value).task
-                value["task"] = task.to_dict()
-                return value, task
+                value = _parse_definition(value)
             elif selected is HydrationSlot.PRINCIPAL_ATTRIBUTES:
                 value = _parse_principal_attributes(value)
         elif selected is None:
@@ -200,8 +197,7 @@ class SessionHydration:
             )
         else:
             value = hydrator.hydrate(selected, ref, expected_reference_digest=expected_reference_digest)
-        decoded = cast(DefinitionContent, value).task if selected is HydrationSlot.DEFINITION else value
-        return _projection_value(slot, value), decoded
+        return _projection_value(slot, value), value
 
     def _read_exact_json(
         self,
@@ -756,9 +752,10 @@ def hydrate_session_stored_record(
     record = replace(stored.record, payload=payload)
     _retain_record_payload(record, retained_body, payload)
     if record.kind == "turn_started":
-        task = decoded_values.get(("definition",))
-        if not isinstance(task, AgentTask):
+        definition = decoded_values.get(("definition",))
+        if not isinstance(definition, DefinitionContent):
             raise TypedSchemaFailure("turn_started definition hydration returned the wrong type")
+        task = definition.task
         object.__setattr__(record, "_task_value", task)
     return replace(stored, record=record)
 
