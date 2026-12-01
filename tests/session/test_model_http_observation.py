@@ -1,16 +1,25 @@
 """Real vv-llm -> vendor SDK -> MockTransport, including hidden retries."""
 
-from contextlib import contextmanager
+import json
+from contextlib import closing, contextmanager
 from unittest.mock import patch
 
 import httpx2
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from vv_agent import Agent, RunConfig, ScriptedModelProvider
+from vv_agent.llm.base import LlmRequest
 from vv_agent.llm.vv_llm_client import EndpointTarget, VvLlmClient
+from vv_agent.session.content_store import LocalKeyProvider
 from vv_agent.session.kernel import drive
+from vv_agent.session.ledger import Ed25519LedgerSigner
 from vv_agent.session.records import InboxItem
+from vv_agent.session.surfaces import SessionDriver
+from vv_agent.types import Message
 
 from .helpers import create_fixture_session, fixture_content_reader, push_fixture_input, read_fixture_state, wrap_fixture_store
+from .test_model_response_completion import response_for
 from .test_recovery_matrix import records_of, runtime
 
 
@@ -45,6 +54,55 @@ def test_vendor_retries_are_observed(store, database, provider, case):
     assert bool(terminal["unconfirmed_operations"]) is unknown
     assert all(r.payload["duplicate_cost_risk"] for r in records_of(store, "op_unknown"))
     assert all(client.is_closed for client in clients)
+
+
+@pytest.mark.persistent_store
+def test_signed_session_disables_vvllm_request_dumps_without_changing_direct_client(store, tmp_path, monkeypatch):
+    sent = []
+
+    def handle(request):
+        sent.append(json.loads(request.content)["messages"])
+        response, _ = response_for("success_openai", 200)
+        return response
+
+    original = httpx2.Client.__init__
+
+    def local_client(self, **kwargs):
+        kwargs.update(transport=httpx2.MockTransport(handle), trust_env=False)
+        original(self, **kwargs)
+
+    monkeypatch.setattr(httpx2.Client, "__init__", local_client)
+    dumps = tmp_path / "debug"
+    model = "gpt-4o-mini"
+    client = VvLlmClient([EndpointTarget("a", "synthetic-unused", "https://provider.invalid")], debug_dump_dir=str(dumps))
+    config = RunConfig(
+        model_provider=ScriptedModelProvider(backend="openai", default_model=model, llm=client),
+        workspace=tmp_path,
+        session_memory_enabled=False,
+        debug_dump_dir=str(dumps),
+    )
+    session_prompt = "synthetic-private-session-prompt"
+    store.configure_input_admission(Ed25519LedgerSigner("debug-dump", Ed25519PrivateKey.generate()))
+    with (
+        closing(LocalKeyProvider(b"d" * 32, state_path=tmp_path / "keys.sqlite")) as key_provider,
+        closing(SessionDriver(store=store, content_key_provider=key_provider)) as driver,
+    ):
+        driver.create("s", str(tmp_path))
+        with driver.start("s", Agent("s1", "Answer."), config, session_prompt) as run:
+            result = run.result(timeout=15)
+            assert result.final_output == "done", (result.status, result.error_code, result.raw_result.error)
+        store.verify_ledger("s")
+
+    assert len(sent) == 1 and session_prompt in json.dumps(sent[0])
+    assert not dumps.exists()
+    assert client.debug_dump_dir == str(dumps)
+
+    direct_prompt = "synthetic-direct-debug-prompt"
+    assert client.complete(LlmRequest(model, [Message("user", direct_prompt)])).content == "done"
+    assert len(sent) == 2
+    (dump,) = dumps.glob("request_*.json")
+    retained = dump.read_text(encoding="utf-8")
+    assert direct_prompt in retained and session_prompt not in retained
 
 
 @contextmanager

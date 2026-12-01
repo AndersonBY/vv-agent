@@ -831,6 +831,10 @@ For Contract 42.0.0 sessions, configure the SDK store with
 An include-content export reads the counting evidence through its original
 record link. A skeleton export retains the reference.
 
+S1 model dispatch disables request-message dumps on its per-attempt copy of
+`VvLlmClient`. Direct calls to `VvLlmClient` can use an explicitly configured
+`debug_dump_dir` to write the request messages.
+
 The development `LocalKeyProvider` persists active and destroyed key identity in
 a local SQLite state file. Configure its location with the provider's
 `state_path` argument or `VV_AGENT_LOCAL_KEY_STATE`; preserve that file across

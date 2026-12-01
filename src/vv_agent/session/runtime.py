@@ -83,6 +83,7 @@ class _EndpointClient(Protocol):
     endpoint_targets: list[Any]
     max_retries_per_endpoint: int
     randomize_endpoints: bool
+    debug_dump_dir: str | None
 
     def ordered_targets(self, preferred: str | None = None) -> list[Any]: ...
 
@@ -628,6 +629,8 @@ class Runtime:
             endpoint_client.endpoint_targets = [target]
             endpoint_client.max_retries_per_endpoint = 1
             endpoint_client.randomize_endpoints = False
+            # Session request content stays out of local diagnostic files.
+            endpoint_client.debug_dump_dir = None
             client = cast(LLMClient, endpoint_client)
         return client
 
