@@ -35,6 +35,7 @@ from ._content_publication import (
     _BOUNDARY_CONTENT_SLOTS,
     _CONTENT_SLOTS,
     _INPUT_SLOTS,
+    COUNTING_EVIDENCE,
     PROVIDER_EVIDENCE,
     PROVIDER_HANDLE_CANCEL_REF,
     PROVIDER_HANDLE_EVIDENCE,
@@ -295,6 +296,7 @@ for _provider_record_slot in (
 for _input_kind in _INPUT_SLOTS:
     for _record_slot in input_record_slots(_input_kind):
         _add_slot_spec(_record_slot_specs, _record_slot.slot, _record_slot.path.count("*"))
+_add_slot_spec(_record_slot_specs, COUNTING_EVIDENCE, 0)
 _RECORD_SLOT_SPECS: Mapping[str, int] = MappingProxyType(_record_slot_specs)
 
 _input_slot_specs = _content_slot_specs(content_slot for content_slots in _INPUT_SLOTS.values() for content_slot in content_slots)
@@ -1001,6 +1003,15 @@ class _ContentSessionTxAdapter:
             expected_inbox_seq=expected_inbox_seq,
             expected_head=expected_head,
         )
+
+    def _stage_counting_evidence(self, session_id: str, record: Record, evidence: object) -> Record:
+        if self._binding._object_content is not None:
+            raise ContentRuntimeUnavailable("draft compaction counting requires transactional SQL content")
+        writer = self.content_writer(tenant_id=self._tx.store.tenant_id, session_id=session_id)
+        ref = writer.put_json(evidence, labels=INTERNAL_LABELS)
+        retained = replace(record, payload=record._payload | {COUNTING_EVIDENCE: ref.to_dict()}, feature_level=4)
+        self._tx._bind_counting_evidence(retained, lambda seq: writer.link_record(seq, ref, COUNTING_EVIDENCE))
+        return retained
 
     def consumer_batch(self, session_id: str, consumer: str, *, limit: int = 256) -> ConsumerBatch | None:
         return self._tx.consumer_batch(session_id, consumer, limit=limit)

@@ -28,7 +28,7 @@ from vv_agent.kernel._record_schema import ADMISSION_PROOF
 from vv_agent.kernel._records import InboxItem, Record, SessionSpec, _MessageCache, _validate_admission_proof, copy_json
 from vv_agent.kernel._reducer import Fold
 from vv_agent.kernel._requirements import SessionRequirements, normalize_requirements
-from vv_agent.kernel._state import ExecutionState, queued_input_starts_turn
+from vv_agent.kernel._state import ExecutionState, queued_input_starts_turn, queued_turn_inputs
 from vv_agent.kernel._store import (
     DEFAULT_TENANT_ID,
     SESSION_PURGE_DELETE_ORDER,
@@ -490,6 +490,7 @@ class SQLStore:
         handler_versions: tuple[str, ...] = ("1",),
         capabilities: tuple[str, ...] = (),
         all_tenants: bool = False,
+        _draft_compaction_counting: bool = False,
     ) -> None:
         """Set the immutable execution support declared by this worker process."""
 
@@ -497,7 +498,7 @@ class SQLStore:
         if all_tenants and self._root_store is not None:
             raise ValueError("cross-tenant worker policy must be configured on the root store")
         worker_level = _level(level, "worker level")
-        if worker_level > MAX_WORKER_FEATURE_LEVEL:
+        if worker_level > MAX_WORKER_FEATURE_LEVEL and not (_draft_compaction_counting and worker_level == 4):
             raise UnsupportedFeatureLevel(
                 f"worker feature level {worker_level} exceeds supported level {MAX_WORKER_FEATURE_LEVEL}"
             )
@@ -677,6 +678,7 @@ class SQLStore:
                 handler_versions=supports.handler_versions,
                 capabilities=supports.capabilities,
                 all_tenants=self.claims_all_tenants,
+                _draft_compaction_counting=supports.max_level == 4,
             )
             configured, allow_unsigned, signer = self._input_admission_policy()
             if configured:
@@ -915,6 +917,19 @@ class SQLStore:
     ) -> None:
         cached = _level(cached_level, "session level")
         required = self._level_floor(records, stored_inputs)
+        if required >= 4:
+            by_input = {stored.item.input_id: stored for stored in stored_inputs}
+            for row in records:
+                if row.record.kind != "turn_started" or row.record._payload["requirements"]["level"] != 4:
+                    continue
+                (input_id,) = row.record._payload["input_ids"]
+                selected = by_input.get(input_id)
+                seq = selected.consumed_seq if selected is not None else None
+                if seq is None or not 0 < seq < row.seq:
+                    raise InputAdmissionProofError("counting turn input has no committed application")
+                applied = records[seq - 1].record
+                if applied.kind != "input_applied" or applied._payload["input"]["input_id"] != input_id:
+                    raise InputAdmissionProofError("counting turn input does not match its authenticated application")
         if cached < required:
             raise LedgerIntegrityError("session level cache is understated")
 
@@ -1151,6 +1166,55 @@ class SQLStore:
             if stored.record.kind == "input_applied" and stored.record._payload["input"]["kind"] == "child_result"
         )
         return any(self.child_is_deleted(session_id) for session_id in child_ids)
+
+    def _verify_locked_counting_authority(self, prefix: _Prefix, start: Record) -> SessionRequirements | None:
+        from ._compaction_counting import _verify_counting_bound
+        from ._reducer import TransitionError
+
+        payload = start._payload
+        sid = start.session_id
+        state = prefix.reducer.state
+        if state.active_turn_id is not None or state.closed or start.turn_id in state.turns:
+            raise TransitionError("compaction counting admission requires an idle open session and a new turn")
+        queued = queued_turn_inputs(state)
+        if not queued or payload["input_ids"] != [queued[0][0]]:
+            raise TransitionError("proposed turn does not use the next queued input")
+        now = self._now()
+        if any(
+            stored.item.kind in {"user", "follow_up"} and stored.item.target_turn_id is None
+            for stored in self._ready_pending_inputs(prefix.stored_inputs, now)
+        ):
+            raise TransitionError("ready new-turn inputs must be applied before verifying turn admission")
+
+        input_id, applied = queued[0]
+        stored = next((entry for entry in prefix.stored_inputs if entry.item.input_id == input_id), None)
+        if (
+            stored is None
+            or stored.consumed_seq is None
+            or not 0 < stored.consumed_seq <= prefix.head_seq
+            or prefix.records[stored.consumed_seq - 1].record.digest != applied.digest
+            or stored.item.to_dict() != applied._payload["input"]
+            or stored_input_proof(stored) != applied._payload["input_proof"]
+        ):
+            raise TransitionError("selected input does not match its authenticated application")
+        item = stored.item
+        if start.turn_id != (item.target_turn_id or f"{sid}/turn/{input_id}") or payload["generation"] != (item.generation or 0):
+            raise TransitionError("proposed turn does not match the selected input target")
+        bound = self._inbox_requirements(item, inherited=self._bootstrap_requirements(prefix))
+
+        return _verify_counting_bound(start, bound)
+
+    def _draft_worker_rejects_w3(self, prefix: _Prefix) -> bool:
+        if self.worker_level != 4:
+            return False
+        return (
+            self._bootstrap_requirements(prefix).level == 3
+            or any(_record_level(stored.record) == 3 for stored in prefix.records)
+            or any(
+                stored.item.feature_level == 3 or self._inbox_requirements(stored.item).level == 3
+                for stored in prefix.stored_inputs
+            )
+        )
 
     def _require_routing_cache(
         self,
@@ -2354,7 +2418,10 @@ class SQLStore:
             self._require_live_row(row)
             if not self._worker_accepts_row(row) and not self._worker_accepts_ready_inbox(session_id):
                 return None
-            routing = self._require_routing_cache(session_id, row)
+            prefix = self._prefix(session_id, row, require_worker=False) if self.worker_level == 4 else None
+            if prefix is not None and self._draft_worker_rejects_w3(prefix):
+                return None
+            routing = self._require_routing_cache(session_id, row, prefix=prefix)
             if not self.worker_supports.accepts(
                 level=routing.requirements.level,
                 handler_version=routing.requirements.handler_version,
@@ -2697,7 +2764,10 @@ class SQLStore:
         if len(rows) != 1:
             return None
         row = rows[0]
-        routing = self._require_routing_cache(session_id, row)
+        prefix = self._prefix(session_id, row, require_worker=False) if self.worker_level == 4 else None
+        if prefix is not None and self._draft_worker_rejects_w3(prefix):
+            return None
+        routing = self._require_routing_cache(session_id, row, prefix=prefix)
         if not self.worker_supports.accepts(
             level=routing.requirements.level,
             handler_version=routing.requirements.handler_version,
@@ -3131,6 +3201,7 @@ class SQLSessionTx:
         self.batches: dict[tuple[str, str], ConsumerBatch] = {}
         self._lease_guard: Callable[[], Lease] | None = None
         self._pending_lease_fence: tuple[str, Lease] | None = None
+        self._draft_counting_links: dict[str, tuple[bytes, Callable[[int], None]]] = {}
         self._owns_commit = owns_commit
         self._persistence_deadline: tuple[int, Callable[[], int]] | None = None
         self._external_budget_used = False
@@ -3138,6 +3209,10 @@ class SQLSessionTx:
 
     def bind_lease_guard(self, guard: Callable[[], Lease]) -> None:
         self._lease_guard = guard
+
+    def _bind_counting_evidence(self, record: Record, link: Callable[[int], None]) -> None:
+        self._active()
+        self._draft_counting_links[record.record_id] = (record.encode(), link)
 
     def _bind_persistence_deadline(self, deadline_ns: int, clock_ns: Callable[[], int]) -> None:
         self._active()
@@ -3711,7 +3786,9 @@ class SQLSessionTx:
         s = self.store
         preparation_row = s._require_live(session_id)
         captured = s._head(session_id) if expected_head is not None else None
-        latest_turn = next((record for record in reversed(records) if record.kind == "turn_started"), None)
+        turn_starts = tuple(record for record in records if record.kind == "turn_started")
+        latest_turn = turn_starts[-1] if turn_starts else None
+        counting_start = next((record for record in turn_starts if record._payload["requirements"]["level"] >= 4), None)
         if expected_head is not None:
             assert captured is not None
             if s._ledger_integrity_mode() == "unconfigured":
@@ -3817,6 +3894,10 @@ class SQLSessionTx:
                 )
             else:
                 prefix = s._prefix(session_id, row, require_worker=False)
+            if s._draft_worker_rejects_w3(prefix) or (
+                s.worker_level == 4 and any(_record_level(record) == 3 for record in records)
+            ):
+                raise UnsupportedFeatureLevel("draft compaction counting worker cannot execute W3 work")
             reducer = prefix.reducer.fork()
             routing_before = s._require_routing_cache(session_id, row, prefix=prefix)
             s._require_worker_supports(
@@ -3849,6 +3930,10 @@ class SQLSessionTx:
                 raise SequenceConflict("head or inbox watermark changed")
             if prefix.head_digest != head_chain_digest:
                 raise LedgerIntegrityError("commit head_chain_digest does not match the original head")
+            if counting_start is not None:
+                if len(turn_starts) != 1:
+                    raise Conflict("draft counting turn start requires its own admission boundary")
+                s._verify_locked_counting_authority(prefix, counting_start)
             sequences: list[tuple[str, int]] = []
             new: list[tuple[int, Record, int]] = []
             head = row[0]
@@ -3888,6 +3973,14 @@ class SQLSessionTx:
                 ):
                     raise Conflict("input already consumed, unavailable, or different bytes")
                 consumed.append(stored.item)
+            counting_links = {}
+            for position, record, seq in new:
+                if record.feature_level != 4:
+                    continue
+                prepared = self._draft_counting_links.get(record.record_id)
+                if self._lease_guard is None or prepared is None or encoded[position] != prepared[0]:
+                    raise Conflict("level-4 compaction requires fresh fenced counting evidence")
+                counting_links[seq] = prepared[1]
             state = reducer.extend((r for _, r, _ in new), consumed_inputs=consumed, bodies=(encoded[p] for p, _, _ in new))
             now = s._now()
             s._check_lease(session_id, lease, row, now)  # Validation may outlive the lease.
@@ -3915,6 +4008,8 @@ class SQLSessionTx:
                     now=now,
                     body=encoded[position],
                 )
+                if seq in counting_links:
+                    counting_links[seq](seq)
                 previous_chain = chain_digest
                 new_chains.append(chain_digest)
             for input_id, (_, seq) in applications.items():

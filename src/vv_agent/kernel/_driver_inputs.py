@@ -78,6 +78,11 @@ class CommitInput:
 
 
 @dataclass(frozen=True, slots=True)
+class DraftCountingBinding:
+    model_binding: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
 class PublishTurnStarted:
     input_id: str
     tid: str
@@ -87,6 +92,7 @@ class PublishTurnStarted:
     generation: int
     admission_definition_digest: str | None = None
     requirements: dict[str, Any] | None = None
+    tokenizer_binding: dict[str, str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1383,12 +1389,21 @@ def start_turn(self: CoreDriver) -> Generator[object, Any, bool]:
                 raise Conflict("child admission definition digest mismatch")
             stored_definition = _hydratable_definition(admitted_definition)
         actual_requirements = None
+        tokenizer_binding = None
         if bound is not None:
             actual_requirements = definition_requirements(
                 stored_definition,
                 handler_version=handler_version,
                 level=max(2, bound.level),
             )
+            if bound.level == 4:
+                from ._compaction_counting import _tokenizer_capability
+
+                tokenizer_binding = yield DraftCountingBinding(stored_definition["model_binding"])
+                actual_requirements = replace(
+                    actual_requirements,
+                    capabilities=tuple(sorted((*actual_requirements.capabilities, _tokenizer_capability(tokenizer_binding)))),
+                )
             _validate_actual_requirements(bound, actual_requirements)
         yield PublishTurnStarted(
             input_id=input_id,
@@ -1399,6 +1414,7 @@ def start_turn(self: CoreDriver) -> Generator[object, Any, bool]:
             generation=item["generation"] or 0,
             admission_definition_digest=admission_digest,
             requirements=actual_requirements.to_dict() if actual_requirements is not None else None,
+            tokenizer_binding=tokenizer_binding,
         )
         yield InputSetting.RESET_TOKEN
         return True

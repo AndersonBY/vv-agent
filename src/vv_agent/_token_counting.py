@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import logging
 from collections import OrderedDict
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import lru_cache
 from hashlib import sha256
@@ -17,7 +17,7 @@ from unicodedata import unidata_version
 from vv_agent.kernel._canonical_json import canonical_json_bytes
 from vv_agent.kernel._compaction_threshold import _coerce_positive_int
 from vv_agent.kernel._requirements import model_capability_tag
-from vv_agent.kernel._token_count import TokenCount, _StopIterationTransport
+from vv_agent.kernel._token_count import _drain_counts as _drain_counts
 
 logger = logging.getLogger("vv_agent.memory.token_utils")
 
@@ -109,6 +109,13 @@ def _replayable_deepseek_tokenizer() -> _LocalTokenizer | None:
         f"sha256:{asset_hash}",
         "vv-agent/openai-message-count-v1/vv-llm-0.10.8",
     )
+
+
+def _draft_message_counting_binding(model_binding: Mapping[str, Any]) -> dict[str, str]:
+    tokenizer = _replayable_deepseek_tokenizer() if model_binding["model"].startswith("deepseek") else None
+    if tokenizer is None:
+        raise ValueError("worker cannot reproduce the frozen tokenizer binding")
+    return tokenizer.binding(model_capability_tag(model_binding))
 
 
 def _bound_message_counter(binding: dict[str, str], model_binding: Mapping[str, Any]) -> Callable[[list[dict[str, Any]]], int]:
@@ -395,18 +402,3 @@ def _estimate_characters(text: str) -> tuple[int, int]:
         1 for char in text if "\u4e00" <= char <= "\u9fff" or "\u3000" <= char <= "\u303f" or "\uff00" <= char <= "\uffef"
     )
     return cjk_chars, len(text) - cjk_chars
-
-
-def _drain_counts[T](steps: Generator[TokenCount, int, T], counter: Callable[[TokenCount], int]) -> T:
-    count = None
-    try:
-        while True:
-            try:
-                request = next(steps) if count is None else steps.send(count)
-            except StopIteration as done:
-                return done.value
-            except _StopIterationTransport as transport:
-                raise transport.original from transport.original.__cause__
-            count = counter(request)
-    finally:
-        steps.close()

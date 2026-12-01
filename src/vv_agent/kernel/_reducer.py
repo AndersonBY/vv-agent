@@ -1030,6 +1030,7 @@ class Fold:
             if kind == "session_created":
                 require(seq == 1, "session already created")
                 state.session_id = record.session_id
+                state._draft_counting_possible = record.feature_level == 2 and p["bootstrap"]["level"] >= 4
                 if p["attributes"].get("seed", {}).get("unseen_input_protection", False):
                     state._protection = InputProtection()
                     state._protection.advance(StoredRecord(record, seq, "", 0, 0), state, self._messages)
@@ -1055,10 +1056,16 @@ class Fold:
                         incoming["target_turn_id"] in {None, tid} and incoming["generation"] in {None, p["generation"]},
                         "turn input target mismatch",
                     )
+                if state._draft_counting_possible or p["requirements"]["level"] >= 4:
+                    from ._compaction_counting import _verify_fold_counting_authority
+
+                    _verify_fold_counting_authority(state, history[0].record, record)
                 state.admitted_inputs.update(p["input_ids"])
                 state.turns[tid], state.active_turn_id = Turn(record), tid
             elif kind == "input_applied":
                 incoming = p["input"]
+                if (incoming.get("requirements") or {}).get("level", 1) >= 4:
+                    state._draft_counting_possible = True
                 self._own_turn(incoming["target_turn_id"])
                 self._own_turn(state.active_turn_id)
                 self._own_operation(incoming["payload"].get("operation_id"))
@@ -1326,12 +1333,23 @@ class Fold:
                         require((tid, "memory_started", p["boundary_id"]) in state.boundaries, "memory completion without start")
                 state.boundaries[key] = record
             elif kind == "context_compacted":
-                replacement = yield from _compacted(
-                    state,
-                    record,
-                    history,
-                    normalize_memory_settings=self._normalize_memory_settings,
-                )
+                turn = state.turns.get(state.active_turn_id) if state.active_turn_id is not None else None
+                if turn is not None and turn.start._payload["requirements"]["level"] == 4:
+                    require(record.turn_id == state.active_turn_id, "compaction outside active turn")
+                    from ._compaction_counting import _counting_replacement
+
+                    replacement = _counting_replacement(self, record)
+                    if replacement is None:
+                        # Preserve the same structural checks on the raw ledger.
+                        yield from _compacted(state, record, history, normalize_memory_settings=self._normalize_memory_settings)
+                else:
+                    require(record.feature_level != 4, "level-4 compaction requires an authorized active turn")
+                    replacement = yield from _compacted(
+                        state,
+                        record,
+                        history,
+                        normalize_memory_settings=self._normalize_memory_settings,
+                    )
                 if replacement is not None and state._protection is not None:
                     state._protection.replace(filter_empty_assistant_messages(replacement))
                 state.compactions.append(record)

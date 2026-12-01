@@ -184,6 +184,18 @@ def test_explicit_lower_input_owns_turn_despite_later_level_four_input(store, bo
     with pytest.raises(TransitionError, match="both the selected bound and actual"):
         _verify_turn_counting_authority(store, _turn("ready-user", _requirements(4)))
 
+    store.configure_worker(level=4, capabilities=(_CAPABILITY, _BINDING["model_identity"]), _draft_compaction_counting=True)
+    forged = _turn("ready-user", _requirements(4))
+    before = store.verify_ledger("s")
+    with pytest.raises(TransitionError, match="both the selected bound and actual"):
+        _append(store, lease, forged)
+    assert store.verify_ledger("s") == before
+
+    # The raw proof rejects independently of the live SQL admission checks.
+    raw_prefix = store._prefix("s", store._require_live("s"), require_worker=False).reducer.fork()
+    with pytest.raises(TransitionError, match="both the selected bound and actual"):
+        raw_prefix.extend([forged])
+
 
 def test_level_four_selected_bound_must_declare_the_tokenizer(store):
     lease = _active_session(store, _requirements(4))

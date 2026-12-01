@@ -596,6 +596,23 @@ class CoreDriver:
                         )
                         commit_records = list(publication.records)
                         declarations = publication.links
+                counting_records = []
+                if tid is not None and self.state.turns[tid].start._payload["requirements"]["level"] == 4:
+                    counting_records = [record.record_id for record in new_records if record.kind == "context_compacted"]
+                if counting_records:
+                    from ._compaction_counting import _capture_draft_counting
+
+                    stage_counting = getattr(tx, "_stage_counting_evidence", None)
+                    if not callable(stage_counting):
+                        raise Conflict("draft compaction counting requires a fenced SQL content transaction")
+                    with phase("logical_preflight"), _capture_draft_counting(counting_records) as counted:
+                        self._logical_preflight(new_records, commit_records, base_fold=_logical_base)
+                    if any(value is None for value in counted.values()):
+                        raise Conflict("compaction counting evidence was not captured")
+                    commit_records = [
+                        stage_counting(self.sid, record, counted[record.record_id]) if record.record_id in counted else record
+                        for record in commit_records
+                    ]
                 with phase("before_commit"):
                     self._hook("before_commit", commit_records[-1] if commit_records else None)
                 # SQL append evaluates the guard after encoding and immutable
@@ -613,7 +630,7 @@ class CoreDriver:
                         expected_inbox_seq=self.watermark if guarded else None,
                         expected_head=self._expected_head,
                     )
-                if new_records:
+                if new_records and not counting_records:
                     with phase("logical_preflight"):
                         self._logical_preflight(new_records, commit_records, base_fold=_logical_base)
                 links = resolve_record_content_links(declarations, receipt.record_sequences)

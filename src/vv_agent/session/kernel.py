@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from copy import copy, deepcopy
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
@@ -203,18 +203,20 @@ class _Driver(CoreDriver):
         if self.records and self.records[0].record.feature_level == 2:
             created = self.records[0].record
             bootstrap_level = normalize_requirements(created._payload["bootstrap"]).level
-            if bootstrap_level > MAX_WORKER_FEATURE_LEVEL:
+            if not self._supports_execution_level(bootstrap_level):
                 raise UnsupportedFeatureLevel(f"session feature level {bootstrap_level} exceeds supported execution level")
         self._require_executable_records(self.records)
         self._load_state_version += 1
         self._invalidate_logical_view()
         self._raw_prefix_changed()
 
-    @staticmethod
-    def _require_executable_records(records: tuple[StoredRecord, ...]) -> None:
+    def _supports_execution_level(self, level: int) -> bool:
+        return level <= MAX_WORKER_FEATURE_LEVEL or (level == 4 and getattr(self.store, "worker_level", None) == 4)
+
+    def _require_executable_records(self, records: tuple[StoredRecord, ...]) -> None:
         for stored in records:
             record = stored.record
-            if record.feature_level > MAX_WORKER_FEATURE_LEVEL:
+            if not self._supports_execution_level(record.feature_level):
                 raise UnsupportedFeatureLevel(f"record feature level {record.feature_level} exceeds supported execution level")
 
     def extend(self, records: tuple[StoredRecord, ...]) -> None:
@@ -261,14 +263,22 @@ class _Driver(CoreDriver):
         logical_base = _logical_base
         if logical_base is None and logical_state is not None and self._active_logical_fold is not None:
             logical_base = self._active_logical_fold.fork()
+        counter = nullcontext()
+        if any(record.kind == "context_compacted" for record in records):
+            from vv_agent.kernel._compaction_counting import _draft_counting_counter
+
+            from . import _compaction_counting
+
+            counter = _draft_counting_counter(_compaction_counting._bound_message_counter)
         try:
-            return super().commit(
-                records,
-                consumed,
-                guarded=guarded,
-                prepare=prepare,
-                _logical_base=logical_base,
-            )
+            with counter:
+                return super().commit(
+                    records,
+                    consumed,
+                    guarded=guarded,
+                    prepare=prepare,
+                    _logical_base=logical_base,
+                )
         finally:
             if logical_state is not None and self._load_state_version == load_state_version:
                 advanced = len(self.records) != record_count
@@ -1177,9 +1187,15 @@ class _Driver(CoreDriver):
         return _driver_dispatch.finalize_tool(self, plan, context, outcome)
 
     def step(self) -> bool:
-        if self.fold.state.active_turn_id is None:
+        active = self.fold.state.active_turn_id
+        if active is None:
             return _driver_recovery.step(self)
         with self._logical_state_scope():
+            start = self.state.turns[active].start._payload
+            if start["requirements"]["level"] == 4:
+                from vv_agent._token_counting import _bound_message_counter
+
+                _bound_message_counter(start["tokenizer_binding"], start["definition"]["model_binding"])
             return _driver_recovery.step(self)
 
 

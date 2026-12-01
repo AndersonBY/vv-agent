@@ -622,6 +622,9 @@ for name in ("usage_counts", "yielded_by"):
     PAYLOADS["op_completed"]["required"].remove(name)
 PAYLOADS["context_compacted"]["required"].remove("micro_usage")
 
+CONTEXT_COMPACTED_LEVEL_4 = closed(**PAYLOADS["context_compacted"]["properties"], counting_evidence=CONTENT_REF)
+CONTEXT_COMPACTED_LEVEL_4["required"].remove("micro_usage")
+
 TURN_STARTED_LEVEL_3 = closed(
     input_ids=STRINGS,
     definition=CONTENT_REF,
@@ -699,12 +702,17 @@ RECORD_SCHEMA_LEVEL_3 = closed(
     attempt=nullable(POS),
     payload=ANY_OBJECT,
 )
-RECORD_ITEM_SCHEMA = {"oneOf": [RECORD_SCHEMA, RECORD_SCHEMA_LEVEL_2, RECORD_SCHEMA_LEVEL_3]}
+RECORD_SCHEMA_LEVEL_4 = closed(
+    **(RECORD_SCHEMA["properties"] | {"feature_level": {"const": 4, "type": "integer"}, "kind": enum("context_compacted")})
+)
+RECORD_ITEM_SCHEMA = {"oneOf": [RECORD_SCHEMA, RECORD_SCHEMA_LEVEL_2, RECORD_SCHEMA_LEVEL_3, RECORD_SCHEMA_LEVEL_4]}
 
 SCHEMAS = (
     RECORD_SCHEMA,
     RECORD_SCHEMA_LEVEL_2,
     RECORD_SCHEMA_LEVEL_3,
+    RECORD_SCHEMA_LEVEL_4,
+    CONTEXT_COMPACTED_LEVEL_4,
     RECORD_ITEM_SCHEMA,
     INPUT_SCHEMA,
     INPUT_SCHEMA_LEVEL_2,

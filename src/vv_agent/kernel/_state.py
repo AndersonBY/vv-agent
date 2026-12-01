@@ -98,6 +98,7 @@ class ExecutionState:
     boundaries: dict[tuple[str, str, str], Record] = field(default_factory=dict)
     preferred_endpoint_id: str | None = None
     model_selection: Record | None = None
+    _draft_counting_possible: bool = field(default=False, repr=False, compare=False)
 
     @property
     def waits(self) -> dict[tuple[str, int], dict[str, Any]]:
