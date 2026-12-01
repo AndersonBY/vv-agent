@@ -159,13 +159,16 @@ session live. Busy sessions and keys are retried in later sweeps. After a
 signed fence commits, retry with the same Principal to complete its tombstone
 and any pending PostgreSQL generation settlement.
 
-On PostgreSQL with registered S3 content, App Server can create and fork
-level-one root threads using the generation-fenced root publication path. A
-fork re-encrypts its retained context under its own session key. Retry the
-same `forkId` and parameters to recover an existing authenticated receipt. An
-unconfirmed object write leaves its publication pending. A recovered fork
-receipt confirms the destination commit and leaves pending generation
-settlement subject to the existing recovery rules.
+On PostgreSQL with registered S3 content, App Server can create level-one
+root threads, submit an ordinary `turn/start` and fork an ended context using
+the generation-fenced root publication path. An accepted input is tied to its
+original `inputId`. With the shared S3 transport, the local coordinator tails
+durable notifications when the active drive yields the slot. Live deltas use
+the normal stream callback. A fork re-encrypts its retained context under its
+own session key. Retry the same `forkId` and parameters to recover an existing
+authenticated receipt. An unconfirmed object write leaves its publication
+pending. A recovered receipt confirms the matching commit and leaves pending
+generation settlement subject to the existing recovery rules.
 
 On SQLite, fork coordination uses empty lock files named
 `.vv-agent-fork-retention-<filename-digest>.<bucket>` next to the main database.

@@ -9,6 +9,7 @@ from dataclasses import replace
 from functools import partial
 from hashlib import sha256
 from multiprocessing import get_context
+from queue import Empty
 from threading import Event
 from time import monotonic_ns
 from uuid import uuid4
@@ -1565,6 +1566,12 @@ def test_public_postgres_object_fork_reencrypts_and_retains_either_side(object_p
         workspace=tmp_path,
     )
     params = {"threadId": "source", "forkId": "copy"}
+    turn_params = {
+        "threadId": "source",
+        "inputId": "message",
+        "expectedTurnId": None,
+        "input": [{"type": "text", "text": "copied user message"}],
+    }
     with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
         store.configure_input_admission(Ed25519LedgerSigner("fork-fixture", Ed25519PrivateKey.generate()))
         server = AppServer(
@@ -1574,11 +1581,35 @@ def test_public_postgres_object_fork_reencrypts_and_retains_either_side(object_p
         )
         with closing(server.kernel) as driver:
             send(server, "init", "initialize", {"clientInfo": {"name": "test"}})
+            server.processor.process_message("test", {"jsonrpc": "2.0", "method": "initialized"})
             send(server, "start", "thread/start", {"inputId": "source", "cwd": str(tmp_path)})
-            server.run_adapter.unsubscribe("source", "test")
-            driver._worker.wait_idle(10)
-            with driver.start("source", agent, config, "copied user message", input_id="message") as run:
-                assert run.result(timeout=40).final_output == "copied assistant output"
+            server.processor.process_message(
+                "test", {"jsonrpc": "2.0", "id": "turn-start", "method": "turn/start", "params": turn_params}
+            )
+            accepted, completed = None, None
+            notices = []
+            deadline = monotonic_ns() + 40_000_000_000
+            try:
+                while accepted is None or completed is None:
+                    wire = server.transport.receive_outbound(timeout=max(0, (deadline - monotonic_ns()) / 1e9))
+                    if wire.get("id") == "turn-start":
+                        assert "result" in wire, wire
+                        accepted = wire["result"]
+                    elif wire.get("method") == "turn/completed":
+                        completed = wire["params"]
+                    elif wire.get("method") == "error/warning":
+                        notices.append(wire["params"])
+            except Empty:
+                state, rows, _ = store.read_state("source")
+                pytest.fail(f"turn observation stopped at {state.phase}, last={rows[-1].record.kind}, warnings={notices}")
+            assert accepted["accepted"] and not accepted["replayed"]
+            assert completed["turnId"] == accepted["turnId"]
+            assert completed["finalOutput"] == "copied assistant output"
+            retained = store.read_input("source", "message")
+            assert retained is not None and retained.consumed_seq is not None
+            assert send(server, "turn-retry", "turn/start", turn_params) == accepted | {"replayed": True}
+            assert store.read_input("source", "message") == retained
+            assert list(store.read_state("source")[0].turns) == [accepted["turnId"]]
             created = send(server, "fork", "thread/fork", params)
             destination = created["threadId"]
             assert destination == "fork/" + digest(["source", "copy"])
@@ -1645,8 +1676,6 @@ def test_public_postgres_object_fork_protects_source_during_retention(object_pri
         with closing(server.kernel) as driver:
             send(server, "init", "initialize", {"clientInfo": {"name": "test"}})
             send(server, "start", "thread/start", {"inputId": "source"})
-            server.run_adapter.unsubscribe("source", "test")
-            driver._worker.wait_idle(10)
             actor = Principal.from_dict(store.read("source", limit=1).records[0].record._payload["principal"])
             _age_object_retention(driver, store._scoped(TENANT), "source")
             _wait_for_retention_pins(objects.journal._key_retirement_journal, objects.journal._pin_until_ms, TENANT, "source")
@@ -1674,6 +1703,53 @@ def test_public_postgres_object_fork_protects_source_during_retention(object_pri
             receipts, after = sweep()
             assert after is None and [receipt.session_ids for receipt in receipts] == [("source",)]
             assert driver.session_attributes(result["threadId"])["app_server_fork"]["lineage"] == result["lineage"]
+
+
+@pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
+def test_public_postgres_object_turn_start_keeps_an_unconfirmed_ingress_fenced(object_primary, publication_authority):
+    _, dsn, _, provider, objects, upload, inspector, bucket = object_primary
+    params = {
+        "threadId": "source",
+        "inputId": "message",
+        "expectedTurnId": None,
+        "input": [{"type": "text", "text": "potentially dispatched"}],
+    }
+    model_calls = []
+
+    def answer(request):
+        model_calls.append(request)
+        return LLMResponse("unexpected")
+
+    agent = Agent("fixture", "Answer.", model="m")
+    config = RunConfig(model_provider=ScriptedModelProvider.from_callback("fixture", "m", answer))
+    with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
+        store.configure_input_admission(Ed25519LedgerSigner("turn-fence", Ed25519PrivateKey.generate()))
+        server = AppServer(
+            store=store,
+            host=DefaultAppServerHost(agent=agent, run_config=config),
+            transport=ChannelTransport(connection_id="test", outbound_capacity=1000),
+        )
+        with closing(server.kernel):
+            send(server, "init", "initialize", {"clientInfo": {"name": "test"}})
+            server.processor.process_message("test", {"jsonrpc": "2.0", "method": "initialized"})
+            send(server, "thread", "thread/start", {"inputId": "source"})
+            upload.fail = True
+            try:
+                assert "error" in request(server, "first", "turn/start", params)
+            finally:
+                upload.fail = False
+            operation = '["session/input","source","message"]'
+            path = publication_authority["path"]
+            assert _pending_publication(path) == operation
+            assert store.read_input("source", "message") is None
+            assert "source" not in server.kernel._runtimes
+            published = inspector.list_objects_v2(Bucket=bucket)["Contents"]
+            retry = request(server, "retry", "turn/start", params)
+            assert "restore generation is unavailable" in retry["error"]["message"]
+            assert inspector.list_objects_v2(Bucket=bucket)["Contents"] == published
+            assert _pending_publication(path) == operation
+            assert store.verify_ledger("source")[0] == 1
+            assert not model_calls
 
 
 @pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)

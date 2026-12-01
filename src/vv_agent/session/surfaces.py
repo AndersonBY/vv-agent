@@ -1075,6 +1075,7 @@ class SessionDriver:
         tid: str | None = None,
         handler_version: str | None = None,
         armed: bool = False,
+        publish: bool = True,
     ) -> _RuntimeRegistration:
         del tid
         selected_handler = self._handler_version(handler_version or runtime.handler_version)
@@ -1118,7 +1119,8 @@ class SessionDriver:
             armed=armed,
             counting_capability=counting_capability,
         )
-        self._runtimes[sid] = registration
+        if publish:
+            self._runtimes[sid] = registration
         return registration
 
     def _runtime_registration(self, sid: str) -> _RuntimeRegistration:
@@ -2679,10 +2681,11 @@ class SessionDriver:
     ) -> RunHandle:
         if self._closed:
             raise RuntimeError("SessionDriver is closed")
-        if _uses_postgres_objects(self.store):
+        postgres_objects = _uses_postgres_objects(self.store)
+        if postgres_objects:
             if not _supports_postgres_root_turns(self.store):
                 raise ContentRuntimeUnavailable("PostgreSQL object worker activation is unavailable")
-            if content is None or self._worker.support.level != 1:
+            if (content is None and consumer != "app_server") or self._worker.support.level != 1:
                 raise ContentRuntimeUnavailable("PostgreSQL object drive requires initial input for a level-one root turn")
             cast(Any, self._root_store)._require_object_root_session(sid)
         state, source_records, inbox_seq = self.store.read_state(sid)
@@ -2693,6 +2696,8 @@ class SessionDriver:
         existing_registration = self._runtimes.get(sid)
         if existing_registration is None:
             existing_registration = self._registration_for_cursor(sid)
+        if postgres_objects and content is None and (existing_registration is None or not existing_registration.armed):
+            raise ContentRuntimeUnavailable("PostgreSQL object observation requires an admitted App Server root turn")
         if content is None and existing_registration is not None:
             if not existing_registration.armed:
                 raise Conflict("session already has an active RunHandle")

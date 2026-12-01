@@ -22,6 +22,7 @@ from vv_agent.kernel._content import INPUT_ACTOR_ATTRIBUTES, SESSION_PRINCIPAL_A
 from vv_agent.kernel._content_publication import publish_session_created_content
 from vv_agent.kernel._content_runtime import SessionContentWriter as CoreSessionContentWriter
 from vv_agent.kernel._content_runtime import _root_content_publication, _supports_postgres_root_turns, _uses_postgres_objects
+from vv_agent.kernel._postgres import _ObjectPublicationBusy
 from vv_agent.kernel._provider_outcomes import ProviderResultInvalid
 from vv_agent.kernel._requirements import SessionRequirements, normalize_requirements
 from vv_agent.kernel._sql import UnsupportedFeatureLevel
@@ -43,7 +44,7 @@ from .records import InboxItem, SessionSpec, digest
 from .reducer import ExecutionState
 from .result import project_result
 from .runtime import static_model_selection_requirements, static_session_requirements, static_worker_supports
-from .store import Conflict, StoredRecord
+from .store import Conflict, InputReceipt, StoredInput, StoredRecord
 from .surfaces import PrincipalInput, SessionDriver, _principal_payload, _read_snapshot
 from .timing import Clock, SystemClock
 
@@ -171,6 +172,11 @@ def thread_status(kernel, thread_id, *, snapshot=None, clock: Clock | None = Non
 
 class SubmissionConflict(ValueError):
     pass
+
+
+class _RetainedObjectSubmission(Exception):
+    def __init__(self, stored: StoredInput) -> None:
+        self.stored = stored
 
 
 class ContextVersionMismatch(ValueError):
@@ -636,11 +642,10 @@ class _KernelRunAdapter(RunAdapter):
             raise Conflict("session has no durable session_created record")
         if stored_inputs is None:
             stored_inputs = self.kernel.store.peek_inbox(thread_id, ready_only=False)
-        creation = hydrate_record_payload(records[0], self._hydration(thread_id))
         bootstrap = (
             SessionRequirements(1, None, ())
             if records[0].record.feature_level == 1
-            else normalize_requirements(creation["bootstrap"])
+            else normalize_requirements(records[0].record._payload["bootstrap"])
         )
 
         if state.active_turn_id is not None:
@@ -946,6 +951,11 @@ class _KernelRunAdapter(RunAdapter):
                 raise
 
     def _observe_with_driver(self, store) -> None:
+        # The registered S3 transport has one slot shared with the local drive.
+        # Tail durable events when the coordinator owns the slot again.
+        worker = self.kernel._worker
+        if _uses_postgres_objects(store) and worker.support.drive is not None and not worker.drive_available:
+            return
         if self._driver_observe is not None:
             self._driver_observe(store)
         for parent_id in tuple(self._notification_positions):
@@ -1619,6 +1629,19 @@ class _KernelRunAdapter(RunAdapter):
         content = (
             _prepared_content if _prepared_content is not None else _content(self, input, metadata or {}, kind, expected_turn_id)
         )
+        postgres_objects = _uses_postgres_objects(self.kernel.store)
+        if postgres_objects and (
+            not _supports_postgres_root_turns(self.kernel.store)
+            or kind != "start"
+            or _start_runtime is None
+            or self.kernel._worker.support.level != 1
+            or _start_runtime.requirements_bound().level != 1
+        ):
+            raise ValueError("PostgreSQL object App Server admission requires a registered level-one root turn start")
+        if postgres_objects and _start_runtime is not None:
+            cancellation = _start_runtime.config.cancellation_token
+            if cancellation is not None and cancellation.cancelled:
+                raise ValueError("PostgreSQL object drive requires an uncancelled initial input")
         if kind == "start" and _start_runtime is not None:
             self.kernel._ensure_static_worker_support(
                 level=_start_runtime.requirements_bound().level,
@@ -1635,7 +1658,9 @@ class _KernelRunAdapter(RunAdapter):
             while True:
                 state, records, _ = self.kernel.store.read_state(thread_id)
                 try:
-                    with self.kernel.store.atomic() as tx:
+                    with _root_content_publication(self.kernel.store, ("session/input", thread_id, input_id)) as tx:
+                        if postgres_objects:
+                            cast(Any, self.kernel._root_store)._require_object_root_session(thread_id)
                         writer = self.kernel._input_admission_writer(tx, thread_id)
                         tx.lock_session(thread_id)
                         previous_registration = self.kernel._runtimes.get(thread_id)
@@ -1643,6 +1668,8 @@ class _KernelRunAdapter(RunAdapter):
                             continue
                         stored = self.kernel.store.read_input(thread_id, input_id)
                         if stored:
+                            if postgres_objects:
+                                raise _RetainedObjectSubmission(stored)
                             retained = stored.item
                             actor_payload = self._controller_actor_payload(thread_id, actor)
                             if not self._submission_matches(
@@ -1687,6 +1714,7 @@ class _KernelRunAdapter(RunAdapter):
                                 thread_id,
                                 _start_runtime,
                                 armed=True,
+                                publish=not postgres_objects,
                             )
                         receipt = self.kernel._push_in_transaction(
                             tx,
@@ -1697,7 +1725,24 @@ class _KernelRunAdapter(RunAdapter):
                             registration=start_registration,
                             writer=writer,
                         )
-                        break
+                    if postgres_objects and start_registration is not None:
+                        # Keep the runtime out of the scan while ingress owns the shared S3 slot.
+                        self.kernel._observer_cursors.setdefault(thread_id, records[-1].seq)
+                        self.kernel._runtimes[thread_id] = start_registration
+                    break
+                except _RetainedObjectSubmission as replay:
+                    retained = replay.stored
+                    if not self._submission_matches(
+                        thread_id,
+                        retained.item,
+                        kind=kind,
+                        expected_turn_id=expected_turn_id,
+                        content=content,
+                        actor_payload=self._controller_actor_payload(thread_id, actor),
+                    ):
+                        raise SubmissionConflict("submission_conflict") from None
+                    receipt = InputReceipt(input_id, retained.input_seq, retained.received_ms, replayed=True)
+                    break
                 except BaseException:
                     if start_registration is not None and self.kernel._runtimes.get(thread_id) is start_registration:
                         if previous_registration is None:
@@ -1705,6 +1750,8 @@ class _KernelRunAdapter(RunAdapter):
                         else:
                             self.kernel._runtimes[thread_id] = previous_registration
                     raise
+        except _ObjectPublicationBusy:
+            raise
         except Conflict as exc:
             raise SubmissionConflict("submission_conflict") from exc
         tid = expected_turn_id if kind == "steer" else f"{thread_id}/turn/{input_id}"
