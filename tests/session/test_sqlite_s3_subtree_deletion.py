@@ -24,19 +24,30 @@ from vv_agent.session.s3_content import CiphertextTemporarilyUnavailable, S3Ciph
 from vv_agent.session.sqlite import SQLiteContentStore
 from vv_agent.types import AgentStatus, LLMResponse, ToolCall
 
+from .test_sqlite_s3_allocation_policy import _ObservePolicy
 from .test_sqlite_s3_allocation_policy import enrolled_bucket as enrolled_bucket
 
 TENANT = "default"
 ROOT = "parent"
 
 
-def _family(store, driver, *, siblings=False):
-    worker = Agent("worker", "Return the child result.", model="m")
+def _family(store, driver, *, siblings=False, nested=False):
+    worker = Agent(
+        "worker",
+        "Return the child result.",
+        model="m",
+        tools=[Agent("leaf", "Return the grandchild result.", model="m").as_tool()] if nested else [],
+    )
     parent = Agent("parent", "Delegate and complete.", model="m", tools=[worker.as_tool()])
-    steps: list[ScriptStep] = [
-        LLMResponse("", [ToolCall("first-call", "worker", {"task_description": "first child"})]),
-        LLMResponse("first"),
-    ]
+    steps: list[ScriptStep] = [LLMResponse("", [ToolCall("first-call", "worker", {"task_description": "first child"})])]
+    if nested:
+        steps.extend(
+            [
+                LLMResponse("", [ToolCall("nested-call", "leaf", {"task_description": "nested child"})]),
+                LLMResponse("leaf"),
+            ]
+        )
+    steps.append(LLMResponse("first"))
     if siblings:
         steps += [
             LLMResponse("", [ToolCall("second-call", "worker", {"task_description": "second child"})]),
@@ -48,7 +59,7 @@ def _family(store, driver, *, siblings=False):
         store._rows("UPDATE sk_settings SET write_level=2 WHERE singleton=1")
     driver.create(ROOT, "/parent")
     driver.create("neighbor", "/available")
-    result = driver.start(ROOT, parent, RunConfig(model_provider=model), "go", input_id="go").result(timeout=90)
+    result = driver.start(ROOT, parent, RunConfig(model_provider=model), "go", input_id="go").result(timeout=120)
     assert result.status is AgentStatus.COMPLETED and result.final_output == "finished"
     ids = tuple(
         row[0] for row in store._rows("SELECT session_id FROM sk_session WHERE parent_session_id=%s ORDER BY session_id", (ROOT,))
@@ -74,13 +85,22 @@ def _actor(store, sid):
     return Principal.from_dict(store.read(sid, limit=1).records[0].record._payload["principal"])
 
 
-def _resume_erasure(erase, sid, actor):
+def _resume_erasure(erase, sid, actor, storage):
+    issuer = storage._issuer
+    assert issuer is not None and issuer._policy is not None and isinstance(issuer._policy._transport, _ObservePolicy)
+    transport = issuer._policy._transport.transport
     for _ in range(12):
         try:
             return erase(TENANT, sid, actor=actor)
         except KeyUnavailable as exc:
             if str(exc) != "external persistence deadline expired":
                 raise
+        except ContentCleanupUnavailable as exc:
+            if str(exc.__cause__) != "external allocation policy request did not confirm success":
+                raise
+        # A deadline can invalidate the host-owned process. Restart outside the primary transaction.
+        transport.close()
+        transport.start()
     pytest.fail("erasure did not converge across its bounded persistence windows")
 
 
@@ -119,11 +139,11 @@ def test_registered_rustfs_erases_the_signed_subtree_after_lost_delete_reply(enr
             with monkeypatch.context() as patch:
                 patch.setattr(issuer, "release_erased_scope", lose_owner_release)
                 with pytest.raises(ContentCleanupUnavailable, match="lost child owner release"):
-                    _resume_erasure(erase, ROOT, actor)
+                    _resume_erasure(erase, ROOT, actor, storage)
             assert issuer.has_scope(TENANT, child, owned_only=True)
             assert not SQLiteAllocationJournal.open(journal_path).scoped_allocations(TENANT, (child,), owned_only=True)
             assert len(provider.unwrap(TENANT, ROOT, keys[ROOT])) == 32
-        receipt = _resume_erasure(erase, ROOT, actor)
+        receipt = _resume_erasure(erase, ROOT, actor, storage)
         assert set(receipt.session_ids) == {ROOT, child}
         assert set(erase(TENANT, ROOT, actor=actor).session_ids) == {ROOT, child}
         for sid in (ROOT, child):
@@ -182,8 +202,8 @@ def test_registered_rustfs_child_forget_preserves_parent_owned_result_and_later_
             for record in store.read_state(ROOT)[0].applied_inputs.values()
             if record._payload["input"]["kind"] == "child_result"
         ]
-        provider, _, deletion = _erase_fixture(store)
-        assert _resume_erasure(deletion.forget_session, child, child_actor).session_ids == (child,)
+        provider, storage, deletion = _erase_fixture(store)
+        assert _resume_erasure(deletion.forget_session, child, child_actor, storage).session_ids == (child,)
         assert len(provider.unwrap(TENANT, ROOT, parent_key)) == 32
         assert driver.read_input_content(ROOT, delivery["input_id"], delivery["payload"]["result"], slot=CHILD_RESULT) == "first"
         journal = SQLiteAllocationJournal.open(journal_path)
@@ -191,4 +211,33 @@ def test_registered_rustfs_child_forget_preserves_parent_owned_result_and_later_
         assert all(
             entry.owner is not None and entry.owner.session_id == ROOT for entry in journal.scoped_allocations(TENANT, (ROOT,))
         )
-        assert set(_resume_erasure(deletion.purge_session, ROOT, parent_actor).session_ids) == {ROOT, child}
+        assert set(_resume_erasure(deletion.purge_session, ROOT, parent_actor, storage).session_ids) == {ROOT, child}
+
+
+def test_registered_rustfs_purge_covers_three_generations(enrolled_bucket):
+    open_store, _, journal_path, _ = enrolled_bucket
+    with open_store(provision=True) as (store, driver, _, _):
+        (child,) = _family(store, driver, nested=True)
+        (grandchild,) = store._one("SELECT session_id FROM sk_session WHERE parent_session_id=%s", (child,))
+        ids = (ROOT, child, grandchild)
+        actor = _actor(store, ROOT)
+        scopes = {sid: _wrapped(store, sid) for sid in ids}
+        journal = SQLiteAllocationJournal.open(journal_path)
+        inventory = journal.scoped_allocations(TENANT, ids)
+        assert {entry.owner.session_id for entry in inventory if entry.owner} == set(ids)
+        intents = {key.intent.session_id: key.intent.admission_root_id for key in journal.scoped_key_intents(TENANT, ids)}
+        assert intents == {ROOT: ROOT, child: ROOT, grandchild: child}
+        provider, storage, deletion = _erase_fixture(store)
+        assert _resume_erasure(deletion.purge_session, ROOT, actor, storage).session_ids == (grandchild, child, ROOT)
+        for sid in ids:
+            tombstone = store._tombstone(sid)
+            assert tombstone is not None and tombstone.state is TombstoneState.COMPLETE
+            assert tombstone.scope_root_session_id == ROOT
+            with pytest.raises(KeyUnavailable):
+                provider.unwrap(TENANT, sid, scopes[sid])
+            assert not store._rows("SELECT 1 FROM sk_session WHERE session_id=%s", (sid,))
+        assert not journal.scoped_allocations(TENANT, ids)
+        assert not journal.scoped_key_intents(TENANT, ids)
+        for entry in inventory:
+            request = _S3Request("get_object", storage._bucket, storage._key(entry.allocation_id), ciphertext_size=1)
+            assert storage._transport.execute(request, deadline_ns=store.clock.monotonic_ns() + 5_000_000_000).error == "missing"
