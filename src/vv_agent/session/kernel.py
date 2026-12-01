@@ -207,7 +207,7 @@ class _Driver(CoreDriver):
             created = self.records[0].record
             bootstrap_level = normalize_requirements(created._payload["bootstrap"]).level
             # The locked SQL route may select a typed lower-level input in place of the counting bootstrap.
-            if bootstrap_level == 4:
+            if bootstrap_level == 4 and getattr(self.store, "worker_level", None) == 2:
                 self._counting_bootstrap_handoff = getattr(self.store, "_draft_bootstrap_handoff", None)
             if not callable(self._counting_bootstrap_handoff) and not self._supports_execution_level(bootstrap_level):
                 raise UnsupportedFeatureLevel(f"session feature level {bootstrap_level} exceeds supported execution level")

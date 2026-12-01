@@ -94,6 +94,7 @@ class _RoutingCache:
     active_turn_id: str | None
     route_level: int | None = None
     has_model_selection: bool = False
+    next_input_id: str | None = None
 
 
 @dataclass(slots=True)
@@ -1040,7 +1041,7 @@ class SQLStore:
             )
 
         stored_input_sequences = {stored.item.input_id: stored.input_seq for stored in prefix.stored_inputs}
-        queued_candidates: list[tuple[int, str, SessionRequirements]] = []
+        queued_candidates: list[tuple[int, str, SessionRequirements, str]] = []
         for input_id, applied in state.applied_inputs.items():
             if input_id in state.admitted_inputs or not queued_input_starts_turn(applied):
                 continue
@@ -1052,10 +1053,11 @@ class SQLStore:
                     stored_input_sequences[input_id],
                     input_item.kind,
                     self._inbox_requirements(input_item, inherited=bootstrap),
+                    input_id,
                 )
             )
 
-        pending_candidates: list[tuple[int, int, str, SessionRequirements]] = []
+        pending_candidates: list[tuple[int, int, str, SessionRequirements, str]] = []
         for stored in pending:
             input_item = stored.item
             if input_item.kind in {"user", "follow_up"} and input_item.target_turn_id is None:
@@ -1065,6 +1067,7 @@ class SQLStore:
                         input_item.available_ms,
                         input_item.kind,
                         self._inbox_requirements(input_item, inherited=bootstrap),
+                        input_item.input_id,
                     )
                 )
 
@@ -1074,11 +1077,11 @@ class SQLStore:
             if selection.kind != "model_selection":
                 continue
             publication_candidates = [
-                (kind, requirements) for input_seq, kind, requirements in queued_candidates if input_seq < stored.input_seq
+                (kind, requirements) for input_seq, kind, requirements, _ in queued_candidates if input_seq < stored.input_seq
             ]
             publication_candidates.extend(
                 (kind, requirements)
-                for input_seq, available_ms, kind, requirements in pending_candidates
+                for input_seq, available_ms, kind, requirements, _ in pending_candidates
                 if input_seq < stored.input_seq and available_ms <= stored.received_ms
             )
             route = (
@@ -1090,9 +1093,9 @@ class SQLStore:
                 continue
             effective_selection = None if selection.payload["selection"] is None else selection
 
-        candidates = [(kind, requirements) for _, kind, requirements in queued_candidates]
-        candidates.extend((kind, requirements) for _, _, kind, requirements in pending_candidates)
-        route = min(enumerate(candidates), key=lambda entry: (entry[1][0] != "user", entry[0]))[1][1] if candidates else bootstrap
+        candidates = [(kind, requirements, input_id) for _, kind, requirements, input_id in queued_candidates]
+        candidates.extend((kind, requirements, input_id) for _, _, kind, requirements, input_id in pending_candidates)
+        _, route, next_input_id = min(candidates, key=lambda entry: entry[0] != "user", default=("", bootstrap, None))
         selected = self._selection_requirements(effective_selection) if effective_selection is not None else None
         capabilities = set(route.capabilities)
         level = route.level
@@ -1108,6 +1111,7 @@ class SQLStore:
             None,
             level,
             has_model_selection,
+            next_input_id,
         )
 
     def _routing_cache_from_row(self, row: tuple[Any, ...]) -> _RoutingCache:

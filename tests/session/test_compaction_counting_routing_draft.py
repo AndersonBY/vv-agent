@@ -48,9 +48,17 @@ def _cache_level(store, sid="s"):
     return store._one("SELECT level FROM sk_session WHERE tenant_id=%s AND session_id=%s", (store.tenant_id, sid))[0]
 
 
-@pytest.mark.parametrize("runnable", [False, True], ids=["direct", "runnable"])
-@pytest.mark.parametrize("delayed", [False, True], ids=["ready", "delayed"])
-def test_explicit_lower_turn_runs_before_level_four_bootstrap(store, database, signed_workspace, runnable, delayed):
+@pytest.mark.parametrize(
+    ("runnable", "delayed", "content"),
+    [
+        pytest.param(False, False, "go", id="direct-ready"),
+        pytest.param(False, True, "go", id="direct-delayed"),
+        pytest.param(True, False, "go", id="runnable-ready"),
+        pytest.param(True, True, "go", id="runnable-delayed"),
+        pytest.param(False, False, {"interaction_id": "resolved"}, id="rejected-reply"),
+    ],
+)
+def test_explicit_lower_turn_runs_before_level_four_bootstrap(store, database, signed_workspace, runnable, delayed, content):
     wrapped, _ = signed_workspace
     rt, _ = _configured_draft_runtime(database, "summary")
     rt.heartbeat_store = store.heartbeat_store_factory()
@@ -84,7 +92,7 @@ def test_explicit_lower_turn_runs_before_level_four_bootstrap(store, database, s
     push_fixture_input(
         wrapped,
         "s",
-        InboxItem("first", "user", {"content": "go"}, available_ms=available, feature_level=2, requirements=low),
+        InboxItem("first", "user", {"content": content}, available_ms=available, feature_level=2, requirements=low),
     )
     assert _cache_level(store) == (4 if delayed else 2)
     if delayed:
@@ -101,6 +109,12 @@ def test_explicit_lower_turn_runs_before_level_four_bootstrap(store, database, s
     assert _lease(store, runnable=runnable) is None
 
     store.configure_reader(level=4)
+    if isinstance(content, dict):
+        _, last = store.read("s").records
+        assert last.record.kind == "input_applied"
+        assert last.record.payload["disposition"] == "rejected"
+        assert len(rt.llm.steps) == 1
+        return
     assert project_result(wrapped, "s", "s/turn/first").final_output == "lower turn finished"
     start = next(row.record for row in store.read("s").records if row.record.kind == "turn_started")
     assert start.payload["requirements"]["level"] == 2 and start.payload["tokenizer_binding"] is None

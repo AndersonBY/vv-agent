@@ -158,10 +158,12 @@ Workers configured at level 4 can replay a completed receipt without its
 tokenizer and run a later turn that has lower requirements. The active route
 still requires its original tokenizer. Level 4 does not enable W3 execution.
 After a managed worker restarts, `driver.start(sid, agent, config, None)`
-reattaches to an active level-4 turn using trusted host configuration. The
-worker checks that configuration and the verified local tokenizer against the
-retained requirements, then waits for the regular lease claim using the
-original inbox input and turn identity.
+reattaches to the active turn or the next ready or already-applied input. It
+matches the verified route's handler and capabilities against the trusted host
+configuration before projecting retained content. A level-4 counting route also
+requires the matching local tokenizer, while a lower-level follow-up can use
+retained level-4 history without one. The regular lease claim uses the original
+input and turn identity.
 
 There are two supported worker integrations, and both may build callbacks that
 write host rows in the drive transaction:

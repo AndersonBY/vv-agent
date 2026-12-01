@@ -101,7 +101,7 @@ from .projection import (
     project_records,
 )
 from .records import InboxItem, SessionSpec
-from .reducer import _fold_factory_for
+from .reducer import ExecutionState, _fold_factory_for
 from .result import project_result
 from .runtime import (
     Runtime,
@@ -112,7 +112,7 @@ from .runtime import (
     static_worker_supports,
 )
 from .sqlite import SQLiteStore
-from .store import Conflict, Lease, LeaseLost, SessionStore
+from .store import Conflict, Lease, LeaseLost, SessionStore, StoredRecord
 from .timing import SystemClock
 from .tracing import deliver_spans
 from .worker import LocalWorker, WorkerSupport
@@ -961,7 +961,8 @@ class SessionDriver:
         *,
         handler_version: str,
         armed: bool = False,
-        retained_requirements: SessionRequirements | None = None,
+        resume_requirements: SessionRequirements | None = None,
+        snapshot: tuple[ExecutionState, tuple[StoredRecord, ...], int] | None = None,
     ) -> _RuntimeRegistration:
         """Build the immutable worker input from trusted declarations only."""
 
@@ -984,20 +985,26 @@ class SessionDriver:
                 extra_capabilities=self.capabilities,
             ),
         )
-        if retained_requirements is not None:
+        if resume_requirements is not None:
             self._require_session_support(
-                retained_requirements,
+                resume_requirements,
                 level=worker_level,
                 handler_version=handler_version,
                 capabilities=supports,
             )
         supports = tuple(sorted(set(supports) | set(self._worker.support.capabilities)))
-        self._require_session_support(
-            requirements,
-            level=worker_level,
-            handler_version=handler_version,
-            capabilities=supports,
-        )
+        if resume_requirements is None:
+            self._require_session_support(
+                requirements,
+                level=worker_level,
+                handler_version=handler_version,
+                capabilities=supports,
+            )
+        if snapshot is not None and snapshot[0].turns and config.shared_state is None:
+            prior = project_result(self.store, sid, next(reversed(snapshot[0].turns)), snapshot=snapshot)
+            config = replace(config, shared_state=prior.raw_result.shared_state)
+        if task is not None and config.shared_state is not None:
+            task = replace(task, initial_shared_state=dict(config.shared_state))
         self._ensure_static_worker_support(
             level=worker_level,
             capabilities=supports,
@@ -2611,6 +2618,23 @@ class SessionDriver:
     def _heartbeat_store(self):
         return self.store.heartbeat_store()
 
+    def _draft_resume_snapshot(self, sid: str) -> tuple[_RoutingCache, tuple[ExecutionState, tuple[StoredRecord, ...], int]]:
+        """Capture execution routing and the projection prefix at the same locked cut."""
+        if not self._execution_capable:
+            raise Conflict("this SessionDriver cannot resume execution")
+        sql = cast(Any, self.store)
+        with self.store.atomic():
+            row = sql._require_live(sid, for_update=True)
+            sql._require_reader_row(row)
+            prefix = sql._prefix(sid, row, require_worker=False)
+            state = prefix.reducer.snapshot()
+            if state.closed or state.archived:
+                raise RuntimeError("session is closed or archived")
+            if sql._draft_worker_rejects_w3(prefix):
+                raise UnsupportedFeatureLevel("draft compaction counting worker cannot resume a W3 session")
+            routing = sql._require_routing_cache(sid, row, prefix=prefix)
+            return routing, (state, prefix.records, prefix.inbox_seq)
+
     def start(
         self,
         sid: str,
@@ -2680,16 +2704,8 @@ class SessionDriver:
         selected_handler = self._handler_version(handler_version)
         if content is not None and existing_registration is not None and not existing_registration.armed:
             raise Conflict("session already has an active RunHandle")
-        if state.turns and config.shared_state is None:
-            prior = project_result(
-                self.store,
-                sid,
-                next(reversed(state.turns)),
-                snapshot=(state, source_records, inbox_seq),
-            )
-            config = replace(config, shared_state=prior.raw_result.shared_state)
-        if task is not None and config.shared_state is not None:
-            task = replace(task, initial_shared_state=dict(config.shared_state))
+        draft_resume = content is None and self._worker.support.level == 4
+        has_resume_work = False
         if content is not None:
             if state.active_turn_id is not None or any(
                 entry.item.kind in {"user", "follow_up"} for entry in self.store.peek_inbox(sid)
@@ -2697,6 +2713,13 @@ class SessionDriver:
                 raise Conflict("session already has an active RunHandle or pending input")
             identity = input_id or uuid4().hex
             tid = f"{sid}/turn/{identity}"
+        elif draft_resume:
+            identity = None
+            routing, _ = self._draft_resume_snapshot(sid)
+            has_resume_work = routing.active_turn_id is not None or routing.next_input_id is not None
+            tid = routing.active_turn_id or (
+                f"{sid}/turn/{routing.next_input_id}" if routing.next_input_id else next(reversed(state.turns), "")
+            )
         else:
             identity = None
             queued = next(
@@ -2734,6 +2757,7 @@ class SessionDriver:
                         config,
                         task,
                         handler_version=selected_handler,
+                        snapshot=(state, source_records, inbox_seq),
                     )
                 )
 
@@ -2749,22 +2773,20 @@ class SessionDriver:
 
             else:
                 submission = None
-                if self._worker.support.level == 4 and state.active_turn_id is not None:
-                    retained = normalize_requirements(state.turns[state.active_turn_id].start._payload["requirements"])
-                    if retained.level == 4:
+                if has_resume_work:
 
-                        def submission() -> None:
-                            self._runtimes.setdefault(
+                    def submission() -> None:
+                        routing, snapshot = self._draft_resume_snapshot(sid)
+                        if sid not in self._runtimes:
+                            self._runtimes[sid] = self._static_registration(
                                 sid,
-                                self._static_registration(
-                                    sid,
-                                    agent,
-                                    config,
-                                    task,
-                                    handler_version=selected_handler,
-                                    armed=True,
-                                    retained_requirements=retained,
-                                ),
+                                agent,
+                                config,
+                                task,
+                                handler_version=selected_handler,
+                                armed=True,
+                                resume_requirements=routing.requirements,
+                                snapshot=snapshot,
                             )
 
             handle = RunHandle(self, sid, tid, None, consumer, handler_version=selected_handler)
