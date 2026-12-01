@@ -14,9 +14,8 @@ import platform
 import subprocess
 import threading
 import time
-from collections import deque
-from concurrent.futures import ProcessPoolExecutor
-from contextlib import contextmanager, suppress
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from contextlib import contextmanager
 from functools import cache, lru_cache
 from itertools import islice
 from pathlib import Path
@@ -114,19 +113,23 @@ def simulation_worker_plan(backend, workers):
     return {"requested_workers": workers, "effective_workers": workers}
 
 
-def _has_open_sqlite_connections():
-    """Detect a live parent SQLite handle before forking a worker pool."""
+def _sqlite_handles_allow_fork():
+    """Require a complete scan of live parent SQLite connections."""
     import sqlite3
 
+    saw_connection_type = False
     for candidate in gc.get_objects():
+        if candidate is sqlite3.Connection:
+            saw_connection_type = True
         if not isinstance(candidate, sqlite3.Connection):
             continue
         try:
             _ = candidate.in_transaction
         except sqlite3.ProgrammingError:
             continue
-        return True
-    return False
+        return False
+    # A frozen connection's type was frozen with it. Neither appears in get_objects().
+    return saw_connection_type
 
 
 def _has_active_worker_threads():
@@ -141,7 +144,7 @@ def _process_start_method(backend):
         backend == "sqlite"
         and "fork" in multiprocessing.get_all_start_methods()
         and not _has_active_worker_threads()
-        and not _has_open_sqlite_connections()
+        and _sqlite_handles_allow_fork()
     ):
         return "fork"
     return "spawn"
@@ -786,6 +789,7 @@ def _seed_results(
     minimize_budget=0,
     start_method=None,
     mp_context=None,
+    ready_first=False,
 ):
     if seeds < 1:
         raise ValueError("positive seeds required")
@@ -819,25 +823,35 @@ def _seed_results(
     if start_method is not None and start_method != selected_method:
         raise ValueError("declared and actual worker start methods differ")
     work = batches() if backend == "postgres" else ((job,) for job in jobs)
-    with ProcessPoolExecutor(max_workers=workers, mp_context=mp_context) as pool:
-        in_flight = deque()
-        for _ in range(workers * 2):
-            try:
-                item = next(work)
-            except StopIteration:
-                break
-            future = pool.submit(_run_postgres_batch, item) if backend == "postgres" else pool.submit(_run_seed, item[0])
-            in_flight.append(future)
+    # Exclude the inherited warm heap from recurring collections inside each
+    # SQLite campaign worker. The calling process retains its GC state.
+    initializer = getattr(gc, "freeze", None) if ready_first and selected_method == "fork" and gc.isenabled() else None
+    with ProcessPoolExecutor(max_workers=workers, mp_context=mp_context, initializer=initializer) as pool:
+
+        def submit(item):
+            return pool.submit(_run_postgres_batch, item) if backend == "postgres" else pool.submit(_run_seed, item[0])
+
+        in_flight = [submit(item) for item in islice(work, workers * 2)]
+        failed = None
         while in_flight:
-            result = in_flight.popleft().result()
-            with suppress(StopIteration):
-                item = next(work)
-                future = pool.submit(_run_postgres_batch, item) if backend == "postgres" else pool.submit(_run_seed, item[0])
-                in_flight.append(future)
-            if backend == "postgres":
+            index = 0
+            if ready_first and not in_flight[0].done():
+                wait(in_flight, return_when=FIRST_COMPLETED)
+                index = next(i for i, future in enumerate(in_flight) if future.done())
+            future = in_flight.pop(index)
+            result = None if ready_first and (future.cancelled() or future.exception() is not None) else future.result()
+            if failed is None and result is not None:
+                in_flight.extend(submit(item) for item in islice(work, 1))
+            if result is None or (ready_first and "error" in result):
+                failed = future
+                # Keep resolving older seeds to report the first failure in seed order.
+                del in_flight[index:]
+            elif backend == "postgres":
                 yield from result
             else:
                 yield result
+        if failed is not None:
+            yield failed.result()
 
 
 def seed_results(*, backend="sqlite", seed=0, seeds=1, scenario=None, workers=1, replay=None, minimize_budget=0):
@@ -923,7 +937,23 @@ def run_campaign(*, backend="sqlite", seed=0, seeds=1000, scenario=None, workers
             "cleanup_errors": [],
         }
     scenarios, decisions, covered = {}, 0, set()
+    # The aggregate can consume successful seeds immediately. The trace iterator stays ordered.
+    ready_first = backend == "sqlite" and worker_plan["effective_workers"] > 1
+    scenario_first_seed = {}
+    storage_first_seed = {}
     database_indexes = {}
+
+    def report_storage(through_seed=None):
+        observations = [
+            dict(observed)
+            for observed, first_seed in sorted(storage_first_seed.items(), key=lambda item: item[1])
+            if through_seed is None or first_seed <= through_seed
+        ]
+        identity["environment"]["sqlite_temporary_storage"] = {
+            "verified": bool(observations) and all(item["filesystem"] is not None for item in observations),
+            "observations": observations,
+        }
+
     results = _seed_results(
         backend=backend,
         seed=seed,
@@ -934,14 +964,14 @@ def run_campaign(*, backend="sqlite", seed=0, seeds=1000, scenario=None, workers
         minimize_budget=minimize_budget,
         start_method=worker_start_method,
         mp_context=mp_context,
+        ready_first=ready_first,
     )
     try:
         for result in results:
-            storage = identity["environment"]["sqlite_temporary_storage"]
             observed = result.get("sqlite_temporary_storage")
-            if observed is not None and observed not in storage["observations"]:
-                storage["observations"].append(observed)
-                storage["verified"] = all(item["filesystem"] is not None for item in storage["observations"])
+            if observed is not None:
+                key = tuple(sorted(observed.items()))
+                storage_first_seed[key] = min(result["seed"], storage_first_seed.get(key, result["seed"]))
             cleanup = identity["environment"]["postgres_cleanup"]
             if cleanup is not None:
                 cleanup["seeds_observed"] += 1
@@ -983,12 +1013,19 @@ def run_campaign(*, backend="sqlite", seed=0, seeds=1000, scenario=None, workers
                     cleanup["cleanup_errors"].append(cleanup_error)
                 cleanup["cleanup_errors"].extend(result.get("additional_cleanup_errors", []))
             if "error" in result:
+                report_storage(result["seed"])
                 return result | identity | {"replay_provenance": provenance}
-            scenarios[result["scenario"]] = scenarios.get(result["scenario"], 0) + 1
+            name = result["scenario"]
+            scenarios[name] = scenarios.get(name, 0) + 1
+            if ready_first:
+                scenario_first_seed[name] = min(result["seed"], scenario_first_seed.get(name, result["seed"]))
             decisions += len(result["decisions"])
             covered.update(result["covered"])
     finally:
         results.close()
+    report_storage()
+    if ready_first:
+        scenarios = {name: scenarios[name] for name in sorted(scenarios, key=scenario_first_seed.__getitem__)}
     cleanup = identity["environment"]["postgres_cleanup"]
     if cleanup is not None:
         cleanup["verified"] = (

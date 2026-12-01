@@ -4,9 +4,12 @@ import hashlib
 import json
 import math
 import os
+import subprocess
+import sys
 import tempfile
-from concurrent.futures import Executor, Future
+from concurrent.futures import Executor, Future, wait
 from pathlib import Path
+from textwrap import dedent
 from unittest.mock import Mock
 
 import pytest
@@ -418,67 +421,77 @@ def test_context_compaction_calls_real_normalizer_and_token_counter(sim_database
     assert counted and all(result > 0 for _messages, _model, result in counted)
 
 
-def test_process_start_method_falls_back_to_spawn_for_open_sqlite_connection(monkeypatch):
-    import sqlite3
-    import threading
-
-    from . import report
-
-    connection = sqlite3.connect(":memory:")
-    try:
-        assert report._has_open_sqlite_connections()
-    finally:
-        connection.close()
-
-    monkeypatch.setattr(report.multiprocessing, "get_all_start_methods", lambda: ["fork", "spawn"])
-    monkeypatch.setattr(report, "_has_open_sqlite_connections", lambda: False)
-    assert report._process_start_method("sqlite") == "fork"
-    assert report._process_start_method("postgres") == "spawn"
-
-    started, release = threading.Event(), threading.Event()
-
-    def hold_worker_thread():
-        started.set()
-        release.wait(timeout=5)
-
-    thread = threading.Thread(target=hold_worker_thread)
-    thread.start()
-    assert started.wait(timeout=5)
-    try:
-        assert report._process_start_method("sqlite") == "spawn"
-    finally:
-        release.set()
-        thread.join(timeout=5)
-    assert not thread.is_alive()
-    assert report._process_start_method("sqlite") == "fork"
-
-    monkeypatch.setattr(report.multiprocessing, "get_all_start_methods", lambda: ["spawn"])
-    assert report._process_start_method("sqlite") == "spawn"
-
-    monkeypatch.setattr(report.multiprocessing, "get_all_start_methods", lambda: ["fork", "spawn"])
-    monkeypatch.setattr(report, "_has_open_sqlite_connections", lambda: True)
-    assert report._process_start_method("sqlite") == "spawn"
+def _run_process_probe(script):
+    # Fork safety depends on all connections and threads in the process.
+    imports = "import sys; sys.path.insert(0, sys.argv[1]); from sim import report\n"
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", imports + dedent(script), str(Path(__file__).resolve().parents[1])],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_fork_selection_rechecks_after_warmup(monkeypatch):
-    import sqlite3
+def test_process_start_method_falls_back_to_spawn_for_open_sqlite_connection():
+    _run_process_probe(
+        """
+        import gc
+        import sqlite3
+        import threading
+        from unittest.mock import patch
 
-    from . import report
+        with patch.object(report.multiprocessing, "get_all_start_methods", return_value=["fork", "spawn"]):
+            assert report._process_start_method("sqlite") == "fork"
+            assert report._process_start_method("postgres") == "spawn"
+            connection = sqlite3.connect(":memory:")
+            try:
+                assert not report._sqlite_handles_allow_fork()
+                assert report._process_start_method("sqlite") == "spawn"
+                gc.freeze()
+                assert report._process_start_method("sqlite") == "spawn"
+                assert gc.get_freeze_count() > 0
+            finally:
+                gc.unfreeze()
+                connection.close()
 
-    opened = []
+            release = threading.Event()
+            thread = threading.Thread(target=release.wait, daemon=True)
+            thread.start()
+            try:
+                assert report._process_start_method("sqlite") == "spawn"
+            finally:
+                release.set()
+                thread.join(timeout=5)
+            assert not thread.is_alive()
+            assert report._process_start_method("sqlite") == "fork"
 
-    def warm_and_open_connection():
-        opened.append(sqlite3.connect(":memory:"))
+        with patch.object(report.multiprocessing, "get_all_start_methods", return_value=["spawn"]):
+            assert report._process_start_method("sqlite") == "spawn"
+        """
+    )
 
-    monkeypatch.setattr(report.multiprocessing, "get_all_start_methods", lambda: ["fork", "spawn"])
-    monkeypatch.setattr(report, "_warm_fork_worker_runtime", warm_and_open_connection)
-    try:
-        start_method, mp_context = report._worker_process_context("sqlite", 2)
-        assert start_method == "spawn"
-        assert mp_context.get_start_method() == "spawn"
-    finally:
-        for connection in opened:
-            connection.close()
+
+def test_fork_selection_rechecks_after_warmup():
+    _run_process_probe(
+        """
+        import sqlite3
+        from contextlib import ExitStack
+        from unittest.mock import patch
+
+        with ExitStack() as stack:
+            def warm_and_open_connection():
+                stack.callback(sqlite3.connect(":memory:").close)
+
+            stack.enter_context(patch.object(report.multiprocessing, "get_all_start_methods", return_value=["fork", "spawn"]))
+            warm = stack.enter_context(patch.object(report, "_warm_fork_worker_runtime", side_effect=warm_and_open_connection))
+            start_method, mp_context = report._worker_process_context("sqlite", 2)
+            warm.assert_called_once()
+            assert start_method == "spawn"
+            assert mp_context.get_start_method() == "spawn"
+        """
+    )
 
 
 def test_spawn_fallback_worker_plan_is_affinity_bounded(monkeypatch):
@@ -504,16 +517,66 @@ def test_spawn_fallback_worker_plan_is_affinity_bounded(monkeypatch):
 
 
 def test_spawned_or_forked_warmup_has_no_connection_or_thread_side_effect():
-    import threading
+    _run_process_probe(
+        """
+        import threading
 
-    from . import report
+        threads = set(threading.enumerate())
+        assert report._sqlite_handles_allow_fork()
+        report._warm_fork_worker_runtime()
+        assert report._sqlite_handles_allow_fork()
+        assert set(threading.enumerate()) == threads
+        """
+    )
 
-    threads = set(threading.enumerate())
-    report._warm_fork_worker_runtime.cache_clear()
-    assert not report._has_open_sqlite_connections()
-    report._warm_fork_worker_runtime()
-    assert not report._has_open_sqlite_connections()
-    assert set(threading.enumerate()) == threads
+
+def test_forked_campaign_freezes_only_worker_heaps():
+    _run_process_probe(
+        """
+        import gc
+        import os
+        from unittest.mock import patch
+
+        if hasattr(gc, "freeze") and "fork" in report.multiprocessing.get_all_start_methods():
+            sys.path.insert(0, str(report.ROOT))
+            original = report._run_seed
+            original_freeze = gc.freeze
+            parent_pid = os.getpid()
+
+            def freeze_worker_heap():
+                assert os.getpid() != parent_pid
+                original_freeze()
+
+            def check_worker(job):
+                assert gc.get_freeze_count() > parent_frozen_count
+                return original(job)
+
+            report._run_seed = check_worker
+
+            def fail_submission(*args):
+                raise RuntimeError("submission failed")
+
+            with (
+                patch.object(gc, "freeze", freeze_worker_heap),
+                patch.object(gc, "unfreeze", side_effect=AssertionError("campaign unfroze the parent heap")),
+            ):
+                parent_frozen_count = gc.get_freeze_count()
+                result = report.run_campaign(seeds=2, scenario="tools", workers=2)
+                assert "error" not in result, result
+                assert result["environment"]["worker_start_method"] == "fork"
+                assert gc.get_freeze_count() == parent_frozen_count
+                assert gc.isenabled()
+
+                with patch.object(report.ProcessPoolExecutor, "submit", fail_submission):
+                    try:
+                        report.run_campaign(seeds=2, scenario="tools", workers=2)
+                    except RuntimeError as error:
+                        assert str(error) == "submission failed"
+                    else:
+                        raise AssertionError("the submission failure was swallowed")
+                assert gc.isenabled()
+        """
+    )
 
 
 def test_spawned_or_forked_parallel_seeds_match_serial_real_driver_traces():
@@ -708,14 +771,49 @@ def test_empty_accounting_cannot_claim_i5(tmp_path):
 
 
 @pytest.fixture
-def controlled_seed_pool(monkeypatch):
+def controlled_seed_pool(monkeypatch, request):
     from . import report
 
     submitted, completed, closed, contexts = [], [], [], []
     failures = set()
+    on_submit, on_read = getattr(request, "param", ({}, {}))
+    release_on_read = dict(on_read)
+    delayed = {seed for seeds in (*on_submit.values(), *on_read.values()) for seed in seeds}
+
+    def complete(seed, pending):
+        result = {"seed": seed, "scenario": "controlled", "decisions": [], "covered": []}
+        if delayed:
+            result["sqlite_temporary_storage"] = {
+                "directory": f"/seed/{seed}",
+                "filesystem": "tmpfs",
+                "requested_TMPDIR": "/dev/shm",
+            }
+        if seed in failures:
+            result["error"] = f"seed {seed} failed"
+        pending.set_result(result)
+        completed.append(seed)
+
+    class ControlledFuture(Future):
+        def __init__(self, seed):
+            super().__init__()
+            self.seed = seed
+
+        def result(self, timeout=0):
+            result = super().result(timeout=timeout)
+            for seed in release_on_read.pop(self.seed, ()):
+                complete(seed, dict(submitted)[seed])
+            return result
+
+        def exception(self, timeout=0):
+            return super().exception(timeout=timeout)
+
+    def wait_for_ready(futures, *, return_when):
+        ready = wait(futures, timeout=0, return_when=return_when)
+        assert ready.done, "controlled pool must have a completed future"
+        return ready
 
     class Pool(Executor):
-        def __init__(self, *, max_workers, mp_context):
+        def __init__(self, *, max_workers, mp_context, initializer=None):
             assert max_workers == 2
             contexts.append(mp_context)
 
@@ -725,23 +823,26 @@ def controlled_seed_pool(monkeypatch):
         def submit(self, fn, /, *args, **kwargs):
             assert fn is report._run_seed and len(args) == 1 and not kwargs
             number = args[0][1]
-            future = Future()
+            future = ControlledFuture(number)
             submitted.append((number, future))
-            # Complete the first window backwards, so result order cannot rely
-            # on completion order. Later jobs complete before older yields too.
-            ready = list(reversed(submitted)) if len(submitted) == 4 else [(number, future)] if len(submitted) > 4 else []
-            for seed, pending in ready:
-                result = {"seed": seed, "scenario": "controlled", "decisions": [], "covered": []}
-                if seed in failures:
-                    result["error"] = f"seed {seed} failed"
-                pending.set_result(result)
-                completed.append(seed)
+            if delayed:
+                if number not in delayed:
+                    complete(number, future)
+                for seed in on_submit.get(number, ()):
+                    complete(seed, dict(submitted)[seed])
+            elif len(submitted) == 4:
+                # Complete the first window backwards to exercise ordered delivery.
+                for seed, pending in reversed(submitted):
+                    complete(seed, pending)
+            elif len(submitted) > 4:
+                complete(number, future)
             return future
 
         def __exit__(self, exc_type, exc_val, exc_tb):
             closed.append(True)
 
     monkeypatch.setattr(report, "ProcessPoolExecutor", Pool)
+    monkeypatch.setattr(report, "wait", wait_for_ready)
     return submitted, completed, closed, failures, contexts
 
 
@@ -771,6 +872,24 @@ def test_campaign_stops_at_first_ordered_failure(controlled_seed_pool):
     assert len(submitted) - 2 <= 4
     assert closed == [True]
     assert result["environment"]["worker_start_method"] == contexts[0].get_start_method()
+
+
+@pytest.mark.parametrize("controlled_seed_pool", [({4: (3,)}, {3: (0, 1)})], indirect=True)
+def test_sqlite_campaign_refills_past_blocked_seed_and_reports_earliest_failure(controlled_seed_pool):
+    _submitted, completed, closed, failures, _contexts = controlled_seed_pool
+    failures.update({1, 3})
+
+    result = run_campaign(seeds=9, workers=2)
+
+    # Seed 4 is outside the initial window and runs before seed 0 finishes.
+    assert completed.index(4) < completed.index(0)
+    # Reading the later failure releases the two older seeds.
+    assert completed.index(3) < completed.index(1)
+    assert result["seed"] == 1 and result["error"] == "seed 1 failed"
+    storage = result["environment"]["sqlite_temporary_storage"]
+    assert storage["verified"] is True
+    assert [item["directory"] for item in storage["observations"]] == ["/seed/0", "/seed/1"]
+    assert closed == [True]
 
 
 def test_campaign_rejects_in_memory_mutants_before_parallel_execution(monkeypatch):

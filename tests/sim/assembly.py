@@ -86,7 +86,7 @@ from vv_agent.kernel._tool_values import ToolExecutionResult, ToolResultStatus
 SIM_HANDLER_VERSION = "sim-core-v1"
 
 
-def _sqlite_store(store):
+def sqlite_root(store):
     current, seen = store, set()
     while id(current) not in seen:
         seen.add(id(current))
@@ -102,18 +102,15 @@ def _sqlite_store(store):
     return None
 
 
-def _sqlite_state_version(store, session_id):
-    root = _sqlite_store(store)
+def sqlite_state_version(store, session_id):
+    root = sqlite_root(store)
     if root is None:
         return None
-    with root._connection_lock:
-        data_version = root.connection.execute("PRAGMA data_version").fetchone()[0]
-        total_changes = root.connection.total_changes
-    head = root._one(
-        "SELECT head_seq,inbox_seq FROM sk_session WHERE tenant_id=%s AND session_id=%s",
+    return root._one(
+        "SELECT (SELECT data_version FROM pragma_data_version), total_changes(), head_seq, inbox_seq "
+        "FROM sk_session WHERE tenant_id=%s AND session_id=%s",
         (store.tenant_id, session_id),
     )
-    return data_version, total_changes, *head
 
 
 ContentCacheVersion = tuple[int, int, int]
@@ -831,7 +828,7 @@ class SimDriver(CoreDriver):
     def _logical_state(self):
         if self.content_reader is None or self.state is not self.fold.state:
             return self.state
-        version = _sqlite_state_version(self.store, self.sid)
+        version = sqlite_state_version(self.store, self.sid)
         signature = (
             (tuple((row.seq, row.record.encode()) for row in self.records), version)
             if version is not None
