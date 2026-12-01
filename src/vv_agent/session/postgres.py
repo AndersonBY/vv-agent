@@ -18,6 +18,7 @@ from vv_agent.kernel._content import (
     SessionHead,
     TombstoneState,
     WrappedDataKey,
+    _ExactKeyIntent,
 )
 from vv_agent.kernel._content_sql import _content_columns_prefixed, _content_from_row, _decrypt_verified_content, _key_from_row
 from vv_agent.kernel._content_store import ContentState, SessionKeyState
@@ -38,7 +39,7 @@ from vv_agent.kernel._sql import LedgerIntegrityError, _level
 
 from ._s3_allocation_policy import _S3AllocationPolicy
 from ._s3_transport import _S3Transport
-from ._sqlite_allocation_issuer import _SQLiteAllocationIssuer
+from ._sqlite_allocation_issuer import _erasure_id, _SQLiteAllocationIssuer
 from .content_store import AESGCMCipher, LocalKeyProvider
 from .reducer import Fold
 from .s3_content import _LOCATOR_VERSION, S3CiphertextStore, _allocation_root
@@ -49,10 +50,9 @@ if TYPE_CHECKING:
 
     from psycopg import Connection
 
-    from vv_agent.kernel._allocation_journal import Allocation
     from vv_agent.kernel._sql import LedgerSigner
 
-    from ._postgres_allocation_journal import PostgresObjectJournal
+    from ._postgres_allocation_journal import PostgresObjectJournal, _RestoreJournalSnapshot
     from ._restore_generation import _RestoreActivation, _RestoreGenerationRegister
 
 
@@ -273,22 +273,24 @@ class PostgresStore(CorePostgresStore, SQLStore):
             raise ContentUnavailable("restore primary evidence could not be verified") from None
 
     @classmethod
-    def _restore_object_digest(
+    def _restore_object_evidence(
         cls,
         connection: Connection[Any],
         *,
         objects: _PostgresObjectContent,
         provider: LocalKeyProvider,
-        allocations: tuple[Allocation, ...],
+        snapshot: _RestoreJournalSnapshot,
+        verifier: LedgerSigner,
         deadline_ns: int,
         check_fence: Callable[[], None],
-    ) -> str:
-        """Authenticate the exact confirmed inventory under the caller's exclusive restore fence."""
+    ) -> tuple[str, str]:
+        """Authenticate the object and provider evidence under the caller's exclusive restore fence."""
         storage = objects.objects
         if not isinstance(storage, S3CiphertextStore) or storage._issuer is None:
             raise ContentUnavailable("restore objects require a policy-managed S3 allocation issuer")
         journal = objects.journal.identity
         tenant_id = objects.journal.tenant_id
+        allocations = snapshot.allocations
         if not storage._uses_journal(objects.journal) or any(
             entry.journal_id != journal.journal_id or entry.owner is None or entry.owner.tenant_id != tenant_id
             for entry in allocations
@@ -300,9 +302,23 @@ class PostgresStore(CorePostgresStore, SQLStore):
                 raise ContentUnavailable("restore objects require their exact key provider")
         call_deadline = storage._transport_deadline(deadline_ns, monotonic_ns)
         storage._require_unversioned(call_deadline)
-        issuer_digest = storage._issuer._restore_inventory_digest(allocations, deadline_ns=call_deadline)
         expected = {_LOCATOR_VERSION + entry.allocation_id: entry.owner for entry in allocations}
         with cls._restore_snapshot(connection, objects) as store:
+            erasures = {}
+            for (session_id,) in store._rows("SELECT session_id FROM sk_tombstone WHERE tenant_id=%s", (tenant_id,)):
+                tombstone = store._tombstone(session_id)
+                if tombstone is None:
+                    raise ContentUnavailable("restore key retirement tombstone is unavailable")
+                tombstone.verify(
+                    SessionHead(tenant_id, session_id, tombstone.final_seq, tombstone.chain_digest, tombstone.key_id),
+                    verifier,
+                    scope_root_session_id=session_id,
+                )
+                erasures[session_id] = _erasure_id(session_id, tombstone.signature)
+            sql_keys = store._rows(
+                "SELECT session_id,key_id,provider_id,state FROM sk_session_key WHERE tenant_id=%s",
+                (tenant_id,),
+            )
             rows = store._rows(
                 f"SELECT c.session_id,{_content_columns_prefixed('c')},"
                 "k.key_id,k.provider_id,k.wrapped_key,k.state,s.deletion_state,"
@@ -312,6 +328,39 @@ class PostgresStore(CorePostgresStore, SQLStore):
                 "LEFT JOIN sk_session_key k USING(tenant_id,session_id) WHERE c.tenant_id=%s",
                 (tenant_id,),
             )
+
+        issuer_digest, receipts = storage._issuer._restore_inventory_digest(
+            allocations, tenant_id=tenant_id, erasures=erasures, deadline_ns=call_deadline
+        )
+        provider_receipts: dict[str, tuple[_ExactKeyIntent, str | None]] = {}
+        for session_id, (key_id, receipt) in receipts.items():
+            if not key_id.startswith(objects._key_prefix()) or key_id in provider_receipts:
+                raise ContentUnavailable("restore erasure receipt has an inconsistent exact key")
+            intent = _ExactKeyIntent(key_id, objects.provider_instance_id, tenant_id, session_id, session_id, "session/create")
+            provider_receipts[key_id] = (intent, receipt)
+
+        live_keys = set()
+        for entry in snapshot.key_intents:
+            intent = entry.intent
+            if (
+                entry.journal_id != journal.journal_id
+                or intent.provider_instance_id != objects.provider_instance_id
+                or intent.tenant_id != tenant_id
+                or intent.session_id != intent.admission_root_id
+                or intent.admission_id != "session/create"
+                or not intent.key_id.startswith(objects._key_prefix())
+            ):
+                raise ContentUnavailable("restore journal exact key has an inconsistent owner")
+            if entry.state == "retired" and provider_receipts.get(intent.key_id) == (intent, entry.evidence_id):
+                continue
+            if entry.state != "allocating" or intent.key_id in provider_receipts or intent.session_id in erasures:
+                raise ContentUnavailable("restore journal exact key retirement is unresolved")
+            live_keys.add((intent.session_id, intent.key_id, provider.provider_id, SessionKeyState.ACTIVE.value))
+            provider_receipts[intent.key_id] = (intent, None)
+        if live_keys != set(sql_keys):
+            raise ContentUnavailable("restore exact key inventory does not match the live primary")
+        check_fence()
+        provider_digest = provider._restore_verified_keys(objects.provider_instance_id, provider_receipts)
 
         cipher = AESGCMCipher()
         bodies = []
@@ -352,7 +401,7 @@ class PostgresStore(CorePostgresStore, SQLStore):
         check_fence()
         if monotonic_ns() >= deadline_ns:
             raise ContentUnavailable("restore object evidence deadline expired")
-        return canonical_json_sha256(
+        objects_digest = canonical_json_sha256(
             [
                 "vv-agent/S1/postgres-restore-objects/v1",
                 tenant_id,
@@ -364,6 +413,7 @@ class PostgresStore(CorePostgresStore, SQLStore):
                 sorted(bodies),
             ]
         )
+        return objects_digest, provider_digest
 
     def provision_s3_content(
         self,

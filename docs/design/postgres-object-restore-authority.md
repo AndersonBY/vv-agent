@@ -137,9 +137,12 @@ needs to retain lifecycle advances and hold the host restore fence.
 Under the same host fence, `session/content_store.py` collects the development
 key provider component from one read-only SQLite snapshot. It binds the expected
 instance and master fingerprint to the complete exact-key inventory, including
-owner bindings and terminal receipts. Exact-key owner bindings are opaque to
-this collector. The host supplies a dedicated provider and must match journal
-retirements to their exact provider evidence before sealing.
+owner bindings and terminal receipts. The combined collector verifies those
+owner bindings using the configured provider and compares every receipt with
+its exact journal intent. After journal cleanup, the issuer's retained receipt
+must match the verified signed root tombstone and the same provider key and
+owner. Live provider keys must match the active journal intents and primary
+envelopes. Missing, unmatched and unresolved receipts reject.
 
 The private PostgreSQL primary collector uses a verified tenant connection to
 collect one read-only repeatable-read snapshot. It checks the pinned S1 object

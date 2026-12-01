@@ -55,6 +55,10 @@ def _scope_digest(tenant_id: str, session_id: str) -> bytes:
     return sha256(canonical_json_bytes([tenant_id, session_id])).digest()
 
 
+def _erasure_id(session_id: str, tombstone_signature: str) -> bytes:
+    return sha256(canonical_json_bytes([session_id, tombstone_signature])).digest()
+
+
 def _owner_digests(owner: AllocationOwner) -> tuple[bytes, bytes, bytes]:
     return (
         _scope_digest(owner.tenant_id, owner.session_id),
@@ -266,7 +270,14 @@ class _SQLiteAllocationIssuer:
             policy.require(self._object_key(address) if state == "open" else None, deadline_ns=deadline_ns)
             return frozenset(row[0] for row in recorded if row[-1] == 1)
 
-    def _restore_inventory_digest(self, allocations: tuple[Allocation, ...], *, deadline_ns: int) -> str:
+    def _restore_inventory_digest(
+        self,
+        allocations: tuple[Allocation, ...],
+        *,
+        tenant_id: str,
+        erasures: dict[str, bytes],
+        deadline_ns: int,
+    ) -> tuple[str, dict[str, tuple[str, str]]]:
         """Compare all live owner receipts under the host's separate restore fence."""
         policy = self._policy
         if policy is None:
@@ -294,7 +305,14 @@ class _SQLiteAllocationIssuer:
             )
             if len(issued) != len(allocations) or recorded != issued:
                 raise ContentUnavailable("restore allocation inventory does not match its independent owner evidence")
-            erasures = connection.execute("SELECT scope,operation,key_id,evidence_id FROM scoped_erasure ORDER BY scope")
+            receipts = connection.execute(
+                "SELECT scope,operation,key_id,evidence_id FROM scoped_erasure ORDER BY scope"
+            ).fetchall()
+            scopes = {_scope_digest(tenant_id, session_id): (session_id, operation) for session_id, operation in erasures.items()}
+            if {(scope, operation) for scope, operation, _, _ in receipts} != {
+                (scope, operation) for scope, (_, operation) in scopes.items()
+            }:
+                raise ContentUnavailable("restore issuer erasure receipts do not match the complete root tombstones")
             digest = canonical_json_sha256(
                 [
                     "vv-agent/S1/s3-restore-issuer/v1",
@@ -304,11 +322,11 @@ class _SQLiteAllocationIssuer:
                         [allocation_id.hex(), session.hex(), admission.hex(), owner.hex()]
                         for allocation_id, session, admission, owner, _, _ in sorted(recorded)
                     ],
-                    [(scope.hex(), operation.hex(), key_id, evidence_id) for scope, operation, key_id, evidence_id in erasures],
+                    [(scope.hex(), operation.hex(), key_id, evidence_id) for scope, operation, key_id, evidence_id in receipts],
                 ]
             )
             policy.require(None, deadline_ns=deadline_ns)
-        return digest
+        return digest, {scopes[scope][0]: (key_id, evidence_id) for scope, _, key_id, evidence_id in receipts}
 
     def close_confirmed_grant(self, allocation_id: bytes, *, deadline_ns: int) -> None:
         if self._policy is None:

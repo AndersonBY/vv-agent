@@ -10,7 +10,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
-from hashlib import sha256
 from typing import Any, Literal
 
 from vv_agent.kernel._canonical_json import canonical_json_bytes, canonical_json_sha256
@@ -37,6 +36,7 @@ from vv_agent.kernel._store import (
 )
 from vv_agent.session._authorization import SessionResourceAuthorization, authorize_session_resource_access
 from vv_agent.session._postgres_allocation_journal import PostgresAllocationJournal
+from vv_agent.session._sqlite_allocation_issuer import _erasure_id
 from vv_agent.session.content_store import LocalKeyProvider
 from vv_agent.session.s3_content import _LOCATOR_VERSION, S3CiphertextStore
 
@@ -504,7 +504,7 @@ class SessionDeletionStore:
             )
             if tombstone.actor != actor or (not terminal and tombstone.state is not TombstoneState.PENDING):
                 raise ContentCleanupUnavailable("PostgreSQL exact key retirement requires the original pending deletion")
-            erasure_id = sha256(canonical_json_bytes([session_id, tombstone.signature])).digest()
+            erasure_id = _erasure_id(session_id, tombstone.signature)
             evidence = issuer.erasure_evidence(tenant_id, session_id, erasure_id) if issuer is not None else None
             rows = scoped._rows(
                 "SELECT key_id,provider_id,state FROM sk_session_key WHERE tenant_id=%s AND session_id=%s FOR UPDATE", args
