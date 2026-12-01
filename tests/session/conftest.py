@@ -1,9 +1,10 @@
 import os
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 from threading import Event
 from time import monotonic
+from typing import overload
 from uuid import uuid4
 
 import pytest
@@ -15,12 +16,31 @@ from vv_agent.session.timing import Clock
 Database = str | Path
 
 
-@contextmanager
+@overload
+def open_store(
+    database: Path, *, allow_unsigned: bool = True, clock: Clock | None = None
+) -> AbstractContextManager[SQLiteStore]: ...
+
+
+@overload
+def open_store(database: str, *, allow_unsigned: bool = True, clock: None = None) -> AbstractContextManager[PostgresStore]: ...
+
+
 def open_store(
     database: Database,
     *,
     allow_unsigned: bool = True,
     clock: Clock | None = None,
+) -> AbstractContextManager[SQLiteStore | PostgresStore]:
+    return _open_store(database, allow_unsigned=allow_unsigned, clock=clock)
+
+
+@contextmanager
+def _open_store(
+    database: Database,
+    *,
+    allow_unsigned: bool,
+    clock: Clock | None,
 ) -> Iterator[SQLiteStore | PostgresStore]:
     if isinstance(database, Path):
         manager = SQLiteStore.standalone(str(database), clock=clock)
