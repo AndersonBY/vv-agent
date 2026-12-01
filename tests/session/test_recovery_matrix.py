@@ -3,6 +3,8 @@
 # Fork-free subprocesses communicate exact fault positions through duplex pipes.
 import json
 import multiprocessing
+import os
+import signal
 import time
 import traceback
 from dataclasses import replace
@@ -417,7 +419,11 @@ def test_zombie_after_admission_is_fenced_but_external_call_can_still_happen(
         assert stored_start.record.attempt == plan["attempt"]
         assert stored_start.record.payload["epoch"] == old_epoch
         assert provider.counts() == (0, 0)
-        force_expire(database)
+        with store.atomic():
+            store._lock("s")
+            os.kill(proc.pid, signal.SIGSTOP)
+            assert os.WIFSTOPPED(os.waitpid(proc.pid, os.WUNTRACED)[1])
+            store.connection.execute("UPDATE sk_session SET lease_until_ms=0 WHERE session_id='s'")
         recovering = time.monotonic()
         assert drive(
             store,
@@ -430,8 +436,9 @@ def test_zombie_after_admission_is_fenced_but_external_call_can_still_happen(
         assert store.lease_status("s")[1] == old_epoch + 1
         before = store.verify_ledger("s")
         assert provider.counts()[0] == int(idempotent)
-        resuming = time.monotonic()
         pipe.send("continue")
+        resuming = time.monotonic()
+        os.kill(proc.pid, signal.SIGCONT)
         reason, fence_trace = receive(pipe, "fenced")
         assert reason == "lease expired or fenced", fence_trace
         record_property("zombie_fence_latency_s", time.monotonic() - resuming)
@@ -442,6 +449,7 @@ def test_zombie_after_admission_is_fenced_but_external_call_can_still_happen(
         assert len(records_of(store, "op_unknown")) == 1
     finally:
         if proc.is_alive():
+            os.kill(proc.pid, signal.SIGCONT)
             kill(proc, pipe, database)
         pipe.close()
 
