@@ -110,9 +110,9 @@ def drop_input_identity_constraint(world):
 )
 def test_actual_implementation_mutations(sim_database, monkeypatch, record_property, mutation, expected):
     if mutation == "append_fence":
-        before = "s._check_lease(session_id, lease, row, "
         source = textwrap.dedent(inspect.getsource(SQLSessionTx.append))
-        assert source.count(before) == 3
+        assert source.count("s._check_lease(session_id, lease, row, s._now())") == 2
+        assert source.count("s._check_lease(session_id, lease, row, now)") == 1
         # Remove only append's real admission/revalidation fences, retaining CAS,
         # reducer validation, SQL constraints, acquisition and renewal rules.
         source = source.replace("s._check_lease(session_id, lease, row, s._now())", "None")
