@@ -3165,6 +3165,7 @@ class SQLSessionTx:
         if self._before_external_call is not None:
             self._before_external_call()
             self._before_external_call = None
+            self._check_external_budget(cutoff_ns, clock_ns)
         try:
             yield cutoff_ns, clock_ns
         except BaseException:

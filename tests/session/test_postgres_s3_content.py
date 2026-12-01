@@ -435,6 +435,43 @@ def test_registered_postgres_rechecks_generation_before_external_work(object_pri
 
 
 @pytest.mark.parametrize("object_primary", ["generation"], indirect=True)
+def test_registered_postgres_rechecks_external_cutoff_after_reservation(object_primary, publication_authority):
+    _, dsn, _, provider, objects, _, _, _ = object_primary
+    register, active = publication_authority["generation"]
+    path = publication_authority["path"]
+    operation_id = '["session/input","root","expired"]'
+    reserve = objects.reserve_publication
+    assert reserve is not None
+    now = 0
+    deadline = 1_000_000_000
+    commit_reserve = 250_000_000
+
+    def reserve_at_cutoff():
+        nonlocal now
+        settle = reserve(operation_id)
+        now = deadline - commit_reserve
+        return settle
+
+    with (
+        PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store,
+        pytest.raises(KeyUnavailable, match="external persistence deadline expired"),
+        store._object_publication_atomic(
+            objects.journal,
+            content_digest=objects._binding_digest(),
+            deadline_ns=deadline,
+            clock_ns=lambda: now,
+            check_activation=lambda: objects.check_activation(store, provider),
+            reserve_publication=reserve_at_cutoff,
+        ) as (tx, _),
+        tx._external_call_budget(reserve_ns=commit_reserve),
+    ):
+        pytest.fail("external work started inside the commit reserve")
+    assert _pending_publication(path) == operation_id
+    with pytest.raises(ContentUnavailable, match="still owns publication"):
+        register.drain(active)
+
+
+@pytest.mark.parametrize("object_primary", ["generation"], indirect=True)
 def test_registered_postgres_publication_settles_only_after_owning_commit(object_primary, publication_authority, monkeypatch):
     _, dsn, foreign_dsn, provider, objects, _, inspector, bucket = object_primary
     register, active = publication_authority["generation"]
