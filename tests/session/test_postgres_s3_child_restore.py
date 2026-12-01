@@ -95,9 +95,12 @@ def _seed_signed_child(driver, monkeypatch):
         if (writer.session_id, parent_sid) != ("child", "parent"):
             original_guard(writer, parent_sid)
 
-    def fixture_key(binding, selected_provider, tenant_id, sid, *, check_fence):
+    def fixture_key(binding, selected_provider, tenant_id, sid, *, check_fence, child_admission):
         if sid != "child":
-            return original_allocate(binding, selected_provider, tenant_id, sid, check_fence=check_fence)
+            return original_allocate(
+                binding, selected_provider, tenant_id, sid, check_fence=check_fence, child_admission=child_admission
+            )
+        assert child_admission is None
         check_fence()
         intent = _ExactKeyIntent(
             binding._key_prefix() + secrets.token_hex(16), binding.provider_instance_id, tenant_id, sid, "parent", admission_id
