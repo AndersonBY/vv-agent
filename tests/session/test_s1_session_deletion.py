@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from base64 import b64decode, b64encode
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -33,7 +36,7 @@ from vv_agent.kernel._records import InboxItem, SessionSpec
 from vv_agent.kernel._sql import LedgerIntegrityError, SessionNotLive, SQLStore
 from vv_agent.kernel._sqlite import SCHEMA_TABLES as SQLITE_SCHEMA_TABLES
 from vv_agent.kernel._store import Conflict, SessionStore
-from vv_agent.session.content_runtime import SessionContentWriter
+from vv_agent.session.content_runtime import SessionContentWriter, durable_content_store
 from vv_agent.session.content_store import LocalKeyProvider
 from vv_agent.session.deletion import (
     PURGE_DELETE_TABLES,
@@ -45,6 +48,7 @@ from vv_agent.session.deletion import (
 from vv_agent.session.memory import save_projection, session_memory
 from vv_agent.session.sqlite import SQLiteContentStore, SQLiteStore
 
+from .conftest import open_store
 from .helpers import acquire_fixture_lease
 from .helpers import append_fixture_records as _append_fixture_records
 from .helpers import record as _record
@@ -196,6 +200,211 @@ def _count(store: SQLiteStore, table: str, session_id: str) -> int:
 
 def _tombstone(store: SQLiteStore, session_id: str):
     return store._scoped(TENANT)._tombstone(session_id)
+
+
+@pytest.fixture
+def retention_store(database, key_provider):
+    with open_store(database, allow_unsigned=False) as store:
+        store.install_schema()
+        store.configure_input_admission(Signer())
+        wrap_fixture_store(store, key_provider)
+        yield wrap_fixture_store(store.for_tenant(TENANT), key_provider)
+
+
+def _age_retention_sessions(store):
+    for table, column in (("sk_session", "created_ms"), ("sk_commit", "created_ms"), ("sk_inbox", "received_ms")):
+        store._rows(f"UPDATE {table} SET {column}=1 WHERE tenant_id=%s", (TENANT,))
+
+
+@pytest.mark.persistent_store
+def test_retention_pages_keep_activity_references_and_tenant_boundary(retention_store, key_provider):
+    store = retention_store
+    for sid in (
+        "01-expired",
+        "02-unacked",
+        "03-pending",
+        "04-parent",
+        "05-fork",
+        "06-unknown",
+        "07-active",
+        "08-leased",
+        "09-parked",
+        "10-pinned",
+    ):
+        create_fixture_session(
+            store,
+            sid,
+            attributes={"app_server": {}} if sid == "05-fork" else None,
+            consumers=("events",) if sid in {"01-expired", "02-unacked"} else (),
+            subject_id="retention-service",
+        )
+    create_fixture_session(
+        store, "child", parent_session_id="04-parent", parent_operation_id="child-op", consumers=("child_delivery",)
+    )
+    push_fixture_input(store, "03-pending", InboxItem("wait", "control", {"action": "suspend"}))
+    _append_fixture_records(
+        store,
+        "01-expired",
+        tuple(_record(kind, sid="01-expired") for kind in ("turn_started", "turn_ended")),
+        commit_id="finished-turn",
+    )
+    with store.atomic() as tx:
+        batch = tx.consumer_batch("01-expired", "events")
+        assert batch is not None
+        tx.ack(batch)
+    _append_fixture_records(
+        store,
+        "06-unknown",
+        (
+            *(_record(kind, sid="06-unknown") for kind in ("turn_started", "op_planned", "op_started", "op_unknown")),
+            _record("turn_ended", sid="06-unknown", status="aborted", unconfirmed_operations=["o"]),
+        ),
+        commit_id="unresolved-effect",
+    )
+    _append_fixture_records(store, "07-active", (_record("turn_started", sid="07-active"),), commit_id="start-turn")
+    assert store.acquire("08-leased", owner="retention-race", ttl_ms=60_000) is not None
+    _append_fixture_records(
+        store,
+        "09-parked",
+        (
+            *(_record(kind, sid="09-parked") for kind in ("turn_started", "op_planned", "op_started")),
+            _record("op_unknown", sid="09-parked", retry="manual", retry_at_ms=None),
+        ),
+        commit_id="parked-for-reconciliation",
+    )
+    _age_retention_sessions(store)
+    with store.atomic() as tx:
+        SessionContentWriter.bind(tx, tenant_id=TENANT, session_id="10-pinned").put_json({"stage": "in-progress"})
+    create_fixture_session(store, "11-recent", consumers=())
+    other_store = wrap_fixture_store(store.for_tenant("tenant-b"), key_provider)
+    create_fixture_session(other_store, "01-expired", consumers=())
+    other_store._rows("UPDATE sk_session SET created_ms=1 WHERE tenant_id=%s", ("tenant-b",))
+    actor = Principal.from_dict(store.read("01-expired", limit=1).records[0].record.payload["principal"])
+    deletion = SessionDeletionStore(store, durable_content_store(store))
+    sweep = partial(deletion.forget_expired_sessions, TENANT, retention_days=1, actor=actor, authorize=lambda *_: True, limit=2)
+    receipts, after = sweep()
+    assert after == "02-unacked"
+    assert [(r.session_ids, r.authenticity) for r in receipts] == [(("01-expired",), DeletionAuthenticity.SIGNED)]
+    while after is not None:
+        receipts, after = sweep(after=after)
+        assert receipts == ()
+    tombstone = deletion.read_skeleton(TENANT, "01-expired").tombstone
+    assert tombstone is not None and tombstone.actor == actor and tombstone.state == TombstoneState.COMPLETE
+    assert store._rows("SELECT session_id FROM sk_session WHERE tenant_id=%s AND deletion_state='forgotten'", (TENANT,)) == [
+        ("01-expired",)
+    ]
+    assert other_store.read("01-expired").records
+
+
+@pytest.mark.persistent_store
+def test_retention_rechecks_late_input_and_retries_the_committed_signed_fence(
+    retention_store, database, key_provider, monkeypatch
+):
+    store = retention_store
+    for sid in ("late", "retry"):
+        create_fixture_session(store, sid, consumers=())
+    _age_retention_sessions(store)
+    actor = Principal.from_dict(store.read("retry").records[0].record.payload["principal"])
+    content = durable_content_store(store)
+    deletion = SessionDeletionStore(store, content)
+
+    def authorize(actor, session_id, action):
+        if session_id == "late":
+            with open_store(database, allow_unsigned=False) as connection:
+                connection.configure_input_admission(store._input_admission_policy()[2])
+                writer = wrap_fixture_store(connection.for_tenant(TENANT), key_provider)
+                push_fixture_input(writer, "late", InboxItem("late", "control", {"action": "suspend"}))
+        return True
+
+    destroy = key_provider.destroy
+
+    def unavailable(*_):
+        return KeyDestroyOutcome(False, KeyDestroyStatus.KEY_UNAVAILABLE, None, reason="provider unavailable")
+
+    monkeypatch.setattr(key_provider, "destroy", unavailable)
+    with pytest.raises(KeyUnavailable):
+        deletion.forget_expired_sessions(TENANT, retention_days=1, actor=actor, authorize=authorize)
+    assert store._rows("SELECT session_id,deletion_state FROM sk_session WHERE tenant_id=%s ORDER BY session_id", (TENANT,)) == [
+        ("late", "live"),
+        ("retry", "forgetting"),
+    ]
+    pending = deletion.read_skeleton(TENANT, "retry").tombstone
+    assert pending is not None and pending.state == TombstoneState.PENDING
+    assert store._rows("SELECT state FROM sk_session_key WHERE tenant_id=%s AND session_id='retry'", (TENANT,)) == [
+        ("destroying",)
+    ]
+    with pytest.raises(ContentUnavailable, match="fenced for deletion"):
+        push_fixture_input(store, "retry", InboxItem("too-late", "control", {"action": "suspend"}))
+    monkeypatch.setattr(key_provider, "destroy", destroy)
+    denied = deletion.forget_expired_sessions(TENANT, retention_days=1, actor=actor, authorize=lambda *_: False)
+    assert denied == ((), None)
+    other_actor = replace(actor, subject_id="another-retention-service")
+    assert deletion.forget_expired_sessions(TENANT, retention_days=1, actor=other_actor, authorize=lambda *_: True) == ((), None)
+    receipts, after = deletion.forget_expired_sessions(TENANT, retention_days=1, actor=actor, authorize=lambda *_: True)
+    assert after is None and [r.session_id for r in receipts] == ["retry"]
+    assert deletion.read_skeleton(TENANT, "retry").tombstone == replace(pending, state=TombstoneState.COMPLETE)
+
+
+@pytest.mark.persistent_store
+def test_retention_serializes_lease_acquisition_with_the_deletion_fence(retention_store, database, monkeypatch):
+    store = retention_store
+    create_fixture_session(store, "race", consumers=())
+    _age_retention_sessions(store)
+    actor = Principal.from_dict(store.read("race").records[0].record.payload["principal"])
+    deletion = SessionDeletionStore(store, durable_content_store(store))
+    eligible = SessionDeletionStore._retention_eligible
+    verified, contender_ready, allow_fence = Event(), Event(), Event()
+
+    def pause_after_verification(scoped, session_id, cutoff):
+        assert eligible(scoped, session_id, cutoff)
+        verified.set()
+        assert allow_fence.wait(10)
+        return True
+
+    def acquire_contended_lease():
+        with open_store(database, allow_unsigned=False) as connection:
+            connection.configure_input_admission(store._input_admission_policy()[2])
+            contender_ready.set()
+            return connection.for_tenant(TENANT).acquire("race", owner="contender", ttl_ms=60_000)
+
+    monkeypatch.setattr(SessionDeletionStore, "_retention_eligible", staticmethod(pause_after_verification))
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        retention = workers.submit(
+            deletion.forget_expired_sessions, TENANT, retention_days=1, actor=actor, authorize=lambda *_: True
+        )
+        try:
+            assert verified.wait(10)
+            contender = workers.submit(acquire_contended_lease)
+            assert contender_ready.wait(10)
+            with pytest.raises(TimeoutError):
+                contender.result(0.1)
+        finally:
+            allow_fence.set()
+        with pytest.raises(SessionNotLive):
+            contender.result(10)
+        receipts, after = retention.result(10)
+    assert after is None and [receipt.session_id for receipt in receipts] == ["race"]
+
+
+@pytest.mark.postgres
+def test_retention_skips_a_postgres_key_held_by_content_publication(retention_store, database, key_provider):
+    store = retention_store
+    store._rows("SELECT set_config('lock_timeout','1000ms',false)")
+    create_fixture_session(store, "publishing", consumers=())
+    _age_retention_sessions(store)
+    actor = Principal.from_dict(store.read("publishing").records[0].record.payload["principal"])
+    deletion = SessionDeletionStore(store, durable_content_store(store))
+    with open_store(database, allow_unsigned=False) as connection:
+        connection.configure_input_admission(store._input_admission_policy()[2])
+        writer_store = wrap_fixture_store(connection.for_tenant(TENANT), key_provider)
+        with writer_store.atomic() as tx:
+            writer = SessionContentWriter.bind(tx, tenant_id=TENANT, session_id="publishing")
+            writer.put_json({"stage": "in-progress"})
+            assert deletion.forget_expired_sessions(TENANT, retention_days=1, actor=actor, authorize=lambda *_: True) == (
+                (),
+                None,
+            )
+    assert store.read("publishing").records
 
 
 @pytest.mark.parametrize(
