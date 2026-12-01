@@ -52,3 +52,16 @@ class _S3AllocationPolicy:
         reply = self._call(_S3Request("put_bucket_policy", self._bucket, body=body), deadline_ns)
         if reply.status != 204:
             raise ContentUnavailable("external allocation policy update did not confirm success")
+
+    def erase_and_verify_absent(self, key: str, *, deadline_ns: int) -> None:
+        probe = _S3Request("get_object", self._bucket, key, ciphertext_size=1)
+        present = self._call(probe, deadline_ns)
+        if present.error == "missing":
+            return
+        if present.status != 200 or present.version_id is not None:
+            raise ContentUnavailable("retired ciphertext presence is unavailable")
+        reply = self._call(_S3Request("delete_object", self._bucket, key), deadline_ns)
+        if reply.status != 204 or reply.version_id is not None or reply.delete_marker:
+            raise ContentUnavailable("retired ciphertext deletion did not confirm success")
+        if self._call(probe, deadline_ns).error != "missing":
+            raise ContentUnavailable("retired ciphertext absence was not confirmed")

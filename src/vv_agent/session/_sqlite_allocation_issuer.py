@@ -1,4 +1,4 @@
-"""One-shot S3 publication grants for a current local SQLite installation."""
+"""Persist one-shot S3 publication grants and their exact retirement evidence."""
 
 from __future__ import annotations
 
@@ -36,11 +36,19 @@ _OWNERSHIP_SCHEMA = (
         allocation_id BLOB PRIMARY KEY NOT NULL CHECK (length(allocation_id)=32),
         session_scope BLOB NOT NULL CHECK (length(session_scope)=32),
         admission_scope BLOB NOT NULL CHECK (length(admission_scope)=32),
-        owner_digest BLOB NOT NULL CHECK (length(owner_digest)=32)
+        owner_digest BLOB NOT NULL CHECK (length(owner_digest)=32),
+        put_confirmed INTEGER NOT NULL DEFAULT 0 CHECK (put_confirmed IN (0,1)),
+        absence_confirmed INTEGER NOT NULL DEFAULT 0 CHECK (absence_confirmed=0 OR (absence_confirmed=1 AND put_confirmed=1))
     ) STRICT""",
     "CREATE INDEX allocation_owner_session ON allocation_owner(session_scope)",
     "CREATE INDEX allocation_owner_admission ON allocation_owner(admission_scope)",
 )
+_ERASURE_SCHEMA = """CREATE TABLE scoped_erasure (
+    scope BLOB PRIMARY KEY NOT NULL CHECK (length(scope)=32),
+    operation BLOB NOT NULL CHECK (length(operation)=32),
+    key_id TEXT NOT NULL,
+    evidence_id TEXT NOT NULL
+) STRICT"""
 
 
 def _scope_digest(tenant_id: str, session_id: str) -> bytes:
@@ -72,7 +80,7 @@ class _SQLiteAllocationIssuer:
         self._identity = secrets.token_bytes(24) if provision else b""
         self._storage_root = storage[2]
         self._policy = policy
-        self._schema = {_SCHEMA} if policy is None else {_SCHEMA, _POLICY_SCHEMA, *_OWNERSHIP_SCHEMA}
+        self._schema = {_SCHEMA} if policy is None else {_SCHEMA, _POLICY_SCHEMA, _ERASURE_SCHEMA, *_OWNERSHIP_SCHEMA}
         if provision:
             if policy is not None:
                 policy.require_fresh_bucket()
@@ -86,6 +94,7 @@ class _SQLiteAllocationIssuer:
                 connection.execute("INSERT INTO issuer VALUES (1,?, ?,0,2)", (self._identity, self._binding))
                 if policy is not None:
                     connection.execute(_POLICY_SCHEMA)
+                    connection.execute(_ERASURE_SCHEMA)
                     connection.execute("INSERT INTO policy VALUES (1,'closing')")
                     for statement in _OWNERSHIP_SCHEMA:
                         connection.execute(statement)
@@ -185,7 +194,10 @@ class _SQLiteAllocationIssuer:
             address, stage = connection.execute("SELECT high_water,send_stage FROM issuer").fetchone()
             if self._stable_policy_state(connection) != "open" or stage != 1 or allocation_id != self._allocation_id(address):
                 raise ContentUnavailable("external allocation policy owner binding changed")
-            connection.execute("INSERT INTO allocation_owner VALUES (?,?,?,?)", (allocation_id, *_owner_digests(owner)))
+            connection.execute(
+                "INSERT INTO allocation_owner(allocation_id,session_scope,admission_scope,owner_digest) VALUES (?,?,?,?)",
+                (allocation_id, *_owner_digests(owner)),
+            )
 
     def consume_send(self, allocation_id: bytes, *, ciphertext: bool, owner: AllocationOwner | None = None) -> None:
         with self._transaction() as connection:
@@ -218,12 +230,16 @@ class _SQLiteAllocationIssuer:
             (address,) = connection.execute("SELECT high_water FROM issuer").fetchone()
             recorded = set(
                 connection.execute(
-                    "SELECT allocation_id,session_scope,admission_scope,owner_digest FROM allocation_owner "
+                    "SELECT allocation_id,session_scope,admission_scope,owner_digest,put_confirmed FROM allocation_owner "
                     "WHERE session_scope=? OR admission_scope=?",
                     (scope, scope),
                 )
             )
-            supplied = {(entry.allocation_id, *_owner_digests(entry.owner)) for entry in allocations if entry.owner is not None}
+            supplied = {
+                (entry.allocation_id, *_owner_digests(entry.owner), int(entry.put_confirmed))
+                for entry in allocations
+                if entry.owner is not None
+            }
             if len(supplied) != len(allocations) or supplied != recorded:
                 raise ContentUnavailable("external allocation inventory does not match its independent owner evidence")
             limit = self._allocation_id(address)
@@ -241,5 +257,61 @@ class _SQLiteAllocationIssuer:
             address, stage = connection.execute("SELECT high_water,send_stage FROM issuer").fetchone()
             if self._stable_policy_state(connection) != "open" or stage != 2 or allocation_id != self._allocation_id(address):
                 raise ContentUnavailable("external allocation policy grant changed")
+            if (
+                connection.execute(
+                    "UPDATE allocation_owner SET put_confirmed=1 WHERE allocation_id=? AND put_confirmed=0", (allocation_id,)
+                ).rowcount
+                != 1
+            ):
+                raise ContentUnavailable("external allocation confirmation changed")
             connection.execute("UPDATE policy SET state='closing'")
         self._settle_policy(address, "closing", "closed", None, deadline_ns)
+
+    def _scope_erasure(self, connection: sqlite3.Connection, scope: bytes, operation: bytes) -> tuple[str, str] | None:
+        row = connection.execute("SELECT operation,key_id,evidence_id FROM scoped_erasure WHERE scope=?", (scope,)).fetchone()
+        if row is not None and row[0] != operation:
+            raise ContentUnavailable("external allocation retirement belongs to another signed operation")
+        return None if row is None else (row[1], row[2])
+
+    def erasure_evidence(self, tenant_id: str, session_id: str, operation: bytes) -> tuple[str, str] | None:
+        scope = _scope_digest(tenant_id, session_id)
+        with self._transaction() as connection:
+            return self._scope_erasure(connection, scope, operation)
+
+    def record_erasure(self, tenant_id: str, session_id: str, operation: bytes, *, key_id: str, evidence_id: str) -> None:
+        scope = _scope_digest(tenant_id, session_id)
+        with self._transaction() as connection:
+            observed = self._scope_erasure(connection, scope, operation)
+            if observed is None:
+                if (
+                    connection.execute(
+                        "SELECT 1 FROM allocation_owner WHERE (session_scope=? OR admission_scope=?) "
+                        "AND absence_confirmed=0 LIMIT 1",
+                        (scope, scope),
+                    ).fetchone()
+                    is not None
+                ):
+                    raise ContentUnavailable("external allocation inventory has unconfirmed physical deletion")
+                connection.execute("INSERT INTO scoped_erasure VALUES (?,?,?,?)", (scope, operation, key_id, evidence_id))
+            elif observed != (key_id, evidence_id):
+                raise ContentUnavailable("external allocation retirement key evidence changed")
+
+    def release_erased_owners(self, tenant_id: str, session_id: str, operation: bytes) -> None:
+        scope = _scope_digest(tenant_id, session_id)
+        with self._transaction() as connection:
+            if self._scope_erasure(connection, scope, operation) is None:
+                raise ContentUnavailable("external allocation retirement has no terminal storage proof")
+            connection.execute("DELETE FROM allocation_owner WHERE session_scope=? OR admission_scope=?", (scope, scope))
+
+    def erase_retired_object(self, allocation_id: bytes, *, deadline_ns: int) -> None:
+        assert self._policy is not None
+        self._policy.erase_and_verify_absent(self.storage_prefix + allocation_id.hex(), deadline_ns=deadline_ns)
+        with self._transaction() as connection:
+            if (
+                connection.execute(
+                    "UPDATE allocation_owner SET absence_confirmed=1 WHERE allocation_id=? AND put_confirmed=1",
+                    (allocation_id,),
+                ).rowcount
+                != 1
+            ):
+                raise ContentUnavailable("retired ciphertext terminal owner evidence changed")
