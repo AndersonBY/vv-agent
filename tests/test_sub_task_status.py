@@ -2,7 +2,6 @@
 
 from pathlib import Path
 from threading import Event, Thread
-from time import monotonic, sleep
 
 from support.kernel_runtime import start_runner
 
@@ -13,15 +12,6 @@ from vv_agent.session.surfaces import SessionDriver
 from vv_agent.tools.base import ToolContext
 from vv_agent.types import AgentStatus, LLMResponse, ToolCall, ToolResultStatus
 from vv_agent.workspace import LocalWorkspaceBackend
-
-
-def _wait_for(predicate, timeout: float = 8.0) -> None:
-    deadline = monotonic() + timeout
-    while monotonic() < deadline:
-        if predicate():
-            return
-        sleep(0.02)
-    raise AssertionError("condition was not reached before timeout")
 
 
 def _completed_child(driver, workspace, continuation):
@@ -74,21 +64,34 @@ def test_sub_task_status_snapshot_exposes_retained_cycle_and_visible_workspace_f
 
 
 def test_sub_task_status_queues_continuation_without_replacing_history(tmp_path):
+    started, release = Event(), Event()
     requests = []
+
+    def continuation(request):
+        requests.append(request)
+        started.set()
+        assert release.wait(20), "test did not release the continued model call"
+        return LLMResponse("continued")
+
     driver = SessionDriver()
     try:
-        _, child, manager, context = _completed_child(
-            driver, tmp_path, lambda request: requests.append(request) or LLMResponse("continued")
-        )
+        parent, child, manager, context = _completed_child(driver, tmp_path, continuation)
         original = driver.store.read_state(child)[1]
         result = status_with_store(context, {"task_ids": [child], "message": "appendix"})
         assert result.metadata["interaction"]["action"] == "continued"
         assert result.metadata["tasks"][0]["status"] == "running"
-        _wait_for(lambda: manager.get(child).outcome.final_answer == "continued")
+        assert started.wait(20), "the queued child did not reach its continued model call"
+        runtime = parent.runtime
+        # The child is already running. Observe its turn without waking it again.
+        with driver.start(child, runtime.agent, runtime.config, None, autostart=False) as retained:
+            release.set()
+            assert retained.result(timeout=20).status is AgentStatus.COMPLETED
+        assert manager.get(child).outcome.final_answer == "continued"
         assert driver.store.read_state(child)[1][: len(original)] == original
         assert any(message.content == "child done" for message in requests[0].messages)
         assert any(message.content == "appendix" for message in requests[0].messages)
     finally:
+        release.set()
         driver.close()
 
 
