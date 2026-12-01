@@ -749,7 +749,8 @@ def _compacted(
     require(tid == state.active_turn_id and tid in state.turns, "compaction outside active turn")
     assert tid is not None
     require(not state.turns[tid].cancelled and not state.turns[tid].suspended, "compaction after cancel/suspend")
-    definition = state.turns[tid].start._payload["definition"]
+    start = state.turns[tid].start._payload
+    definition = start["definition"]
     retained_definition = _is_retained(definition, "turn definition contains a malformed ContentRef")
     replacements = p["replacement"]
     retained_replacements = [
@@ -790,6 +791,9 @@ def _compacted(
             )
         state.compactions.append(record)
         return
+    # This runtime has no counter for a frozen binding. The legacy host counter
+    # cannot verify its acceptance decision.
+    require(start.get("tokenizer_binding") is None, "logical compaction replay requires the frozen tokenizer counter")
     source = state._protection.messages if state._protection is not None else project_context(history, state)
     require(digest([m.to_dict() for m in source]) == p["source_digest"], "compaction source mismatch")
     replacement = [Message.from_dict(m) for m in p["replacement"]]

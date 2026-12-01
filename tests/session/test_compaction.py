@@ -6,15 +6,19 @@ from dataclasses import replace
 
 import pytest
 
+from vv_agent.kernel._canonical_json import canonical_json_bytes
 from vv_agent.memory import MemoryManager
 from vv_agent.session.kernel import drive, read_state
-from vv_agent.session.projection import hydration_for_session_store
+from vv_agent.session.projection import hydration_for_session_store, project_records
 from vv_agent.session.records import InboxItem, digest
+from vv_agent.session.reducer import TransitionError
+from vv_agent.session.result import project_result
 from vv_agent.types import LLMResponse, Message
 
 from .conftest import open_store
 from .helpers import create_fixture_session, push_fixture_input, read_fixture_state, wrap_fixture_store
 from .test_recovery_matrix import kill, receive, records_of, runtime
+from .test_s1_checkpoint_signer_acceptance import _rewrite_keyless_chain
 
 SUMMARY = json.dumps({"original_user_messages": ["original request"], "current_work_state": "Continue the task"})
 
@@ -93,6 +97,64 @@ def test_threshold_summary_is_logged_and_applied(store, database):
     started = records_of(store, "turn_started")[0]
     assert "old facts" in started.payload["definition"]["task"]["initial_messages"][2]["content"]
     assert b"old facts" not in started.encode()
+
+
+@pytest.mark.parametrize("compacted", [False, True])
+def test_cold_read_of_frozen_tokenizer_history(store, database, compacted):
+    start(store)
+    steps = [LLMResponse(SUMMARY), LLMResponse("first")] if compacted else [LLMResponse("first")]
+    first = configured(database, steps)
+    if not compacted:
+        first.memory_manager.compact_threshold = 999_999
+    assert drive(wrap_fixture_store(store), "s", runtime=first, _one_turn=True)
+    rows = store.read("s").records
+    assert any(row.record.kind == "context_compacted" for row in rows) == compacted
+    started = next(row for row in rows if row.record.kind == "turn_started")
+    tid = started.record.turn_id
+    assert tid is not None
+    assert project_result(store, "s", tid).final_output == "first"
+    expected_events = project_records(rows, hydration=hydration_for_session_store(store, "s"))
+
+    # Import a Contract 41 binding into a hash-only fixture with a real compaction
+    # receipt. This runtime has no producer for the fixture's counting method.
+    frozen = {
+        "model_identity": "model/fixture",
+        "counting_method": "tokenizer",
+        "implementation_id": "tokenizer/fixture",
+        "asset_identity": "asset/fixture",
+        "normalization_id": "normalization/fixture",
+    }
+    value = started.record.to_dict()
+    value["payload"]["tokenizer_binding"] = frozen
+    _rewrite_keyless_chain(store, {started.seq: canonical_json_bytes(value)})
+
+    with open_store(database) as reopened:
+        thin = wrap_fixture_store(reopened)
+        reopened.configure_worker(handler_versions=("different-handler",), capabilities=())
+        lease_status = thin.lease_status("s")
+        retained = thin.read("s").records
+        assert retained[started.seq - 1].record.payload["tokenizer_binding"] == frozen
+        assert project_records(retained, hydration=hydration_for_session_store(thin, "s")) == expected_events
+        if compacted:
+            with pytest.raises(TransitionError, match="requires the frozen tokenizer counter"):
+                project_result(thin, "s", tid)
+        else:
+            assert project_result(thin, "s", tid).final_output == "first"
+        assert thin.lease_status("s") == lease_status
+
+        reopened.configure_worker(handler_versions=(first.handler_version,), capabilities=())
+        push_fixture_input(thin, "s", InboxItem("next", "follow_up", {"content": "again"}))
+        second = runtime(database, [LLMResponse("second")])
+        if compacted:
+            with pytest.raises(TransitionError, match="requires the frozen tokenizer counter"):
+                drive(thin, "s", runtime=second, _one_turn=True)
+            assert len(second.llm.steps) == 1
+            assert thin.read("s").head_seq == retained[-1].seq
+            next_input = thin.read_input("s", "next")
+            assert next_input is not None and next_input.consumed_seq is None
+        else:
+            assert drive(thin, "s", runtime=second, _one_turn=True)
+            assert project_result(thin, "s", "s/turn/next").final_output == "second"
 
 
 def summary_worker(database, pipe):
