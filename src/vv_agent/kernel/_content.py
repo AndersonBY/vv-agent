@@ -835,9 +835,20 @@ def _declared_content_slots(
     input_content: bool = False,
     actor_attributes: Any = None,
 ) -> tuple[_ContentSlotRef, ...]:
-    from ._content_publication import _MISSING, _content_slot_specs, _expand_slot, declared_content_ref, input_content_slots
+    from ._content_publication import (
+        _MISSING,
+        COUNTING_EVIDENCE,
+        ContentSlot,
+        _content_slot_specs,
+        _expand_slot,
+        declared_content_ref,
+        input_content_slots,
+    )
 
     content_slots = input_content_slots(kind) if input_content else _content_slot_specs(kind, source)
+    if not input_content and kind == "context_compacted" and COUNTING_EVIDENCE in source:
+        # The fenced append stages this reference separately from producer content.
+        content_slots = (*content_slots, ContentSlot((COUNTING_EVIDENCE,), COUNTING_EVIDENCE))
     refs: list[_ContentSlotRef] = []
     for content_slot in content_slots:
         for _path, slot, value in _expand_slot(source, content_slot.path, content_slot.slot):

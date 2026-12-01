@@ -461,6 +461,7 @@ def _populate_ledger_verification(args: argparse.Namespace, payload: dict[str, A
     verifier = _load_ledger_verifier(args.public_key) if not args.allow_unsigned else None
     with SQLiteStore.standalone(str(path)) as root, _read_snapshot(root):
         root.connection.execute("PRAGMA query_only=ON")
+        root.configure_reader(level=4)
         store = root.for_tenant(tenant_id)
         sessions = (session_id,) if session_id is not None else _tenant_sessions(store)
         payload["checked_scope"]["session_count"] = len(sessions)

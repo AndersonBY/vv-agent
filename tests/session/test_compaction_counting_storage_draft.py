@@ -1,5 +1,6 @@
 """Draft A17 producer publication and cold replay on real SQL stores."""
 
+import json
 import multiprocessing
 import traceback
 from contextlib import nullcontext
@@ -11,9 +12,18 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from vv_agent import _token_counting as counting
 from vv_agent.kernel._boundary_hydration import hydrate_and_fold_records
-from vv_agent.kernel._content import ContentRef
+from vv_agent.kernel._content import (
+    ContentRef,
+    ContentUnavailable,
+    ExportContentMode,
+    ExportDocument,
+    InvalidExport,
+    Principal,
+    SessionHead,
+)
 from vv_agent.kernel._content_publication import COUNTING_EVIDENCE
-from vv_agent.kernel._content_runtime import SessionContentWriter
+from vv_agent.kernel._content_runtime import SessionContentWriter, durable_content_store
+from vv_agent.kernel._content_sql import CoreSQLContentStore
 from vv_agent.kernel._hydration import IntegrityFailure, MissingContentLink
 from vv_agent.kernel._records import InboxItem, SessionSpec, digest, make_record
 from vv_agent.kernel._reducer import TransitionError
@@ -24,6 +34,8 @@ from vv_agent.llm.scripted import ScriptStep
 from vv_agent.microcompaction import MicrocompactionPolicy
 from vv_agent.session import _compaction_counting as draft
 from vv_agent.session.context import project_context
+from vv_agent.session.deletion import SessionDeletionStore
+from vv_agent.session.export import export_session
 from vv_agent.session.kernel import _Driver, drive
 from vv_agent.session.ledger import Ed25519LedgerSigner
 from vv_agent.session.projection import hydration_for_session_store
@@ -182,6 +194,102 @@ def test_fenced_receipt_cold_reopen(store, database, signed_workspace, monkeypat
         cold._rows("UPDATE sk_content_link SET record_seq=%s WHERE content_id=%s", (row.seq - 1, ref.content_id))
         with pytest.raises(MissingContentLink):
             hydrate_and_fold_records(thin.read("s").records, Fold, cold_hydration)
+
+
+def test_draft_offline_export_verifies_reader_and_counting_content(database, signed_workspace, monkeypatch):
+    wrapped, signer, activate = signed_workspace
+    runtime, _ = activate("summary")
+    assert drive(wrapped, "s", runtime=runtime, _one_turn=True)
+    rows = wrapped.read("s").records
+    actor = Principal.from_dict(rows[0].record.payload["principal"])
+    (receipt,) = (row for row in rows if row.record.kind == "context_compacted")
+    ref = ContentRef.from_dict(receipt.record.payload[COUNTING_EVIDENCE])
+    seq, chain_digest = wrapped.verify_ledger("s")
+    head = SessionHead(wrapped.tenant_id, "s", seq, chain_digest, signer.bind_key().key_id)
+
+    with open_store(database, allow_unsigned=False) as cold:
+        cold.configure_input_admission(signer)
+        thin = wrap_fixture_store(cold)
+        deletion = SessionDeletionStore(cold, durable_content_store(thin))
+        for mode in ExportContentMode:
+            with pytest.raises(UnsupportedFeatureLevel, match="exceeds reader feature level"):
+                export_session(thin, "s", content_mode=mode)
+
+        cold.configure_reader(level=4)
+        include = ExportContentMode.INCLUDE_CONTENT
+        document = export_session(thin, "s", content_mode=include)
+        (evidence,) = (line for line in document.lines if line.value.get("slot") == COUNTING_EVIDENCE)
+        assert evidence.value["content_id"] == ref.content_id
+        assert evidence.value["decoded_value"] == hydration_for_session_store(thin, "s").read(
+            f"record:{receipt.seq}", COUNTING_EVIDENCE, ref
+        )
+        missing = ExportDocument(document.header, tuple(line for line in document.lines if line is not evidence))
+        with pytest.raises(InvalidExport, match="does not cover every referenced content object"):
+            missing.verify(head, signer)
+
+        get = CoreSQLContentStore.get
+
+        def read_content(content, tenant_id, session_id, requested):
+            if requested == ref:
+                raise ContentUnavailable("counting evidence unavailable")
+            return get(content, tenant_id, session_id, requested)
+
+        with monkeypatch.context() as unavailable:
+            unavailable.setattr(CoreSQLContentStore, "get", read_content)
+            with pytest.raises(ContentUnavailable, match="counting evidence unavailable"):
+                export_session(thin, "s", content_mode=include)
+            assert export_session(thin, "s").header.head_seq == len(rows)
+
+        deletion.forget_session(cold.tenant_id, "s", actor=actor)
+        cold.configure_reader(level=3)
+        with pytest.raises(UnsupportedFeatureLevel, match="exceeds reader feature level"):
+            deletion.read_skeleton(cold.tenant_id, "s")
+        with pytest.raises(UnsupportedFeatureLevel, match="exceeds reader feature level"):
+            export_session(thin, "s")
+
+        cold.configure_reader(level=4)
+        skeleton = deletion.read_skeleton(cold.tenant_id, "s")
+        assert skeleton.tombstone is not None
+        assert skeleton.records[receipt.seq - 1].record.payload[COUNTING_EVIDENCE] == ref.to_dict()
+        assert export_session(thin, "s").header.chain_digest == skeleton.chain_digest
+
+
+@pytest.mark.sqlite_file
+def test_draft_offline_cli_verifies_live_and_forgotten_counting_ledgers(store, database, signed_workspace, tmp_path, capsys):
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+    from vv_agent import cli
+
+    wrapped, signer, activate = signed_workspace
+    runtime, _ = activate("summary")
+    assert drive(wrapped, "s", runtime=runtime, _one_turn=True)
+    seq, head = wrapped.verify_ledger("s")
+    actor = Principal.from_dict(wrapped.read("s", limit=1).records[0].record.payload["principal"])
+    key = signer.bind_key()
+    pem = tmp_path / "ledger.pub.pem"
+    pem.write_bytes(key.private_key.public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo))
+    args = [
+        "ledger",
+        "verify",
+        "--sqlite",
+        str(database),
+        "--session",
+        "s",
+        "--public-key",
+        f"{key.key_id}={pem}",
+        "--expected-head",
+        f"{seq},{head}",
+    ]
+
+    def verify() -> None:
+        assert cli._main(args) == 0
+        result = json.loads(capsys.readouterr().out)
+        assert result["authenticity"] == "signed" and result["suffix_completeness"]
+        assert result["observed_heads"] == [{"session_id": "s", "seq": seq, "digest": head}]
+
+    verify()
+    SessionDeletionStore(store, durable_content_store(wrapped)).forget_session(store.tenant_id, "s", actor=actor)
+    verify()
 
 
 def test_fenced_receipt_link_failure_rolls_back_signed_record_and_ciphertext(store, database, signed_workspace, monkeypatch):

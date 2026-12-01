@@ -736,6 +736,7 @@ repeat `--public-key` for keys retained after rotation. Signature verification
 uses the retained ledger and admission proofs. The CLI takes public keys only.
 An explicitly selected forgotten session also verifies its complete tombstone
 without loading a content key.
+The Contract 41.1.0 draft CLI reads level-4 ledgers with public keys alone.
 
 ```bash
 vv-agent ledger verify --sqlite ./sessions.sqlite --session SESSION_ID \
@@ -789,6 +790,10 @@ skeleton. Hydration is an explicit include-content operation: call
 from an already verified session snapshot. Missing content raises
 `ContentUnavailable`; an unavailable or destroyed key raises `KeyUnavailable`.
 The skeleton path must not call either read or hydration.
+For Contract 41.1.0 draft sessions, configure the SDK store with
+`configure_reader(level=4)` before reading a forgotten skeleton or exporting.
+An include-content export reads the counting evidence through its original
+record link. A skeleton export retains the reference.
 
 The development `LocalKeyProvider` persists active and destroyed key identity in
 a local SQLite state file. Configure its location with the provider's

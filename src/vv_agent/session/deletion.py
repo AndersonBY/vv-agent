@@ -507,12 +507,10 @@ class SessionDeletionStore:
         scoped = self._scoped(tenant_id)
         authority = self._authority(scoped)
         with scoped._transaction():
-            row = scoped._one(
-                "SELECT head_seq,inbox_seq,deletion_state FROM sk_session WHERE tenant_id=%s AND session_id=%s",
-                (tenant_id, session_id),
-            )
-            if row[2] not in {"forgetting", "forgotten"}:
+            row = scoped._session_row(session_id)
+            if row[7] not in {"forgetting", "forgotten"}:
                 raise SessionNotLive("skeleton access requires a fenced forget state")
+            scoped._require_reader_row(row)
             head_seq, inbox_seq = row[:2]
             verified, chains = scoped._verified_records(session_id, head_seq)
             records = tuple(scoped._stored(session_id, item) for item in verified)
