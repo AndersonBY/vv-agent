@@ -180,6 +180,15 @@ must match the verified signed root tombstone and the same provider key and
 owner. Live provider keys must match the active journal intents and primary
 envelopes. Missing, unmatched and unresolved receipts reject.
 
+For a live child, the PostgreSQL collector matches its SQL parent and operation
+to the signed creation record. The signed parent ledger must identify exactly
+one original operation plan whose parked batch contains the child. The exact
+key and all its objects carry that direct parent and plan identity. The
+registered PostgreSQL producer still admits root sessions only. Restoring
+purged child scopes requires independently retained admission ownership
+evidence because a purge removes creation records and can remove the parent
+ledger that established membership.
+
 The private PostgreSQL primary collector uses a verified tenant connection to
 collect one read-only repeatable-read snapshot. It checks the pinned S1 object
 binding and authenticates retained session ledgers, inbox admissions and

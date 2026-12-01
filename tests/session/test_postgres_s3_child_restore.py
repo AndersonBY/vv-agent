@@ -1,0 +1,248 @@
+import secrets
+from contextlib import closing
+from dataclasses import replace
+from time import monotonic_ns
+
+import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from vv_agent import Agent, RunConfig
+from vv_agent.kernel._budget_values import RunBudgetLimits
+from vv_agent.kernel._content import ContentRef, ContentUnavailable, _ExactKeyIntent
+from vv_agent.kernel._content_publication import (
+    link_declared_record_content,
+    publish_record_content,
+    resolve_record_content_links,
+)
+from vv_agent.kernel._content_runtime import SessionContentWriter, _ContentSessionStoreAdapter
+from vv_agent.kernel._external_content import _child_admission_id, _PostgresObjectContent
+from vv_agent.model import ScriptedModelProvider
+from vv_agent.session._postgres_allocation_journal import _restore_journal_snapshot
+from vv_agent.session.content_runtime import SESSION_WORKSPACE
+from vv_agent.session.content_store import LocalKeyProvider
+from vv_agent.session.ledger import Ed25519LedgerSigner, Ed25519LedgerVerifier
+from vv_agent.session.postgres import PostgresStore
+from vv_agent.session.records import InboxItem, SessionSpec, digest
+from vv_agent.session.surfaces import SessionDriver
+from vv_agent.types import ToolCall
+
+from .fold_history import logical_record
+from .test_postgres_s3_content import TENANT, _pending_publication
+from .test_postgres_s3_content import object_primary as object_primary
+from .test_postgres_s3_content import publication_authority as publication_authority
+from .test_postgres_s3_content import rustfs as rustfs
+from .test_postgres_s3_content import rustfs_policy as rustfs_policy
+
+pytestmark = pytest.mark.postgres
+
+
+def _seed_signed_child(driver, monkeypatch):
+    """Create a fixture-only child without opening the runtime's unsupported admission path."""
+    from vv_agent.kernel._store import SessionTx
+
+    store = driver.store
+    assert isinstance(store, _ContentSessionStoreAdapter)
+    driver.create("parent", "/workspace")
+    driver.push("parent", InboxItem("fixture-input", "user", {"content": "start parent"}))
+    lease = store._claim_object_root("parent", owner="child-restore-fixture", ttl_ms=60_000)
+    assert lease is not None
+    runtime = driver.runtime(
+        Agent("fixture", "Launch the child.", model="m"), RunConfig(model_provider=ScriptedModelProvider.new("scripted", "m", []))
+    )
+    definition = runtime.definition(runtime.compile("start parent", "parent/turn/test"))
+    request = ToolCall("launch", "fixture", {}).to_dict()
+
+    def append(tx: SessionTx, head, commit, *records):
+        writer = SessionContentWriter.bind(tx, tenant_id=TENANT, session_id="parent")
+        publication = publish_record_content(writer, records)
+        receipt = tx.append("parent", lease=lease, expected_seq=head, commit_id=commit, records=publication.records)
+        link_declared_record_content(writer, resolve_record_content_links(publication.links, receipt.record_sequences))
+
+    with store._leased_object_publication(lease, 1, monotonic_ns() + 30_000_000_000, monotonic_ns) as tx:
+        append(
+            tx,
+            1,
+            "parent-plan",
+            logical_record(
+                "turn_started",
+                sid="parent",
+                tid="parent/turn/test",
+                definition=definition,
+                definition_digest=digest(definition),
+                budget=RunBudgetLimits().to_dict(),
+            ),
+            logical_record(
+                "op_planned",
+                sid="parent",
+                tid="parent/turn/test",
+                oid="tool/test",
+                op_kind="tool",
+                purpose=None,
+                request=request,
+                request_digest=digest(request),
+                budget_admission={},
+            ),
+        )
+    page = store.read("parent")
+    plan = page.records[-1].record
+    admission_id = _child_admission_id(plan.record_id)
+    original_allocate = _PostgresObjectContent.allocate
+    original_guard = SessionContentWriter._require_supported_creation
+
+    def fixture_creation(writer, parent_sid):
+        if (writer.session_id, parent_sid) != ("child", "parent"):
+            original_guard(writer, parent_sid)
+
+    def fixture_key(binding, selected_provider, tenant_id, sid, *, check_fence):
+        if sid != "child":
+            return original_allocate(binding, selected_provider, tenant_id, sid, check_fence=check_fence)
+        check_fence()
+        intent = _ExactKeyIntent(
+            binding._key_prefix() + secrets.token_hex(16), binding.provider_instance_id, tenant_id, sid, "parent", admission_id
+        )
+        reservation = binding.journal.reserve_key_intent(intent, pin_until_ms=binding.pin())
+        assert reservation is not None
+        assert binding.journal.claim_key_allocation(reservation) is not None
+        check_fence()
+        return selected_provider._allocate_exact_key(intent)
+
+    with (
+        monkeypatch.context() as patch,
+        store._leased_object_publication(lease, page.head_seq, monotonic_ns() + 30_000_000_000, monotonic_ns) as tx,
+    ):
+        patch.setattr(SessionContentWriter, "_require_supported_creation", fixture_creation)
+        patch.setattr(_PostgresObjectContent, "allocate", fixture_key)
+        child = SessionContentWriter.bind(tx, tenant_id=TENANT, session_id="child")
+        handle = {
+            "kind": "child",
+            "session_id": "child",
+            "turn_id": "child/turn/start",
+            "generation": 0,
+            "background": False,
+            "delivery_target": {
+                "session_id": "parent",
+                "turn_id": "parent/turn/test",
+                "generation": 1,
+                "operation_id": "tool/test",
+                "attempt": 1,
+            },
+        }
+
+        def spec(writer):
+            actor, _ = writer.service_principal("child-restore-fixture")
+            return SessionSpec(
+                "child",
+                actor,
+                writer.put_json("/child").to_dict(),
+                parent_session_id="parent",
+                parent_operation_id="tool/test",
+                attributes={"child_handle": handle},
+            )
+
+        child.create_session(spec, consumers=("child_delivery",), parent_session_id="parent")
+        append(
+            tx,
+            page.head_seq,
+            "parent-membership",
+            logical_record("op_started", sid="parent", tid="parent/turn/test", oid="tool/test", epoch=lease.epoch),
+            logical_record("op_parked", sid="parent", tid="parent/turn/test", oid="tool/test", handle=handle),
+        )
+    assert store.release(lease)
+    return admission_id
+
+
+@pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
+def test_registered_postgres_restore_verifies_the_signed_child_object_owner(object_primary, publication_authority, monkeypatch):
+    import psycopg
+
+    owner, dsn, _, provider, objects, transport, _, bucket = object_primary
+    key = Ed25519PrivateKey.generate()
+    signer = Ed25519LedgerSigner("child-fixture", key)
+    verifier = Ed25519LedgerVerifier({"child-fixture": key.public_key()})
+    register, active = publication_authority["generation"]
+    authority_key = publication_authority["signing_key"]
+
+    def sign(manifest):
+        return replace(manifest, signature=authority_key.sign(manifest.signing_bytes()))
+
+    def isolated_host():
+        # The test owns all backing services and runs one owner at a time.
+        pass
+
+    with (
+        PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store,
+        closing(SessionDriver(store=store)) as driver,
+    ):
+        store.configure_input_admission(signer)
+        admission_id = _seed_signed_child(driver, monkeypatch)
+        assert _pending_publication(publication_authority["path"]) is None
+        child_head = store.verify_ledger("child")
+        assert child_head[0] == 1
+        creation = store.read("child", limit=1).records[0].record
+        workspace = ContentRef.from_dict(creation.payload["workspace"])
+
+    owner_dsn = owner._conninfo
+    with (
+        psycopg.connect(dsn, autocommit=True) as tenant,
+        psycopg.connect(publication_authority["journal_dsn"], autocommit=True) as journal,
+    ):
+        snapshot = _restore_journal_snapshot(journal, identity=objects.journal.identity, tenant_id=TENANT)
+        child = next(entry for entry in snapshot.key_intents if entry.intent.session_id == "child")
+        parent = next(entry for entry in snapshot.key_intents if entry.intent.session_id == "parent")
+        assert child.intent.key_id != parent.intent.key_id
+        assert (child.intent.admission_root_id, child.intent.admission_id) == ("parent", admission_id)
+        wrong_plan = replace(child, intent=replace(child.intent, admission_id=_child_admission_id("unrelated-plan")))
+        with pytest.raises(ContentUnavailable, match="does not match its signed admission"):
+            owner._restore_object_evidence(
+                tenant,
+                objects=objects,
+                provider=provider,
+                snapshot=replace(snapshot, key_intents=(parent, wrong_plan)),
+                verifier=verifier,
+                deadline_ns=monotonic_ns() + 20_000_000_000,
+                check_fence=isolated_host,
+            )
+
+        ticket = owner._drain_s3_for_reopen(
+            objects=objects, key_provider=provider, register=register, active=active, check_host_fence=isolated_host
+        )
+        baseline = sign(
+            owner._s3_reopen_baseline(
+                objects=objects,
+                key_provider=provider,
+                register=register,
+                ticket=ticket,
+                tenant_connection=tenant,
+                journal_connection=journal,
+                verifier=verifier,
+                deadline_ns=monotonic_ns() + 25_000_000_000,
+                check_host_fence=isolated_host,
+            )
+        )
+        owner.connection.close()
+        with (
+            PostgresStore.schema_admin_standalone(owner_dsn) as successor,
+            closing(LocalKeyProvider(b"p" * 32, state_path=provider._state_path)) as reopened_provider,
+        ):
+            reopened_objects, _ = successor._reopen_s3_content(
+                journal=objects.journal,
+                transport=transport,
+                bucket=bucket,
+                key_provider=reopened_provider,
+                allocation_policy=(publication_authority["issuer_path"], publication_authority["policy"]),
+                register=register,
+                baseline=baseline,
+                manifest=sign(replace(baseline, target_id=successor._s3_publication_target_id())),
+                tenant_connection=tenant,
+                journal_connection=journal,
+                verifier=verifier,
+                deadline_ns=monotonic_ns() + 25_000_000_000,
+                check_host_fence=isolated_host,
+            )
+            with (
+                PostgresStore.s3_tenant_standalone(dsn, objects=reopened_objects, key_provider=reopened_provider) as reopened,
+                closing(SessionDriver(store=reopened)) as driver,
+            ):
+                reopened.configure_input_admission(verifier)
+                assert reopened.verify_ledger("child", expected_head=child_head) == child_head
+                assert driver.read_record_content("child", 1, workspace, slot=SESSION_WORKSPACE) == "/child"

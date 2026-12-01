@@ -26,7 +26,7 @@ from vv_agent.kernel._content import (
 )
 from vv_agent.kernel._content_sql import _content_columns_prefixed, _content_from_row, _decrypt_verified_content, _key_from_row
 from vv_agent.kernel._content_store import ContentState, SessionKeyState
-from vv_agent.kernel._external_content import _PostgresObjectContent
+from vv_agent.kernel._external_content import _child_admission_id, _PostgresObjectContent
 from vv_agent.kernel._postgres import CLOCK as CLOCK
 from vv_agent.kernel._postgres import DDL as DDL
 from vv_agent.kernel._postgres import (
@@ -40,6 +40,7 @@ from vv_agent.kernel._postgres import (
 from vv_agent.kernel._postgres import PostgresStore as CorePostgresStore
 from vv_agent.kernel._postgres import _connection_conninfo as _connection_conninfo
 from vv_agent.kernel._sql import LedgerIntegrityError, _level
+from vv_agent.kernel._state import _child_admission_plan_id
 
 from ._postgres_allocation_journal import PostgresAllocationJournal, _restore_journal_snapshot
 from ._restore_generation import _RestoreEvidence, _RestoreManifest
@@ -326,6 +327,8 @@ class PostgresStore(CorePostgresStore, SQLStore):
                 "SELECT session_id,key_id,provider_id,state FROM sk_session_key WHERE tenant_id=%s",
                 (tenant_id,),
             )
+            store.configure_input_admission(verifier)
+            admissions = store._restore_key_admissions({session_id for session_id, *_ in sql_keys})
             rows = store._rows(
                 f"SELECT c.session_id,{_content_columns_prefixed('c')},"
                 "k.key_id,k.provider_id,k.wrapped_key,k.state,s.deletion_state,"
@@ -353,13 +356,13 @@ class PostgresStore(CorePostgresStore, SQLStore):
                 entry.journal_id != journal.journal_id
                 or intent.provider_instance_id != objects.provider_instance_id
                 or intent.tenant_id != tenant_id
-                or intent.session_id != intent.admission_root_id
-                or intent.admission_id != "session/create"
                 or not intent.key_id.startswith(objects._key_prefix())
             ):
                 raise ContentUnavailable("restore journal exact key has an inconsistent owner")
             if entry.state == "retired" and provider_receipts.get(intent.key_id) == (intent, entry.evidence_id):
                 continue
+            if admissions.get(intent.session_id) != (intent.admission_root_id, intent.admission_id):
+                raise ContentUnavailable("restore exact key does not match its signed admission")
             if entry.state != "allocating" or intent.key_id in provider_receipts or intent.session_id in erasures:
                 raise ContentUnavailable("restore journal exact key retirement is unresolved")
             live_keys.add((intent.session_id, intent.key_id, provider.provider_id, SessionKeyState.ACTIVE.value))
@@ -374,10 +377,11 @@ class PostgresStore(CorePostgresStore, SQLStore):
         for session_id, *content_and_key, lifecycle, linked in rows:
             ref, state, nonce, inline, locator = _content_from_row(tuple(content_and_key[:-4]))
             owner = expected.pop(locator, None) if locator is not None else None
+            intent = provider_receipts.get(ref.key_id)
             if (
-                owner is None
-                or (owner.session_id, owner.content_id, owner.provider_instance_id, owner.key_id)
-                != (session_id, ref.content_id, objects.provider_instance_id, ref.key_id)
+                intent is None
+                or intent[0].session_id != session_id
+                or owner != objects._owner(intent[0], ref.content_id)
                 or lifecycle != "live"
                 or state is not ContentState.LIVE
                 or inline is not None
@@ -421,6 +425,43 @@ class PostgresStore(CorePostgresStore, SQLStore):
             ]
         )
         return objects_digest, provider_digest
+
+    def _restore_key_admissions(self, sessions: set[str]) -> dict[str, tuple[str, str]]:
+        """Derive each live exact-key owner from authenticated creation and parent membership."""
+        parent_links = {
+            session_id: (parent_id, operation_id)
+            for session_id, parent_id, operation_id in self._rows(
+                "SELECT session_id,parent_session_id,parent_operation_id FROM sk_session WHERE tenant_id=%s",
+                (self.tenant_id,),
+            )
+        }
+        if not sessions.issubset(parent_links):
+            raise ContentUnavailable("restore exact key has no primary session")
+        prefixes = {
+            session_id: self._prefix(session_id, self._head(session_id), require_worker=False) for session_id in sorted(sessions)
+        }
+        admissions = {}
+        for session_id, prefix in prefixes.items():
+            parent_id, operation_id = parent_links[session_id]
+            created = prefix.records[0].record
+            if created.kind != "session_created" or (
+                created._payload["parent_session_id"],
+                created._payload["parent_operation_id"],
+            ) != (parent_id, operation_id):
+                raise ContentUnavailable("restore exact key owner does not match its signed creation")
+            if parent_id is None:
+                admissions[session_id] = (session_id, "session/create")
+                continue
+            parent = prefixes.get(parent_id)
+            plan = (
+                _child_admission_plan_id(parent.reducer.snapshot(), session_id, operation_id)
+                if parent is not None and isinstance(operation_id, str)
+                else None
+            )
+            if plan is None:
+                raise ContentUnavailable("restore external child has no unique signed parent admission")
+            admissions[session_id] = (parent_id, _child_admission_id(plan))
+        return admissions
 
     def provision_s3_content(
         self,
