@@ -40,6 +40,7 @@ from vv_agent.kernel._content import (
 )
 from vv_agent.kernel._postgres import SCHEMA_TABLES as POSTGRES_SCHEMA_TABLES
 from vv_agent.kernel._records import InboxItem, SessionSpec
+from vv_agent.kernel._requirements import SessionRequirements
 from vv_agent.kernel._sql import LedgerIntegrityError, SessionNotLive, SQLStore
 from vv_agent.kernel._sqlite import SCHEMA_TABLES as SQLITE_SCHEMA_TABLES
 from vv_agent.kernel._store import Conflict, SessionStore
@@ -308,6 +309,55 @@ def test_retention_pages_keep_activity_references_and_tenant_boundary(retention_
         ("01-expired",)
     ]
     assert other_store.read("01-expired").records
+
+
+@pytest.mark.persistent_store
+def test_retention_page_skips_above_reader_level_without_advancing_consumer(retention_store):
+    store = retention_store
+    store._rows("UPDATE sk_settings SET write_level=2 WHERE singleton=1")
+    bootstrap = SessionRequirements.normalized(level=2, handler_version="1", capabilities=())
+
+    def level_two(content: ContentSessionWriter) -> SessionSpec:
+        principal, _ = content.service_principal("retention-fixture")
+        return SessionSpec(
+            content.session_id,
+            principal,
+            content.put_json("/fixture").to_dict(),
+            attributes={"seed": {"messages": [], "shared_state": {}}},
+            feature_level=2,
+            bootstrap=bootstrap,
+        )
+
+    for session_id, consumers in (("01-level-two", ()), ("03-unacked", ("events",))):
+        with store.atomic() as tx:
+            writer = SessionContentWriter.bind(tx, tenant_id=TENANT, session_id=session_id)
+            writer.create_session(level_two, consumers=consumers)
+
+    create_fixture_session(store, "02-level-one", consumers=())
+    _age_retention_sessions(store)
+    create_fixture_session(store, "retention-authority", consumers=(), subject_id="retention-service")
+    actor = Principal.from_dict(store.read("retention-authority").records[0].record.payload["principal"])
+    deletion = SessionDeletionStore(store, durable_content_store(store))
+    sweep = partial(deletion.forget_expired_sessions, TENANT, retention_days=1, actor=actor, authorize=lambda *_: True, limit=3)
+
+    store.configure_reader(level=1)
+    receipts, after = sweep()
+    assert [receipt.session_id for receipt in receipts] == ["02-level-one"]
+    assert after == "03-unacked"
+    assert sweep(after=after) == ((), None)
+    assert store._rows("SELECT session_id FROM sk_session WHERE tenant_id=%s AND deletion_state='forgotten'", (TENANT,)) == [
+        ("02-level-one",)
+    ]
+
+    store.configure_reader(level=2)
+    receipts, after = sweep()
+    assert [receipt.session_id for receipt in receipts] == ["01-level-two"]
+    assert after is None
+    assert store._rows(
+        "SELECT c.last_seq,s.deletion_state FROM sk_consumer c JOIN sk_session s "
+        "ON (c.tenant_id,c.session_id)=(s.tenant_id,s.session_id) WHERE c.tenant_id=%s AND c.session_id='03-unacked'",
+        (TENANT,),
+    ) == [(0, "live")]
 
 
 class _ForkInterrupted(BaseException):

@@ -978,6 +978,7 @@ class SessionDeletionStore:
             """
             SELECT s.session_id FROM sk_session s
             WHERE s.tenant_id=%s AND s.session_id=%s AND s.parent_session_id IS NULL
+              AND s.level<=%s
               AND s.lease_owner IS NULL AND s.active_turn_id IS NULL AND s.next_drive_ms IS NULL
               AND s.phase IN ('idle','closed') AND s.created_ms<=%s
               AND NOT EXISTS (SELECT 1 FROM sk_session c WHERE c.tenant_id=s.tenant_id AND c.parent_session_id=s.session_id)
@@ -988,7 +989,7 @@ class SessionDeletionStore:
               AND NOT EXISTS (SELECT 1 FROM sk_inbox i WHERE i.tenant_id=s.tenant_id AND i.session_id=s.session_id
                   AND (i.consumed_seq IS NULL OR i.received_ms>%s))
             """,
-            (*args, cutoff, cutoff, cutoff),
+            (*args, scoped.reader_level, cutoff, cutoff, cutoff),
         )
         if not rows:
             return False
