@@ -90,7 +90,7 @@ def test_registered_rustfs_public_child_uses_the_signed_parent_admission(enrolle
             if entry.owner is not None and entry.owner.session_id == child_id
         ]
         assert allocations
-        assert all(entry.put_confirmed and entry.owner.admission_id == owner for entry in allocations)
+        assert all(entry.put_confirmed and entry.owner is not None and entry.owner.admission_id == owner for entry in allocations)
         (delivery,) = [
             record._payload["input"]
             for record in store.read_state(parent_id)[0].applied_inputs.values()
