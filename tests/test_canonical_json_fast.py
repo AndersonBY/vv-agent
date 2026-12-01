@@ -122,6 +122,15 @@ def test_every_control_escape_del_separators_and_astral_values():
     assert "\u2028\u2029😀".encode() in canonical_json_bytes(value)
 
 
+@pytest.mark.parametrize("number", [0.0001, -0.6, 0.75, 1.2345678901234567, 1234567890.25, 1e30])
+def test_stdlib_compatible_floats_match_jcs_in_nested_values(number):
+    value = {"settings": [{"threshold": number}], "text": "déjà vu"}
+    reference = _jcs_encode(value).encode("utf-8")
+    assert _stdlib_compatible(value)
+    assert json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8") == reference
+    assert canonical_json_bytes(value) == reference
+
+
 @pytest.mark.parametrize("value", [0.0, -0.0, 1e-7, {"😀": 1, "\ue000": 2}, UserDict({"a": 1}), 2**100, -(2**100)])
 def test_ineligible_values_use_reference_encoding_or_rejection(value):
     assert not _stdlib_compatible(value)
