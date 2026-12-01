@@ -14,7 +14,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from vv_agent.kernel._content import ContentCleanupUnavailable, ContentRef, ContentUnavailable, KeyUnavailable, Principal
-from vv_agent.kernel._content_runtime import SessionContentWriter
+from vv_agent.kernel._content_runtime import ContentRuntimeUnavailable, SessionContentWriter, content_runtime_binding_for
 from vv_agent.session import _sqlite_allocation_journal
 from vv_agent.session._s3_transport import _S3Request, _S3TransportTimeout
 from vv_agent.session._sqlite_allocation_journal import SQLiteAllocationJournal
@@ -23,7 +23,7 @@ from vv_agent.session.content_store import LocalKeyProvider
 from vv_agent.session.deletion import SessionDeletionStore
 from vv_agent.session.ledger import Ed25519LedgerSigner
 from vv_agent.session.records import InboxItem
-from vv_agent.session.s3_content import CiphertextTemporarilyUnavailable, S3CiphertextStore, S3ProcessTransport
+from vv_agent.session.s3_content import CiphertextTemporarilyUnavailable, S3ProcessTransport
 from vv_agent.session.sqlite import SQLiteContentStore, SQLiteStore
 from vv_agent.session.store import Conflict
 from vv_agent.session.surfaces import SessionDriver
@@ -77,7 +77,7 @@ class _ObjectRequestCut:
 
 
 @pytest.fixture
-def object_sqlite(tmp_path, monkeypatch):
+def object_sqlite(tmp_path, monkeypatch, request):
     port = os.environ.get("VV_AGENT_TEST_LOOPBACK_RUSTFS_PORT")
     if port is None:
         pytest.skip("a disposable loopback RustFS server is required")
@@ -87,6 +87,10 @@ def object_sqlite(tmp_path, monkeypatch):
     factory = partial(_client, endpoint, os.environ["VV_AGENT_TEST_RUSTFS_ACCESS"], os.environ["VV_AGENT_TEST_RUSTFS_SECRET"])
     bucket = f"w2d-sqlite-erase-{uuid4().hex}"
     journal_path = tmp_path / "allocation.sqlite"
+    issuer_path = None
+    if getattr(request, "param", False):
+        issuer_path = tmp_path / "authority" / "issuer.sqlite"
+        issuer_path.parent.mkdir(mode=0o700)
     with (
         closing(factory()) as inspector,
         S3ProcessTransport(factory, endpoint_url=endpoint) as transport,
@@ -103,11 +107,14 @@ def object_sqlite(tmp_path, monkeypatch):
                 transport=cut,
                 key_provider=provider,
                 provision=True,
+                allocation_issuer_path=issuer_path,
             ) as store:
                 signer = Ed25519LedgerSigner("deletion-fixture", Ed25519PrivateKey.generate())
                 store.configure_input_admission(signer)
                 journal = SQLiteAllocationJournal.open(journal_path)
-                objects = S3CiphertextStore(cut, bucket=bucket, journal=journal)
+                binding = content_runtime_binding_for(store)
+                assert binding is not None and binding._object_content is not None
+                objects = binding._object_content.objects
                 with closing(SessionDriver(store=store)) as driver:
                     yield store, driver, provider, journal, objects, cut
         finally:
@@ -255,6 +262,97 @@ def _assert_pending(store, deletion, operation, actor) -> None:
         # Pending purge tombstones are authenticated on every retry.
         with pytest.raises(Conflict, match="still pending"):
             deletion.verify_tombstones("default", "root")
+
+
+@pytest.mark.parametrize("object_sqlite", [True], ids=["independent-issuer"], indirect=True)
+def test_rustfs_issued_addresses_survive_restart_and_keep_unconfirmed_put_pending(object_sqlite, tmp_path, monkeypatch):
+    store, driver, provider, journal, objects, cut = object_sqlite
+    driver.create("root", "/outside")
+    driver.create("neighbor", "/neighbor")
+    original = journal.scoped_allocations("default", ("root",))
+    assert original and all(item.put_confirmed for item in original)
+    root = store.read("root", limit=1).records[0].record
+    actor = Principal.from_dict(root.payload["principal"])
+
+    link = SessionContentWriter.link_input
+
+    def fail_after_link(*args, **kwargs):
+        link(*args, **kwargs)
+        raise ValueError("cut after content publication")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(SessionContentWriter, "link_input", fail_after_link)
+        with pytest.raises(ValueError, match="cut after content publication"):
+            driver.push("root", InboxItem("rollback", "user", {"content": "acknowledged ciphertext"}))
+
+    (orphan,) = set(journal.scoped_allocations("default", ("root",))) - set(original)
+    assert orphan.owner is not None and orphan.put_confirmed
+    assert not store._rows("SELECT 1 FROM sk_content WHERE content_id=%s", (orphan.owner.content_id,))
+    cut.lose_ciphertext_ack = True
+    with pytest.raises(CiphertextTemporarilyUnavailable):
+        driver.push("root", InboxItem("lost", "user", {"content": "unconfirmed ciphertext"}))
+    cut.lose_ciphertext_ack = False
+    (uncertain,) = set(journal.scoped_allocations("default", ("root",))) - {*original, orphan}
+    assert uncertain.owner is not None and not uncertain.put_confirmed
+    assert not store._rows("SELECT 1 FROM sk_inbox WHERE session_id='root'")
+
+    deletion = SessionDeletionStore(store, SQLiteContentStore(store, provider))
+    _assert_pending(store, deletion, "forget", actor)
+    pending = store._tombstone("root")
+    claim = journal.claim_bound(orphan)
+    assert claim is not None and claim.put_confirmed
+    cut.lose_delete_ack = True
+    with pytest.raises(ContentCleanupUnavailable, match="deletion did not confirm success"):
+        objects.delete_claimed(claim, check_fence=lambda: None)
+    cut.lose_delete_ack = False
+    _, bucket, prefix = objects._storage_identity
+    probe = _S3Request("get_object", bucket, prefix + orphan.allocation_id.hex(), ciphertext_size=20)
+    assert cut.transport.execute(probe, deadline_ns=_deadline()).error == "missing"
+
+    cut.transport.close()
+    cut.transport.start()
+    with (
+        pytest.raises(ContentRuntimeUnavailable, match="binding does not match"),
+        SQLiteStore.s3_standalone(
+            store.path,
+            journal_path=tmp_path / "allocation.sqlite",
+            namespace="deletion",
+            bucket=bucket,
+            transport=cut,
+            key_provider=provider,
+        ),
+    ):
+        pytest.fail("an issuer-enrolled installation opened without its issuer")
+    with (
+        closing(LocalKeyProvider(b"s" * 32, state_path=tmp_path / "provider.sqlite")) as reopened_provider,
+        SQLiteStore.s3_standalone(
+            store.path,
+            journal_path=tmp_path / "allocation.sqlite",
+            namespace="deletion",
+            bucket=bucket,
+            transport=cut,
+            key_provider=reopened_provider,
+            allocation_issuer_path=tmp_path / "authority" / "issuer.sqlite",
+        ) as reopened,
+    ):
+        reopened.configure_input_admission(store._input_admission_policy()[2])
+        restarted_deletion = SessionDeletionStore(reopened, SQLiteContentStore(reopened, reopened_provider))
+        _assert_pending(reopened, restarted_deletion, "forget", actor)
+        assert reopened._tombstone("root") == pending
+        assert journal.get(uncertain.allocation_id) == uncertain
+        assert journal.get(claim.allocation_id) == claim
+
+        before = set(journal.scoped_allocations("default", ("neighbor",)))
+        with closing(SessionDriver(store=reopened)) as restarted:
+            neighbor = reopened.read("neighbor", limit=1).records[0].record
+            workspace = ContentRef.from_dict(neighbor.payload["workspace"])
+            assert restarted.read_record_content("neighbor", 1, workspace, slot=SESSION_WORKSPACE) == "/neighbor"
+            restarted.push("neighbor", InboxItem("new", "user", {"content": "fresh ciphertext"}))
+        (new,) = set(journal.scoped_allocations("default", ("neighbor",))) - before
+        assert new.put_confirmed
+        assert new.allocation_id[:24] == uncertain.allocation_id[:24]
+        assert new.allocation_id > uncertain.allocation_id > orphan.allocation_id
+        assert cut.transport.execute(probe, deadline_ns=_deadline()).error == "missing"
 
 
 @pytest.mark.parametrize("operation", ["forget", "purge"])

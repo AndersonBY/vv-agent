@@ -15,10 +15,11 @@ from vv_agent.kernel._sqlite import DEFAULT_BUSY_TIMEOUT_MS, DEFAULT_HEARTBEAT_B
 from vv_agent.kernel._sqlite import SQLiteStore as CoreSQLiteStore
 
 from ._s3_transport import _S3Transport
+from ._sqlite_allocation_issuer import _SQLiteAllocationIssuer
 from ._sqlite_allocation_journal import SQLiteAllocationJournal
 from .content_store import AESGCMCipher, LocalKeyProvider
 from .reducer import Fold
-from .s3_content import S3CiphertextStore
+from .s3_content import S3CiphertextStore, _allocation_root
 from .sql import SQLStore
 from .timing import Clock, SystemClock
 
@@ -83,9 +84,16 @@ class SQLiteStore(CoreSQLiteStore, SQLStore):
         key_provider: LocalKeyProvider,
         provision: bool = False,
         clock: Clock | None = None,
+        allocation_issuer_path: Path | None = None,
     ) -> Iterator[SQLiteStore]:
         """Open a local development S1 store with an explicit ciphertext backend."""
         from vv_agent.kernel._content_runtime import bind_content_runtime
+
+        if allocation_issuer_path is not None:
+            issuer_directory = allocation_issuer_path.resolve().parent
+            data_paths = (Path(path), journal_path, key_provider._state_path)
+            if any(data_path.resolve().is_relative_to(issuer_directory) for data_path in data_paths):
+                raise ContentUnavailable("allocation issuer requires a separate state directory")
 
         with cls.standalone(path, clock=clock) as store:
             store.install_schema()
@@ -101,9 +109,17 @@ class SQLiteStore(CoreSQLiteStore, SQLStore):
                 provider_id = key_provider._exact_key_provider_instance_id()
             if journal.identity.namespace != namespace or journal.identity.database_id != placement[0]:
                 raise ContentUnavailable("external content journal belongs to a different SQLite installation")
+            issuer = None
+            if allocation_issuer_path is not None:
+                issuer = _SQLiteAllocationIssuer(
+                    allocation_issuer_path,
+                    journal.identity,
+                    (transport.endpoint_url, bucket, _allocation_root(namespace)),
+                    provision=provision,
+                )
             objects = _SQLiteObjectContent(
                 journal,
-                S3CiphertextStore(transport, bucket=bucket, journal=journal),
+                S3CiphertextStore(transport, bucket=bucket, journal=journal, _issuer=issuer),
                 provider_id,
                 rollback_key_provider=key_provider if type(key_provider) is LocalKeyProvider else None,
             )

@@ -131,7 +131,7 @@ def _check_owner_only(path: Path, *, directory: bool = False) -> None:
     info = path.lstat()
     matches_type = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
     if not matches_type or info.st_uid != os.geteuid() or info.st_mode & 0o077:
-        raise ContentUnavailable("allocation journal requires owner-only storage")
+        raise ContentUnavailable("external content requires owner-only storage")
 
 
 class SQLiteAllocationJournal:

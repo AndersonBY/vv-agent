@@ -843,6 +843,28 @@ publishes no locator. The journal retains the original allocation for reconcilia
 The private SQLite allocation journal uses version 5. Version 4 sidecars require
 a fresh development installation. An old bound row carries no PUT confirmation.
 
+For a fresh installation, set `allocation_issuer_path` to an owner-only
+directory's unused SQLite file to opt in to non-reusing S3 allocation addresses.
+Put the directory outside the primary, journal, key provider and object
+backup and restore domains. Preserve the original live issuer state on restart.
+Provisioning binds its identity to the primary, journal, endpoint, bucket and
+namespace and gives the installation a dedicated allocation prefix. Reopen
+with the original issuer path. The issuer durably increments its address
+counter before reserving an object and consumes the marker and ciphertext
+send grants before their respective transport dispatches. After a newer address
+is issued, unused grants for the earlier address expire. A consumed grant
+stays consumed across restart, including when the provider reply is lost.
+An exhausted counter rejects issuance. The issuer stores no session owner data.
+
+Use a direct `S3ProcessTransport` with one SDK attempt, dedicated publisher
+credentials and an endpoint that excludes intermediary retries. Keep the
+credentials and transport private to the trusted publisher. Provider-side
+exclusion of alternate writers and independently current inventory are
+still required before completing deletion. Advancing the issuer cannot settle
+an in-flight PUT. A lost ciphertext acknowledgment retains its exact journal
+allocation, and SQLite forget and purge remain pending. See the
+[issuer integration case](../tests/session/test_sqlite_s3_deletion.py).
+
 Managed local workers can drive root sessions. After a process exits, a
 replacement host worker can open the same current installation with the
 original key authority, supply a compatible trusted runtime, and resume a root

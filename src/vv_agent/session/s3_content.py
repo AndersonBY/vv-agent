@@ -22,6 +22,7 @@ from vv_agent.kernel._external_content import _ObjectCallBudget
 
 from ._s3_transport import _disable_region_redirect as _disable_region_redirect
 from ._s3_transport import _S3ProcessTransport, _S3Reply, _S3Request, _S3Transport, _S3TransportError, _S3TransportTimeout
+from ._sqlite_allocation_issuer import _SQLiteAllocationIssuer
 
 _OPERATION_NS = 5_000_000_000
 _LOCATOR_VERSION = b"\x01"
@@ -33,6 +34,10 @@ S3ProcessTransport = _S3ProcessTransport
 
 def _valid_etag(etag: str | None) -> bool:
     return etag is not None and etag != '"*"' and _STRONG_ETAG.fullmatch(etag) is not None
+
+
+def _allocation_root(namespace: str) -> str:
+    return f"vv-agent-s1/{sha256(namespace.encode()).hexdigest()}/"
 
 
 class CiphertextTemporarilyUnavailable(KeyUnavailable):
@@ -70,14 +75,18 @@ class S3CiphertextStore:
         bucket: str,
         journal: _ObjectJournal,
         monotonic_ns: Callable[[], int] = time.monotonic_ns,
+        _issuer: _SQLiteAllocationIssuer | None = None,
     ) -> None:
         if not bucket:
             raise ValueError("S3 ciphertext bucket is required")
         self._transport = transport
         self._bucket = bucket
-        namespace = sha256(journal.identity.namespace.encode()).hexdigest()
-        self._prefix = f"vv-agent-s1/{namespace}/alloc/"
+        self._prefix = _allocation_root(journal.identity.namespace)
+        if _issuer is not None:
+            self._prefix += f"{_issuer.identity}/"
+        self._prefix += "alloc/"
         self._journal = journal
+        self._issuer = _issuer
         self._monotonic_ns = monotonic_ns
         self._require_unversioned(time.monotonic_ns() + _OPERATION_NS)
 
@@ -178,7 +187,11 @@ class S3CiphertextStore:
         transport_deadline_ns = self._transport_deadline(deadline_ns, clock_ns)
         self._require_before_transport_deadline(transport_deadline_ns)
         check_fence()
-        allocation_id = secrets.token_bytes(32)
+        issuer = self._issuer
+        try:
+            allocation_id = secrets.token_bytes(32) if issuer is None else issuer.issue()
+        except ContentUnavailable:
+            raise CiphertextTemporarilyUnavailable("external ciphertext address issuer is unavailable") from None
         marker = secrets.token_bytes(_MARKER_BYTES)
         key = self._key(allocation_id)
         try:
@@ -194,6 +207,14 @@ class S3CiphertextStore:
         def authorize() -> int:
             nonlocal pin_deadline_ns, transport_deadline_ns
             pin_deadline_ns = self._confirm_live_pin(expected, check_fence, pin_deadline_ns)
+            if issuer is not None:
+                try:
+                    issuer.consume_send(allocation_id, ciphertext=expected.owner is not None)
+                except ContentUnavailable:
+                    raise CiphertextTemporarilyUnavailable(
+                        "external ciphertext send grant is unavailable", may_have_dispatched=False
+                    ) from None
+                check_fence()
             transport_deadline_ns = min(
                 transport_deadline_ns,
                 self._transport_deadline(pin_deadline_ns, self._monotonic_ns),
@@ -340,6 +361,8 @@ class S3CiphertextStore:
         The caller must fence the current inventory and exclude any write route
         that can remove or overwrite the retirement value.
         """
+        if self._issuer is not None:
+            raise ContentCleanupUnavailable("external ciphertext replacement requires separate storage authority")
         transport_deadline_ns = self._transport_deadline(deadline_ns, clock_ns)
         self._require_cleanup_claim(claim, check_fence)
         if not _valid_etag(claim.reservation_etag):
