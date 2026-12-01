@@ -886,7 +886,7 @@ class SessionDriver:
         if requirements.level > level:
             raise UnsupportedFeatureLevel(f"session feature level {requirements.level} exceeds worker feature level {level}")
         if requirements.level >= 2 and requirements.handler_version not in {None, handler_version}:
-            raise Conflict("session bootstrap handler_version does not match RunHandle")
+            raise Conflict("session requirements handler_version does not match RunHandle")
         missing = set(requirements.capabilities).difference(capabilities)
         if missing:
             raise UnsupportedWorkerCapabilities(
@@ -2778,7 +2778,7 @@ class SessionDriver:
                     def submission() -> None:
                         routing, snapshot = self._draft_resume_snapshot(sid)
                         if sid not in self._runtimes:
-                            self._runtimes[sid] = self._static_registration(
+                            registration = self._static_registration(
                                 sid,
                                 agent,
                                 config,
@@ -2788,6 +2788,7 @@ class SessionDriver:
                                 resume_requirements=routing.requirements,
                                 snapshot=snapshot,
                             )
+                            self._runtimes.setdefault(sid, registration)
 
             handle = RunHandle(self, sid, tid, None, consumer, handler_version=selected_handler)
             handle._pending_submission = submission

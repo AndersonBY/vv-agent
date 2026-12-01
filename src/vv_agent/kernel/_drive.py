@@ -241,6 +241,7 @@ def drive_core(
             _set_key_unavailable(runtime, False)
             try:
                 progressed = driver.step()
+                # Consuming an input can restore the bootstrap route without ending a turn.
                 if callable(draft_handoff) and draft_handoff():
                     break
                 if not progressed:
