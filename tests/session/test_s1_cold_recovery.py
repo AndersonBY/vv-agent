@@ -25,7 +25,7 @@ from vv_agent.session import _driver_recovery
 from vv_agent.session.kernel import _Driver as SessionDriver
 from vv_agent.session.kernel import drive
 from vv_agent.session.projection import hydrate_record_payload, hydration_for_session_store
-from vv_agent.session.records import InboxItem
+from vv_agent.session.records import InboxItem, digest
 from vv_agent.session.runtime import Runtime
 from vv_agent.types import LLMResponse, ToolCall
 from vv_agent.workspace import MemoryWorkspaceBackend
@@ -40,7 +40,7 @@ from .helpers import (
     record,
     wrap_fixture_store,
 )
-from .test_compaction import tool_history
+from .test_compaction import SUMMARY, tool_history
 
 SID = "s"
 WORKSPACE = Path("/workspace")
@@ -191,8 +191,79 @@ def test_closed_receipt_projection_matches_full_recovery_on_one_signed_prefix(da
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("post_receipt_commit", [False, True])
-def test_closed_receipt_projection_reads_an_earlier_real_model_turn(database, store_backend, monkeypatch, post_receipt_commit):
+@pytest.mark.parametrize("input_kind", ["steer", "compaction"])
+def test_resume_receipt_with_an_applied_active_input(database, store_backend, monkeypatch, input_kind):
+    del store_backend
+    assert isinstance(database, str)
+
+    def selected(store, steps, **kwargs):
+        runtime = benchmark._benchmark_runtime(database, steps, content_reader=fixture_content_reader(store, SID), **kwargs)
+        runtime.memory_manager = MemoryManager(keep_recent_messages=1)
+        return runtime
+
+    with benchmark._open_store(database, install_schema=True) as store:
+        create_fixture_session(store, SID)
+        push_fixture_input(store, SID, InboxItem("initial", "user", {"content": "first question"}))
+        drive(store, SID, runtime=selected(store, [LLMResponse("first answer " * 250)]))
+        push_fixture_input(store, SID, InboxItem("next", "user", {"content": "second question"}))
+
+        def cut_after_receipt(point, record):
+            if point != "after_commit" or record is None:
+                return
+            if record.kind == "op_planned":
+                request = {"metadata": {"request_compaction": True}, "app_server_compaction": {}}
+                item = (
+                    InboxItem("active", "steer", {"content": "clarification"})
+                    if input_kind == "steer"
+                    else InboxItem("active", "user", {"content": request})
+                )
+                push_fixture_input(store, SID, item)
+            if record.kind == "op_completed":
+                raise benchmark.ReceiptCut
+
+        with pytest.raises(benchmark.ReceiptCut):
+            drive(store, SID, runtime=selected(store, [LLMResponse("second answer")], hook=cut_after_receipt))
+        state, prefix, _ = store.read_state(SID)
+        head = store.verify_ledger(SID)
+        assert state.active_turn_id is not None
+        active = state.applied_inputs["active"]
+        assert active.turn_id == state.active_turn_id
+        assert active._payload["disposition"] == ("queued" if input_kind == "compaction" else "applied")
+        assert prefix[-1].record.kind == "op_completed"
+
+    select_archive = SessionDriver._archived_receipt_prefix
+
+    def no_archive(driver, hydration):
+        archived = select_archive(driver, hydration)
+        assert not archived, [row.record.kind for row in archived]
+        return archived
+
+    def resume(request):
+        assert any("first answer" in message.content for message in request.messages)
+        if input_kind == "compaction":
+            assert request.metadata["purpose"] == "compaction"
+            return LLMResponse(SUMMARY)
+        assert request.metadata["purpose"] == "primary"
+        assert any(message.content == "clarification" for message in request.messages)
+        return LLMResponse("final answer")
+
+    with benchmark._open_store(database) as store:
+        monkeypatch.setattr(SessionDriver, "_archived_receipt_prefix", no_archive)
+        runtime = selected(store, [resume])
+        drive(store, SID, runtime=runtime, expected_head=head)
+        state, rows, _ = store.read_state(SID)
+        assert state.active_turn_id is None
+        assert not runtime.llm.steps
+        assert rows[: len(prefix)] == prefix
+        terminal = hydrate_record_payload(rows[-1], hydration_for_session_store(store, SID))
+        assert terminal["status"] == "completed"
+        assert terminal["result"] == ("second answer" if input_kind == "compaction" else "final answer")
+        assert sum(row.record.kind == "context_compacted" for row in rows) == (input_kind == "compaction")
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("resume_action", ["finish", "post-receipt-commit", "context-boundary"])
+def test_closed_receipt_projection_reads_an_earlier_real_model_turn(database, store_backend, monkeypatch, resume_action):
     del store_backend
     assert isinstance(database, str)
     with benchmark._open_store(database, install_schema=True) as store:
@@ -213,7 +284,7 @@ def test_closed_receipt_projection_reads_an_earlier_real_model_turn(database, st
         with pytest.raises(benchmark.ReceiptCut):
             drive(store, SID, runtime=runtime)
 
-        if post_receipt_commit:
+        if resume_action == "post-receipt-commit":
             active_turn_id = store.read_state(SID)[0].active_turn_id
             append_fixture_records(
                 store,
@@ -240,6 +311,20 @@ def test_closed_receipt_projection_reads_an_earlier_real_model_turn(database, st
             ref = receipt._payload["result"]
             assert declared_content_ref(ref) is not None
             assert driver.hydrate_record_field(receipt, "result", ref)["content"] == "first answer"
+            if resume_action == "context-boundary":
+                messages = [message.to_dict() for message in driver.transcript()]
+                driver.commit(
+                    [
+                        driver.boundary_record(
+                            "before_memory",
+                            "recovered-context",
+                            {"messages": messages, "shared_state": {}},
+                            source_digest=digest(messages),
+                        )
+                    ],
+                    guarded=True,
+                )
+                return True
         return run_step(driver)
 
     with benchmark._open_store(database) as store:
@@ -248,7 +333,8 @@ def test_closed_receipt_projection_reads_an_earlier_real_model_turn(database, st
         benchmark._drive_only(store, database)
         state, rows, _ = store.read_state(SID)
         assert state.active_turn_id is None
-        assert ("op_completed" in selected) is not post_receipt_commit
+        assert ("op_completed" in selected) == (resume_action != "post-receipt-commit")
+        assert sum(row.record.kind == "boundary_recorded" for row in rows) == (resume_action == "context-boundary")
         assert hydrate_record_payload(rows[-1], hydration_for_session_store(store, SID))["result"] == "second answer"
 
 

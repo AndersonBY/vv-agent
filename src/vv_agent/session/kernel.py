@@ -30,6 +30,7 @@ from vv_agent.kernel._budget_values import BudgetUnavailableReason
 from vv_agent.kernel._cancellation import Cancellation
 from vv_agent.kernel._content import SESSION_ATTRIBUTES, ContentRef, KeyUnavailable, SessionHead
 from vv_agent.kernel._content_publication import _REFERENCE_DIGESTS
+from vv_agent.kernel._content_runtime import _uses_postgres_objects, _uses_sqlite_objects
 from vv_agent.kernel._driver import CoreDriver
 from vv_agent.kernel._driver_planning import ProviderAvailable, _PlanningStopIteration
 from vv_agent.kernel._execution_values import SubTaskOutcome
@@ -237,7 +238,9 @@ class _Driver(CoreDriver):
         self._require_executable_records(records)
         super().extend(records)
         if records:
-            if self._active_logical_fold is not None:
+            if self._logical_history_deferred:
+                self._discard_active_logical_view()
+            elif self._active_logical_fold is not None:
                 try:
                     self._active_logical_fold = self._extend_logical_fold(records)
                 except (HydrationError, KeyUnavailable):
@@ -268,6 +271,8 @@ class _Driver(CoreDriver):
         prepare: Callable[[Any], list[Record]] | None = None,
         _logical_base: CoreFold | None = None,
     ) -> None:
+        if self._logical_history_deferred and (prepare is not None or any(r.kind != "turn_ended" for r in records)):
+            self._materialize_logical_history()
         # A surrounding execution scope may hold logical state. Commits always advance the raw fold.
         logical_state = self.state if self.content_reader is not None and self.state is not self.fold.state else None
         load_state_version = self._load_state_version
@@ -337,6 +342,10 @@ class _Driver(CoreDriver):
         self._logical_frame_verified_record_ids.clear()
         self._logical_frame_fingerprints.clear()
 
+    def _materialize_logical_history(self) -> None:
+        self._discard_active_logical_view()
+        self.state = self._logical_view().state
+
     def _park_logical_view(self) -> None:
         if self._logical_history_deferred:
             self._invalidate_logical_view()
@@ -377,6 +386,9 @@ class _Driver(CoreDriver):
         ledger_mode = getattr(self.store, "_ledger_integrity_mode", None)
         if not callable(ledger_mode) or ledger_mode() != "signed":
             return ()
+        # SQL owner links cannot establish that an external object is still readable.
+        if _uses_sqlite_objects(self.store) or _uses_postgres_objects(self.store):
+            return ()
         state = self.fold.state
         active = state.active_turn_id
         if active is None or len(state.turns) < 2:
@@ -406,8 +418,8 @@ class _Driver(CoreDriver):
         for row in self.records:
             record = row.record
             if record.turn_id == active:
-                # Persisted context dependencies must be replayed even on a host without the original hooks.
-                if record.kind in {"boundary_recorded", "context_compacted"} and record._payload["source_digest"] is not None:
+                # An active input or boundary can resume work against the cross-turn transcript.
+                if record.kind in {"input_applied", "boundary_recorded", "context_compacted"}:
                     return ()
                 continue
             if record.turn_id not in state.turns:
@@ -1251,11 +1263,9 @@ class _Driver(CoreDriver):
     def transcript(self) -> list[Message]:
         if self.content_reader is None:
             return project_context(self.records, self.state, _fold_factory=_fold_factory_for(self.store))
-        if (
-            not self._logical_history_deferred
-            and self._active_logical_fold is not None
-            and len(self._active_logical_fold.history) == len(self.records)
-        ):
+        if self._logical_history_deferred:
+            self._materialize_logical_history()
+        if self._active_logical_fold is not None and len(self._active_logical_fold.history) == len(self.records):
             return project_context(
                 self._logical_hydrated_records,
                 self._active_logical_fold.state,

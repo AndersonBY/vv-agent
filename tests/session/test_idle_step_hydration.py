@@ -49,9 +49,9 @@ def test_finished_active_prefix_does_not_rehydrate_whole_history_on_idle_step(
     original_view = _Driver._logical_view
     original_batch = _boundary_hydration._hydrate_session_records_batch
 
-    def counted_view(self: _Driver):
+    def counted_view(self: _Driver, **kwargs):
         view_calls.append((len(self.records), self.fold.state.active_turn_id))
-        return original_view(self)
+        return original_view(self, **kwargs)
 
     def counted_batch(sources, hydration, **kwargs):
         batch_sizes.append(len(sources))
@@ -191,10 +191,10 @@ def test_idle_refresh_race_keeps_one_input_and_one_model_call(
         idle_views: list[int] = []
         original_view = _Driver._logical_view
 
-        def counted_view(self: _Driver):
+        def counted_view(self: _Driver, **kwargs):
             if self.fold.state.active_turn_id is None:
                 idle_views.append(len(self.records))
-            return original_view(self)
+            return original_view(self, **kwargs)
 
         def refresh_then_publish() -> None:
             original_refresh()
@@ -260,10 +260,10 @@ def test_idle_compaction_input_starts_the_existing_control_turn(tmp_path: Path, 
         idle_views: list[int] = []
         original_view = _Driver._logical_view
 
-        def counted_view(self: _Driver):
+        def counted_view(self: _Driver, **kwargs):
             if self.fold.state.active_turn_id is None:
                 idle_views.append(len(self.records))
-            return original_view(self)
+            return original_view(self, **kwargs)
 
         try:
             monkeypatch.setattr(_Driver, "_logical_view", counted_view)

@@ -15,10 +15,11 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from vv_agent import Agent, RunConfig
 from vv_agent.kernel._content import ContentCleanupUnavailable, ContentRef, ContentUnavailable, KeyUnavailable, Principal
 from vv_agent.kernel._content_runtime import SessionContentWriter, durable_content_reader
+from vv_agent.kernel._hydration import HydrationError
 from vv_agent.kernel._sql import SQLSessionTx
 from vv_agent.model import ScriptedModelProvider
 from vv_agent.session import _sqlite_allocation_journal, kernel
-from vv_agent.session._s3_transport import _S3TransportTimeout
+from vv_agent.session._s3_transport import _S3Reply, _S3TransportTimeout
 from vv_agent.session._sqlite_allocation_journal import SQLiteAllocationJournal
 from vv_agent.session.children import ChildSession
 from vv_agent.session.content_runtime import SESSION_WORKSPACE, ContentRuntimeUnavailable
@@ -75,6 +76,80 @@ def object_store_with_clock(tmp_path: Path):
     ):
         store.configure_input_admission(Ed25519LedgerSigner("fixture", Ed25519PrivateKey.generate()))
         yield store, transport, clock
+
+
+@pytest.mark.parametrize("failure", ["missing", "permission", "corrupt", "unconfirmed"])
+def test_cold_receipt_recovery_verifies_external_history(object_store_with_clock, monkeypatch, failure):
+    store, transport, clock = object_store_with_clock
+    sid = "s"
+
+    class ReceiptCut(BaseException):
+        pass
+
+    def cut_after_receipt(point, record):
+        if point == "after_commit" and record is not None and record.kind == "op_completed":
+            raise ReceiptCut
+
+    def selected(source, steps, **kwargs):
+        result = runtime(store.path, steps, **kwargs)
+        result.content_reader = durable_content_reader(source, tenant_id="default", session_id=sid)
+        result.heartbeat_store = source.heartbeat_store
+        return result
+
+    with closing(SessionDriver(store=store)) as surface:
+        surface.create(sid, "/fixture", {"seed": {"messages": [], "shared_state": {}, "unseen_input_protection": False}})
+        surface.push(sid, InboxItem("first", "user", {"content": "first question"}))
+        assert kernel.drive(surface.store, sid, runtime=selected(surface.store, [LLMResponse("first answer")]))
+        (first_receipt,) = [row for row in store.read(sid).records if row.record.kind == "op_completed"]
+        ref = first_receipt.record._payload["result"]
+        (locator,) = store._one("SELECT object_locator FROM sk_content WHERE content_id=%s", (ref["content_id"],))
+        allocation_id = locator[1:]
+        object_key = next(key for key in transport.objects if key.endswith(allocation_id.hex()))
+        surface.push(sid, InboxItem("second", "user", {"content": "second question"}))
+        with pytest.raises(ReceiptCut):
+            kernel.drive(
+                surface.store, sid, runtime=selected(surface.store, [LLMResponse("second answer")], hook=cut_after_receipt)
+            )
+        head = store.verify_ledger(sid)
+        reopen = surface.store.drive_store_factory()
+
+    execute = transport.execute
+    get_owned = SQLiteAllocationJournal.get_owned
+
+    def unconfirmed(journal, candidate, owner, *, published=False):
+        if candidate == allocation_id and published:
+            return None
+        return get_owned(journal, candidate, owner, published=published)
+
+    def get_failed(request, **kwargs):
+        if request.operation == "get_object" and request.key == object_key:
+            if failure == "missing":
+                return _S3Reply(status=404, error="missing")
+            if failure == "permission":
+                return _S3Reply(status=403)
+            reply = execute(request, **kwargs)
+            body = reply.body
+            assert body
+            return _S3Reply(status=200, body=bytes([body[0] ^ 1]) + body[1:])
+        return execute(request, **kwargs)
+
+    with monkeypatch.context() as patch, reopen() as successor:
+        if failure == "unconfirmed":
+            patch.setattr(SQLiteAllocationJournal, "get_owned", unconfirmed)
+        else:
+            patch.setattr(transport, "execute", get_failed)
+        if failure == "permission":
+            assert kernel.drive(successor, sid, runtime=selected(successor, []), expected_head=head)
+            assert successor._one("SELECT drive_retry_at_ms FROM sk_session WHERE session_id=%s", (sid,))[0] > clock.ms
+            clock.advance(1_000)
+        else:
+            with pytest.raises(HydrationError):
+                kernel.drive(successor, sid, runtime=selected(successor, []), expected_head=head)
+        assert successor.verify_ledger(sid) == head
+
+    with reopen() as successor:
+        assert kernel.drive(successor, sid, runtime=selected(successor, []), expected_head=head)
+        assert successor.read(sid).records[-1].record._payload["status"] == "completed"
 
 
 @pytest.mark.parametrize("read_kind", ["record", "input"])
