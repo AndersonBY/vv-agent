@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
+from hashlib import sha256
 from typing import Any, Literal
 
 from vv_agent.kernel._canonical_json import canonical_json_bytes, canonical_json_sha256
@@ -20,6 +21,7 @@ from vv_agent.kernel._content import (
     ForgetTombstone,
     Principal,
     TombstoneState,
+    _ExactKeyIntent,
 )
 from vv_agent.kernel._content_runtime import _root_store, _verify_content_binding, content_runtime_binding_for
 from vv_agent.kernel._content_sql import CoreSQLContentStore
@@ -34,6 +36,7 @@ from vv_agent.kernel._store import (
     StoredRecord,
 )
 from vv_agent.session._authorization import SessionResourceAuthorization, authorize_session_resource_access
+from vv_agent.session._postgres_allocation_journal import PostgresAllocationJournal
 from vv_agent.session.content_store import LocalKeyProvider
 from vv_agent.session.s3_content import _LOCATOR_VERSION, S3CiphertextStore
 
@@ -397,7 +400,7 @@ class SessionDeletionStore:
             ) from inventory_error
         return True
 
-    def _retire_registered_postgres_key(
+    def _delete_registered_postgres_root(
         self,
         scoped: SQLStore,
         tenant_id: str,
@@ -405,7 +408,7 @@ class SessionDeletionStore:
         actor: Principal,
         authority: _Authority,
         operation: Literal["forget", "purge"],
-    ) -> None:
+    ) -> DeletionReceipt | None:
         binding = content_runtime_binding_for(scoped)
         objects = binding._object_content if binding is not None else None
         if binding is None or not isinstance(objects, _PostgresObjectContent):
@@ -415,6 +418,8 @@ class SessionDeletionStore:
         reserve_retirement = objects.reserve_key_retirement
         if journal is None or reserve_deletion_fence is None or reserve_retirement is None:
             return
+        adapter = objects.objects
+        issuer = adapter._issuer if isinstance(adapter, S3CiphertextStore) and adapter._has_retirement_inventory else None
         root = _root_store(scoped)
         provider = binding.key_provider
         configured, allow_unsigned, _ = scoped._input_admission_policy()
@@ -442,7 +447,8 @@ class SessionDeletionStore:
         fence_id = canonical_json_bytes(["session/deletion-fence", operation, session_id, actor_digest]).decode("utf-8")
         args = (tenant_id, session_id)
         state = scoped._rows("SELECT deletion_state FROM sk_session WHERE tenant_id=%s AND session_id=%s", args)
-        if state != [(expected_state,)]:
+        terminal = issuer is not None and state == ([("forgotten",)] if operation == "forget" else [])
+        if not terminal and state != [(expected_state,)]:
             with root._object_publication_atomic(
                 objects.journal,
                 content_digest=content_digest,
@@ -452,6 +458,10 @@ class SessionDeletionStore:
                 reserve_publication=lambda: reserve_deletion_fence(fence_id),
             ) as (tx, _):
                 require_root()
+                if issuer is not None:
+                    existing = scoped._tombstone(session_id)
+                    if existing is not None and existing.actor != actor:
+                        raise ContentCleanupUnavailable("PostgreSQL erasure requires the original signed deletion actor")
                 begin = scoped.begin_forget if operation == "forget" else scoped.begin_purge
                 begin(
                     session_id,
@@ -463,7 +473,14 @@ class SessionDeletionStore:
                 )
 
         def reserve_exact_retirement() -> Callable[[], None]:
-            return reserve_retirement(session_id, key_id, tombstone.signature, fence_id)
+            settle = reserve_retirement(session_id, key_id, tombstone.signature, fence_id)
+
+            def settle_erasure() -> None:
+                if issuer is not None and evidence is not None:
+                    issuer.release_erased_owners(tenant_id, session_id, erasure_id)
+                settle()
+
+            return settle_erasure
 
         with root._object_publication_atomic(
             objects.journal,
@@ -473,26 +490,37 @@ class SessionDeletionStore:
             check_activation=check_activation,
             reserve_publication=reserve_exact_retirement,
         ) as (tx, check_publication):
-            require_root()
+            if not terminal or operation == "forget":
+                require_root()
             (tombstone,) = self._verify_scope_evidence(
                 scoped,
                 tenant_id,
                 session_id,
                 (session_id,),
-                require_present=True,
-                expected_states={expected_state},
-                require_complete=False,
+                require_present=not terminal or operation == "forget",
+                expected_states={"forgotten"} if terminal and operation == "forget" else {expected_state},
+                require_complete=terminal,
                 authority=authority,
             )
-            if tombstone.state is not TombstoneState.PENDING or tombstone.actor != actor:
+            if tombstone.actor != actor or (not terminal and tombstone.state is not TombstoneState.PENDING):
                 raise ContentCleanupUnavailable("PostgreSQL exact key retirement requires the original pending deletion")
+            erasure_id = sha256(canonical_json_bytes([session_id, tombstone.signature])).digest()
+            evidence = issuer.erasure_evidence(tenant_id, session_id, erasure_id) if issuer is not None else None
             rows = scoped._rows(
                 "SELECT key_id,provider_id,state FROM sk_session_key WHERE tenant_id=%s AND session_id=%s FOR UPDATE", args
             )
-            if len(rows) != 1 or rows[0][1] != provider.provider_id or rows[0][2] not in {"active", "destroying"}:
+            if evidence is not None and not rows:
+                key_id, _ = evidence
+                self._verify_content_erased(scoped, tenant_id, (session_id,))
+            elif len(rows) == 1 and rows[0][1] == provider.provider_id and rows[0][2] in {"active", "destroying"}:
+                (key_id, _, _) = rows[0]
+            else:
                 raise ContentCleanupUnavailable("PostgreSQL exact key retirement requires its owned SQL key")
-            (key_id, _, _) = rows[0]
-            if not key_id.startswith(objects._key_prefix()):
+            if (
+                not key_id.startswith(objects._key_prefix())
+                or (terminal and (rows or evidence is None))
+                or (evidence is not None and evidence[0] != key_id)
+            ):
                 raise ContentCleanupUnavailable("external key retirement requires its matching journal")
             sql_content = scoped._rows(
                 "SELECT content_id,key_id,object_locator FROM sk_content WHERE tenant_id=%s AND session_id=%s", args
@@ -513,8 +541,9 @@ class SessionDeletionStore:
                     raise ContentCleanupUnavailable("PostgreSQL deletion inventory has an inconsistent owner")
                 if allocation.put_confirmed:
                     confirmed_locators.add((owner.content_id, owner.key_id, _LOCATOR_VERSION + allocation.allocation_id))
-            if not set(sql_content).issubset(confirmed_locators):
+            if evidence is None and not set(sql_content).issubset(confirmed_locators):
                 raise ContentCleanupUnavailable("PostgreSQL deletion inventory is missing a confirmed primary locator")
+            unknown_put = any(not allocation.put_confirmed for allocation in allocations)
             with tx._external_call_budget(reserve_ns=250_000_000) as (deadline, deadline_clock):
 
                 def check_fence() -> None:
@@ -523,20 +552,84 @@ class SessionDeletionStore:
                     tx._check_external_budget(deadline, deadline_clock)
 
                 check_fence()
-                with provider._try_exact_key_state(), _journal_key_access():
-                    retired = objects._retire_root_key(
-                        provider, tenant_id, session_id, key_id, journal=journal, check_fence=check_fence
-                    )
+                issuer_deadline = None
+                if issuer is not None and not unknown_put and (evidence is None or allocations):
+                    assert isinstance(adapter, S3CiphertextStore)
+                    issuer_deadline = adapter._transport_deadline(deadline, deadline_clock)
+                    try:
+                        issuer.require_retired_inventory(tenant_id, session_id, allocations, deadline_ns=issuer_deadline)
+                        adapter._require_unversioned(issuer_deadline)
+                    except ContentUnavailable as exc:
+                        raise ContentCleanupUnavailable("PostgreSQL ciphertext retirement is unconfirmed") from exc
                     check_fence()
-                    objects._verify_retired_key(provider, retired)
-                if scoped._rows(
-                    "UPDATE sk_session_key SET state='destroying' WHERE tenant_id=%s AND session_id=%s AND key_id=%s "
-                    "RETURNING key_id",
-                    (*args, key_id),
-                ) != [(key_id,)]:
-                    raise ContentCleanupUnavailable("PostgreSQL exact key retirement lost its owned SQL key")
+                if evidence is None:
+                    with provider._try_exact_key_state(), _journal_key_access():
+                        retired = objects._retire_root_key(
+                            provider, tenant_id, session_id, key_id, journal=journal, check_fence=check_fence
+                        )
+                        check_fence()
+                        objects._verify_retired_key(provider, retired)
+                    if issuer is not None and issuer_deadline is not None:
+                        assert isinstance(journal, PostgresAllocationJournal)
+                        assert retired.evidence_id is not None
+                        try:
+                            for allocation in allocations:
+                                check_fence()
+                                claim = journal.claim_bound(allocation)
+                                if claim is None:
+                                    raise ContentCleanupUnavailable("PostgreSQL deletion lost its exact object claim")
+                                # Independently verify absence even if the journal already recorded the terminal claim.
+                                issuer.erase_retired_object(claim.allocation_id, deadline_ns=issuer_deadline)
+                                check_fence()
+                                journal.confirm_bound_delete(claim)
+                            issuer.record_erasure(
+                                tenant_id, session_id, erasure_id, key_id=key_id, evidence_id=retired.evidence_id
+                            )
+                        except ContentUnavailable as exc:
+                            raise ContentCleanupUnavailable("PostgreSQL ciphertext erasure is unconfirmed") from exc
+                        evidence = (key_id, retired.evidence_id)
+                    elif scoped._rows(
+                        "UPDATE sk_session_key SET state='destroying' WHERE tenant_id=%s AND session_id=%s AND key_id=%s "
+                        "RETURNING key_id",
+                        (*args, key_id),
+                    ) != [(key_id,)]:
+                        raise ContentCleanupUnavailable("PostgreSQL exact key retirement lost its owned SQL key")
+                if evidence is not None:
+                    assert issuer is not None and isinstance(journal, PostgresAllocationJournal)
+                    intent = _ExactKeyIntent(
+                        key_id, objects.provider_instance_id, tenant_id, session_id, session_id, "session/create"
+                    )
+                    if provider._verify_exact_retirement(intent) != evidence[1]:
+                        raise ContentCleanupUnavailable("PostgreSQL erasure key retirement evidence changed")
+                    check_fence()
+                    if not terminal:
+                        locators = {
+                            (locator[1:], objects._owner(intent, content_id))
+                            for content_id, content_key, locator in sql_content
+                            if content_key == key_id
+                            and isinstance(locator, bytes)
+                            and len(locator) == 33
+                            and locator.startswith(_LOCATOR_VERSION)
+                        }
+                        if len(locators) != len(sql_content):
+                            raise ContentCleanupUnavailable("PostgreSQL primary locators changed after erasure")
+                        issuer.require_erased_locators(tenant_id, session_id, locators)
+                        confirmed = journal.scoped_allocations(tenant_id, (session_id,))
+                        journal.release_confirmed_scope(intent, evidence[1], confirmed)
+                        for table in ("sk_content_link", "sk_content", "sk_session_key"):
+                            scoped._rows(f"DELETE FROM {table} WHERE tenant_id=%s AND session_id=%s", args)
+                        complete = scoped.complete_forget if operation == "forget" else scoped.complete_purge
+                        complete(session_id)
+                    elif allocations or journal.scoped_key_intents(tenant_id, (session_id,)):
+                        raise ContentCleanupUnavailable("PostgreSQL complete deletion retained journal ownership")
+                    if operation == "forget":
+                        self._verify_forget_outcome(scoped, tenant_id, session_id, (session_id,), authority)
+                    else:
+                        self._verify_purge_outcome(scoped, tenant_id, session_id, (session_id,), authority)
                 check_fence()
-        if any(not allocation.put_confirmed for allocation in allocations):
+        if evidence is not None:
+            return DeletionReceipt(operation, session_id, (session_id,), authority.authenticity)
+        if unknown_put:
             raise ContentCleanupUnavailable("PostgreSQL deletion inventory has an unconfirmed ciphertext PUT")
         raise ContentCleanupUnavailable("external ciphertext erasure is pending terminal storage evidence")
 
@@ -606,7 +699,9 @@ class SessionDeletionStore:
         )
         scoped = self._scoped(tenant_id)
         authority = self._authority(scoped)
-        self._retire_registered_postgres_key(scoped, tenant_id, session_id, actor, authority, "forget")
+        registered = self._delete_registered_postgres_root(scoped, tenant_id, session_id, actor, authority, "forget")
+        if registered is not None:
+            return registered
         session_ids = scoped.begin_forget(
             session_id,
             actor,
@@ -652,7 +747,9 @@ class SessionDeletionStore:
         )
         scoped = self._scoped(tenant_id)
         authority = self._authority(scoped)
-        self._retire_registered_postgres_key(scoped, tenant_id, session_id, actor, authority, "purge")
+        registered = self._delete_registered_postgres_root(scoped, tenant_id, session_id, actor, authority, "purge")
+        if registered is not None:
+            return registered
         session_ids = scoped.begin_purge(
             session_id,
             actor,

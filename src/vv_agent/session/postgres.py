@@ -19,13 +19,17 @@ from vv_agent.kernel._postgres import PostgresStore as CorePostgresStore
 from vv_agent.kernel._postgres import _connection_conninfo as _connection_conninfo
 from vv_agent.kernel._sql import LedgerIntegrityError, _level
 
+from ._s3_allocation_policy import _S3AllocationPolicy
 from ._s3_transport import _S3Transport
+from ._sqlite_allocation_issuer import _SQLiteAllocationIssuer
 from .content_store import AESGCMCipher, LocalKeyProvider
 from .reducer import Fold
-from .s3_content import S3CiphertextStore
+from .s3_content import S3CiphertextStore, _allocation_root
 from .sql import SQLSessionTx, SQLStore
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from psycopg import Connection
 
     from ._postgres_allocation_journal import PostgresObjectJournal
@@ -171,6 +175,7 @@ class PostgresStore(CorePostgresStore, SQLStore):
         bucket: str,
         key_provider: LocalKeyProvider,
         _restore_generation: tuple[_RestoreGenerationRegister, _RestoreActivation] | None = None,
+        _allocation_policy: tuple[Path, _S3Transport] | None = None,
     ) -> _PostgresObjectContent:
         """Pin a fresh development primary and keep its original process as the activation boundary."""
         installation = self._object_installation()
@@ -211,6 +216,21 @@ class PostgresStore(CorePostgresStore, SQLStore):
                     return register._reserve_key_retirement(active, session_id, key_id, signature, committed_fence)
 
             check_generation()
+        issuer = None
+        if _allocation_policy is not None:
+            if reserve_key_retirement is None:
+                raise ContentUnavailable("PostgreSQL terminal erasure requires its restore generation and tenant cleanup role")
+            issuer_path, policy_transport = _allocation_policy
+            if policy_transport is transport or policy_transport.endpoint_url != transport.endpoint_url:
+                raise ContentUnavailable("PostgreSQL allocation policy requires a separate transport on the same endpoint")
+            issuer = _SQLiteAllocationIssuer(
+                issuer_path,
+                journal.identity,
+                (transport.endpoint_url, bucket, _allocation_root(journal.identity.namespace)),
+                provision=True,
+                policy=_S3AllocationPolicy(policy_transport, bucket),
+            )
+            issuer.pin_live_file()
         provider_id = key_provider._provision_exact_key_lifecycle()
 
         def check_activation(store: CorePostgresStore, provider: KeyProvider) -> None:
@@ -228,7 +248,7 @@ class PostgresStore(CorePostgresStore, SQLStore):
 
         objects = _PostgresObjectContent(
             journal,
-            S3CiphertextStore(transport, bucket=bucket, journal=journal),
+            S3CiphertextStore(transport, bucket=bucket, journal=journal, _issuer=issuer),
             provider_id,
             check_activation,
             monotonic_ns,

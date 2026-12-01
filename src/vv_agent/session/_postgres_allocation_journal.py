@@ -837,6 +837,38 @@ class PostgresAllocationJournal:
                 == 1
             )
 
+    def release_confirmed_scope(self, intent: _ExactKeyIntent, evidence_id: str, confirmed: tuple[Allocation, ...]) -> None:
+        """Remove one retired key and all terminal claims atomically under the caller's primary fence."""
+        if self._role != JournalRole("cleanup", intent.tenant_id) or any(
+            entry.journal_id != self._identity.journal_id or not entry.put_confirmed or not entry.delete_confirmed
+            for entry in confirmed
+        ):
+            raise ContentCleanupUnavailable("external allocation release requires terminal exact claims")
+        scope = (intent.tenant_id, intent.session_id, intent.session_id)
+        allocation_scope = "tenant_id=%s AND (session_id=%s OR admission_session_id=%s)"
+        key_scope = "tenant_id=%s AND (session_id=%s OR admission_root_id=%s)"
+        with self._transaction() as connection:
+            released = self._allocations(
+                _query_rows(
+                    connection,
+                    f"DELETE FROM {_TABLE} WHERE {allocation_scope} AND delete_confirmed RETURNING {_COLUMNS}",
+                    scope,
+                )
+            )
+            if set(released) != set(confirmed) or _query_rows(
+                connection, f"SELECT 1 FROM {_TABLE} WHERE {allocation_scope} LIMIT 1", scope
+            ):
+                raise ContentCleanupUnavailable("external allocation release scope changed")
+            owner_match = " AND ".join(f"{column}=%s" for column in _KEY_OWNER.split(","))
+            released_key = connection.execute(
+                f"DELETE FROM {_KEY_TABLE} WHERE {owner_match} AND state='retired' AND evidence_id=%s",
+                (*astuple(intent), evidence_id),
+            ).rowcount
+            if (confirmed and released_key != 1) or _query_rows(
+                connection, f"SELECT 1 FROM {_KEY_TABLE} WHERE {key_scope} LIMIT 1", scope
+            ):
+                raise ContentCleanupUnavailable("external key release scope changed")
+
     def _key_rows(self, rows: list[tuple[Any, ...]]) -> tuple[KeyIntent, ...]:
         return tuple(
             KeyIntent(self._identity.journal_id, _ExactKeyIntent(*owner), state, pin, evidence)

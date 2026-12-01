@@ -98,6 +98,15 @@ signature and key. Settlement requires matching terminal key evidence from the
 original provider and the tenant cleanup journal, followed by synchronous SQL
 commit. Other unresolved operations require independent reconciliation.
 
+The live opt-in for a dedicated, unversioned RustFS bucket additionally uses
+an independent durable issuer and its one-shot provider policy. It matches
+the exact journal owners and acknowledgments before cleanup, proves physical
+absence at each retired address, and retains a receipt keyed to the
+original tombstone signature. The same reservation can then retry across
+journal cleanup or an uncertain SQL commit. The issuer drops its owner
+records only after the synchronous COMMIT and before register settlement.
+Generic S3 configurations keep their pending tombstone after key retirement.
+
 The private opt-in for PostgreSQL S3 provisioning binds this register to the
 authenticated tenant, live schema owner, host process and exact database
 instance. Root creation and immediate user input take and retain the existing

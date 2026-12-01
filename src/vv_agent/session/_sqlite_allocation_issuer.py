@@ -80,6 +80,7 @@ class _SQLiteAllocationIssuer:
         self._identity = secrets.token_bytes(24) if provision else b""
         self._storage_root = storage[2]
         self._policy = policy
+        self._live_file: tuple[int, int] | None = None
         self._schema = {_SCHEMA} if policy is None else {_SCHEMA, _POLICY_SCHEMA, _ERASURE_SCHEMA, *_OWNERSHIP_SCHEMA}
         if provision:
             if policy is not None:
@@ -120,6 +121,15 @@ class _SQLiteAllocationIssuer:
     def policy_managed(self) -> bool:
         return self._policy is not None
 
+    def pin_live_file(self) -> None:
+        """Bind this live activation to the independently provisioned issuer file."""
+        try:
+            _check_owner_only(self._path)
+            info = self._path.lstat()
+        except OSError as exc:
+            raise ContentUnavailable("allocation issuer is unavailable") from exc
+        self._live_file = (info.st_dev, info.st_ino)
+
     def _allocation_id(self, address: int) -> bytes:
         return self._identity + address.to_bytes(8, "big")
 
@@ -131,6 +141,10 @@ class _SQLiteAllocationIssuer:
         try:
             _check_owner_only(self._path.parent, directory=True)
             _check_owner_only(self._path)
+            if self._live_file is not None:
+                info = self._path.lstat()
+                if self._live_file != (info.st_dev, info.st_ino):
+                    raise ContentUnavailable("allocation issuer file changed during the live activation")
             with closing(sqlite3.connect(self._path.as_uri() + "?mode=rw", uri=True, timeout=0.25)) as connection:
                 if connection.execute("PRAGMA journal_mode").fetchone() != ("delete",):
                     raise ContentUnavailable("allocation issuer requires durable rollback journaling")
@@ -302,6 +316,19 @@ class _SQLiteAllocationIssuer:
             if self._scope_erasure(connection, scope, operation) is None:
                 raise ContentUnavailable("external allocation retirement has no terminal storage proof")
             connection.execute("DELETE FROM allocation_owner WHERE session_scope=? OR admission_scope=?", (scope, scope))
+
+    def require_erased_locators(self, tenant_id: str, session_id: str, locators: set[tuple[bytes, AllocationOwner]]) -> None:
+        scope = _scope_digest(tenant_id, session_id)
+        with self._transaction() as connection:
+            confirmed = set(
+                connection.execute(
+                    "SELECT allocation_id,session_scope,admission_scope,owner_digest FROM allocation_owner "
+                    "WHERE (session_scope=? OR admission_scope=?) AND absence_confirmed=1",
+                    (scope, scope),
+                )
+            )
+            if not {(allocation_id, *_owner_digests(owner)) for allocation_id, owner in locators}.issubset(confirmed):
+                raise ContentUnavailable("primary locators do not match the issuer's proven erasure scope")
 
     def erase_retired_object(self, allocation_id: bytes, *, deadline_ns: int) -> None:
         assert self._policy is not None

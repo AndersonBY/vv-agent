@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 from contextlib import closing, contextmanager
@@ -25,6 +26,7 @@ from vv_agent.kernel._content import (
 )
 from vv_agent.kernel._content_runtime import SessionContentWriter
 from vv_agent.kernel._hydration import MissingContent
+from vv_agent.kernel._sql import SQLStore
 from vv_agent.kernel._store import Conflict
 from vv_agent.session._postgres_allocation_journal import (
     JournalRole,
@@ -100,6 +102,44 @@ def rustfs():
 
 
 @pytest.fixture
+def rustfs_policy(rustfs):
+    bucket, transport, inspector = rustfs
+    endpoint = transport.endpoint_url
+    boto3 = pytest.importorskip("boto3")
+    access, secret = os.environ["VV_AGENT_TEST_RUSTFS_ACCESS"], os.environ["VV_AGENT_TEST_RUSTFS_SECRET"]
+    sts = boto3.client(
+        "sts",
+        endpoint_url=endpoint,
+        region_name=inspector.meta.region_name,
+        config=inspector.meta.config,
+        aws_access_key_id=access,
+        aws_secret_access_key=secret,
+    )
+    arn = f"arn:aws:s3:::{bucket}"
+    with closing(sts):
+        auth = sts.assume_role(
+            RoleArn="arn:aws:iam::123456789012:role/publisher",
+            RoleSessionName=f"publisher-{uuid4().hex[:8]}",
+            DurationSeconds=900,
+            Policy=json.dumps(
+                {
+                    "Version": "2012-10-17",
+                    "Statement": [
+                        {"Effect": "Allow", "Action": ["s3:PutObject", "s3:GetObject"], "Resource": f"{arn}/*"},
+                        {"Effect": "Allow", "Action": ["s3:GetBucketVersioning", "s3:ListBucket"], "Resource": arn},
+                    ],
+                }
+            ),
+        )["Credentials"]
+    publisher = partial(_client, endpoint, auth["AccessKeyId"], auth["SecretAccessKey"], auth["SessionToken"])
+    with (
+        S3ProcessTransport(publisher, endpoint_url=endpoint) as upload,
+        S3ProcessTransport(partial(_client, endpoint, access, secret), endpoint_url=endpoint) as policy,
+    ):
+        yield _LosePutAck(upload), policy, publisher
+
+
+@pytest.fixture
 def publication_authority():
     return {}
 
@@ -121,7 +161,7 @@ def object_primary(database, postgres_admin_dsn, rustfs, tmp_path, request):
         JournalRole("scope", TENANT),
         JournalRole("key-intent", TENANT),
     )
-    if mode == "retirement":
+    if mode in {"retirement", "terminal"}:
         role_bindings += (JournalRole("cleanup", TENANT),)
     roles = {f"journal_{index}_{nonce}": role for index, role in enumerate(role_bindings)}
     password = uuid4().hex
@@ -156,7 +196,7 @@ def object_primary(database, postgres_admin_dsn, rustfs, tmp_path, request):
                     _cleanup=credentials.get(JournalRole("cleanup", TENANT)),
                 )
                 generation = None
-                if mode in {"generation", "retirement"}:
+                if mode in {"generation", "retirement", "terminal"}:
                     signing_key = Ed25519PrivateKey.generate()
                     path = tmp_path / "restore-authority.sqlite"
                     scope = {"installation_id": database_id, "tenant_id": TENANT}
@@ -189,8 +229,22 @@ def object_primary(database, postgres_admin_dsn, rustfs, tmp_path, request):
                             key_provider=provider,
                             _restore_generation=generation,
                         )
+                allocation_policy = None
+                if mode == "terminal":
+                    transport, policy, publisher = request.getfixturevalue("rustfs_policy")
+                    issuer_path = tmp_path / "issuer" / "address.sqlite"
+                    issuer_path.parent.mkdir(mode=0o700)
+                    allocation_policy = (issuer_path, policy)
+                    request.getfixturevalue("publication_authority").update(
+                        issuer_path=issuer_path, policy=policy, publisher=publisher
+                    )
                 objects = owner.provision_s3_content(
-                    journal=journal, transport=transport, bucket=bucket, key_provider=provider, _restore_generation=generation
+                    journal=journal,
+                    transport=transport,
+                    bucket=bucket,
+                    key_provider=provider,
+                    _restore_generation=generation,
+                    _allocation_policy=allocation_policy,
                 )
                 owner.install_tenant_rls(TENANT, tenant_role, password)
                 owner.install_tenant_rls("foreign", foreign_role, password)
@@ -705,6 +759,162 @@ def test_registered_postgres_rejects_key_retirement_without_current_generation(o
                 deletion.forget_session(TENANT, "root", actor=actor)
             assert store._tombstone("root") is None
             assert len(provider.unwrap(TENANT, "root", key)) == 32
+
+
+@pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
+@pytest.mark.parametrize(
+    ("action", "cut"),
+    [("forget", "none"), ("purge", "lost_delete"), ("forget", "rolled_back_sql"), ("purge", "after_sql_commit")],
+)
+def test_private_postgres_terminal_erasure_retires_only_the_signed_root(
+    object_primary, publication_authority, monkeypatch, action, cut
+):
+    from botocore.exceptions import ClientError
+
+    _, dsn, foreign_dsn, provider, objects, _, inspector, bucket = object_primary
+    journal = objects.journal._key_retirement_journal
+    issuer = objects.objects._issuer
+    access = publication_authority["publisher"]
+    policy = publication_authority["policy"]
+    path = publication_authority["path"]
+    signer = Ed25519LedgerSigner("fixture", Ed25519PrivateKey.generate())
+    open_store = partial(PostgresStore.s3_tenant_standalone, objects=objects, key_provider=provider)
+    with open_store(dsn) as store, closing(SessionDriver(store=store)) as driver:
+        store.configure_input_admission(signer)
+        driver.create("root", "/root")
+        driver.create("neighbor", "/neighbor")
+        assert not driver.push("root", InboxItem("erase", "user", {"content": "sensitive root fixture"})).replayed
+        record = store.read("root").records[0].record
+        actor = Principal.from_dict(record.payload["principal"])
+        key = WrappedDataKey(TENANT, "root", *store._one("SELECT key_id,wrapped_key FROM sk_session_key WHERE session_id='root'"))
+        root_objects = {
+            objects.objects._key(entry.allocation_id): entry.reservation_etag
+            for entry in journal.scoped_allocations(TENANT, ("root",))
+        }
+        assert len(root_objects) >= 2
+        neighbor_objects = {entry["Key"] for entry in inspector.list_objects_v2(Bucket=bucket)["Contents"]} - root_objects.keys()
+        assert neighbor_objects
+        with pytest.raises((ContentUnavailable, ValueError)), open_store(foreign_dsn):
+            pytest.fail("foreign tenant acquired the policy-managed binding")
+
+        deletion = SessionDeletionStore(store, PostgresContentStore(store, provider))
+        request = deletion.forget_session if action == "forget" else deletion.purge_session
+        erase_owners = issuer.release_erased_owners
+        complete_forget = SQLStore.complete_forget
+        execute = policy.execute
+        removed = []
+
+        def lose_delete_reply(storage_request, **kwargs):
+            reply = execute(storage_request, **kwargs)
+            if storage_request.operation == "delete_object":
+                assert reply.status == 204
+                removed.append(storage_request.key)
+                raise _S3TransportTimeout(may_have_dispatched=True)
+            return reply
+
+        def roll_back_after_erasure(scoped, session_id):
+            complete_forget(scoped, session_id)
+            raise RuntimeError("fixture rolled back SQL completion")
+
+        def lose_issuer_release(*args):
+            erase_owners(*args)
+            raise ContentUnavailable("fixture lost completion settlement")
+
+        if cut != "none":
+            with monkeypatch.context() as patch:
+                if cut == "lost_delete":
+                    patch.setattr(policy, "execute", lose_delete_reply)
+                    failure = pytest.raises(ContentCleanupUnavailable, match="erasure is unconfirmed")
+                elif cut == "rolled_back_sql":
+                    patch.setattr(SQLStore, "complete_forget", roll_back_after_erasure)
+                    failure = pytest.raises(RuntimeError, match="rolled back SQL completion")
+                else:
+                    patch.setattr(issuer, "release_erased_owners", lose_issuer_release)
+                    failure = pytest.raises(ContentUnavailable, match="lost completion settlement")
+                with failure:
+                    request(TENANT, "root", actor=actor)
+            assert _pending_publication(path).startswith('["session/retire-key","root",')
+            pending = store._tombstone("root")
+            assert pending.state is (TombstoneState.COMPLETE if cut == "after_sql_commit" else TombstoneState.PENDING)
+            if cut == "lost_delete":
+                assert len(removed) == 1 and removed[0] in root_objects
+                assert not any(entry.delete_confirmed for entry in journal.scoped_allocations(TENANT, ("root",)))
+            else:
+                assert not journal.scoped_allocations(TENANT, ("root",))
+            with pytest.raises(ContentCleanupUnavailable, match="original"):
+                request(TENANT, "root", actor=replace(actor, subject_id="foreign-actor"))
+            with pytest.raises(ContentUnavailable, match="unavailable for publication"):
+                driver.push("neighbor", InboxItem("blocked", "user", {"content": "pending root erasure"}))
+
+        for _ in range(2):
+            receipt = request(TENANT, "root", actor=actor)
+            assert receipt.authenticity == "signed" and receipt.session_ids == ("root",)
+            assert _pending_publication(path) is None
+        complete = store._tombstone("root")
+        assert complete.state is TombstoneState.COMPLETE
+        store._verify_tombstone_object(complete, signer, allow_unsigned=False)
+        assert not journal.scoped_allocations(TENANT, ("root",)) and not journal.scoped_key_intents(TENANT, ("root",))
+        for table in ("sk_session_key", "sk_content", "sk_content_link"):
+            assert not store._rows(f"SELECT 1 FROM {table} WHERE session_id='root'")
+        assert bool(store._rows("SELECT 1 FROM sk_session WHERE session_id='root'")) is (action == "forget")
+        with pytest.raises(KeyUnavailable):
+            provider.unwrap(TENANT, "root", key)
+        with closing(access()) as publisher:
+            for name, etag in root_objects.items():
+                with pytest.raises(ClientError, match="AccessDenied"):
+                    publisher.put_object(Bucket=bucket, Key=name, Body=b"late write", IfMatch=etag)
+                with pytest.raises(ClientError, match="AccessDenied"):
+                    publisher.put_object(Bucket=bucket, Key=name, Body=b"late reservation", IfNoneMatch="*")
+        assert {entry["Key"] for entry in inspector.list_objects_v2(Bucket=bucket)["Contents"]} == neighbor_objects
+        assert not driver.push("neighbor", InboxItem("available", "user", {"content": "still live"})).replayed
+        if action == "forget" and cut == "none":
+            assert deletion.purge_session(TENANT, "root", actor=actor).authenticity == "signed"
+            assert not store._rows("SELECT 1 FROM sk_session WHERE session_id='root'")
+
+
+@pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
+@pytest.mark.parametrize("cut", ["lost_put", "policy_changed", "issuer_replaced"])
+def test_private_postgres_requires_current_provider_and_issuer_evidence(object_primary, publication_authority, cut):
+    _, dsn, _, provider, objects, transport, inspector, bucket = object_primary
+    path = publication_authority["path"]
+    signer = Ed25519LedgerSigner("fixture", Ed25519PrivateKey.generate())
+    with (
+        PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store,
+        closing(SessionDriver(store=store)) as driver,
+    ):
+        store.configure_input_admission(signer)
+        driver.create("root", "/root")
+        record = store.read("root").records[0].record
+        actor = Principal.from_dict(record.payload["principal"])
+        key = WrappedDataKey(TENANT, "root", *store._one("SELECT key_id,wrapped_key FROM sk_session_key WHERE session_id='root'"))
+        if cut == "lost_put":
+            transport.fail = True
+            with pytest.raises(CiphertextTemporarilyUnavailable):
+                driver.push("root", InboxItem("unacknowledged", "user", {"content": "fixture"}))
+            transport.fail = False
+            assert _pending_publication(path) == '["session/input","root","unacknowledged"]'
+            failure = pytest.raises(ContentUnavailable, match="unavailable for publication")
+        elif cut == "policy_changed":
+            inspector.delete_bucket_policy(Bucket=bucket)
+            failure = pytest.raises(ContentCleanupUnavailable, match="retirement is unconfirmed")
+        else:
+            issuer_path = publication_authority["issuer_path"]
+            replacement = issuer_path.with_suffix(".copy")
+            replacement.write_bytes(issuer_path.read_bytes())
+            replacement.chmod(0o600)
+            replacement.replace(issuer_path)
+            failure = pytest.raises(ContentUnavailable, match="issuer file changed")
+        before = inspector.list_objects_v2(Bucket=bucket)["Contents"]
+        deletion = SessionDeletionStore(store, PostgresContentStore(store, provider))
+        with failure:
+            deletion.forget_session(TENANT, "root", actor=actor)
+        tombstone = store._tombstone("root")
+        if cut == "lost_put":
+            assert tombstone is None
+        else:
+            assert tombstone.state is TombstoneState.PENDING
+        assert len(provider.unwrap(TENANT, "root", key)) == 32
+        assert inspector.list_objects_v2(Bucket=bucket)["Contents"] == before
 
 
 @pytest.mark.parametrize("object_primary", ["generation"], indirect=True)

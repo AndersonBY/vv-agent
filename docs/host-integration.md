@@ -1049,6 +1049,30 @@ an uncertain PUT stays in the journal. The tombstone, ciphertext and
 allocation ownership remain pending until terminal storage evidence becomes
 available.
 
+For a fresh dedicated single-node unversioned RustFS bucket, the private
+`_allocation_policy=(issuer_path, policy_transport)` opt-in adds that storage
+evidence. Use a path in a separate owner-only directory outside all candidate
+restore sets, a separate policy transport on the same direct endpoint, and
+the existing live generation and tenant cleanup login. The publisher has
+only the documented object publication and read access. The deployment must
+route every write through the one-shot publisher, exclude intermediary
+retries, and reserve policy administration and physical deletion for
+the independent policy transport. Keep the bucket unversioned and its
+storage and issuer files outside rollback and replication workflows for
+the duration of this activation.
+
+The issuer records exact PUT acknowledgments and closes each grant before
+the locator can commit. Signed forget or purge checks that independent owner
+inventory and the settled bucket policy, retires the exact key, and verifies
+physical absence for each retired address. Unconfirmed PUTs remain pending.
+An interrupted delete can retry its exact retired address. The independent
+issuer retains the signed scope digest, retired key ID and provider receipt
+to distinguish retries after an unknown PostgreSQL commit. The journal
+releases its confirmed claims and key intent, and the issuer releases its
+owner rows after the primary's synchronous commit. The tombstone is
+`COMPLETE` only after the required physical absence evidence. Successive
+requests use the same signed actor for this private profile.
+
 ## Model selection
 
 A user can switch the model for the next cycle while a session runs. The host
