@@ -188,8 +188,9 @@ class _RestoreGenerationRegister:
                 raise ContentUnavailable("restore publication generation is no longer active")
 
     def _reserve_deletion_fence(self, active: _RestoreActivation, operation_id: str) -> Callable[[], None]:
-        """Retry fencing the same authorized root deletion under the primary fence."""
-        return self._reserve_publication(active, operation_id, resume=True)
+        """Retain the deletion fence through COMMIT until verified retirement takes ownership."""
+        self._reserve_publication(active, operation_id, resume=True)
+        return lambda: None
 
     def _reserve_key_retirement(
         self, active: _RestoreActivation, session_id: str, key_id: str, tombstone_signature: str, committed_fence: str

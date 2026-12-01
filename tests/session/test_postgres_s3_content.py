@@ -507,6 +507,62 @@ def _pending_publication(path):
 
 
 @pytest.mark.parametrize("object_primary", ["retirement"], indirect=True)
+def test_registered_postgres_holds_generation_between_acknowledged_deletion_commits(
+    object_primary, publication_authority, monkeypatch
+):
+    _, dsn, _, provider, objects, _, _, _ = object_primary
+    register, active = publication_authority["generation"]
+    path = publication_authority["path"]
+    signer = Ed25519LedgerSigner("fixture", Ed25519PrivateKey.generate())
+    open_store = partial(PostgresStore.s3_tenant_standalone, dsn, objects=objects, key_provider=provider)
+    with (
+        open_store() as store,
+        open_store() as observer,
+        closing(SessionDriver(store=store)) as driver,
+        closing(SessionDriver(store=observer)) as competing_driver,
+    ):
+        store.configure_input_admission(signer)
+        observer.configure_input_admission(signer)
+        driver.create("root", "/fixture")
+        actor = Principal.from_dict(store.read("root").records[0].record.payload["principal"])
+        key_id = store._one("SELECT key_id FROM sk_session_key WHERE session_id='root'")[0]
+        deletion = SessionDeletionStore(store, PostgresContentStore(store, provider))
+        with pytest.raises(ContentCleanupUnavailable, match="requires an isolated root"):
+            deletion.forget_session(TENANT, "missing", actor=actor)
+        assert _pending_publication(path) is None
+        reserve = register._reserve_deletion_fence
+        committed = []
+
+        def probe_after_acknowledged_fence(activation, operation_id):
+            after_commit = reserve(activation, operation_id)
+
+            def observe():
+                after_commit()
+                tombstone = observer._tombstone("root")
+                assert tombstone is not None and tombstone.state is TombstoneState.PENDING
+                observer._verify_tombstone_object(tombstone, signer, allow_unsigned=False)
+                with pytest.raises(ContentUnavailable, match="still owns publication"):
+                    register.drain(active)
+                assert _pending_publication(path) == operation_id
+                with pytest.raises(ContentUnavailable, match="unavailable for publication"):
+                    competing_driver.create("blocked", "/blocked")
+                assert observer._tombstone("root") == tombstone
+                committed.append(tombstone)
+
+            return observe
+
+        monkeypatch.setattr(register, "_reserve_deletion_fence", probe_after_acknowledged_fence)
+        with pytest.raises(ContentCleanupUnavailable, match="pending terminal storage evidence"):
+            deletion.forget_session(TENANT, "root", actor=actor)
+        assert committed == [observer._tombstone("root")]
+        retired = objects.journal.get_key_intent(objects.provider_instance_id, key_id)
+        assert retired is not None and retired.state == "retired"
+        assert provider._verify_exact_retirement(retired.intent) == retired.evidence_id
+        assert _pending_publication(path) is None
+        register.drain(active)
+
+
+@pytest.mark.parametrize("object_primary", ["retirement"], indirect=True)
 @pytest.mark.parametrize(("operation", "cut"), [("forget", "signing_timeout"), ("purge", "after_fence_commit")])
 def test_registered_postgres_resumes_the_original_deletion_fence(
     object_primary, publication_authority, monkeypatch, operation, cut
@@ -696,6 +752,7 @@ def test_registered_postgres_retires_only_the_exact_fenced_session_key(
 @pytest.mark.parametrize("cut", ["grafted_locator", "unconfirmed_orphan"])
 def test_signed_postgres_deletion_preserves_uncertain_object_inventory(object_primary, publication_authority, cut):
     owner, dsn, _, provider, objects, _, inspector, bucket = object_primary
+    register, active = publication_authority["generation"]
     path = publication_authority["path"]
     journal = objects.journal
     signer = Ed25519LedgerSigner("fixture", Ed25519PrivateKey.generate())
@@ -732,7 +789,13 @@ def test_signed_postgres_deletion_preserves_uncertain_object_inventory(object_pr
                 assert tombstone is not None and tombstone.state is TombstoneState.PENDING
                 store._verify_tombstone_object(tombstone, signer, allow_unsigned=False)
                 assert inspector.list_objects_v2(Bucket=bucket)["Contents"] == before
-                assert _pending_publication(path) is None
+                pending = _pending_publication(path)
+                if cut == "grafted_locator":
+                    assert pending is not None and pending.startswith('["session/deletion-fence","forget","root",')
+                    with pytest.raises(ContentUnavailable, match="still owns publication"):
+                        register.drain(active)
+                else:
+                    assert pending is None
             if cut == "grafted_locator":
                 assert len(provider.unwrap(TENANT, "root", key)) == 32
                 owner.connection.execute(graft, (original, TENANT, content_id))
@@ -743,6 +806,7 @@ def test_signed_postgres_deletion_preserves_uncertain_object_inventory(object_pr
                 assert orphan is not None and not orphan.put_confirmed and not orphan.delete_confirmed
             with pytest.raises(KeyUnavailable):
                 provider.unwrap(TENANT, "root", key)
+            assert _pending_publication(path) is None
 
 
 @pytest.mark.parametrize("object_primary", ["retirement"], indirect=True)

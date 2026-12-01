@@ -1041,9 +1041,9 @@ purge can retire the exact key of a fenced standalone root on the live primary.
 The restore register holds the operation through provider and journal
 confirmation and the synchronous SQL commit. Under that live generation, an
 authorized retry of the same operation, session and actor can finish fencing
-after a rollback. If the fence committed, the retry verifies its signed
-pending tombstone before continuing to exact-key retirement. Under the same
-primary fence it checks the journal's owner and verifies a durable PUT
+after a rollback. The same reservation remains pending after the fence COMMIT
+through verification of its signed tombstone and the transition to exact-key
+retirement. Under the primary fence it checks the journal's owner and verifies a durable PUT
 acknowledgment for every primary ciphertext locator. A bound allocation with
 an uncertain PUT stays in the journal. The tombstone, ciphertext and
 allocation ownership remain pending until terminal storage evidence becomes

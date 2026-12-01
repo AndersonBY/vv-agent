@@ -91,9 +91,11 @@ A process or PostgreSQL backend can exit while a commit is in flight. The
 independent pending record survives either outcome and
 blocks new publication and draining. A lease timeout or reconnect never clears
 it. A live signed root deletion can retry fencing the same operation, session
-and actor under the primary's tenant advisory lock. If the fence committed,
-the SDK verifies its pending signed tombstone and exact key before advancing
-the reservation to that retirement. A retry of retirement is bound to the same
+and actor under the primary's tenant advisory lock. The reservation remains
+pending after the synchronous fence COMMIT and prevents draining or unrelated
+publication between the two transactions. The SDK verifies the committed
+signed tombstone and exact key before advancing that same reservation to
+retirement. A retry of retirement is bound to the same
 signature and key. Settlement requires matching terminal key evidence from the
 original provider and the tenant cleanup journal, followed by synchronous SQL
 commit. Other unresolved operations require independent reconciliation.
