@@ -16,7 +16,6 @@ from typing import Any, Literal
 from vv_agent.kernel._canonical_json import canonical_json_bytes, canonical_json_sha256
 from vv_agent.kernel._content import (
     _EXACT_KEY_ID_PREFIX,
-    SESSION_ATTRIBUTES,
     ContentCleanupUnavailable,
     ContentUnavailable,
     ForgetTombstone,
@@ -24,7 +23,7 @@ from vv_agent.kernel._content import (
     TombstoneState,
     _ExactKeyIntent,
 )
-from vv_agent.kernel._content_runtime import _root_store, _verify_content_binding, content_runtime_binding_for, read_record_json
+from vv_agent.kernel._content_runtime import _root_store, _verify_content_binding, content_runtime_binding_for
 from vv_agent.kernel._content_sql import CoreSQLContentStore
 from vv_agent.kernel._external_content import _journal_key_access, _PostgresObjectContent
 from vv_agent.kernel._postgres import PostgresStore
@@ -37,6 +36,7 @@ from vv_agent.kernel._store import (
     StoredRecord,
 )
 from vv_agent.session._authorization import SessionResourceAuthorization, authorize_session_resource_access
+from vv_agent.session._fork_retention import retention_fence_transaction
 from vv_agent.session._postgres_allocation_journal import PostgresAllocationJournal
 from vv_agent.session._sqlite_allocation_issuer import _erasure_id
 from vv_agent.session._sqlite_allocation_journal import SQLiteAllocationJournal
@@ -848,9 +848,9 @@ class SessionDeletionStore:
         for (session_id,) in candidates:
             if authorize(actor, session_id, "forget") is not True:
                 continue
-            with scoped._transaction() as owns_commit:
-                if not owns_commit:
-                    raise RuntimeError("retention requires a store-owned deletion fence transaction")
+            with retention_fence_transaction(scoped, session_id, installation[0]) as secured:
+                if not secured:
+                    continue
                 rows = scoped._rows(
                     f"SELECT deletion_state FROM sk_session WHERE tenant_id=%s AND session_id=%s{lock}",
                     (tenant_id, session_id),
@@ -915,23 +915,12 @@ class SessionDeletionStore:
             )
         ):
             return False
-        state, records, _ = scoped.read_state(session_id)
-        if (
-            state.phase not in {"idle", "closed"}
-            or state.next_drive_ms is not None
-            or any(attempt.state != "completed" for op in state.operations.values() for attempt in op.attempts.values())
-        ):
-            return False
-        attributes = read_record_json(
-            scoped,
-            tenant_id=scoped.tenant_id,
-            session_id=session_id,
-            record_seq=records[0].seq,
-            ref=records[0].record._payload["attributes"],
-            slot=SESSION_ATTRIBUTES,
+        state, _, _ = scoped.read_state(session_id)
+        return (
+            state.phase in {"idle", "closed"}
+            and state.next_drive_ms is None
+            and all(attempt.state == "completed" for op in state.operations.values() for attempt in op.attempts.values())
         )
-        # Fork preparation has no durable source pin. Keep sessions that the App Server can use as a fork source.
-        return isinstance(attributes, dict) and "app_server" not in attributes
 
     def _finish_forget(
         self,

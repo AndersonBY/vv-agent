@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any, cast
@@ -2074,6 +2075,14 @@ class _KernelRunAdapter(RunAdapter):
         return payload
 
     def fork_thread(self, params, *, principal: PrincipalInput | None = None):
+        from ._fork_retention import fork_source_fence
+
+        source = params["threadId"]
+        encoded = principal is not None and isinstance(_principal_payload(principal)["attributes"], ContentRef)
+        with fork_source_fence(self.kernel.store, source) if encoded else nullcontext() as source_fence:
+            return self._fork_with_principal(params, principal, source_fence)
+
+    def _fork_with_principal(self, params, principal, source_fence):
         from .fork import fork_thread
 
         principal = self._normalize_fork_principal(params["threadId"], principal)
@@ -2086,7 +2095,7 @@ class _KernelRunAdapter(RunAdapter):
             if not self._fork_principal_matches(destination_id, principal):
                 raise SubmissionConflict("submission_conflict")
 
-        result = fork_thread(self.kernel, self._host, params, principal=principal)
+        result = fork_thread(self.kernel, self._host, params, principal=principal, source_fence=source_fence)
         if result.get("replayed") and not self._fork_principal_matches(destination_id, principal):
             raise SubmissionConflict("submission_conflict")
         return result

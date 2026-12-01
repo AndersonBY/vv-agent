@@ -135,20 +135,32 @@ For automatic inline SQL retention, the host scheduler calls
 `SessionDeletionStore.forget_expired_sessions` with each enrolled tenant's
 positive `retention_days`, a stable service Principal dedicated to retention,
 and a per-session `authorize(actor, session_id, "forget")` policy. Enroll only
-sessions with no independently managed host references or in-flight content
-copies. The host is responsible for keeping that enrollment valid through
-deletion. A signed ledger is required. Follow the returned `after` cursor until
-it is `None`, including pages that return no receipts. Each call examines at
-most `limit` candidates, up to 100. Start each new sweep at the first page.
+sessions with no independently managed host references or content copies
+outside the built-in fork path. The host is responsible for keeping that
+enrollment valid through deletion. A signed ledger is required. Follow the
+returned `after` cursor until it is `None`, including pages that return no
+receipts. Each call examines at most `limit` candidates, up to 100. Start each
+new sweep at the first page.
 
 The store rechecks inactivity from creation, committed work and received input
 under the deletion lock. It skips held leases, active or parked work, unresolved
 attempts, pending inputs, unacknowledged consumers and any sessions in a parent
-or child relationship. The current entry point also excludes App Server fork
-sources and external object installations. Content staging pins also defer
-retention. PostgreSQL candidates with a busy session or content key are left
+or child relationship. An App Server history becomes eligible once its durable
+consumers have acknowledged its committed prefix. Subscribing to or reading
+App Server events alone does not advance those acknowledgements. A fork has
+its own retention lifecycle. For an in-progress built-in fork, retention skips
+the source until preparation and destination publication finish. Content
+staging pins also defer retention. This entry point excludes external object
+installations. PostgreSQL candidates with a busy session or content key are left
 for a later sweep. If key destruction fails after the signed fence commits,
 retry the page with the same Principal to complete the original tombstone.
+
+On SQLite, fork coordination uses empty lock files named
+`.vv-agent-fork-retention-<filename-digest>.<bucket>` next to the main database.
+Use one canonical filename for the live database, including all connections and
+processes. Hard links and moving or replacing a live database or lock file are
+unsupported. The directory must permit SQLite to create those files. SQLite
+releases an interrupted fork's locks when its process or connection exits.
 
 The S1 upgrade boundary remains strict. There are no decoders for pre-S1
 versions, no import tool and no in-place migration on this branch. The new
