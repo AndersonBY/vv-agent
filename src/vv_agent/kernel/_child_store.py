@@ -234,7 +234,7 @@ def create_child(tx: SessionTx, child: ChildSession, plan: Record, generation: i
             attributes=attributes,
         )
 
-    child_writer.create_session(child_spec, consumers=(*child.consumers, "child_delivery"))
+    child_writer.create_session(child_spec, consumers=(*child.consumers, "child_delivery"), parent_session_id=plan.session_id)
     content_ref = child_writer.put_json(child.content)
     actor, actor_attributes = child_writer.service_principal("child-admission")
     input_id = "start"

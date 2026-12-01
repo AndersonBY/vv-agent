@@ -301,6 +301,7 @@ class ContentSessionWriter(Protocol):
         spec_factory: Callable[[ContentSessionWriter], SessionSpec],
         *,
         consumers: tuple[str, ...],
+        parent_session_id: str | None = None,
     ) -> Any: ...
 
 

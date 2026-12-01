@@ -109,7 +109,7 @@ class _Writer:
     def assert_record(self, record_seq, ref, slot):
         raise AssertionError("unexpected assert_record")
 
-    def create_session(self, spec_factory, *, consumers):
+    def create_session(self, spec_factory, *, consumers, parent_session_id=None):
         raise AssertionError("unexpected create_session")
 
 

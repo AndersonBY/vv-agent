@@ -803,7 +803,9 @@ after closing the store and its `SessionDriver`.
 
 New root sessions put authenticated ciphertext in the object store. The
 SQLite transaction commits the ledger, reference links and opaque locators
-together. Existing inline sessions still read their SQL ciphertext. An
+together. Managed local workers can drive root sessions. Child admission in
+this configuration rejects before reserving a child key or uploading child
+ciphertext. Existing inline sessions still read their SQL ciphertext. An
 uncertain upload can leave a journal entry after a primary rollback.
 `collect_unbound_s3_reservations(limit=..., after=...)` retries deletion of
 expired anonymous reservations and returns a cursor for the next page. It

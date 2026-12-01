@@ -7,18 +7,25 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from vv_agent import Agent, RunConfig
 from vv_agent.kernel._content import ContentCleanupUnavailable, ContentRef, ContentUnavailable, KeyUnavailable, Principal
 from vv_agent.kernel._content_runtime import SessionContentWriter
+from vv_agent.model import ScriptedModelProvider
 from vv_agent.session import _sqlite_allocation_journal
 from vv_agent.session._sqlite_allocation_journal import SQLiteAllocationJournal
+from vv_agent.session.children import ChildSession
 from vv_agent.session.content_runtime import SESSION_WORKSPACE, ContentRuntimeUnavailable
 from vv_agent.session.content_store import LocalKeyProvider
-from vv_agent.session.deletion import SessionDeletionStore
-from vv_agent.session.records import InboxItem
+from vv_agent.session.deletion import SESSION_DELETION_TABLES, SessionDeletionStore
+from vv_agent.session.ledger import Ed25519LedgerSigner
+from vv_agent.session.records import InboxItem, SessionSpec
 from vv_agent.session.s3_content import CiphertextTemporarilyUnavailable
 from vv_agent.session.sqlite import SQLiteContentStore, SQLiteStore
 from vv_agent.session.surfaces import SessionDriver
+from vv_agent.tools.function import function_tool
+from vv_agent.types import LLMResponse, ToolCall
 
 from .test_s3_reservation_adapter import _Client
 
@@ -39,6 +46,65 @@ class JournalTransport(_Client):
         if self.fail == "ciphertext":
             raise TimeoutError
         return {"ResponseMetadata": {"HTTPStatusCode": 200}}
+
+
+def test_sqlite_s3_child_admission_rejects_before_allocating_external_content(tmp_path: Path) -> None:
+    journal_path = tmp_path / "journal.sqlite"
+    transport = JournalTransport(journal_path)
+
+    @function_tool
+    def child_task() -> str:
+        raise AssertionError("the worker must use the child admission callback")
+
+    with (
+        closing(LocalKeyProvider(b"s" * 32, state_path=tmp_path / "provider.sqlite")) as key_provider,
+        SQLiteStore.s3_standalone(
+            str(tmp_path / "primary.sqlite"),
+            journal_path=journal_path,
+            namespace="fixture",
+            bucket="fixture",
+            transport=transport,
+            key_provider=key_provider,
+            provision=True,
+        ) as store,
+    ):
+        store.configure_input_admission(Ed25519LedgerSigner("fixture", Ed25519PrivateKey.generate()))
+        journal = SQLiteAllocationJournal.open(journal_path)
+        scope = ("default", ("parent", "child"))
+
+        def inventory():
+            with journal._transaction() as connection:
+                allocations = connection.execute("SELECT * FROM allocation ORDER BY allocation_id").fetchall()
+            return allocations, journal.scoped_key_intents(*scope), transport.objects.copy()
+
+        admission_snapshots = []
+
+        def runtime_factory(drive_store, agent, config, task, session_id):
+            def admit(_plan):
+                admission_snapshots.append(inventory())
+                return child
+
+            runtime = driver.runtime(agent, config, task, session_id=session_id, store=drive_store)
+            runtime.children["child_task"] = admit
+            return runtime
+
+        with closing(SessionDriver(store=store, runtime_factory=runtime_factory)) as driver:
+            driver.create("parent", str(tmp_path))
+            created = driver.store.read("parent", limit=1).records[0].record
+            child = ChildSession(SessionSpec("child", created.payload["principal"], created.payload["workspace"]), "work")
+            model = ScriptedModelProvider.new("scripted", "m", [LLMResponse("", [ToolCall("child-call", "child_task", {})])])
+            agent = Agent("parent", "Use the child tool.", model="m", tools=[child_task])
+
+            handle = driver.start("parent", agent, RunConfig(model_provider=model), "go", input_id="go")
+            with pytest.raises(ContentRuntimeUnavailable, match="external content child admission is unavailable"):
+                handle.result()
+
+            assert admission_snapshots == [inventory()]
+            for table in SESSION_DELETION_TABLES:
+                assert store._rows(f"SELECT 1 FROM {table} WHERE session_id=%s", ("child",)) == []
+            assert store._one("SELECT kind FROM sk_record WHERE session_id=%s ORDER BY seq DESC LIMIT 1", ("parent",)) == (
+                "op_planned",
+            )
 
 
 def test_host_sqlite_s3_store_publishes_and_preserves_pending_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

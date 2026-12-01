@@ -807,9 +807,11 @@ class SessionContentWriter:
         spec_factory: Callable[[SessionContentWriter], SessionSpec],
         *,
         consumers: tuple[str, ...],
+        parent_session_id: str | None = None,
     ) -> CreateReceipt:
         """Create session/key/content/record/links inside the current outer transaction."""
         self.tx._active()
+        self._require_supported_creation(parent_session_id)
         existing = (
             self._durable._backend.fetchone(
                 "SELECT 1 FROM sk_session WHERE tenant_id={p} AND session_id={p}",
@@ -836,6 +838,10 @@ class SessionContentWriter:
             )
         with attempt:
             return self._create_session(spec_factory, consumers, existing, factory_writer, deferred_backend)
+
+    def _require_supported_creation(self, parent_session_id: str | None) -> None:
+        if self._binding._object_content is not None and parent_session_id is not None:
+            raise ContentRuntimeUnavailable("external content child admission is unavailable")
 
     def _retire_rolled_back_key(
         self, root: SQLiteStore, deferred: _DeferredContentBackend, objects: _SQLiteObjectContent
@@ -867,8 +873,7 @@ class SessionContentWriter:
         spec = spec_factory(factory_writer)
         if spec.session_id != self.session_id:
             raise ValueError("session spec does not match the content writer binding")
-        if self._binding._object_content is not None and spec.parent_session_id is not None:
-            raise ContentRuntimeUnavailable("external content child admission is unavailable")
+        self._require_supported_creation(spec.parent_session_id)
         principal = Principal.from_dict(spec.principal)
         if principal.tenant_id != self.tenant_id:
             raise ValueError("session principal must use the content writer tenant")
