@@ -744,7 +744,8 @@ def _compacted(
     history: list[StoredRecord],
     *,
     normalize_memory_settings: NormalizeMemorySettings,
-) -> Generator[TokenCount, int, None]:
+    _tokenizer_binding: dict[str, str] | None = None,
+) -> Generator[TokenCount, int, list[Message] | None]:
     p, tid = record._payload, record.turn_id
     require(tid == state.active_turn_id and tid in state.turns, "compaction outside active turn")
     assert tid is not None
@@ -789,11 +790,11 @@ def _compacted(
                 _is_retained(attempt.result._payload["result"], "summary result contains a malformed ContentRef"),
                 "summary result must retain its ContentRef",
             )
-        state.compactions.append(record)
-        return
-    # This runtime has no counter for a frozen binding. The legacy host counter
-    # cannot verify its acceptance decision.
-    require(start.get("tokenizer_binding") is None, "logical compaction replay requires the frozen tokenizer counter")
+        return None
+    # The legacy count path cannot verify a frozen counting decision.
+    require(
+        start.get("tokenizer_binding") == _tokenizer_binding, "logical compaction replay requires the frozen tokenizer counter"
+    )
     source = state._protection.messages if state._protection is not None else project_context(history, state)
     require(digest([m.to_dict() for m in source]) == p["source_digest"], "compaction source mismatch")
     replacement = [Message.from_dict(m) for m in p["replacement"]]
@@ -897,9 +898,7 @@ def _compacted(
         p["evidence_manifest"] == _summary_compaction.compaction_evidence(replacement, protected_start=protected),
         "compaction evidence mismatch",
     )
-    if state._protection is not None:
-        state._protection.replace(filter_empty_assistant_messages(replacement))
-    state.compactions.append(record)
+    return replacement
 
 
 class Fold:
@@ -1327,12 +1326,15 @@ class Fold:
                         require((tid, "memory_started", p["boundary_id"]) in state.boundaries, "memory completion without start")
                 state.boundaries[key] = record
             elif kind == "context_compacted":
-                yield from _compacted(
+                replacement = yield from _compacted(
                     state,
                     record,
                     history,
                     normalize_memory_settings=self._normalize_memory_settings,
                 )
+                if replacement is not None and state._protection is not None:
+                    state._protection.replace(filter_empty_assistant_messages(replacement))
+                state.compactions.append(record)
             history.append(StoredRecord(record, seq, "", 0, 0))
             if state._protection is not None:
                 state._protection.advance(history[-1], state, self._messages)
