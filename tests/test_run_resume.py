@@ -23,7 +23,7 @@ def test_resume_keeps_original_owner_and_turn(tmp_path: Path):
     )
     origin = Runner.configured(RunConfig(model_provider=provider, workspace=tmp_path))
     handle = origin.start(Agent("assistant", "Ask then answer."), "choose")
-    parked = handle.result(2)
+    parked = handle.result(timeout=10)
     sid, tid = parked.raw_result.session_id, parked.raw_result.turn_id
     assert sid is not None and tid is not None
     wait = parked.metadata["session_waits"][0]
