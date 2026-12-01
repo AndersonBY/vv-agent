@@ -29,6 +29,7 @@ from vv_agent.kernel._budget import BudgetObservation, HostCostObservation, _Bud
 from vv_agent.kernel._budget_values import BudgetUnavailableReason
 from vv_agent.kernel._cancellation import Cancellation
 from vv_agent.kernel._content import SESSION_ATTRIBUTES, ContentRef, KeyUnavailable, SessionHead
+from vv_agent.kernel._content_publication import COUNTING_EVIDENCE
 from vv_agent.kernel._driver import CoreDriver
 from vv_agent.kernel._driver_planning import ProviderAvailable, _PlanningStopIteration
 from vv_agent.kernel._execution_values import SubTaskOutcome
@@ -77,6 +78,7 @@ _NOT_VERIFIED = object()
 _REUSED_LOGICAL_CONTENT_SLOTS = frozenset(
     {
         "budget_admission",
+        COUNTING_EVIDENCE,
         "evidence",
         "request",
         "result",
@@ -599,6 +601,11 @@ class _Driver(CoreDriver):
             for key, fingerprint in self._logical_prefix_fingerprints.items()
             if key[3] in _REUSED_LOGICAL_CONTENT_SLOTS
         }
+        if any(
+            slot == COUNTING_EVIDENCE and (hydration.tenant_id, hydration.session_id, owner, slot, ref) not in reused_fingerprints
+            for owner, slot, ref in prefix.owner_links
+        ):
+            return None
         active_record_ids = self._active_logical_record_ids(prefix.fold.state)
         active_record_ids.update(prefix.retry_record_ids)
         active_record_ids.update(prefix.retry_source_record_ids)

@@ -7,6 +7,7 @@ from vv_agent.kernel._records import InboxItem, SessionSpec
 from vv_agent.kernel._reducer import TransitionError
 from vv_agent.kernel._requirements import SessionRequirements, model_capability_tag
 from vv_agent.kernel._sql import InputAdmissionProofError, UnsupportedFeatureLevel, stored_input_proof
+from vv_agent.kernel._store import SequenceConflict
 from vv_agent.session._compaction_counting import _tokenizer_capability, _verify_turn_counting_authority
 from vv_agent.session.ledger import Ed25519LedgerSigner
 
@@ -161,8 +162,10 @@ def test_explicit_lower_input_owns_turn_despite_later_level_four_input(store, bo
 
     with store.atomic() as tx:
         tx.push("s", item("ready-user", feature_level=2, requirements=_requirements(2)))
-    with pytest.raises(TransitionError, match="ready new-turn inputs must be applied"):
+    with pytest.raises(SequenceConflict, match="ready new-turn inputs must be applied"):
         _verify_turn_counting_authority(store, _turn("selected", _requirements(2)))
+    with pytest.raises(TransitionError, match="both the selected bound and actual"):
+        _verify_turn_counting_authority(store, _turn("selected", _requirements(4)))
     _apply_queued(store, lease, "ready-user", tid=None)
     assert _verify_turn_counting_authority(store, _turn("ready-user", _requirements(2))) is None
     with pytest.raises(TransitionError, match="next queued input"):

@@ -1004,14 +1004,9 @@ class _ContentSessionTxAdapter:
             expected_head=expected_head,
         )
 
-    def _stage_counting_evidence(self, session_id: str, record: Record, evidence: object) -> Record:
-        if self._binding._object_content is not None:
-            raise ContentRuntimeUnavailable("draft compaction counting requires transactional SQL content")
-        writer = self.content_writer(tenant_id=self._tx.store.tenant_id, session_id=session_id)
-        ref = writer.put_json(evidence, labels=INTERNAL_LABELS)
-        retained = replace(record, payload=record._payload | {COUNTING_EVIDENCE: ref.to_dict()}, feature_level=4)
-        self._tx._bind_counting_evidence(retained, lambda seq: writer.link_record(seq, ref, COUNTING_EVIDENCE))
-        return retained
+    def _stage_counting_evidence(self, record: Record) -> Record:
+        writer = self.content_writer(tenant_id=self._tx.store.tenant_id, session_id=record.session_id)
+        return self._tx._stage_counting_evidence(record, writer)
 
     def consumer_batch(self, session_id: str, consumer: str, *, limit: int = 256) -> ConsumerBatch | None:
         return self._tx.consumer_batch(session_id, consumer, limit=limit)

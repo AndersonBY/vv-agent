@@ -25,7 +25,8 @@ def _verify_turn_counting_authority(store: SQLStore, proposed_start: Record) -> 
         row = store._lock(sid)
         store._require_live_row(row)
         store._require_reader_row(row)
-        return store._verify_locked_counting_authority(store._prefix(sid, row, require_worker=False), start)
+        prefix = store._prefix(sid, row, require_worker=False)
+        return store._verify_locked_counting_authority(prefix, start, now=store._now())
 
 
 def _capture_counts(fold: Fold, record: Record):

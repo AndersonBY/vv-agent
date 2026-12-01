@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Generator, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any, TypedDict, cast
 
 from vv_agent.kernel._canonical_json import MAX_WIRE_INTEGER
@@ -86,7 +87,13 @@ def _verify_fold_counting_authority(state: ExecutionState, created: Record, star
         raise TransitionError("proposed turn does not use the next queued input")
 
 
-_CAPTURE_TARGETS: ContextVar[dict[str, _CountingEvidence | None] | None] = ContextVar("draft_counting_targets", default=None)
+@dataclass(slots=True)
+class _CaptureTarget:
+    encoded: bytes
+    body: _CountingEvidence | None = None
+
+
+_CAPTURE_TARGETS: ContextVar[tuple[str, dict[tuple[str, str], _CaptureTarget]]] = ContextVar("draft_counting_targets")
 _REPLAY_RECEIPTS: ContextVar[dict[str, object]] = ContextVar("retained_counting_receipts")
 
 
@@ -104,13 +111,24 @@ def _draft_counting_counter(factory: _BoundCounterFactory) -> Iterator[None]:
 
 
 @contextmanager
-def _capture_draft_counting(record_ids: list[str]) -> Iterator[dict[str, _CountingEvidence | None]]:
-    captured: dict[str, _CountingEvidence | None] = dict.fromkeys(record_ids)
-    token = _CAPTURE_TARGETS.set(captured)
+def _capture_draft_counting(tenant_id: str, records: Iterable[Record]) -> Iterator[None]:
+    targets = {(record.session_id, record.record_id): _CaptureTarget(record.encode()) for record in records}
+    token = _CAPTURE_TARGETS.set((tenant_id, targets))
     try:
-        yield captured
+        yield
     finally:
         _CAPTURE_TARGETS.reset(token)
+
+
+def _take_captured_counting_evidence(tenant_id: str, record: Record) -> _CountingEvidence:
+    active = _CAPTURE_TARGETS.get(None)
+    key = (record.session_id, record.record_id)
+    target = active[1].get(key) if active is not None and active[0] == tenant_id else None
+    if target is None or target.body is None or record.encode() != target.encoded:
+        raise TransitionError("compaction counting requires evidence captured for this publication")
+    assert active is not None
+    del active[1][key]
+    return target.body
 
 
 @contextmanager
@@ -133,14 +151,15 @@ def _counting_replacement(fold: Fold, record: Record) -> list[Message] | None:
         if record.record_id not in receipts:
             raise TransitionError("compaction counting requires authenticated evidence")
         return _replay_counts(fold, record, receipts[record.record_id])
-    captured = _CAPTURE_TARGETS.get()
-    if captured is None or record.record_id not in captured:
+    captured = _CAPTURE_TARGETS.get(None)
+    target = captured[1].get((record.session_id, record.record_id)) if captured is not None else None
+    if target is None or record.encode() != target.encoded:
         raise TransitionError("compaction counting requires a level-4 replacement")
     factory = _BOUND_COUNTER.get(None)
     if factory is None:
         raise TransitionError("compaction counting requires a frozen counter capability")
-    replacement, counted = _capture_counts(fold, record, factory)
-    captured[record.record_id] = counted
+    replacement, target.body = _capture_counts(fold, record, factory)
+
     return replacement
 
 

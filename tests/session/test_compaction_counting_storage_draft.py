@@ -11,7 +11,8 @@ from vv_agent.kernel._content import ContentRef
 from vv_agent.kernel._content_publication import COUNTING_EVIDENCE
 from vv_agent.kernel._content_runtime import SessionContentWriter
 from vv_agent.kernel._hydration import IntegrityFailure, MissingContentLink
-from vv_agent.kernel._records import InboxItem, digest, make_record
+from vv_agent.kernel._records import InboxItem, SessionSpec, digest, make_record
+from vv_agent.kernel._reducer import TransitionError
 from vv_agent.kernel._requirements import SessionRequirements
 from vv_agent.kernel._sql import UnsupportedFeatureLevel
 from vv_agent.kernel._store import Conflict, Lease
@@ -19,7 +20,7 @@ from vv_agent.llm.scripted import ScriptStep
 from vv_agent.microcompaction import MicrocompactionPolicy
 from vv_agent.session import _compaction_counting as draft
 from vv_agent.session.context import project_context
-from vv_agent.session.kernel import drive
+from vv_agent.session.kernel import _Driver, drive
 from vv_agent.session.ledger import Ed25519LedgerSigner
 from vv_agent.session.projection import hydration_for_session_store
 from vv_agent.session.reducer import Fold
@@ -29,7 +30,7 @@ from vv_agent.types import LLMResponse, Message
 from vv_agent.workspace import MemoryWorkspaceBackend
 
 from .conftest import open_store
-from .helpers import create_fixture_session, push_fixture_input, wrap_fixture_store
+from .helpers import content_ref, create_fixture_session, principal, push_fixture_input, wrap_fixture_store
 from .test_compaction import SUMMARY, configured, history, tool_history
 from .test_compaction_counting_draft import _too_long
 
@@ -45,7 +46,7 @@ def signed_workspace(store, database):
     store._rows("UPDATE sk_settings SET write_level=4 WHERE singleton=1")
     wrapped = wrap_fixture_store(store)
 
-    def activate(mode, *, hook=None):
+    def activate(mode, *, hook=None, initial_kind="user"):
         steps: list[ScriptStep] = [LLMResponse(SUMMARY), LLMResponse("done")]
         messages = history()
         if mode == "emergency":
@@ -97,7 +98,7 @@ def signed_workspace(store, database):
             "s",
             InboxItem(
                 "initial",
-                "user",
+                initial_kind,
                 {"content": "go"},
                 feature_level=2,
                 requirements=requirements,
@@ -198,7 +199,7 @@ def test_fenced_receipt_link_failure_rolls_back_signed_record_and_ciphertext(sto
 @pytest.mark.parametrize("level_three_wire", [False, True])
 def test_draft_worker_never_claims_w3(store, database, signed_workspace, level_three_wire):
     wrapped, signer, _ = signed_workspace
-    store.configure_worker(level=4, capabilities=("legacy-worker",), _draft_compaction_counting=True)
+    store.configure_reader(level=4)
     create_fixture_session(wrapped, "s")
     if level_three_wire:
         with wrapped.atomic() as tx:
@@ -238,6 +239,86 @@ def test_draft_worker_never_claims_w3(store, database, signed_workspace, level_t
         assert cold.acquire("s", owner="draft", ttl_ms=30_000) is None
         assert cold.claim_runnable(owner="draft", ttl_ms=30_000, work_kinds=("drive",)) == ()
         assert cold.lease_status("s")[1:] == (0, 0)
+        stored = cold.read_input("s", "w3" if level_three_wire else "legacy")
+        assert stored is not None
+        replay = replace(stored.item, admission_proof=None)
+        before = cold.verify_ledger("s"), cold.read("s").inbox_seq
+        with cold.atomic() as tx:
+            assert tx.push("s", replay).replayed
+            assert tx.push_many("s", (replay,))[0].replayed
+        with pytest.raises(UnsupportedFeatureLevel, match="publish inputs to a W3 session"), cold.atomic() as tx:
+            tx.push("s", InboxItem("new", "control", {"action": "close"}, actor=principal()))
+        assert (cold.verify_ledger("s"), cold.read("s").inbox_seq) == before
+
+
+@pytest.mark.parametrize("level_three_wire", [False, True])
+@pytest.mark.parametrize("batch", [False, True])
+def test_draft_input_publication_rejects_w3_and_rolls_back(store, database, signed_workspace, level_three_wire, batch):
+    wrapped, signer, _ = signed_workspace
+    store.configure_worker(level=4, capabilities=("legacy-worker",), _draft_compaction_counting=True)
+    create_fixture_session(wrapped, "s")
+    before = store.verify_ledger("s"), store.read("s").inbox_seq
+    attempted = []
+    with pytest.raises(UnsupportedFeatureLevel, match="cannot publish W3 inputs"), wrapped.atomic() as tx:
+        writer = SessionContentWriter.bind(tx, tenant_id="default", session_id="s")
+        actor, _ = writer.service_principal("unauthorized-w3-writer")
+        ref = writer.put_json({"not_committed": True})
+        attempted.append(ref.content_id)
+        if level_three_wire:
+            item = InboxItem(
+                "w3",
+                "provider_evidence",
+                {"operation_id": "op", "attempt": 1, "request_digest": digest({}), "provider_lookup": ref.to_dict()},
+                actor=actor,
+                target_turn_id="s/turn/1",
+                generation=0,
+                feature_level=3,
+            )
+        else:
+            item = InboxItem(
+                "w3",
+                "user",
+                {"content": ref.to_dict()},
+                actor=actor,
+                feature_level=2,
+                requirements=SessionRequirements(3, "1", ("legacy-worker",)),
+            )
+        if batch:
+            ordinary = InboxItem("ordinary", "control", {"action": "close"}, actor=actor)
+            tx.push_many("s", (ordinary, item))
+        else:
+            tx.push("s", item)
+    with open_store(database, allow_unsigned=False) as cold:
+        cold.configure_input_admission(signer)
+        assert (cold.verify_ledger("s"), cold.read("s").inbox_seq) == before
+        assert cold._rows("SELECT 1 FROM sk_inbox") == []
+        assert cold._rows("SELECT 1 FROM sk_content WHERE content_id=%s", (attempted[0],)) == []
+
+
+def test_draft_create_rejects_w3_but_preserves_exact_replay(store, database, signed_workspace):
+    _, signer, _ = signed_workspace
+    store.configure_reader(level=4)
+    spec = SessionSpec(
+        "legacy",
+        principal(),
+        content_ref("workspace"),
+        attributes=content_ref("attributes"),
+        feature_level=2,
+        bootstrap=SessionRequirements(3, "1", ("legacy-worker",)),
+    )
+    with store.atomic() as tx:
+        original = tx.create(spec, consumers=("effects",))
+    with open_store(database, allow_unsigned=False) as cold:
+        cold.configure_input_admission(signer)
+        cold.configure_worker(level=4, capabilities=("legacy-worker",), _draft_compaction_counting=True)
+        head = cold.verify_ledger("legacy")
+        with cold.atomic() as tx:
+            with pytest.raises(UnsupportedFeatureLevel, match="cannot create a W3 session"):
+                tx.create(replace(spec, session_id="forbidden"), consumers=("effects",))
+            assert tx.create(spec, consumers=("effects",)) == replace(original, replayed=True)
+        assert cold.verify_ledger("legacy") == head
+        for table in ("sk_session", "sk_record", "sk_commit", "sk_checkpoint", "sk_consumer"):
+            assert cold._rows(f"SELECT 1 FROM {table} WHERE session_id='forbidden'") == []
 
 
 def test_active_cut_requires_the_tokenizer_and_lower_next_turn_hands_off(store, database, signed_workspace, monkeypatch):
@@ -276,6 +357,14 @@ def test_active_cut_requires_the_tokenizer_and_lower_next_turn_hands_off(store, 
             payload=compacted.payload | {"source_digest": "0" * 64},
             feature_level=4,
         )
+        as_level_one = make_record(
+            "context_compacted",
+            session_id="s",
+            turn_id=compacted.turn_id,
+            payload={key: value for key, value in forged.payload.items() if key != COUNTING_EVIDENCE},
+        )
+        with pytest.raises(TransitionError, match="evidence captured for this publication"), thin.atomic() as tx:
+            tx._stage_counting_evidence(as_level_one)
         with pytest.raises(Conflict, match="requires fresh fenced counting evidence"), cold.atomic() as tx:
             tx.append("s", lease=lease, expected_seq=cut.head_seq, commit_id="forged", records=(forged,))
         cold.release(lease)
@@ -331,3 +420,69 @@ def test_noncompacting_turn_retains_admission_floor_for_lower_follow_up(store, d
             routing = cold._require_routing_cache("s", row)
         assert routing.route_level == 2 and routing.requirements == SessionRequirements(4, "1", ())
         assert cold._one("SELECT level FROM sk_session WHERE session_id='s'")[0] == 4
+
+
+def test_warm_reuse_rejects_changed_counting_ciphertext_before_dispatch(store, database, signed_workspace, monkeypatch):
+    wrapped, _, activate = signed_workspace
+    rt, _ = activate("summary")
+    step = _Driver.step
+    tampered_at = []
+
+    def corrupt_before_next_step(driver):
+        prefix = driver._logical_prefix
+        if prefix is not None and not tampered_at:
+            compacted = next((row for row in prefix.raw_records if row.record.feature_level == 4), None)
+            if compacted is not None:
+                assert len(prefix.raw_records) == len(driver.records)
+                ref = ContentRef.from_dict(compacted.record.payload[COUNTING_EVIDENCE])
+                key = ("default", "s", f"record:{compacted.seq}", COUNTING_EVIDENCE, ref)
+                assert key in driver._logical_prefix_fingerprints
+                ciphertext = store._one("SELECT ciphertext FROM sk_content WHERE content_id=%s", (ref.content_id,))[0]
+                store._rows(
+                    "UPDATE sk_content SET ciphertext=%s WHERE content_id=%s", (b"corrupt" + ciphertext[7:], ref.content_id)
+                )
+                tampered_at.append(driver.records[-1].seq)
+        return step(driver)
+
+    monkeypatch.setattr(_Driver, "step", corrupt_before_next_step)
+    with pytest.raises(IntegrityFailure, match="content frame changed"):
+        drive(wrapped, "s", runtime=rt, _one_turn=True)
+    [head] = tampered_at
+    assert store.verify_ledger("s")[0] == head
+    assert sum(row.record.kind == "op_started" for row in store.read("s").records) == 1
+
+
+def test_ready_input_clock_cut_retries_admission_before_dispatch(store, database, signed_workspace, monkeypatch):
+    wrapped, _, activate = signed_workspace
+    now, ready = 50_000, 50_001
+    monkeypatch.setattr(type(store), "clock_sql", str(now))
+    candidates = []
+
+    def advance_after_turn_selection(point, record):
+        if point == "before_commit" and record is not None and record.kind == "turn_started":
+            candidates.append(record.turn_id)
+            if record.turn_id == "s/turn/initial":
+                assert store._now() == now
+                monkeypatch.setattr(type(store), "clock_sql", str(ready))
+
+    rt, _ = activate("summary", hook=advance_after_turn_selection, initial_kind="follow_up")
+    rt.memory_manager.compact_threshold = 999_999
+    push_fixture_input(
+        wrapped,
+        "s",
+        InboxItem(
+            "late",
+            "user",
+            {"content": "priority work"},
+            available_ms=ready,
+            feature_level=2,
+            requirements=SessionRequirements(2, "1", store.worker_supports.capabilities),
+        ),
+    )
+    assert [stored.item.input_id for stored in store.peek_inbox("s")] == ["initial"]
+    assert drive(wrapped, "s", runtime=rt, _one_turn=True)
+
+    assert candidates == ["s/turn/initial", "s/turn/late"]
+    rows = wrapped.read("s").records
+    assert [row.record.turn_id for row in rows if row.record.kind == "turn_started"] == ["s/turn/late"]
+    assert [row.record.turn_id for row in rows if row.record.kind == "op_started"] == ["s/turn/late"]
