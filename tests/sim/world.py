@@ -44,26 +44,12 @@ from .assembly import (
     SimRuntimeNotReady,
     extend_hydrated_fold,
     fold_factory,
+    sqlite_root,
+    sqlite_state_version,
 )
 from .content import SimAESGCMCipher, SimContentKeyProvider
 
 _DEFAULT_FOLD_FACTORY = fold_factory
-
-
-def sqlite_root(store):
-    current, seen = store, set()
-    while id(current) not in seen:
-        seen.add(id(current))
-        if isinstance(current, SQLiteStore):
-            return current
-        for name in ("_root", "_root_store", "_store", "store"):
-            parent = getattr(current, name, None)
-            if parent is not None and parent is not current:
-                current = parent
-                break
-        else:
-            return None
-    return None
 
 
 def sqlite_change_version(store):
@@ -75,18 +61,6 @@ def sqlite_change_version(store):
     with root._connection_lock:
         data_version = root.connection.execute("PRAGMA data_version").fetchone()[0]
         return data_version, root.connection.total_changes
-
-
-def sqlite_state_version(store, sid):
-    root = sqlite_root(store)
-    if root is None:
-        return None
-    change_version = sqlite_change_version(root)
-    head = root._one(
-        "SELECT head_seq,inbox_seq FROM sk_session WHERE tenant_id=%s AND session_id=%s",
-        (store.tenant_id, sid),
-    )
-    return *change_version, *head
 
 
 class SimSQLiteStore(SQLiteStore):
