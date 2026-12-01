@@ -209,6 +209,18 @@ def test_comparator_rejects_protocol_and_incomplete_dirty_evidence():
     assert "incomparable code revision/dirty fingerprint" in dirty_comparison["failures"]
 
 
+def test_comparator_rejects_a_baseline_without_the_current_signer_identity():
+    current = _payload(revision="current")
+    current["fixture_security"] = {"ledger_signer": "vv_agent.session.ledger.Ed25519LedgerSigner"}
+    baseline = _payload(revision="baseline")
+
+    comparison = benchmark.compare_a12_baseline(current, baseline, 1.0)
+
+    assert not comparison["checks"]["comparable_ledger_signer"]
+    assert comparison["time_checks"] == {}
+    assert "incomparable ledger signer" in comparison["failures"]
+
+
 def test_successful_comparison_is_printed_to_stdout(capsys):
     payload = {
         "comparison": {"passed": True, "marker": "visible-on-success"},

@@ -122,9 +122,9 @@ per turn; it does not divide the target into smaller per-turn messages.
 
 The output reports `target_history_bytes_per_turn`,
 `logical_history_bytes_per_turn`, `logical_history_bytes_total`, and
-`message_plaintext_bytes_each`. The fixture uses a deterministic
-benchmark-only Ed25519 admission key and AES-GCM content storage.
-`fixture_security` reports the signed inbox rows and encrypted content rows,
+`message_plaintext_bytes_each`. The fixture uses the runtime
+`Ed25519LedgerSigner` with a deterministic benchmark-only key and AES-GCM content storage.
+`fixture_security` reports the signer implementation, signed inbox rows and encrypted content rows,
 `bytes_and_reuse.relations` reports PostgreSQL relation sizes, and
 `bytes_and_reuse.message_reuse` distinguishes linked logical bytes from the sum
 of distinct physical content rows. The A12 assertion requires the per-turn and
@@ -163,7 +163,7 @@ counts, PostgreSQL version and performance-relevant settings, and the code
 revision plus a content fingerprint of tracked diffs and untracked `src/` and
 `scripts/` files. Source revision and dirty fingerprints may differ because the
 A12 comparison measures a code change, but both sides must carry complete
-fingerprints. The comparison runs only when protocol, semantic workload,
+fingerprints. The comparison runs only when protocol, ledger signer, semantic workload,
 sample counts, cold mode, and PostgreSQL server/config match.
 
 The comparator reads standard timing objects only and separately reports

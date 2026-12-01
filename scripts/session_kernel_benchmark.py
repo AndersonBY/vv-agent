@@ -26,7 +26,6 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import psycopg
-from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
@@ -56,6 +55,7 @@ from tests.support.s1_fixture_values import (  # noqa: E402
 from vv_agent.kernel._canonical_json import canonical_json_bytes  # noqa: E402
 from vv_agent.kernel._content_publication import make_record_before_publication  # noqa: E402
 from vv_agent.session.kernel import _Scope, drive, read_state  # noqa: E402
+from vv_agent.session.ledger import Ed25519LedgerSigner  # noqa: E402
 from vv_agent.session.postgres import PostgresStore  # noqa: E402
 from vv_agent.session.records import InboxItem, SessionSpec  # noqa: E402
 from vv_agent.session.reducer import fold  # noqa: E402
@@ -87,41 +87,13 @@ class ReceiptCut(BaseException):
     """Stop immediately after the durable final model receipt."""
 
 
-class _BoundFixtureSigner:
-    key_id = _FIXTURE_KEY_ID
-
-    def __init__(self, key: Ed25519PrivateKey) -> None:
-        self._key = key
-
-    def sign(self, message: bytes) -> bytes:
-        return self._key.sign(message)
-
-
-class _FixtureSigner:
-    """Deterministic benchmark-only Ed25519 fixture key."""
-
-    def __init__(self) -> None:
-        self._key = Ed25519PrivateKey.from_private_bytes(_FIXTURE_SIGNING_SEED)
-
-    def bind_key(self) -> _BoundFixtureSigner:
-        return _BoundFixtureSigner(self._key)
-
-    def verify(self, key_id: str, message: bytes, signature: bytes) -> bool:
-        if key_id != _FIXTURE_KEY_ID:
-            return False
-        try:
-            self._key.public_key().verify(signature, message)
-        except InvalidSignature:
-            return False
-        return True
-
-
 @contextmanager
 def _open_store(database: str, *, install_schema: bool = False) -> Iterator[Any]:
     with PostgresStore.standalone(database) as raw:
         if install_schema:
             raw.install_schema()
-        raw.configure_input_admission(_FixtureSigner())
+        key = Ed25519PrivateKey.from_private_bytes(_FIXTURE_SIGNING_SEED)
+        raw.configure_input_admission(Ed25519LedgerSigner(_FIXTURE_KEY_ID, key))
         yield wrap_fixture_store(raw, fixture_key_provider_for_store(raw))
 
 
@@ -197,7 +169,8 @@ def fixture_security(connection) -> dict[str, Any]:
     checkpoints = connection.execute("SELECT count(*) FROM sk_checkpoint WHERE session_id='s'").fetchone()
     assert inputs is not None and content is not None and checkpoints is not None
     return {
-        "admission": "ed25519:vv-agent-benchmark-ed25519-v1",
+        "admission": f"ed25519:{_FIXTURE_KEY_ID}",
+        "ledger_signer": f"{Ed25519LedgerSigner.__module__}.{Ed25519LedgerSigner.__qualname__}",
         "input_rows": int(inputs[0]),
         "signed_input_rows": int(inputs[1]),
         "checkpoint_rows": int(checkpoints[0]),
@@ -918,10 +891,12 @@ def _code_evidence_complete(value: Any) -> bool:
 def _comparison_identity(payload: dict[str, Any]) -> dict[str, Any]:
     root = payload.get("a12", payload)
     workload = workload_signature(root.get("workload", {}))
+    security = root.get("fixture_security", {})
     cold_mode = payload.get("cold_mode", root.get("cold_mode"))
     cold_samples = payload.get("cold_samples", root.get("cold_samples", 0))
     return {
         "protocol": workload.get("protocol"),
+        "ledger_signer": security.get("ledger_signer") if isinstance(security, dict) else None,
         "workload": workload,
         "warm_samples": payload.get("samples", root.get("samples")),
         "cold_mode": cold_mode,
@@ -950,6 +925,7 @@ def compare_a12_baseline(current: dict[str, Any], baseline: dict[str, Any], tole
         current_identity["protocol"] is not None and current_identity["protocol"] == baseline_identity["protocol"]
     )
     checks["comparable_workload"] = current_identity["workload"] == baseline_identity["workload"]
+    checks["comparable_ledger_signer"] = current_identity["ledger_signer"] == baseline_identity["ledger_signer"]
     checks["comparable_warm_samples"] = current_identity["warm_samples"] == baseline_identity["warm_samples"]
     checks["comparable_cold_mode"] = (
         current_identity["cold_mode"] is not None and current_identity["cold_mode"] == baseline_identity["cold_mode"]
@@ -963,6 +939,7 @@ def compare_a12_baseline(current: dict[str, Any], baseline: dict[str, Any], tole
     )
     mismatch_labels = (
         ("comparable_protocol", "protocol"),
+        ("comparable_ledger_signer", "ledger signer"),
         ("comparable_workload", "workload"),
         ("comparable_warm_samples", "warm sample count"),
         ("comparable_cold_mode", "cold mode"),
