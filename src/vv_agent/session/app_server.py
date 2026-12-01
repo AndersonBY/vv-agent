@@ -21,6 +21,7 @@ from vv_agent.kernel._canonical_json import canonical_json_bytes
 from vv_agent.kernel._content import INPUT_ACTOR_ATTRIBUTES, SESSION_PRINCIPAL_ATTRIBUTES, ContentRef
 from vv_agent.kernel._content_publication import publish_session_created_content
 from vv_agent.kernel._content_runtime import SessionContentWriter as CoreSessionContentWriter
+from vv_agent.kernel._content_runtime import _root_content_publication, _supports_postgres_root_turns, _uses_postgres_objects
 from vv_agent.kernel._provider_outcomes import ProviderResultInvalid
 from vv_agent.kernel._requirements import SessionRequirements, normalize_requirements
 from vv_agent.kernel._sql import UnsupportedFeatureLevel
@@ -342,6 +343,11 @@ class _KernelThreadStore:
             ):
                 raise SubmissionConflict("submission_conflict")
             return self._thread_receipt(input_id, agent_key=agent_key, cwd=cwd, replayed=True)
+        if _uses_postgres_objects(self.kernel.store):
+            if not _supports_postgres_root_turns(self.kernel.store):
+                raise ValueError("PostgreSQL object creation requires registered root publication")
+            if bootstrap is not None:
+                raise ValueError("PostgreSQL object creation supports level-one root sessions")
         if bootstrap is not None:
             bootstrap = normalize_requirements(bootstrap)
             if bootstrap.level < 2:
@@ -351,7 +357,7 @@ class _KernelThreadStore:
                 capabilities=bootstrap.capabilities,
             )
         try:
-            with self.kernel.store.atomic() as tx:
+            with _root_content_publication(self.kernel.store, ("session/create", input_id)) as tx:
                 writer = SessionContentWriter.bind(tx, tenant_id=self.kernel.tenant_id, session_id=input_id)
 
                 def session_spec(content: CoreSessionContentWriter) -> SessionSpec:

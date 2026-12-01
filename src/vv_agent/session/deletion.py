@@ -17,7 +17,6 @@ from typing import Any, Literal
 from vv_agent.kernel._canonical_json import canonical_json_bytes, canonical_json_sha256
 from vv_agent.kernel._content import (
     _EXACT_KEY_ID_PREFIX,
-    SESSION_ATTRIBUTES,
     ContentCleanupUnavailable,
     ContentUnavailable,
     ForgetTombstone,
@@ -25,7 +24,7 @@ from vv_agent.kernel._content import (
     TombstoneState,
     _ExactKeyIntent,
 )
-from vv_agent.kernel._content_runtime import _root_store, _verify_content_binding, content_runtime_binding_for, read_record_json
+from vv_agent.kernel._content_runtime import _root_store, _verify_content_binding, content_runtime_binding_for
 from vv_agent.kernel._content_sql import CoreSQLContentStore
 from vv_agent.kernel._external_content import _journal_key_access, _PostgresObjectContent, _SQLiteObjectContent
 from vv_agent.kernel._postgres import PostgresStore, _ObjectPublicationBusy
@@ -38,8 +37,9 @@ from vv_agent.kernel._store import (
     StoredRecord,
 )
 from vv_agent.session._authorization import SessionResourceAuthorization, authorize_session_resource_access
-from vv_agent.session._fork_retention import retention_fence_transaction
+from vv_agent.session._fork_retention import retention_fence_transaction, try_postgres_retention_fence
 from vv_agent.session._postgres_allocation_journal import PostgresAllocationJournal
+from vv_agent.session._restore_generation import _RestorePublicationBusy
 from vv_agent.session._sqlite_allocation_issuer import _erasure_id
 from vv_agent.session._sqlite_allocation_journal import SQLiteAllocationJournal
 from vv_agent.session.content_store import LocalKeyProvider
@@ -500,7 +500,7 @@ class SessionDeletionStore:
         authority: _Authority,
         operation: Literal["forget", "purge"],
         *,
-        retention: tuple[int, str | None] | None = None,
+        retention: int | None = None,
     ) -> DeletionReceipt | None:
         binding = content_runtime_binding_for(scoped)
         objects = binding._object_content if binding is not None else None
@@ -551,26 +551,23 @@ class SessionDeletionStore:
                 check_activation=check_activation,
                 reserve_publication=lambda: reserve_deletion_fence(fence_id),
             ) as (tx, _):
-                if retention is not None:
-                    cutoff, creation_digest = retention
-                    if (
-                        creation_digest is None
-                        or scoped._rows(
-                            "SELECT deletion_state FROM sk_session WHERE tenant_id=%s AND session_id=%s "
-                            "FOR NO KEY UPDATE SKIP LOCKED",
-                            args,
-                        )
-                        != [("live",)]
-                        or not self._retention_eligible(
-                            scoped,
-                            session_id,
-                            cutoff,
-                            objects=objects,
-                            creation_digest=creation_digest,
-                            deadline_ns=min(fence_deadline, clock() + 1_000_000_000),
-                        )
-                    ):
-                        raise _RetentionSkipped
+                if retention is not None and (
+                    not try_postgres_retention_fence(scoped, session_id, objects.journal.identity.database_id)
+                    or scoped._rows(
+                        "SELECT deletion_state FROM sk_session WHERE tenant_id=%s AND session_id=%s "
+                        "FOR NO KEY UPDATE SKIP LOCKED",
+                        args,
+                    )
+                    != [("live",)]
+                    or not self._retention_eligible(
+                        scoped,
+                        session_id,
+                        retention,
+                        objects=objects,
+                        deadline_ns=min(fence_deadline, clock() + 1_000_000_000),
+                    )
+                ):
+                    raise _RetentionSkipped
                 require_root()
                 if issuer is not None:
                     existing = scoped._tombstone(session_id)
@@ -894,7 +891,7 @@ class SessionDeletionStore:
         pending_session, pending_signature = (pending[0], b64decode(pending[1], validate=True)) if pending else (None, None)
         candidates = scoped._rows(
             """
-            SELECT s.session_id,s.deletion_state FROM sk_session s
+            SELECT s.session_id FROM sk_session s
             WHERE s.tenant_id=%s AND (%s OR s.session_id>%s) AND s.parent_session_id IS NULL
               AND ((s.deletion_state='live' AND s.created_ms<=%s AND s.phase IN ('idle','closed'))
                 OR EXISTS (
@@ -909,26 +906,15 @@ class SessionDeletionStore:
         )
         receipts = []
         lock = f"{scoped.lock_clause} SKIP LOCKED" if scoped.lock_clause else ""
-        for session_id, state in candidates:
+        for (session_id,) in candidates:
             if authorize(actor, session_id, "forget") is not True:
                 continue
-            creation_digest = None
-            if isinstance(objects, _PostgresObjectContent) and state == "live":
-                # The PostgreSQL object fork path has no destination publication capability.
-                # Keep its App Server sources using the same immutable creation proof under the fence.
-                try:
-                    created = scoped.read(session_id, limit=1).records[0]
-                    if not self._retention_allows_creation(scoped, created):
-                        continue
-                except (ContentUnavailable, SessionNotLive):
-                    continue
-                creation_digest = created.record.digest
             if isinstance(objects, _PostgresObjectContent):
                 try:
                     receipt = self._delete_registered_postgres_root(
-                        scoped, tenant_id, session_id, actor, authority, "forget", retention=(cutoff, creation_digest)
+                        scoped, tenant_id, session_id, actor, authority, "forget", retention=cutoff
                     )
-                except (_RetentionSkipped, _ObjectPublicationBusy):
+                except (_RetentionSkipped, _ObjectPublicationBusy, _RestorePublicationBusy):
                     continue
                 if receipt is None:
                     raise ContentCleanupUnavailable("retention lost its registered PostgreSQL erasure capability")
@@ -984,7 +970,6 @@ class SessionDeletionStore:
         cutoff: int,
         *,
         objects: _PostgresObjectContent | _SQLiteObjectContent | None = None,
-        creation_digest: str | None = None,
         deadline_ns: int = 0,
     ) -> bool:
         # Inbox admission, child creation, consumer acknowledgement and lease acquisition all lock this session.
@@ -1019,7 +1004,7 @@ class SessionDeletionStore:
             (*args, objects is None, scoped._now()),
         ):
             return False
-        state, records, _ = scoped.read_state(session_id)
+        state, _, _ = scoped.read_state(session_id)
         if (
             state.phase not in {"idle", "closed"}
             or state.next_drive_ms is not None
@@ -1028,22 +1013,8 @@ class SessionDeletionStore:
             return False
         key_id = key[0][0]
         if objects is not None:
-            return (
-                not isinstance(objects, _PostgresObjectContent) or records[0].record.digest == creation_digest
-            ) and SessionDeletionStore._retention_objects_ready(scoped, session_id, key_id, objects, deadline_ns)
+            return SessionDeletionStore._retention_objects_ready(scoped, session_id, key_id, objects, deadline_ns)
         return not key_id.startswith(_EXACT_KEY_ID_PREFIX)
-
-    @staticmethod
-    def _retention_allows_creation(scoped: SQLStore, created: StoredRecord) -> bool:
-        attributes = read_record_json(
-            scoped,
-            tenant_id=scoped.tenant_id,
-            session_id=created.record.session_id,
-            record_seq=created.seq,
-            ref=created.record._payload["attributes"],
-            slot=SESSION_ATTRIBUTES,
-        )
-        return isinstance(attributes, dict) and "app_server" not in attributes
 
     @staticmethod
     def _retention_objects_ready(

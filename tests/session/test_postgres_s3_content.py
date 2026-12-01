@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from functools import partial
@@ -16,6 +17,8 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
 from vv_agent import Agent, RunConfig
+from vv_agent.app_server import AppServer, ChannelTransport, DefaultAppServerHost
+from vv_agent.app_server.protocol.errors import AppServerErrorCode
 from vv_agent.kernel._content import (
     ContentCleanupUnavailable,
     ContentIntegrityError,
@@ -56,12 +59,14 @@ from vv_agent.session.deletion import SessionDeletionStore
 from vv_agent.session.ledger import Ed25519LedgerSigner, Ed25519LedgerVerifier
 from vv_agent.session.postgres import PostgresContentStore, PostgresStore
 from vv_agent.session.projection import hydrate_record_payload, hydration_for_session_store
-from vv_agent.session.records import InboxItem
+from vv_agent.session.records import InboxItem, digest
 from vv_agent.session.s3_content import CiphertextTemporarilyUnavailable, S3ProcessTransport
 from vv_agent.session.sqlite import SQLiteContentStore, SQLiteStore
 from vv_agent.session.surfaces import SessionDriver
 from vv_agent.tools.function import function_tool
 from vv_agent.types import LLMResponse, ToolCall
+
+from .test_app_server_fork import request, send
 
 pytestmark = pytest.mark.postgres
 TENANT = "s3-fixture"
@@ -1548,6 +1553,175 @@ def _object_retention(store, content, driver, storage, journal, clock_ms, inspec
     assert scoped.read("neighbor", limit=1).records
     assert sweep() == ((), None)
     return sweep, scoped
+
+
+@pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
+@pytest.mark.parametrize("erase", ["source", "destination"])
+def test_public_postgres_object_fork_reencrypts_and_retains_either_side(object_primary, tmp_path, erase):
+    _, dsn, _, provider, objects, _, inspector, bucket = object_primary
+    agent = Agent("fixture", "Answer.", model="m")
+    config = RunConfig(
+        model_provider=ScriptedModelProvider.from_steps("fixture", "m", [LLMResponse("copied assistant output")]),
+        workspace=tmp_path,
+    )
+    params = {"threadId": "source", "forkId": "copy"}
+    with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
+        store.configure_input_admission(Ed25519LedgerSigner("fork-fixture", Ed25519PrivateKey.generate()))
+        server = AppServer(
+            store=store,
+            host=DefaultAppServerHost(agent=agent, run_config=config),
+            transport=ChannelTransport(connection_id="test", outbound_capacity=1000),
+        )
+        with closing(server.kernel) as driver:
+            send(server, "init", "initialize", {"clientInfo": {"name": "test"}})
+            send(server, "start", "thread/start", {"inputId": "source", "cwd": str(tmp_path)})
+            server.run_adapter.unsubscribe("source", "test")
+            driver._worker.wait_idle(10)
+            with driver.start("source", agent, config, "copied user message", input_id="message") as run:
+                assert run.result(timeout=40).final_output == "copied assistant output"
+            created = send(server, "fork", "thread/fork", params)
+            destination = created["threadId"]
+            assert destination == "fork/" + digest(["source", "copy"])
+            assert not created["replayed"]
+            assert send(server, "same", "thread/fork", params) == created | {"replayed": True}
+            assert request(server, "changed", "thread/fork", params | {"workspace": {}})["error"]["code"] == (
+                AppServerErrorCode.SUBMISSION_CONFLICT
+            )
+
+            journal = objects.journal._key_retirement_journal
+            keys, locators = {}, {}
+            for sid in ("source", destination):
+                row = store.read(sid, limit=1).records[0]
+                workspace = ContentRef.from_dict(row.record._payload["workspace"])
+                keys[sid] = workspace.key_id
+                assert driver.read_record_content(sid, 1, workspace, slot=SESSION_WORKSPACE) == str(tmp_path)
+                assert store._rows(
+                    "SELECT DISTINCT c.key_id,c.ciphertext IS NULL FROM sk_content_link l JOIN sk_content c "
+                    "USING (tenant_id,session_id,content_id) WHERE l.session_id=%s",
+                    (sid,),
+                ) == [(workspace.key_id, True)]
+                locators[sid] = {objects.objects._key(item.allocation_id) for item in journal.scoped_allocations(TENANT, (sid,))}
+                assert locators[sid]
+            assert keys["source"] != keys[destination]
+            assert locators["source"].isdisjoint(locators[destination])
+            copied = json.dumps(driver.session_attributes(destination)["seed"]["messages"])
+            assert "copied user message" in copied and "copied assistant output" in copied
+
+            forgotten = "source" if erase == "source" else destination
+            survivor = destination if erase == "source" else "source"
+            root = store.read(forgotten, limit=1).records[0].record._payload
+            actor = Principal.from_dict(root["principal"])
+            deletion = SessionDeletionStore(store, PostgresContentStore(store, provider))
+            receipt = deletion.forget_session(TENANT, forgotten, actor=actor)
+            assert receipt.session_ids == (forgotten,) and receipt.authenticity == "signed"
+            assert not journal.scoped_allocations(TENANT, (forgotten,))
+            present = {entry["Key"] for entry in inspector.list_objects_v2(Bucket=bucket)["Contents"]}
+            assert locators[survivor] <= present and locators[forgotten].isdisjoint(present)
+            assert store.verify_ledger(survivor)[0] >= 1
+            if survivor == destination:
+                assert driver.session_attributes(survivor)["app_server_fork"]["lineage"] == created["lineage"]
+                assert send(server, "after-forget", "thread/fork", params) == created | {"replayed": True}
+            else:
+                records = store.read(survivor).records
+                hydration = hydration_for_session_store(store, survivor)
+                terminals = [hydrate_record_payload(row, hydration) for row in records if row.record.kind == "turn_ended"]
+                assert "copied assistant output" in json.dumps(terminals)
+
+
+@pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
+def test_public_postgres_object_fork_protects_source_during_retention(object_primary, tmp_path, monkeypatch):
+    monkeypatch.setattr("vv_agent.kernel._external_content._ALLOCATION_PIN_MS", 8_000)
+    _, dsn, _, provider, objects, _, _, _ = object_primary
+    agent = Agent("fixture", "Answer.", model="m")
+    host = DefaultAppServerHost(
+        agent=agent, run_config=RunConfig(model_provider=ScriptedModelProvider.from_steps("fixture", "m", []), workspace=tmp_path)
+    )
+    open_store = partial(PostgresStore.s3_tenant_standalone, dsn, objects=objects, key_provider=provider)
+    signer = Ed25519LedgerSigner("fork-retention", Ed25519PrivateKey.generate())
+    with open_store() as store, open_store() as peer:
+        store.configure_input_admission(signer)
+        peer.configure_input_admission(signer)
+        server = AppServer(store=store, host=host, transport=ChannelTransport(connection_id="test", outbound_capacity=1000))
+        with closing(server.kernel) as driver:
+            send(server, "init", "initialize", {"clientInfo": {"name": "test"}})
+            send(server, "start", "thread/start", {"inputId": "source"})
+            server.run_adapter.unsubscribe("source", "test")
+            driver._worker.wait_idle(10)
+            actor = Principal.from_dict(store.read("source", limit=1).records[0].record._payload["principal"])
+            _age_object_retention(driver, store._scoped(TENANT), "source")
+            _wait_for_retention_pins(objects.journal._key_retirement_journal, objects.journal._pin_until_ms, TENANT, "source")
+            deletion = SessionDeletionStore(peer, PostgresContentStore(peer, provider))
+            sweep = partial(deletion.forget_expired_sessions, TENANT, retention_days=1, actor=actor, authorize=lambda *_: True)
+            started, release = Event(), Event()
+            original_read = driver.store.read
+
+            def pause_before_source_read(session_id, *args, **kwargs):
+                if session_id == "source" and not started.is_set():
+                    started.set()
+                    assert release.wait(15)
+                return original_read(session_id, *args, **kwargs)
+
+            with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as workers:
+                patch.setattr(driver.store, "read", pause_before_source_read)
+                fork = workers.submit(send, server, "fork", "thread/fork", {"threadId": "source", "forkId": "copy"})
+                try:
+                    assert started.wait(15)
+                    assert sweep() == ((), None)
+                    assert peer._tombstone("source") is None
+                finally:
+                    release.set()
+                result = fork.result(20)
+            receipts, after = sweep()
+            assert after is None and [receipt.session_ids for receipt in receipts] == [("source",)]
+            assert driver.session_attributes(result["threadId"])["app_server_fork"]["lineage"] == result["lineage"]
+
+
+@pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
+@pytest.mark.parametrize("cut", ["put", "after_commit"])
+def test_public_postgres_object_fork_retries_without_duplicating_objects(object_primary, publication_authority, cut):
+    _, dsn, _, provider, objects, upload, inspector, bucket = object_primary
+    params = {"threadId": "source", "forkId": "copy"}
+    destination = "fork/" + digest(["source", "copy"])
+    operation = json.dumps(["session/fork", destination, digest(params)], separators=(",", ":"))
+    original_reserve = objects.reserve_publication
+
+    def reserve(operation_id):
+        settle = original_reserve(operation_id)
+        if operation_id == operation and cut == "after_commit":
+
+            def lose_ack():
+                raise ContentUnavailable("fixture lost acknowledgement after outer fork commit")
+
+            return lose_ack
+        return settle
+
+    objects = replace(objects, reserve_publication=reserve)
+    agent = Agent("fixture", "Answer.", model="m")
+    host = DefaultAppServerHost(
+        agent=agent, run_config=RunConfig(model_provider=ScriptedModelProvider.from_steps("fixture", "m", []))
+    )
+    with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
+        store.configure_input_admission(Ed25519LedgerSigner("fork-retry", Ed25519PrivateKey.generate()))
+        server = AppServer(store=store, host=host, transport=ChannelTransport(connection_id="test", outbound_capacity=1000))
+        with closing(server.kernel):
+            send(server, "init", "initialize", {"clientInfo": {"name": "test"}})
+            send(server, "source", "thread/start", {"inputId": "source"})
+            upload.fail = cut == "put"
+            try:
+                assert "error" in request(server, "lost", "thread/fork", params)
+            finally:
+                upload.fail = False
+            assert _pending_publication(publication_authority["path"]) == operation
+            expected_rows = [(destination,)] if cut == "after_commit" else []
+            assert store._rows("SELECT session_id FROM sk_session WHERE session_id=%s", (destination,)) == expected_rows
+            published = inspector.list_objects_v2(Bucket=bucket)["Contents"]
+            retry = request(server, "retry", "thread/fork", params)
+            if cut == "after_commit":
+                assert retry["result"]["threadId"] == destination and retry["result"]["replayed"] is True
+            else:
+                assert "restore generation is unavailable" in retry["error"]["message"]
+            assert inspector.list_objects_v2(Bucket=bucket)["Contents"] == published
+            assert _pending_publication(publication_authority["path"]) == operation
 
 
 @pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)

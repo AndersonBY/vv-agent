@@ -10,7 +10,8 @@ from typing import TYPE_CHECKING, Any
 
 from vv_agent.app_server.host import AgentResolutionRequest, RunConfigResolutionRequest
 from vv_agent.app_server.protocol.identity import client_id
-from vv_agent.kernel._content import ContentRef, ContentUnavailable
+from vv_agent.kernel._content import ContentRef
+from vv_agent.kernel._content_runtime import _root_content_publication, _supports_postgres_root_turns, _uses_postgres_objects
 from vv_agent.kernel._requirements import SessionRequirements, model_capability_tags
 from vv_agent.kernel._sql import SessionNotLive
 from vv_agent.memory.manager import MemoryManager
@@ -18,7 +19,7 @@ from vv_agent.workspace.streaming import scan_text
 
 from ._fork_retention import fork_source_fence
 from .compaction import memory_settings
-from .content_runtime import SESSION_ATTRIBUTES, SESSION_PRINCIPAL_ATTRIBUTES, SESSION_WORKSPACE
+from .content_runtime import SESSION_ATTRIBUTES
 from .context_view import context_messages, project_view
 from .projection import fold_hydrated_records, hydrate_records, hydration_for_session_store
 from .records import SessionSpec, copy_json, digest, inherited_seed_policies
@@ -74,7 +75,8 @@ def _artifact_backend(kernel, host, sid, binding):
 def _destination_principal(
     principal: PrincipalInput | None,
     writer: SessionContentWriter,
-    source_writer: SessionContentWriter,
+    source_ref: ContentRef,
+    source_attributes: Any,
 ) -> dict[str, Any]:
     if principal is None:
         bound, _ = writer.service_principal("app-server")
@@ -83,15 +85,9 @@ def _destination_principal(
     if persisted is not None:
         if persisted.tenant_id != writer.tenant_id:
             raise PermissionError("fork principal tenant does not match the session tenant")
-        attributes = persisted.attributes
-        if attributes in writer._published_refs:
-            attributes_ref = attributes
-        else:
-            try:
-                verified = source_writer.assert_record(1, attributes, SESSION_PRINCIPAL_ATTRIBUTES)
-            except ContentUnavailable as exc:
-                raise ValueError("persisted fork principal requires target-session content proof") from exc
-            attributes_ref = writer.copy_json_from(source_writer, verified)
+        if persisted.attributes != source_ref:
+            raise ValueError("persisted fork principal requires target-session content proof")
+        attributes_ref = writer.put_json(source_attributes, labels=source_ref.labels)
         return persisted.to_dict() | {"attributes": attributes_ref.to_dict()}
     payload = _principal_payload(principal)
     if payload["tenant_id"] != writer.tenant_id:
@@ -126,6 +122,11 @@ def _fork_from_source(kernel, host, params, principal, sid, source, source_fence
     while records[-1].seq < page.head_seq:
         records += kernel.store.read(source, after_seq=records[-1].seq, through_seq=page.head_seq).records
     created = records[0]
+    postgres_objects = _uses_postgres_objects(kernel.store)
+    if postgres_objects and not _supports_postgres_root_turns(kernel.store):
+        raise ValueError("PostgreSQL object forks require registered root publication")
+    if postgres_objects and created.record._payload.get("parent_session_id") is not None:
+        raise ValueError("PostgreSQL object forks require a root source session")
     attributes_ref = created.record._payload["attributes"]
     attributes = kernel.read_record_content(source, created.seq, attributes_ref, slot=SESSION_ATTRIBUTES)
     if "app_server" not in attributes:
@@ -144,6 +145,10 @@ def _fork_from_source(kernel, host, params, principal, sid, source, source_fence
     factory = _fold_factory_for(kernel.store)
     hydration = hydration_for_session_store(kernel.store, source)
     records = hydrate_records(source_records, hydration)
+    source_creation = created.record._payload
+    source_values = records[0].record._payload
+    workspace_ref = ContentRef.from_dict(source_creation["workspace"])
+    principal_ref = ContentRef.from_dict(source_creation["principal"]["attributes"])
     state = fold_hydrated_records(records, source_records, factory, hydration)
     view = project_view(
         source,
@@ -228,6 +233,8 @@ def _fork_from_source(kernel, host, params, principal, sid, source, source_fence
     }
     source_routing, _ = _verified_routing_cache(kernel.store, source)
     source_level = source_routing.requirements.level
+    if postgres_objects and source_level != 1:
+        raise ValueError("PostgreSQL object forks require a level-one source session")
     if source_level > 2:
         raise ValueError("thread/fork supports only level-1 and level-2 source sessions")
     fork_bootstrap = None
@@ -245,8 +252,8 @@ def _fork_from_source(kernel, host, params, principal, sid, source, source_fence
         )
     spec = SessionSpec(
         sid,
-        page.records[0].record._payload["principal"],
-        page.records[0].record._payload["workspace"],
+        source_creation["principal"],
+        source_creation["workspace"],
         attributes={
             "app_server": binding,
             "app_server_context": definition,
@@ -261,25 +268,22 @@ def _fork_from_source(kernel, host, params, principal, sid, source, source_fence
         bootstrap=fork_bootstrap,
     )
     try:
-        with kernel.store.atomic() as tx:
+        with _root_content_publication(kernel.store, ("session/fork", sid, digest(params))) as tx:
             content_writer = getattr(tx, "content_writer", None)
             if not callable(content_writer):
                 raise ValueError("fork requires a transaction with trusted content capability")
             destination = content_writer(tenant_id=kernel.tenant_id, session_id=sid)
-            source_content = content_writer(tenant_id=kernel.tenant_id, session_id=source)
-            source_principal = page.records[0].record._payload["principal"]
-            source_workspace = page.records[0].record._payload["workspace"]
 
             def destination_spec(writer):
                 # A concurrent creator can commit after the initial receipt check.
-                if _replay(kernel, sid, params) is not None:
+                if destination.tx.store._rows(
+                    "SELECT 1 FROM sk_session WHERE tenant_id=%s AND session_id=%s", (kernel.tenant_id, sid)
+                ):
                     raise Conflict("fork destination already exists")
-                source_content.assert_record(1, source_principal["attributes"], SESSION_PRINCIPAL_ATTRIBUTES)
-                source_content.assert_record(1, source_workspace, SESSION_WORKSPACE)
-                workspace = writer.copy_json_from(source_content, source_workspace)
+                workspace = writer.put_json(source_values["workspace"], labels=workspace_ref.labels)
                 return replace(
                     spec,
-                    principal=_destination_principal(principal, writer, source_content),
+                    principal=_destination_principal(principal, writer, principal_ref, source_values["principal"]["attributes"]),
                     workspace=workspace.to_dict(),
                     attributes=spec.attributes,
                 )

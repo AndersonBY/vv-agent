@@ -9,6 +9,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from vv_agent.kernel._canonical_json import canonical_json_sha256
+from vv_agent.kernel._content_runtime import _uses_postgres_objects
 from vv_agent.kernel._postgres import PostgresStore
 from vv_agent.kernel._sql import SQLStore
 from vv_agent.kernel._sqlite import SQLiteStore
@@ -59,8 +60,10 @@ def fork_source_fence(store: SessionStore, session_id: str) -> Iterator[Callable
         yield None
         return
     install = scoped._object_installation()
-    if install is None or (install[1] is not None and getattr(scoped, "_current_issuer", None) is None):
-        yield None  # Object fork sources need the guard only on enrolled SQLite installations.
+    if install is None or (
+        install[1] is not None and not _uses_postgres_objects(store) and getattr(scoped, "_current_issuer", None) is None
+    ):
+        yield None
         return
     with scoped._connection_lock:
         if scoped._transaction_in_progress():
@@ -117,8 +120,8 @@ def fork_source_fence(store: SessionStore, session_id: str) -> Iterator[Callable
 @contextmanager
 def retention_fence_transaction(scoped: SQLStore, session_id: str, database_id: str) -> Iterator[bool]:
     """Try the exclusive fence and keep it until the signed tombstone commits."""
-    digest = _source_digest(database_id, scoped.tenant_id, session_id)
     if isinstance(scoped, SQLiteStore):
+        digest = _source_digest(database_id, scoped.tenant_id, session_id)
         with _sqlite_fence(scoped, digest, shared=False) as acquired:
             if not acquired:
                 yield False
@@ -131,6 +134,14 @@ def retention_fence_transaction(scoped: SQLStore, session_id: str, database_id: 
         with scoped._transaction() as owns_commit:
             if not owns_commit:
                 raise RuntimeError("retention requires a store-owned deletion fence transaction")
-            yield scoped._one("SELECT pg_catalog.pg_try_advisory_xact_lock(%s::bigint)", (_pg_key(digest),)) == (True,)
+            yield try_postgres_retention_fence(scoped, session_id, database_id)
     else:
         raise TypeError("retention requires a supported SQL store")
+
+
+def try_postgres_retention_fence(scoped: SQLStore, session_id: str, database_id: str) -> bool:
+    """Join the exclusive half of the fork fence to an existing deletion transaction."""
+    if not isinstance(scoped, PostgresStore) or not scoped._transaction_in_progress():
+        raise RuntimeError("PostgreSQL retention requires an active deletion transaction")
+    digest = _source_digest(database_id, scoped.tenant_id, session_id)
+    return scoped._one("SELECT pg_catalog.pg_try_advisory_xact_lock(%s::bigint)", (_pg_key(digest),)) == (True,)

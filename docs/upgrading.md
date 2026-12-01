@@ -145,14 +145,11 @@ new sweep at the first page.
 The store rechecks inactivity from creation, committed work and received input
 under the deletion lock. It skips held leases, active or parked work, unresolved
 attempts, pending inputs, unacknowledged consumers and any sessions in a parent
-or child relationship. App Server histories in inline SQL and SQLite with
-registered object storage require their durable consumers to acknowledge their
-committed prefix. Subscribing to or reading
-App Server events alone does not advance those acknowledgements. A fork has
-its own retention lifecycle. For an in-progress built-in fork, retention skips
-the source until preparation and destination publication finish. PostgreSQL
-object installations retain App Server fork sources while destination publication
-there remains unavailable.
+or child relationship. App Server histories require their durable consumers to
+acknowledge the committed prefix. Subscribing to or reading App Server events
+alone does not advance those acknowledgements. A fork has its own retention
+lifecycle. For an in-progress built-in fork, retention skips the source until
+preparation and destination publication finish.
 
 Automatic retention supports isolated object-backed roots with a registered
 issuer and terminal erasure capability. PostgreSQL additionally requires the
@@ -161,6 +158,14 @@ pins, unconfirmed object writes and mismatched owner inventories leave the
 session live. Busy sessions and keys are retried in later sweeps. After a
 signed fence commits, retry with the same Principal to complete its tombstone
 and any pending PostgreSQL generation settlement.
+
+On PostgreSQL with registered S3 content, App Server can create and fork
+level-one root threads using the generation-fenced root publication path. A
+fork re-encrypts its retained context under its own session key. Retry the
+same `forkId` and parameters to recover an existing authenticated receipt. An
+unconfirmed object write leaves its publication pending. A recovered fork
+receipt confirms the destination commit and leaves pending generation
+settlement subject to the existing recovery rules.
 
 On SQLite, fork coordination uses empty lock files named
 `.vv-agent-fork-retention-<filename-digest>.<bucket>` next to the main database.

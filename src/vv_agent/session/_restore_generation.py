@@ -18,6 +18,10 @@ from vv_agent.kernel._canonical_json import canonical_json_bytes, validate_sha25
 from vv_agent.kernel._content import ContentUnavailable
 
 
+class _RestorePublicationBusy(ContentUnavailable):
+    """A pending operation still owns the current publication generation."""
+
+
 @dataclass(frozen=True, slots=True)
 class _RestoreEvidence:
     primary: str
@@ -272,6 +276,12 @@ class _RestoreGenerationRegister:
                 (_identity(operation_id), nonce, *active._binding(), resume, operation_id, committed_fence),
             )
             if admitted.rowcount != 1:
+                if db.execute(
+                    "SELECT 1 FROM restore_generation WHERE phase='active' AND generation=? AND target_id=? AND nonce=? "
+                    "AND pending IS NOT NULL",
+                    active._binding(),
+                ).fetchone() == (1,):
+                    raise _RestorePublicationBusy("restore generation is unavailable for publication")
                 raise ContentUnavailable("restore generation is unavailable for publication")
 
         return self._publication_settlement(active, operation_id, nonce)
