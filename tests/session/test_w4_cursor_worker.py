@@ -144,12 +144,18 @@ def test_event_page_uses_one_captured_head_and_observer_cursor(database, monkeyp
         agent = Agent("event-page", "Answer.", model="m", tools=[external_call])
         config = RunConfig(model_provider=provider, tool_providers={"external_call": external})
         driver.create("event-page", ".")
-        initial = driver.start("event-page", agent, config, "go")
         try:
-            assert initial.result(timeout=8).status == AgentStatus.WAIT_USER
+            # Admit the turn normally and drive it to the provider wait before opening the read race.
+            with monkeypatch.context() as setup:
+                setup.setattr(driver._worker, "start", lambda: None)
+                initial = driver.start("event-page", agent, config, "go")
+            runtime = driver._build_runtime_for_claim(first_view, "event-page")
+            # The second connection supplies the result while the provider poll is still pending.
+            runtime.poll_ms = 60_000
+            assert drive(first_view, "event-page", runtime=runtime)
+            driver._observe_registered_handles(first_view)
+            assert initial.result(timeout=0).status == AgentStatus.WAIT_USER
             captured = first.read("event-page", limit=1).head_seq
-            driver._worker.stop()
-            assert driver._worker.join(5)
             original_status = driver._snapshot_status
 
             def paused_status(store, sid, state, requested_turn_id, *, captured_head=None):
