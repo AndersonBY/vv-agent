@@ -128,8 +128,8 @@ def test_signed_selected_opt_in(store, bootstrap_level, explicit_level):
     with pytest.raises(TransitionError, match="requires the bound and actual tokenizer capability"):
         other_asset = _BINDING | {"asset_identity": "other"}
         _verify_turn_counting_authority(store, _turn("selected", _requirements(4), binding=other_asset))
-    with pytest.raises(UnsupportedFeatureLevel, match="worker feature level 4 exceeds supported level 2"):
-        store.configure_worker(level=4, capabilities=(_CAPABILITY,))
+    with pytest.raises(UnsupportedFeatureLevel, match="worker feature level 3 exceeds supported level 2"):
+        store.configure_worker(level=3, capabilities=(_CAPABILITY,))
     with pytest.raises(UnsupportedFeatureLevel):
         _append(store, lease, start)
 
@@ -187,7 +187,7 @@ def test_explicit_lower_input_owns_turn_despite_later_level_four_input(store, bo
     with pytest.raises(TransitionError, match="both the selected bound and actual"):
         _verify_turn_counting_authority(store, _turn("ready-user", _requirements(4)))
 
-    store.configure_worker(level=4, capabilities=(_CAPABILITY, _BINDING["model_identity"]), _draft_compaction_counting=True)
+    store.configure_worker(level=4, capabilities=(_CAPABILITY, _BINDING["model_identity"]))
     forged = _turn("ready-user", _requirements(4))
     before = store.verify_ledger("s")
     with pytest.raises(TransitionError, match="both the selected bound and actual"):

@@ -131,7 +131,7 @@ def test_draft_worker_never_claims_signed_child_result_with_live_w3_dependency(s
     assert _cache_level(store, "child") == 3
     with open_store(database, allow_unsigned=False) as draft_store:
         draft_store.configure_input_admission(signer)
-        draft_store.configure_worker(level=4, _draft_compaction_counting=True)
+        draft_store.configure_worker(level=4)
         draft_workspace = wrap_fixture_store(draft_store)
         with pytest.raises(UnsupportedFeatureLevel, match="cannot publish W3 inputs"), draft_workspace.atomic() as tx:
             children.child_delivery(draft_workspace, tx, "child")

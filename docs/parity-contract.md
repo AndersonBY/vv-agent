@@ -98,8 +98,9 @@ central gates pass. Passing fixture checks alone is not verification.
 
 ## Draft retained compaction counting
 
-The Contract 41.1.0 draft allocates a level-4 compaction record. This prototype
-uses an explicitly opted-in SQL worker and write ceiling. It writes the
+The Contract 41.1.0 draft allocates a level-4 compaction record. Use the
+[explicit host opt-in](host-integration.md#runtime-factory) and the level-4
+write ceiling to enable it with inline SQL content. The worker writes the
 counting evidence as encrypted SQL content in the same fenced transaction as
 the record and its owner link. Replay requires a level-4 reader and the
 original owner link. The exact DeepSeek tokenizer remains required for an
@@ -109,7 +110,8 @@ before any level-4 turn has been admitted. The lower-level worker hands off
 after its turn if the idle route returns to level 4. A signed child result
 from a live W3 dependency is screened before the draft worker takes a lease.
 
-The draft SQLite and PostgreSQL tests live in
+The SQLite and PostgreSQL tests cover host activation, storage and routing in
+`tests/session/test_compaction_counting_host_draft.py`,
 `tests/session/test_compaction_counting_storage_draft.py` and
 `tests/session/test_compaction_counting_routing_draft.py`. The draft vectors
 come from the separate Contract source and the package release checks continue

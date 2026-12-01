@@ -95,7 +95,7 @@ def signed_workspace(store, database):
             handler_version="1",
             extra_capabilities=(draft._tokenizer_capability(binding),),
         )
-        store.configure_worker(level=4, capabilities=requirements.capabilities, _draft_compaction_counting=True)
+        store.configure_worker(level=4, capabilities=requirements.capabilities)
         create_fixture_session(
             wrapped,
             "s",
@@ -249,7 +249,7 @@ def test_draft_worker_never_claims_w3(store, database, signed_workspace, level_t
         )
     with open_store(database, allow_unsigned=False) as cold:
         cold.configure_input_admission(signer)
-        cold.configure_worker(level=4, capabilities=("legacy-worker",), _draft_compaction_counting=True)
+        cold.configure_worker(level=4, capabilities=("legacy-worker",))
         assert cold.read("s").head_seq == 1
         assert cold.acquire("s", owner="draft", ttl_ms=30_000) is None
         assert cold.claim_runnable(owner="draft", ttl_ms=30_000, work_kinds=("drive",)) == ()
@@ -270,7 +270,7 @@ def test_draft_worker_never_claims_w3(store, database, signed_workspace, level_t
 @pytest.mark.parametrize("batch", [False, True])
 def test_draft_input_publication_rejects_w3_and_rolls_back(store, database, signed_workspace, level_three_wire, batch):
     wrapped, signer, _ = signed_workspace
-    store.configure_worker(level=4, capabilities=("legacy-worker",), _draft_compaction_counting=True)
+    store.configure_worker(level=4, capabilities=("legacy-worker",))
     create_fixture_session(wrapped, "s")
     before = store.verify_ledger("s"), store.read("s").inbox_seq
     attempted = []
@@ -325,7 +325,7 @@ def test_draft_create_rejects_w3_but_preserves_exact_replay(store, database, sig
         original = tx.create(spec, consumers=("effects",))
     with open_store(database, allow_unsigned=False) as cold:
         cold.configure_input_admission(signer)
-        cold.configure_worker(level=4, capabilities=("legacy-worker",), _draft_compaction_counting=True)
+        cold.configure_worker(level=4, capabilities=("legacy-worker",))
         head = cold.verify_ledger("legacy")
         with cold.atomic() as tx:
             with pytest.raises(UnsupportedFeatureLevel, match="cannot create a W3 session"):
@@ -358,7 +358,7 @@ def test_active_cut_requires_the_tokenizer_and_lower_next_turn_hands_off(store, 
 
     with open_store(database, allow_unsigned=False) as cold:
         cold.configure_input_admission(signer)
-        cold.configure_worker(level=4, capabilities=inherited, _draft_compaction_counting=True)
+        cold.configure_worker(level=4, capabilities=inherited)
         thin = wrap_fixture_store(cold)
         cut = thin.read("s")
         compacted = cut.records[-1].record
@@ -406,7 +406,7 @@ def test_active_cut_requires_the_tokenizer_and_lower_next_turn_hands_off(store, 
         assert cold.acquire("s", owner="older", ttl_ms=30_000) is None
         assert cold.claim_runnable(owner="older", ttl_ms=30_000, work_kinds=("drive",)) == ()
         assert cold.lease_status("s") == before
-        cold.configure_worker(level=4, capabilities=plain, _draft_compaction_counting=True)
+        cold.configure_worker(level=4, capabilities=plain)
         thin = wrap_fixture_store(cold)
         assert cold._one("SELECT level FROM sk_session WHERE session_id='s'")[0] == 4
         assert drive(thin, "s", runtime=resume(cold, LLMResponse("second")), _one_turn=True)
@@ -577,7 +577,7 @@ def _crash_compaction_worker(database, workspace, mode, key_bytes, capabilities,
     try:
         with open_store(database, allow_unsigned=False) as store:
             store.configure_input_admission(Ed25519LedgerSigner("a17-storage", Ed25519PrivateKey.from_private_bytes(key_bytes)))
-            store.configure_worker(level=4, capabilities=capabilities, _draft_compaction_counting=True)
+            store.configure_worker(level=4, capabilities=capabilities)
             rt, _ = _configured_draft_runtime(
                 database, mode, hook=stop_at_commit, workspace_backend=LocalWorkspaceBackend(workspace)
             )
@@ -604,7 +604,7 @@ def _resume_compaction_worker(database, workspace, mode, key_bytes, capabilities
     try:
         with open_store(database, allow_unsigned=False) as store, tokenizer:
             store.configure_input_admission(Ed25519LedgerSigner("a17-storage", Ed25519PrivateKey.from_private_bytes(key_bytes)))
-            store.configure_worker(level=4, capabilities=capabilities, _draft_compaction_counting=True)
+            store.configure_worker(level=4, capabilities=capabilities)
             wrapped = wrap_fixture_store(store)
             projection = _committed_context_digest(wrapped)
             rt, _ = _configured_draft_runtime(database, mode, workspace_backend=LocalWorkspaceBackend(workspace))
@@ -625,7 +625,7 @@ def _resume_compaction_worker(database, workspace, mode, key_bytes, capabilities
         pipe.close()
 
 
-@pytest.mark.parametrize("mode", ["emergency", "micro"])
+@pytest.mark.parametrize("mode", ["summary", "emergency", "micro"])
 @pytest.mark.parametrize("cut_kind", ["context_compacted", "turn_ended"])
 def test_draft_counting_worker_kill_and_independent_handoff(store, database, signed_workspace, tmp_path, mode, cut_kind):
     wrapped, signer, activate = signed_workspace

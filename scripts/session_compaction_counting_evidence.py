@@ -150,7 +150,7 @@ def run_producer(directory: Path, mode: str, key: Ed25519PrivateKey) -> dict[str
             handler_version="1",
             extra_capabilities=(_tokenizer_capability(binding),),
         )
-        store.configure_worker(level=4, capabilities=requirements.capabilities, _draft_compaction_counting=True)
+        store.configure_worker(level=4, capabilities=requirements.capabilities)
         create_fixture_session(
             wrapped,
             session,

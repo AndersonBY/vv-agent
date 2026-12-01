@@ -144,6 +144,18 @@ needed by configured sub-agents. Persisted bootstrap and input requirements are
 checks against that declaration; they never add capabilities to a worker's
 support set.
 
+For the Contract 41.1.0 draft with inline SQL content, opt in with
+`SessionDriver(..., worker_level=4)`. A managed worker derives the exact
+tokenizer capability from the trusted agent configuration and verified local
+tokenizer. The database owner enables level-4 writes separately through the S1
+write ceiling. When both are enabled, ordinary root turn submissions with a
+stable model configuration receive a level-4 counting bound. Existing or
+queued model selections keep a new submission on the prior counting path. A
+pending or active level-4 route keeps its binding until the turn finishes.
+Workers configured at level 4 can replay a completed receipt without its
+tokenizer and run a later turn that has lower requirements. The active route
+still requires its original tokenizer. Level 4 does not enable W3 execution.
+
 There are two supported worker integrations, and both may build callbacks that
 write host rows in the drive transaction:
 

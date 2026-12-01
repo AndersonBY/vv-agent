@@ -767,7 +767,6 @@ class PostgresStore(SQLStore):
                     handler_versions=supports.handler_versions,
                     capabilities=supports.capabilities,
                     all_tenants=all_tenants,
-                    _draft_compaction_counting=supports.max_level == 4,
                 )
                 if configured:
                     store.configure_input_admission(signer, allow_unsigned=allow_unsigned)
@@ -817,7 +816,6 @@ class PostgresStore(SQLStore):
                     level=supports.max_level,
                     handler_versions=supports.handler_versions,
                     capabilities=supports.capabilities,
-                    _draft_compaction_counting=supports.max_level == 4,
                 )
                 if configured:
                     store.configure_input_admission(signer, allow_unsigned=allow_unsigned)

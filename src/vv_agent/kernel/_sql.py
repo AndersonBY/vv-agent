@@ -93,6 +93,7 @@ class _RoutingCache:
     requirements: SessionRequirements
     active_turn_id: str | None
     route_level: int | None = None
+    has_model_selection: bool = False
 
 
 @dataclass(slots=True)
@@ -110,6 +111,10 @@ class LedgerIntegrityError(Conflict):
 
 
 MAX_WORKER_FEATURE_LEVEL = 2
+
+
+def _supports_worker_level(level: int) -> bool:
+    return level <= MAX_WORKER_FEATURE_LEVEL or level == 4
 
 
 class UnsupportedFeatureLevel(Conflict):
@@ -505,7 +510,6 @@ class SQLStore:
         handler_versions: tuple[str, ...] = ("1",),
         capabilities: tuple[str, ...] = (),
         all_tenants: bool = False,
-        _draft_compaction_counting: bool = False,
     ) -> None:
         """Set the immutable execution support declared by this worker process."""
 
@@ -513,7 +517,7 @@ class SQLStore:
         if all_tenants and self._root_store is not None:
             raise ValueError("cross-tenant worker policy must be configured on the root store")
         worker_level = _level(level, "worker level")
-        if worker_level > MAX_WORKER_FEATURE_LEVEL and not (_draft_compaction_counting and worker_level == 4):
+        if not _supports_worker_level(worker_level):
             raise UnsupportedFeatureLevel(
                 f"worker feature level {worker_level} exceeds supported level {MAX_WORKER_FEATURE_LEVEL}"
             )
@@ -693,7 +697,6 @@ class SQLStore:
                 handler_versions=supports.handler_versions,
                 capabilities=supports.capabilities,
                 all_tenants=self.claims_all_tenants,
-                _draft_compaction_counting=supports.max_level == 4,
             )
             configured, allow_unsigned, signer = self._input_admission_policy()
             if configured:
@@ -994,6 +997,10 @@ class SQLStore:
     ) -> _RoutingCache:
         state = prefix.reducer.state
         pending = self._ready_pending_inputs(prefix.stored_inputs, now)
+        has_model_selection = self.worker_level == 4 and (
+            state.model_selection is not None
+            or any(stored.consumed_seq is None and stored.item.kind == "model_selection" for stored in prefix.stored_inputs)
+        )
         format_floor = self._level_floor(
             prefix.records,
             prefix.stored_inputs,
@@ -1030,6 +1037,7 @@ class SQLStore:
                 ),
                 state.active_turn_id,
                 level,
+                has_model_selection,
             )
 
         stored_input_sequences = {stored.item.input_id: stored.input_seq for stored in prefix.stored_inputs}
@@ -1100,6 +1108,7 @@ class SQLStore:
             ),
             None,
             level,
+            has_model_selection,
         )
 
     def _routing_cache_from_row(self, row: tuple[Any, ...]) -> _RoutingCache:
