@@ -1578,7 +1578,8 @@ class SQLStore:
         # second statement at the watermark captured with the worker level so a
         # concurrent level-raising push cannot enter this snapshot.
         rows = self._rows(
-            "SELECT body,input_seq,received_ms,consumed_seq,digest,admission_key_id,admission_signature,admission_signed_ms "
+            "SELECT body,input_seq,received_ms,consumed_seq,digest,admission_key_id,"
+            "admission_signature,admission_signed_ms,input_id,kind "
             "FROM sk_inbox WHERE tenant_id=%s AND session_id=%s AND input_seq<=%s ORDER BY input_seq",
             (self.tenant_id, session_id, inbox_seq),
         )
@@ -1589,6 +1590,14 @@ class SQLStore:
                 raise InputAdmissionProofError(f"stored input sequence gap or reorder at input_seq {expected_seq}")
         if len(rows) != inbox_seq:
             raise InputAdmissionProofError(f"stored input count exceeds session inbox_seq at input_seq {inbox_seq + 1}")
+
+        def verify_identity(row: tuple[Any, ...], stored: StoredInput) -> StoredInput:
+            if row[8:] != (stored.item.input_id, stored.item.kind):
+                raise InputAdmissionProofError(
+                    f"stored input SQL identity does not match its body at input_seq {stored.input_seq}"
+                )
+            return stored
+
         cached = self._cached_prefix(session_id)
         if (
             cached is not None
@@ -1601,7 +1610,8 @@ class SQLStore:
             # decode rows admitted since that prefix. This keeps repeated reads and
             # pushes linear in the inbox size while retaining tamper detection.
             for row, stored in zip(rows[: cached.inbox_seq], cached.stored_inputs, strict=True):
-                body, seq, received, _consumed, checksum, key_id, signature, signed_ms = row
+                body, seq, received, _consumed, checksum, key_id, signature, signed_ms = row[:8]
+                verify_identity(row, stored)
                 expected_body = self._stored_input_body_cache.get((self.tenant_id, session_id, seq))
                 expected_digest = self._stored_input_digest_cache.get((self.tenant_id, session_id, seq))
                 if (
@@ -1632,13 +1642,13 @@ class SQLStore:
                 StoredInput(stored.item, stored.input_seq, stored.received_ms, row[3])
                 for row, stored in zip(rows[: cached.inbox_seq], cached.stored_inputs, strict=True)
             )
-            appended = tuple(self._stored_input(session_id, row) for row in rows[cached.inbox_seq :])
+            appended = tuple(verify_identity(row, self._stored_input(session_id, row[:8])) for row in rows[cached.inbox_seq :])
             for row in rows[cached.inbox_seq :]:
                 cache_key = (self.tenant_id, session_id, row[1])
                 self._stored_input_body_cache[cache_key] = row[0]
                 self._stored_input_digest_cache[cache_key] = row[4]
             return retained + appended
-        stored = tuple(self._stored_input(session_id, row) for row in rows)
+        stored = tuple(verify_identity(row, self._stored_input(session_id, row[:8])) for row in rows)
         for row in rows:
             cache_key = (self.tenant_id, session_id, row[1])
             self._stored_input_body_cache[cache_key] = row[0]

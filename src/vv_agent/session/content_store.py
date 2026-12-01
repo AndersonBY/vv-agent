@@ -53,6 +53,23 @@ _DATA_KEY_BYTES = 32
 _NONCE_BYTES = 12
 _KEY_WRAP_PREFIX = b"vv-agent/S1/key-wrap/v1\0"
 _KEY_STATE_ENV = "VV_AGENT_LOCAL_KEY_STATE"
+_CONTENT_KEY_SCHEMA = (
+    "CREATE TABLE local_content_key_state ("
+    "singleton INTEGER PRIMARY KEY CHECK (singleton=1),"
+    "master_fingerprint TEXT NOT NULL"
+    ") STRICT",
+    "CREATE TABLE local_content_keys ("
+    "tenant_id TEXT NOT NULL,"
+    "session_id TEXT NOT NULL,"
+    "key_id TEXT PRIMARY KEY,"
+    "destroyed INTEGER NOT NULL CHECK (destroyed IN (0,1)),"
+    "evidence_id TEXT"
+    ") STRICT",
+)
+_EXACT_KEY_SCHEMA = (
+    "CREATE TABLE local_exact_key_state (singleton INTEGER PRIMARY KEY CHECK (singleton=1), instance_id TEXT NOT NULL) STRICT",
+    "CREATE TABLE local_exact_keys (key_id TEXT PRIMARY KEY, binding BLOB NOT NULL, evidence_id TEXT) STRICT",
+)
 
 
 def _restore_provider_digest(state_path: Path, *, provider_instance_id: str) -> str:
@@ -61,6 +78,14 @@ def _restore_provider_digest(state_path: Path, *, provider_instance_id: str) -> 
         with closing(sqlite3.connect(state_path.absolute().as_uri() + "?mode=ro", uri=True, timeout=1.0)) as connection:
             connection.execute("PRAGMA trusted_schema=OFF")
             connection.execute("BEGIN")
+            schema = {
+                definition
+                for (definition,) in connection.execute(
+                    "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL AND substr(name,1,7)<>'sqlite_'"
+                )
+            }
+            if schema != {*_CONTENT_KEY_SCHEMA, *_EXACT_KEY_SCHEMA}:
+                raise ContentUnavailable("restore provider schema does not match")
             if connection.execute("SELECT singleton,instance_id FROM local_exact_key_state").fetchall() != [
                 (1, provider_instance_id)
             ]:
@@ -210,21 +235,8 @@ class LocalKeyProvider:
     def _initialize_state(self) -> None:
         master_fingerprint = hashlib.sha256(self._master_key).hexdigest()
         with self._lock, self._state_connection() as connection:
-            connection.execute(
-                "CREATE TABLE IF NOT EXISTS local_content_key_state ("
-                "singleton INTEGER PRIMARY KEY CHECK (singleton=1),"
-                "master_fingerprint TEXT NOT NULL"
-                ") STRICT"
-            )
-            connection.execute(
-                "CREATE TABLE IF NOT EXISTS local_content_keys ("
-                "tenant_id TEXT NOT NULL,"
-                "session_id TEXT NOT NULL,"
-                "key_id TEXT PRIMARY KEY,"
-                "destroyed INTEGER NOT NULL CHECK (destroyed IN (0,1)),"
-                "evidence_id TEXT"
-                ") STRICT"
-            )
+            for definition in _CONTENT_KEY_SCHEMA:
+                connection.execute(definition.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", 1))
             connection.execute(
                 "INSERT OR IGNORE INTO local_content_key_state(singleton,master_fingerprint) VALUES (1,?)",
                 (master_fingerprint,),
@@ -267,15 +279,8 @@ class LocalKeyProvider:
         instance_id = secrets.token_hex(32)
         with self._available_state_connection() as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
-            connection.execute(
-                "CREATE TABLE local_exact_key_state ("
-                "singleton INTEGER PRIMARY KEY CHECK (singleton=1), "
-                "instance_id TEXT NOT NULL"
-                ") STRICT"
-            )
-            connection.execute(
-                "CREATE TABLE local_exact_keys (key_id TEXT PRIMARY KEY, binding BLOB NOT NULL, evidence_id TEXT) STRICT"
-            )
+            for definition in _EXACT_KEY_SCHEMA:
+                connection.execute(definition)
             connection.execute("INSERT INTO local_exact_key_state VALUES (1,?)", (instance_id,))
         return instance_id
 

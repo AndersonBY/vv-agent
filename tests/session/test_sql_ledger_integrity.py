@@ -84,6 +84,21 @@ def extend(previous: str, seq: int, record_digest: str) -> str:
     return sha256(bytes.fromhex(previous) + seq.to_bytes(8, "big") + bytes.fromhex(record_digest)).hexdigest()
 
 
+@pytest.mark.parametrize(("column", "value"), [("input_id", "renamed"), ("kind", "control")])
+def test_verify_ledger_rejects_input_sql_identity_mismatch(store, column, value):
+    store.configure_input_admission(Signer())
+    create(store)
+    with store.atomic() as tx:
+        tx.push("s", item("input"))
+    assert store.verify_ledger("s")[0] == 1
+    retained = store.read_input("s", "input")
+    assert retained is not None and retained.item.input_id == "input"
+
+    store._rows(f"UPDATE sk_inbox SET {column}=%s WHERE session_id=%s", (value, "s"))
+    with pytest.raises(InputAdmissionProofError, match="SQL identity does not match its body at input_seq 1"):
+        store.verify_ledger("s")
+
+
 @pytest.mark.parametrize("repair_digest", [False, True])
 def test_stored_input_normalizes_json_without_bypassing_stored_digest(store, database, repair_digest):
     create(store)
