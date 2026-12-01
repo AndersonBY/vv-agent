@@ -8,10 +8,12 @@ import sqlite3
 import sys
 import uuid
 from collections.abc import Mapping
+from concurrent.futures import Future
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, NoReturn
+from threading import Thread
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -35,6 +37,10 @@ from vv_agent.session.sqlite import SQLiteStore
 from vv_agent.session.surfaces import _read_snapshot
 from vv_agent.types import AgentResult, AgentTask
 
+if TYPE_CHECKING:
+    from vv_agent.run_handle import RunHandle
+    from vv_agent.session.surfaces import SessionDriver
+
 _MAX_U32 = (1 << 32) - 1
 _APP_SERVER_DEFAULT_TIMEOUT_SECONDS = 90.0
 _APP_SERVER_APPROVAL_TIMEOUT_SECONDS = 30.0
@@ -42,6 +48,7 @@ _APP_SERVER_DEFAULT_WORKSPACE = Path("./workspace")
 _APP_SERVER_DEFAULT_MAX_CYCLES = 80
 _LEDGER_OUTPUT_VERSION = 1
 _LEDGER_SESSION_PAGE_SIZE = 256
+_TASK_DRIVER_ABORT_WAIT_SECONDS = 1.0
 
 
 class _AppServerCliError(ValueError):
@@ -710,6 +717,26 @@ def _result_payload(result: AgentResult, resolved: ResolvedModelConfig) -> dict[
     }
 
 
+def _close_task_driver(driver: SessionDriver, handle: RunHandle | None) -> Future[None]:
+    closed: Future[None] = Future()
+
+    def close() -> None:
+        try:
+            try:
+                if handle is not None:
+                    handle.close()
+            finally:
+                driver.close()
+        except BaseException as exc:
+            closed.set_exception(exc)
+        else:
+            closed.set_result(None)
+
+    # An interrupted wait must leave cleanup running until the in-flight drive exits.
+    Thread(target=close, name="vv-agent-cli-cleanup", daemon=True).start()
+    return closed
+
+
 def _run_task_cli(argv: list[str], *, store=None, session_id: str = "cli") -> int:
     try:
         args = _parse_task_args(argv)
@@ -722,20 +749,31 @@ def _run_task_cli(argv: list[str], *, store=None, session_id: str = "cli") -> in
         from vv_agent.session.surfaces import SessionDriver
 
         driver = SessionDriver(store=store)
-        driver.create(session_id, args.workspace)
-        handle = driver.start(
-            session_id,
-            Agent("cli", task.prompt_bundle, model=args.model),
-            RunConfig(
-                model_provider=provider,
-                workspace=Path(args.workspace),
-                max_cycles=task.max_cycles,
-                stream=_build_cli_event_handler(enabled=args.verbose),
-            ),
-            args.prompt,
-            task=task,
-        )
-        result = handle.result().raw_result
+        handle = None
+        completed = False
+        try:
+            driver.create(session_id, args.workspace)
+            handle = driver.start(
+                session_id,
+                Agent("cli", task.prompt_bundle, model=args.model),
+                RunConfig(
+                    model_provider=provider,
+                    workspace=Path(args.workspace),
+                    max_cycles=task.max_cycles,
+                    stream=_build_cli_event_handler(enabled=args.verbose),
+                ),
+                args.prompt,
+                task=task,
+            )
+            result = handle.result().raw_result
+            completed = True
+        finally:
+            cleanup = _close_task_driver(driver, handle)
+            if completed:
+                cleanup.result()
+            else:
+                with suppress(Exception):
+                    cleanup.result(timeout=_TASK_DRIVER_ABORT_WAIT_SECONDS)
     except KeyboardInterrupt:
         return 130
     except Exception as exc:

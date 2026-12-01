@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,10 @@ CONTRACT_PATH = Path(__file__).parent / "fixtures" / "parity" / "cli_contract.js
 
 def _contract() -> dict[str, Any]:
     return json.loads(CONTRACT_PATH.read_bytes())
+
+
+def _session_worker_threads() -> set[threading.Thread]:
+    return {thread for thread in threading.enumerate() if thread.name.startswith("session-local-worker")}
 
 
 def _resolved() -> ResolvedModelConfig:
@@ -249,6 +254,7 @@ def test_cli_real_single_run_and_stream_channels(surface, monkeypatch, capsys, t
             return provider
 
     monkeypatch.setattr(cli, "VvLlmModelProvider", ConfiguredProvider)
+    workers_before = _session_worker_threads()
     code = cli._run_task_cli(
         ["--prompt", "hello", "--model", "deepseek-v4-pro", "--workspace", str(tmp_path), "--verbose"], store=surface.store
     )
@@ -263,6 +269,81 @@ def test_cli_real_single_run_and_stream_channels(surface, monkeypatch, capsys, t
     assert Path(surface.path).is_file()
     assert surface.store.connection.execute("PRAGMA journal_mode").fetchone() == ("wal",)
     assert surface.store.connection.execute("SELECT count(*) FROM sk_session").fetchone()[0] == 1
+    assert not _session_worker_threads() - workers_before
+
+
+@pytest.mark.capability("cli")
+@pytest.mark.parametrize(
+    ("failure", "expected_code", "expected_stderr"),
+    [(RuntimeError("result failed"), 1, "result failed\n"), (KeyboardInterrupt(), 130, "")],
+)
+def test_cli_task_driver_finishes_cleanup_after_exiting_with_an_active_model(
+    surface, monkeypatch, capsys, tmp_path, failure, expected_code, expected_stderr
+):
+    from support import FixedModelProvider
+
+    from vv_agent.llm import ScriptedLLM
+    from vv_agent.run_handle import RunHandle
+    from vv_agent.session.surfaces import SessionDriver
+    from vv_agent.types import LLMResponse
+
+    model_started = threading.Event()
+    release_model = threading.Event()
+    driver_closed = threading.Event()
+
+    def model(request):
+        del request
+        model_started.set()
+        assert release_model.wait(10)
+        return LLMResponse("done")
+
+    provider = FixedModelProvider(ScriptedLLM([model]), _resolved())
+
+    class ConfiguredProvider:
+        @staticmethod
+        def from_settings_file(path):
+            del path
+            return ConfiguredProvider()
+
+        def with_default_backend(self, backend):
+            del backend
+            return provider
+
+    def fail_result(self, timeout=None):
+        del self, timeout
+        assert model_started.wait(10)
+        raise failure
+
+    real_close = SessionDriver.close
+
+    def close(driver):
+        real_close(driver)
+        driver_closed.set()
+
+    monkeypatch.setattr(cli, "VvLlmModelProvider", ConfiguredProvider)
+    monkeypatch.setattr(cli, "_TASK_DRIVER_ABORT_WAIT_SECONDS", 0.01)
+    monkeypatch.setattr(RunHandle, "result", fail_result)
+    monkeypatch.setattr(SessionDriver, "close", close)
+    workers_before = _session_worker_threads()
+
+    try:
+        code = cli._run_task_cli(
+            ["--prompt", "hello", "--model", "deepseek-v4-pro", "--workspace", str(tmp_path)], store=surface.store
+        )
+        assert code == expected_code
+        assert model_started.is_set()
+        assert not driver_closed.is_set()
+    finally:
+        release_model.set()
+        assert driver_closed.wait(10)
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == expected_stderr
+    state, _, _ = surface.store.read_state("cli")
+    (turn,) = state.turns.values()
+    assert turn.ended and not turn.cancelled
+    assert not _session_worker_threads() - workers_before
 
 
 @pytest.mark.capability("cli")
