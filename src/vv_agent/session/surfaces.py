@@ -54,6 +54,7 @@ from vv_agent.kernel._requirements import (
 from vv_agent.kernel._sql import (
     _DRIVE_RUNNABLE_SQL,
     MAX_WORKER_FEATURE_LEVEL,
+    ConsumerNotRegistered,
     LedgerIntegrityError,
     SessionNotLive,
     SQLStore,
@@ -805,6 +806,8 @@ class SessionDriver:
         # replaced with the winning armed registration.
         self._runtimes: dict[str, _RuntimeRegistration] = {}
         self._observer_cursors: dict[str, int] = {}
+        # Local callback completion can lag the durable ACK read by other owners.
+        self._trace_cursors: dict[str, int] = {}
         self._errors: dict[str, _SessionFailure] = {}
         self._close_callbacks = []
         self._next_session_requirements: SessionRequirements | None = None
@@ -1274,6 +1277,7 @@ class SessionDriver:
                 config = registration.config
                 if config.event_store is None and config.stream is None and not trace_processors(config):
                     self._observer_cursors[root] = store.lease_status(root)[0]
+                    self._trace_cursors.pop(root, None)
                     self._notify_session(root)
                     continue
             try:
@@ -1291,22 +1295,26 @@ class SessionDriver:
                 if registration is None:
                     continue
                 config = registration.config
-                if config.event_store is None and config.stream is None and not trace_processors(config):
-                    self._observer_cursors[sid] = store.lease_status(sid)[0]
-                    self._notify_session(sid)
-                    continue
-                runtime = _ProjectionRuntime(
-                    owner=self,
-                    agent=registration.agent,
-                    config=registration.config,
-                    _resolved=registration.resolved,
-                    handler_version=registration.handler_version,
-                    wake=self._wake_session,
-                )
-                if self._observer_cursors.get(sid, 0) >= store.lease_status(sid)[0]:
-                    self._notify_session(sid)
-                    continue
-                self._deliver_projected_events(store, sid, runtime)
+                head_seq = store.lease_status(sid)[0]
+                if config.event_store is None and config.stream is None:
+                    self._observer_cursors[sid] = head_seq
+                elif self._observer_cursors.get(sid, 0) < head_seq:
+                    runtime = _ProjectionRuntime(
+                        owner=self,
+                        agent=registration.agent,
+                        config=config,
+                        _resolved=registration.resolved,
+                        handler_version=registration.handler_version,
+                        wake=self._wake_session,
+                    )
+                    self._deliver_projected_events(store, sid, runtime)
+                processors = trace_processors(config)
+                if not processors:
+                    self._trace_cursors.pop(sid, None)
+                elif self._trace_cursors.setdefault(sid, 0) < head_seq:
+                    with suppress(ConsumerNotRegistered):
+                        deliver_spans(store, sid, processors)
+                    self._trace_cursors[sid] = head_seq
             except Conflict as exc:
                 if not self._is_deleted_session_conflict(exc):
                     raise
@@ -1324,6 +1332,7 @@ class SessionDriver:
     def _drop_deleted_session_observation(self, sid: str) -> None:
         self._runtimes.pop(sid, None)
         self._observer_cursors.pop(sid, None)
+        self._trace_cursors.pop(sid, None)
         key = (self.tenant_id, sid)
         if _DRIVERS.get(key) is self:
             _DRIVERS.pop(key, None)
@@ -1373,12 +1382,15 @@ class SessionDriver:
                     handle._pending_submission = submission
                 raise
             handle._runtime_reservation = None
+            registration = self._registration_for_cursor(handle.session_id)
         else:
             registration = self._registration_for_cursor(handle.session_id)
             if registration is None:
                 raise Conflict("run handle has no registered session runtime")
             if not registration.armed:
                 raise Conflict("session already has an active RunHandle")
+        if registration is not None and trace_processors(registration.config):
+            self._trace_cursors.setdefault(handle.session_id, 0)
         self._worker.start()
         self._wake_session(handle.session_id)
 
@@ -1424,12 +1436,6 @@ class SessionDriver:
         runtime: Runtime | _ProjectionRuntime,
     ) -> None:
         observer_config = runtime.config
-        processors = trace_processors(observer_config)
-        if observer_config.event_store is None and observer_config.stream is None:
-            self._observer_cursors[sid] = store.lease_status(sid)[0]
-            if processors:
-                deliver_spans(store, sid, processors)
-            return
         with _read_snapshot(store):
             concrete = _tenant_bound_sql_store(store)
             prefix = concrete.projection_prefix(sid) if isinstance(concrete, SQLStore) else None
@@ -1464,8 +1470,6 @@ class SessionDriver:
                     return
             cursor = next_seq
             self._observer_cursors[sid] = max(self._observer_cursors.get(sid, 0), cursor)
-        if processors:
-            deliver_spans(store, sid, processors)
 
     def _discover_child_runtimes(self, store: SessionStore, sid: str) -> tuple[str, ...]:
         concrete = _tenant_bound_sql_store(store)
@@ -1495,6 +1499,8 @@ class SessionDriver:
                     cursor = self._observer_cursors.get(child_sid)
                     is_new = cursor is None
                     if is_new:
+                        if trace_processors(parent.config):
+                            self._trace_cursors.setdefault(child_sid, 0)
                         self._observer_cursors[child_sid] = page.head_seq
                     _DRIVERS[(self.tenant_id, child_sid)] = self
                     wake = is_new or cursor < page.head_seq
@@ -2194,6 +2200,8 @@ class SessionDriver:
             head_seq = captured_head
             if head_seq is None:
                 head_seq = records[-1].seq if records else store.read(sid, limit=1).head_seq
+            if self._trace_cursors.get(sid, head_seq) < head_seq:
+                return tid, False, error
             if observer_cursor is not None and observer_cursor < head_seq:
                 # The drive lease is released before the local observer projection
                 # drains its complete committed prefix. Keep the turn active until

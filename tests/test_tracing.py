@@ -1,14 +1,18 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from threading import Event
+from time import monotonic, sleep
 from typing import Any
 
 import pytest
 from support import FixedModelProvider
 from support.contract import fixture_root
+from support.kernel_runtime import start_runner
 
 from vv_agent import (
     Agent,
@@ -18,13 +22,17 @@ from vv_agent import (
     RunEvent,
     RunEventReplayQuery,
     Runner,
+    ScriptedModelProvider,
     Span,
     TraceProcessor,
 )
 from vv_agent.config import EndpointConfig, EndpointOption, ResolvedModelConfig
 from vv_agent.events import RunFailedEvent
+from vv_agent.kernel import _child_delegation
+from vv_agent.kernel._sql import SQLSessionTx
 from vv_agent.llm import ScriptedLLM
 from vv_agent.model import ModelRef
+from vv_agent.session.surfaces import SessionDriver
 from vv_agent.types import LLMResponse, ToolCall
 
 
@@ -147,10 +155,6 @@ def test_runner_closes_trace_spans_when_provider_resolution_fails(tmp_path: Path
     ],
 )
 def test_typed_output_terminal_and_trace(tmp_path: Path, response: str, status: str, terminal_event: type[RunEvent]) -> None:
-    from support.kernel_runtime import start_runner
-
-    from vv_agent.session.surfaces import SessionDriver
-
     ending = Event()
     release_end = Event()
     ended = Event()
@@ -185,6 +189,11 @@ def test_typed_output_terminal_and_trace(tmp_path: Path, response: str, status: 
         records = driver.store.read_state(handle.session_id)[1]
         assert [r.record.payload["status"] for r in records if r.record.kind == "turn_ended"] == [status]
         assert processor.ended == []
+        deadline = monotonic() + 5
+        while driver.store.lease_status(handle.session_id)[2] > 0 and monotonic() < deadline:
+            sleep(0.01)
+        assert driver.store.lease_status(handle.session_id)[2] == 0
+        assert not handle.done()
         release_end.set()
         result = handle.result(timeout=15)
         assert result.status.value == status
@@ -199,6 +208,105 @@ def test_typed_output_terminal_and_trace(tmp_path: Path, response: str, status: 
         assert [(span.name, span.metadata["status"]) for span in processor.ended] == [("agent", status), ("run", status)]
     finally:
         release_end.set()
+        driver.close()
+
+
+def test_trace_only_observer_retries_rolled_back_ack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ack = SQLSessionTx.ack
+    interrupted = Event()
+
+    def fail_first_terminal_ack(self, batch):
+        if (
+            batch.consumer == "traces"
+            and not interrupted.is_set()
+            and any(row.record.kind == "turn_ended" for row in batch.records)
+        ):
+            interrupted.set()
+            raise sqlite3.OperationalError("database is locked")
+        ack(self, batch)
+
+    monkeypatch.setattr(SQLSessionTx, "ack", fail_first_terminal_ack)
+    processor = CapturingTraceProcessor()
+    result = Runner.run_sync(
+        Agent("assistant", "Answer.", model="m"),
+        "go",
+        run_config=RunConfig(
+            workspace=tmp_path,
+            model_provider=ScriptedModelProvider.from_steps("scripted", "m", [LLMResponse("done")]),
+            tracing={"processors": [processor]},
+        ),
+    )
+
+    assert interrupted.is_set()
+    assert result.final_output == "done"
+    assert [span.name for span in processor.started] == ["run", "agent"]
+    assert [span.name for span in processor.ended] == ["agent", "run"]
+
+
+@pytest.mark.parametrize("child_has_cursor", [True, False], ids=["registered", "no-trace-consumer"])
+def test_trace_observer_drains_completed_child_on_first_discovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, child_has_cursor: bool
+) -> None:
+    consumer_batch = SQLSessionTx.consumer_batch
+    child_session = _child_delegation.ChildSession
+
+    def small_trace_batch(self, session_id, consumer, *, limit=256):
+        return consumer_batch(self, session_id, consumer, limit=1 if consumer == "traces" else limit)
+
+    monkeypatch.setattr(SQLSessionTx, "consumer_batch", small_trace_batch)
+    if child_has_cursor:
+        monkeypatch.setattr(
+            _child_delegation, "ChildSession", lambda *args, **kwargs: child_session(*args, **kwargs, consumers=("traces",))
+        )
+    child = Agent("child", "Find the facts.", model="m")
+    parent = Agent("parent", "Delegate.", model="m", tools=[child.as_tool(name="research")])
+    provider = ScriptedModelProvider.from_steps(
+        "scripted",
+        "m",
+        [
+            LLMResponse("", [ToolCall("research-call", "research", {"task_description": "find facts"})]),
+            LLMResponse("child output"),
+            LLMResponse("parent output"),
+        ],
+    )
+    processor = CapturingTraceProcessor()
+    driver = SessionDriver()
+    try:
+        driver._worker.support = replace(driver._worker.support, observe=None)
+        handle = start_runner(
+            driver,
+            "parent-session",
+            parent,
+            "go",
+            run_config=RunConfig(workspace=tmp_path, model_provider=provider, tracing={"processors": [processor]}),
+        )
+        deadline = monotonic() + 15
+        while not any(row.record.kind == "turn_ended" for row in driver.store.read(handle.session_id).records):
+            assert monotonic() < deadline
+            sleep(0.05)
+        state, _, _ = driver.store.read_state(handle.session_id)
+        (child_id,) = [
+            attempt.child_handle["session_id"]
+            for operation in state.operations.values()
+            for attempt in operation.attempts.values()
+            if attempt.child_handle is not None
+        ]
+        for _ in range(2):
+            driver._worker.post_observation(driver._observe_registered_handles)
+            driver._worker.wait_idle(timeout=15)
+        result = handle.result(timeout=5)
+        assert result.final_output == "parent output"
+        assert result.raw_result.cycles[0].tool_results[0].content == "child output"
+        expected = {result.trace_id, f"{child_id}/turn/start"} if child_has_cursor else {result.trace_id}
+        for spans in (processor.started, processor.ended):
+            run_ids = [span.trace_id for span in spans if span.name == "run"]
+            assert len(run_ids) == len(expected)
+            assert set(run_ids) == expected
+        assert child_id in driver._observer_cursors
+        if child_has_cursor:
+            with driver.store.atomic() as tx:
+                assert tx.consumer_batch(child_id, "traces") is None
+    finally:
         driver.close()
 
 
