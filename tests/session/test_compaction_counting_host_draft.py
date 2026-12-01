@@ -1,6 +1,10 @@
 """Draft retained counting through the managed host entry point."""
 
+import multiprocessing
+import traceback
 from contextlib import closing
+from dataclasses import replace
+from functools import partial
 from threading import Event
 
 import pytest
@@ -11,8 +15,10 @@ from test_s1_postgres_rls import rls_database as rls_database
 from test_s1_postgres_rls_matrix import _provision_with_settings_lock
 
 from vv_agent import Agent, RunConfig, _token_counting
+from vv_agent.kernel._compaction_counting import _tokenizer_capability
 from vv_agent.kernel._content_publication import COUNTING_EVIDENCE
 from vv_agent.kernel._requirements import normalize_requirements
+from vv_agent.kernel._sql import UnsupportedWorkerCapabilities
 from vv_agent.kernel._store import DEFAULT_TENANT_ID
 from vv_agent.model import ScriptedModelProvider
 from vv_agent.session.content_store import LocalKeyProvider
@@ -25,6 +31,7 @@ from vv_agent.types import LLMResponse
 
 from .conftest import open_store
 from .test_compaction import SUMMARY, history
+from .test_recovery_matrix import receive
 from .test_w4_cursor_worker import _wait_for
 
 
@@ -39,10 +46,7 @@ def managed_store(store_backend, request, tmp_path):
         ):
             owner._rows("UPDATE sk_settings SET write_level=4 WHERE singleton=1")
 
-        def open_worker():
-            return PostgresStore.worker_standalone(_dsn(database, database.worker_role, database.worker_password))
-
-        return open_worker, TENANT_A
+        return partial(PostgresStore.worker_standalone, _dsn(database, database.worker_role, database.worker_password)), TENANT_A
 
     path = tmp_path / "sessions.sqlite"
     with open_store(path, allow_unsigned=False) as store:
@@ -50,10 +54,150 @@ def managed_store(store_backend, request, tmp_path):
         with store.atomic():
             store._rows("UPDATE sk_settings SET write_level=4 WHERE singleton=1")
 
-    def open_sqlite():
-        return open_store(path, allow_unsigned=False)
+    return partial(open_store, path, allow_unsigned=False), DEFAULT_TENANT_ID
 
-    return open_sqlite, DEFAULT_TENANT_ID
+
+def _managed_counting_config(workspace, complete):
+    return RunConfig(
+        workspace=workspace,
+        model_provider=ScriptedModelProvider.from_callback("deepseek", "deepseek-chat", complete),
+        session_memory_enabled=False,
+        metadata={"memory_keep_recent_messages": 1},
+    )
+
+
+def _cut_managed_counting_after_commit(open_host, tenant, key_state, signing_key, workspace, pipe):
+    def cut(point, record):
+        if point == "after_commit" and record is not None and record.kind == "context_compacted":
+            pipe.send(("barrier", record.record_id))
+            pipe.recv()
+
+    def runtime_factory(claim_store, agent, config, task, sid):
+        runtime = writer.runtime(agent, config, task, session_id=sid, store=claim_store)
+        runtime.memory_manager.compact_threshold = 1000
+        runtime.ttl_ms = 3000
+        runtime.hook = cut
+        return runtime
+
+    def complete(request):
+        assert request.metadata["purpose"] == "compaction"
+        return LLMResponse(SUMMARY)
+
+    try:
+        with open_host() as store, closing(LocalKeyProvider(bytes(range(32)), state_path=key_state)) as provider:
+            store.configure_input_admission(
+                Ed25519LedgerSigner("host-counting-cut", Ed25519PrivateKey.from_private_bytes(signing_key))
+            )
+            with closing(
+                SessionDriver(
+                    store=store, tenant_id=tenant, worker_level=4, content_key_provider=provider, runtime_factory=runtime_factory
+                )
+            ) as writer:
+                # Keep the genuine abandoned lease short enough to expire during this test.
+                writer._worker.support = replace(writer._worker.support, lease_ttl_ms=3000)
+                writer.create(
+                    "s",
+                    str(workspace),
+                    attributes={
+                        "seed": {
+                            "messages": [message.to_dict() for message in history()],
+                            "shared_state": {},
+                            "unseen_input_protection": False,
+                            "response_rejection": True,
+                        }
+                    },
+                )
+                agent = Agent("host", "Be precise.", model="deepseek-chat")
+                writer.start("s", agent, _managed_counting_config(workspace, complete), "go", input_id="initial").result(
+                    timeout=45
+                )
+        pipe.send(("error", "managed writer completed without reaching the commit cut"))
+    except Exception:
+        pipe.send(("error", traceback.format_exc()))
+    finally:
+        pipe.close()
+
+
+def test_host_cold_resume_of_active_signed_counting_turn(managed_store, tmp_path, monkeypatch):
+    open_host, tenant = managed_store
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    key_state = tmp_path / "keys.sqlite"
+    private_key = Ed25519PrivateKey.generate()
+    signer = Ed25519LedgerSigner("host-counting-cut", private_key)
+    ctx = multiprocessing.get_context("spawn")
+    pipe, child = ctx.Pipe()
+    process = ctx.Process(
+        target=_cut_managed_counting_after_commit,
+        args=(open_host, tenant, key_state, private_key.private_bytes_raw(), workspace, child),
+    )
+    process.start()
+    child.close()
+    try:
+        committed = receive(pipe, "barrier", timeout=45)
+    finally:
+        if process.is_alive():
+            process.kill()
+        process.join(5)
+        pipe.close()
+    assert process.exitcode is not None and process.exitcode < 0
+
+    calls = []
+    factories = []
+
+    def complete(request):
+        calls.append(request.metadata["purpose"])
+        return LLMResponse("continued after process death")
+
+    def runtime_factory(claim_store, agent, config, task, sid):
+        assert claim_store is not cold.store and claim_store.tenant_id == tenant
+        factories.append(sid)
+        runtime = cold.runtime(agent, config, task, session_id=sid, store=claim_store)
+        runtime.memory_manager.compact_threshold = 1000
+        return runtime
+
+    agent = Agent("host", "Be precise.", model="deepseek-chat")
+    config = _managed_counting_config(workspace, complete)
+    with open_host() as store, closing(LocalKeyProvider(bytes(range(32)), state_path=key_state)) as provider:
+        store.configure_input_admission(signer)
+        with closing(
+            SessionDriver(
+                store=store, tenant_id=tenant, worker_level=4, content_key_provider=provider, runtime_factory=runtime_factory
+            )
+        ) as cold:
+            tid = "s/turn/initial"
+            state, prefix, inbox_seq = cold.store.read_state("s")
+            assert state.active_turn_id == tid and not state.turns[tid].ended
+            capability = _tokenizer_capability(state.turns[tid].start.payload["tokenizer_binding"])
+            assert prefix[-1].record.record_id == committed
+            assert prefix[-1].record.kind == "context_compacted" and prefix[-1].record.feature_level == 4
+            evidence = prefix[-1].record.payload[COUNTING_EVIDENCE]
+            assert cold.read_record_content("s", prefix[-1].seq, evidence, slot=COUNTING_EVIDENCE)["observations"]
+            head = cold.store.verify_ledger("s")
+            assert capability not in store.worker_supports.capabilities
+            with monkeypatch.context() as missing_tokenizer:
+                missing_tokenizer.setattr(_token_counting, "_replayable_deepseek_tokenizer", lambda: None)
+                with pytest.raises(UnsupportedWorkerCapabilities, match="tokenizer:"):
+                    cold.start("s", agent, config, None)
+            assert not factories and not calls
+            assert cold.store.verify_ledger("s") == head
+            assert capability not in store.worker_supports.capabilities
+
+            with cold.start("s", agent, config, None, autostart=False) as resumed:
+                assert resumed.run_id == tid and not factories
+                assert capability not in store.worker_supports.capabilities
+                resumed.start()
+                assert resumed.result(timeout=45).final_output == "continued after process death"
+            assert capability in store.worker_supports.capabilities
+            assert factories == ["s"] and calls == ["primary"]
+            state, rows, resumed_inbox_seq = cold.store.read_state("s")
+            assert resumed_inbox_seq == inbox_seq
+            assert state.active_turn_id is None and set(state.turns) == {tid} and state.turns[tid].ended
+            assert tuple(row.record.encode() for row in rows[: len(prefix)]) == tuple(row.record.encode() for row in prefix)
+            [terminal] = [row for row in rows[len(prefix) :] if row.record.kind == "turn_ended"]
+            assert terminal.writer_epoch > prefix[-1].writer_epoch
+            assert all(row.record.kind != "context_compacted" for row in rows[len(prefix) :])
+            assert cold.store.verify_ledger("s")[0] == terminal.seq
 
 
 def test_host_summary_publishes_and_cold_worker_replays(managed_store, tmp_path, monkeypatch):
@@ -69,12 +213,7 @@ def test_host_summary_publishes_and_cold_worker_replays(managed_store, tmp_path,
         calls.append(purpose)
         return LLMResponse(SUMMARY if purpose == "compaction" else "first")
 
-    config = RunConfig(
-        workspace=workspace,
-        model_provider=ScriptedModelProvider.from_callback("deepseek", "deepseek-chat", complete),
-        session_memory_enabled=False,
-        metadata={"memory_keep_recent_messages": 1},
-    )
+    config = _managed_counting_config(workspace, complete)
 
     def runtime_factory(claim_store, agent, config, task, sid):
         runtime = writer.runtime(agent, config, task, session_id=sid, store=claim_store)

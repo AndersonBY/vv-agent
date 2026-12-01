@@ -961,6 +961,7 @@ class SessionDriver:
         *,
         handler_version: str,
         armed: bool = False,
+        retained_requirements: SessionRequirements | None = None,
     ) -> _RuntimeRegistration:
         """Build the immutable worker input from trusted declarations only."""
 
@@ -974,7 +975,6 @@ class SessionDriver:
         counting_capability = self._counting_capability(agent, config)
         if counting_capability is not None:
             supports = (*supports, counting_capability)
-        supports = tuple(sorted(set(supports) | set(self._worker.support.capabilities)))
         worker_level = max(
             self._worker.support.level,
             _static_worker_requirement_level(
@@ -984,6 +984,14 @@ class SessionDriver:
                 extra_capabilities=self.capabilities,
             ),
         )
+        if retained_requirements is not None:
+            self._require_session_support(
+                retained_requirements,
+                level=worker_level,
+                handler_version=handler_version,
+                capabilities=supports,
+            )
+        supports = tuple(sorted(set(supports) | set(self._worker.support.capabilities)))
         self._require_session_support(
             requirements,
             level=worker_level,
@@ -2741,6 +2749,24 @@ class SessionDriver:
 
             else:
                 submission = None
+                if self._worker.support.level == 4 and state.active_turn_id is not None:
+                    retained = normalize_requirements(state.turns[state.active_turn_id].start._payload["requirements"])
+                    if retained.level == 4:
+
+                        def submission() -> None:
+                            self._runtimes.setdefault(
+                                sid,
+                                self._static_registration(
+                                    sid,
+                                    agent,
+                                    config,
+                                    task,
+                                    handler_version=selected_handler,
+                                    armed=True,
+                                    retained_requirements=retained,
+                                ),
+                            )
+
             handle = RunHandle(self, sid, tid, None, consumer, handler_version=selected_handler)
             handle._pending_submission = submission
             handle._runtime_reservation = registration
