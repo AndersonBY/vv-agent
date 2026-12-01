@@ -49,6 +49,8 @@ from vv_agent.kernel._content_sql import (
 )
 from vv_agent.kernel._content_store import ContentLink, ContentState, SessionKeyRecord, SessionKeyState
 
+from ._aliyun_content_keys import AliyunKmsKeyProvider
+
 _DATA_KEY_BYTES = 32
 _NONCE_BYTES = 12
 _KEY_WRAP_PREFIX = b"vv-agent/S1/key-wrap/v1\0"
@@ -657,6 +659,7 @@ class SQLContentStore(CoreSQLContentStore):
 
 __all__ = [
     "AESGCMCipher",
+    "AliyunKmsKeyProvider",
     "ContentExportRef",
     "ContentLink",
     "ContentState",

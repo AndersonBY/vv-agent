@@ -682,6 +682,26 @@ class CoreSQLContentStore:
         self._tx = tx
 
     @contextmanager
+    def _key_persistence_budget(self) -> Iterator[None]:
+        bind_budget = getattr(self._key_provider, "_with_persistence_budget", None)
+        if not callable(bind_budget):
+            yield
+            return
+        tx = self._tx
+        if tx is None:
+            raise KeyUnavailable("remote content keys require a deadline-bound SQL writer")
+        if tx._persistence_deadline is None:
+            fallback = getattr(self._key_provider, "_fallback_persistence_deadline", None)
+            if not callable(fallback):
+                raise KeyUnavailable("remote content keys require a persistence deadline")
+            tx._bind_persistence_deadline(*fallback())
+        with (
+            tx._external_call_budget(reserve_ns=_EXTERNAL_COMMIT_RESERVE_NS) as (deadline, clock),
+            bind_budget(deadline, clock),
+        ):
+            yield
+
+    @contextmanager
     def _object_budget(self) -> Iterator[_ObjectCallBudget]:
         tx = self._tx
         check_write = self._check_object_write
@@ -832,7 +852,8 @@ class CoreSQLContentStore:
                 with self._object_budget():
                     data_key = self._unwrap(tenant_id, session_id, key)
             else:
-                data_key = self._unwrap(tenant_id, session_id, key)
+                with self._key_persistence_budget():
+                    data_key = self._unwrap(tenant_id, session_id, key)
             if memo is not None:
                 memo.data_keys[binding] = data_key
         return data_key
@@ -853,7 +874,8 @@ class CoreSQLContentStore:
             pass
 
         if self._object_content is None:
-            wrapped = self._key_provider.generate_data_key(tenant_id, session_id)
+            with self._key_persistence_budget():
+                wrapped = self._key_provider.generate_data_key(tenant_id, session_id)
         else:
             with self._object_budget() as (_deadline, _clock, check_fence):
                 wrapped = self._object_content.allocate(self._key_provider, tenant_id, session_id, check_fence=check_fence)
@@ -1265,7 +1287,8 @@ class CoreSQLContentStore:
             encrypted = _read_ciphertext(
                 self._object_content, tenant_id, session_id, ref, nonce, ciphertext, locator, budget=budget
             )
-        data_key = self._unwrap(tenant_id, session_id, key)
+        with self._key_persistence_budget() if self._tx is not None else nullcontext():
+            data_key = self._unwrap(tenant_id, session_id, key)
         plaintext = _decrypt_verified_content(self._cipher, data_key, tenant_id, session_id, stored, nonce, encrypted)
         with self._read_snapshot():
             current = self._bound_content(tenant_id, session_id, ref)
