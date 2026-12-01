@@ -28,7 +28,7 @@ from vv_agent.kernel._content import (
     TombstoneState,
     WrappedDataKey,
 )
-from vv_agent.kernel._content_runtime import SessionContentWriter, _ContentSessionStoreAdapter, content_runtime_binding_for
+from vv_agent.kernel._content_runtime import SessionContentWriter, _ContentSessionStoreAdapter
 from vv_agent.kernel._hydration import MissingContent
 from vv_agent.kernel._sql import SQLStore
 from vv_agent.kernel._store import Conflict, Lease, LeaseLost
@@ -545,11 +545,11 @@ def test_postgres_collects_only_expired_confirmed_orphans(object_primary, public
             retained = set(journal.scoped_allocations(TENANT, ("root",)))
             live = next(entry for entry in retained if entry.owner.content_id == workspace.content_id)
 
-            binding = content_runtime_binding_for(store)
-            publication = _ContentSessionStoreAdapter(store, binding)
+            publication = driver.store
+            assert isinstance(publication, _ContentSessionStoreAdapter)
             body = b"rolled back inside a savepoint"
             with publication._root_publication(("session/input", "root", "savepoint")) as tx, store.connection.transaction():
-                ref = tx.content_writer(tenant_id=TENANT, session_id="root").put_bytes(body)
+                ref = SessionContentWriter.bind(tx, tenant_id=TENANT, session_id="root").put_bytes(body)
                 raise psycopg.Rollback()
             (orphan,) = set(journal.scoped_allocations(TENANT, ("root",))) - retained
             assert orphan.put_confirmed and orphan.owner.content_id == ref.content_id
