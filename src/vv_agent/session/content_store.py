@@ -12,7 +12,8 @@ import hmac
 import os
 import secrets
 import sqlite3
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import RLock
@@ -124,6 +125,17 @@ class LocalKeyProvider:
             raise RuntimeError("LocalKeyProvider is closed")
         return self._connection
 
+    @contextmanager
+    def _available_state_connection(self) -> Iterator[sqlite3.Connection]:
+        with self._lock:
+            try:
+                yield self._state_connection()
+            except sqlite3.OperationalError as exc:
+                primary_code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+                if primary_code not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+                    raise
+                raise KeyUnavailable("local key state is busy") from None
+
     def close(self) -> None:
         """Close the provider-owned state connection."""
         with self._lock:
@@ -164,8 +176,7 @@ class LocalKeyProvider:
             self._state_path.chmod(0o600)
 
     def _key_state(self, key_id: str) -> tuple[str, str, bool, str | None] | None:
-        with self._lock:
-            connection = self._state_connection()
+        with self._available_state_connection() as connection:
             row = connection.execute(
                 "SELECT tenant_id,session_id,destroyed,evidence_id FROM local_content_keys WHERE key_id=?",
                 (key_id,),
@@ -175,7 +186,7 @@ class LocalKeyProvider:
         return row[0], row[1], bool(row[2]), row[3]
 
     def _persist_new_key(self, tenant_id: str, session_id: str, key_id: str) -> None:
-        with self._lock, self._state_connection() as connection:
+        with self._available_state_connection() as connection, connection:
             try:
                 connection.execute(
                     "INSERT INTO local_content_keys(tenant_id,session_id,key_id,destroyed,evidence_id) VALUES (?,?,?,0,NULL)",
@@ -243,7 +254,7 @@ class LocalKeyProvider:
     def destroy(self, tenant_id: str, key_id: str) -> KeyDestroyOutcome:
         tenant_id = _text(tenant_id, "tenant_id")
         key_id = _text(key_id, "key_id")
-        with self._lock, self._state_connection() as connection:
+        with self._available_state_connection() as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
                 "SELECT tenant_id,session_id,destroyed,evidence_id FROM local_content_keys WHERE key_id=?",

@@ -6,6 +6,7 @@ import sqlite3
 import stat
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -111,6 +112,32 @@ def test_destroy_is_visible_across_instances_and_remains_idempotent(tmp_path: Pa
             restarted.restore_data_key(wrapped)
     finally:
         restarted.close()
+
+
+@pytest.mark.parametrize("operation", ["unwrap", "generate", "destroy"])
+def test_state_lock_contention_is_retryable(tmp_path: Path, operation: str) -> None:
+    state_path = tmp_path / "contended-key-state.sqlite3"
+    provider = LocalKeyProvider(MASTER_KEY, state_path=state_path)
+    try:
+        wrapped = provider.generate_data_key(TENANT, SESSION)
+        expected = provider.unwrap(TENANT, SESSION, wrapped)
+        provider._state_connection().execute("PRAGMA busy_timeout=1")
+        attempt = {
+            "unwrap": lambda: provider.unwrap(TENANT, SESSION, wrapped),
+            "generate": lambda: provider.generate_data_key(TENANT, "new-session"),
+            "destroy": lambda: provider.destroy(TENANT, wrapped.key_id),
+        }
+
+        with closing(sqlite3.connect(state_path)) as locker, locker:
+            locker.execute("BEGIN EXCLUSIVE")
+            with pytest.raises(KeyUnavailable, match="local key state is busy"):
+                attempt[operation]()
+
+        assert provider.unwrap(TENANT, SESSION, wrapped) == expected
+        assert provider._state_connection().execute("SELECT COUNT(*) FROM local_content_keys").fetchone() == (1,)
+        attempt[operation]()
+    finally:
+        provider.close()
 
 
 def test_wrong_master_key_rejects_state_and_closes_failed_connection(

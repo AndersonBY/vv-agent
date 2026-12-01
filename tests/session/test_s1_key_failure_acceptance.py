@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+import sqlite3
+from contextlib import closing, nullcontext
 from pathlib import Path
 from threading import Event
 from time import monotonic, sleep
@@ -166,6 +167,25 @@ def _assert_plaintext_absent(store: Any, marker: str) -> None:
 
 def _provider(tmp_path: Path, name: str) -> LocalKeyProvider:
     return LocalKeyProvider(MASTER_KEY, state_path=tmp_path / f"{name}.sqlite3")
+
+
+def test_key_state_lock_rolls_back_session_creation(tmp_path: Path) -> None:
+    key_provider = _provider(tmp_path, "create-lock")
+    driver = SessionDriver(content_key_provider=key_provider)
+    session_id = "s1-a5-key-state-locked"
+    try:
+        key_provider._state_connection().execute("PRAGMA busy_timeout=1")
+        with closing(sqlite3.connect(tmp_path / "create-lock.sqlite3")) as locker, locker:
+            locker.execute("BEGIN EXCLUSIVE")
+            with pytest.raises(KeyUnavailable, match="local key state is busy"):
+                driver.create(session_id, ".")
+
+        assert set(_counts(driver._root_store, session_id).values()) == {0}
+        driver.create(session_id, ".")
+        assert _record_kinds(driver, session_id) == ["session_created"]
+    finally:
+        driver.close()
+        key_provider.close()
 
 
 @pytest.mark.parametrize("operation", ["create", "push", "append"])
