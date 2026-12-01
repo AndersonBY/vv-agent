@@ -358,12 +358,7 @@ def test_shared_fixture_turn_start_and_terminal_order(surface, thread_store) -> 
     started_messages = [transport.receive_outbound(timeout=2) for _ in range(3)]
     started_order = ["response" if "result" in message else str(message["method"]) for message in started_messages]
     assert started_order == contract["ordering"]["turnStart"]
-    terminal_messages = []
-    while True:
-        message = transport.receive_outbound(timeout=2)
-        terminal_messages.append(message)
-        if message.get("method") == "turn/completed":
-            break
+    terminal_messages = _completed(transport)
     terminal_order = [
         str(message["method"]) for message in terminal_messages if message.get("method") in contract["ordering"]["turnTerminal"]
     ]
