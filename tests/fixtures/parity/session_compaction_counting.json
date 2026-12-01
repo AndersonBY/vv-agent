@@ -1,0 +1,623 @@
+{
+  "contract_version": "42.0.0",
+  "status": "contract-allocation-only",
+  "provenance": {
+    "producer_capture": false,
+    "adoption_evidence": false,
+    "note": "Synthetic format, count-request and routing examples. Counters, transactions and runtime behavior require real producer capture."
+  },
+  "tokenizer_binding": {
+    "model_identity": "model:fixture",
+    "counting_method": "tokenizer",
+    "implementation_id": "counter/1",
+    "asset_identity": "asset/1",
+    "normalization_id": "fixture-message-count/1"
+  },
+  "modes": {
+    "summary": {
+      "count_requests": [
+        {
+          "messages": [
+            {
+              "role": "user",
+              "name": "memory_summary",
+              "content": "Summary of previous work."
+            },
+            {
+              "role": "user",
+              "content": "Continue"
+            }
+          ],
+          "tokens": 9,
+          "input_digest": "d9a77c7a529920c3bc532e3f1917114359b8bc66be94278911bb125fefa67125"
+        },
+        {
+          "messages": [
+            {
+              "role": "user",
+              "content": "开始"
+            },
+            {
+              "role": "assistant",
+              "content": "Remember this answer."
+            },
+            {
+              "role": "user",
+              "content": "Continue"
+            }
+          ],
+          "tokens": 18,
+          "input_digest": "3bc0912aa54ae34c57f7c6878b8f9c01542ed77cb61357f7493fc49b030c3fb7"
+        }
+      ],
+      "body": {
+        "tokenizer_binding_digest": "0e04ac59e6421ca03b46b772a1bc2f79f479c2f96e6e4d2da60cb45aaa907940",
+        "observations": [
+          {
+            "input_digest": "3bc0912aa54ae34c57f7c6878b8f9c01542ed77cb61357f7493fc49b030c3fb7",
+            "tokens": 18
+          },
+          {
+            "input_digest": "d9a77c7a529920c3bc532e3f1917114359b8bc66be94278911bb125fefa67125",
+            "tokens": 9
+          }
+        ]
+      }
+    },
+    "emergency": {
+      "count_requests": [
+        {
+          "messages": [
+            {
+              "role": "user",
+              "name": "memory_summary",
+              "content": "Summary of previous work."
+            }
+          ],
+          "tokens": 7,
+          "input_digest": "ea23cf48e9c9a8541080eaba13de7d98ff164f92d6f75c471c34f745f997b687"
+        },
+        {
+          "messages": [
+            {
+              "role": "user",
+              "content": "开始"
+            },
+            {
+              "role": "assistant",
+              "content": "Remember this answer."
+            },
+            {
+              "role": "user",
+              "content": "Continue"
+            }
+          ],
+          "tokens": 18,
+          "input_digest": "3bc0912aa54ae34c57f7c6878b8f9c01542ed77cb61357f7493fc49b030c3fb7"
+        }
+      ],
+      "body": {
+        "tokenizer_binding_digest": "0e04ac59e6421ca03b46b772a1bc2f79f479c2f96e6e4d2da60cb45aaa907940",
+        "observations": [
+          {
+            "input_digest": "3bc0912aa54ae34c57f7c6878b8f9c01542ed77cb61357f7493fc49b030c3fb7",
+            "tokens": 18
+          },
+          {
+            "input_digest": "ea23cf48e9c9a8541080eaba13de7d98ff164f92d6f75c471c34f745f997b687",
+            "tokens": 7
+          }
+        ]
+      }
+    },
+    "micro": {
+      "count_requests": [
+        {
+          "messages": [
+            {
+              "role": "user",
+              "content": "开始"
+            },
+            {
+              "role": "tool",
+              "tool_call_id": "c1",
+              "content": "Long original tool result."
+            },
+            {
+              "role": "user",
+              "content": "Continue"
+            }
+          ],
+          "tokens": 26,
+          "input_digest": "ac1bf96570eb69beec2ab93ea8640263e76557e717039488e7e248d4cdfd7d13"
+        },
+        {
+          "messages": [
+            {
+              "role": "tool",
+              "tool_call_id": "c1",
+              "content": "Long original tool result."
+            }
+          ],
+          "tokens": 14,
+          "input_digest": "ad42b39a5b64956ef67d1fd3ebac2f08236d3903e01f2f8190f89e1e3d7f8980"
+        },
+        {
+          "messages": [
+            {
+              "role": "tool",
+              "tool_call_id": "c1",
+              "content": "Result archived at .vv-agent/artifacts/c1."
+            }
+          ],
+          "tokens": 6,
+          "input_digest": "b9aaa957c1308f0a25b309cf8b85bf37fe175a77e8560a4d998ab82d467904b2"
+        },
+        {
+          "messages": [
+            {
+              "role": "tool",
+              "tool_call_id": "c1",
+              "content": "Long original tool result."
+            }
+          ],
+          "tokens": 14,
+          "input_digest": "ad42b39a5b64956ef67d1fd3ebac2f08236d3903e01f2f8190f89e1e3d7f8980"
+        }
+      ],
+      "body": {
+        "tokenizer_binding_digest": "0e04ac59e6421ca03b46b772a1bc2f79f479c2f96e6e4d2da60cb45aaa907940",
+        "observations": [
+          {
+            "input_digest": "ac1bf96570eb69beec2ab93ea8640263e76557e717039488e7e248d4cdfd7d13",
+            "tokens": 26
+          },
+          {
+            "input_digest": "ad42b39a5b64956ef67d1fd3ebac2f08236d3903e01f2f8190f89e1e3d7f8980",
+            "tokens": 14
+          },
+          {
+            "input_digest": "b9aaa957c1308f0a25b309cf8b85bf37fe175a77e8560a4d998ab82d467904b2",
+            "tokens": 6
+          }
+        ]
+      }
+    }
+  },
+  "absent": {
+    "feature_level": 1,
+    "wire_capture": "session_compaction.json",
+    "binding_verification": "original_bound_counter"
+  },
+  "routing_cases": [
+    {
+      "name": "committed_level_four_floor_after_turn_end",
+      "stored_levels": [
+        1,
+        2,
+        4,
+        1
+      ],
+      "route_level": 2,
+      "active_tokenizer": false,
+      "reader_max": 4,
+      "worker_max": 4,
+      "worker_has_current_tokenizer": false,
+      "read": true,
+      "claim": true,
+      "effective_level": 4,
+      "envelope_floor": 4
+    },
+    {
+      "name": "lower_reader_and_worker_refuse_level_four",
+      "stored_levels": [
+        1,
+        2,
+        4,
+        1
+      ],
+      "route_level": 2,
+      "active_tokenizer": false,
+      "reader_max": 3,
+      "worker_max": 3,
+      "worker_has_current_tokenizer": false,
+      "read": false,
+      "claim": false,
+      "effective_level": 4,
+      "envelope_floor": 4
+    },
+    {
+      "name": "understated_cache_rejects_before_claim",
+      "stored_levels": [
+        1,
+        2,
+        4,
+        1
+      ],
+      "route_level": 2,
+      "cached_level": 3,
+      "active_tokenizer": false,
+      "reader_max": 4,
+      "worker_max": 4,
+      "worker_has_current_tokenizer": false,
+      "read": true,
+      "claim": false,
+      "effective_level": 4,
+      "envelope_floor": 4
+    },
+    {
+      "name": "active_turn_still_requires_its_tokenizer",
+      "stored_levels": [
+        1,
+        2,
+        4
+      ],
+      "route_level": 4,
+      "active_tokenizer": true,
+      "reader_max": 4,
+      "worker_max": 4,
+      "worker_has_current_tokenizer": false,
+      "read": true,
+      "claim": false,
+      "effective_level": 4,
+      "envelope_floor": 4
+    },
+    {
+      "name": "active_owner_has_its_tokenizer",
+      "stored_levels": [
+        1,
+        2,
+        4
+      ],
+      "route_level": 4,
+      "active_tokenizer": true,
+      "reader_max": 4,
+      "worker_max": 4,
+      "worker_has_current_tokenizer": true,
+      "read": true,
+      "claim": true,
+      "effective_level": 4,
+      "envelope_floor": 4
+    },
+    {
+      "name": "legacy_absent_evidence_keeps_level_two_floor",
+      "stored_levels": [
+        1,
+        2,
+        1,
+        1
+      ],
+      "route_level": 2,
+      "active_tokenizer": false,
+      "reader_max": 2,
+      "worker_max": 2,
+      "worker_has_current_tokenizer": false,
+      "read": true,
+      "claim": true,
+      "effective_level": 2,
+      "envelope_floor": 2
+    },
+    {
+      "name": "level_four_read_support_grants_no_w3_execution",
+      "stored_levels": [
+        1,
+        2,
+        4,
+        3
+      ],
+      "route_level": 3,
+      "active_tokenizer": false,
+      "reader_max": 4,
+      "worker_max": 4,
+      "worker_has_current_tokenizer": false,
+      "read": true,
+      "claim": false,
+      "effective_level": 4,
+      "envelope_floor": 4
+    },
+    {
+      "name": "cached_level_four_still_rejects_legacy_w3_bound",
+      "stored_levels": [
+        1,
+        2,
+        4
+      ],
+      "route_level": 3,
+      "active_tokenizer": false,
+      "reader_max": 4,
+      "worker_max": 4,
+      "worker_has_current_tokenizer": false,
+      "read": true,
+      "claim": false,
+      "effective_level": 4,
+      "envelope_floor": 4,
+      "verified_legacy_route_level": 3
+    },
+    {
+      "name": "cached_level_four_still_rejects_unconsumed_w3_input",
+      "stored_levels": [
+        1,
+        2,
+        4
+      ],
+      "route_level": 2,
+      "active_tokenizer": false,
+      "reader_max": 4,
+      "worker_max": 4,
+      "worker_has_current_tokenizer": false,
+      "read": true,
+      "claim": false,
+      "effective_level": 4,
+      "envelope_floor": 4,
+      "inbox_feature_levels": [
+        3
+      ]
+    },
+    {
+      "name": "active_level_four_starts_without_compaction",
+      "stored_levels": [
+        1,
+        2,
+        1
+      ],
+      "recorded_turn_levels": [
+        4
+      ],
+      "bootstrap_level": 2,
+      "selected_input_level": 4,
+      "route_level": 4,
+      "active_tokenizer": true,
+      "worker_has_current_tokenizer": true,
+      "reader_max": 3,
+      "worker_max": 4,
+      "effective_level": 4,
+      "envelope_floor": 2,
+      "read": false,
+      "claim": true
+    },
+    {
+      "name": "noncompacting_level_four_turn_ends_then_follow_up_two",
+      "stored_levels": [
+        1,
+        2,
+        1,
+        1,
+        2
+      ],
+      "recorded_turn_levels": [
+        4
+      ],
+      "bootstrap_level": 2,
+      "selected_input_level": 2,
+      "route_level": 2,
+      "active_tokenizer": false,
+      "worker_has_current_tokenizer": false,
+      "reader_max": 4,
+      "worker_max": 4,
+      "effective_level": 4,
+      "envelope_floor": 2,
+      "read": true,
+      "claim": true
+    },
+    {
+      "name": "lower_worker_refuses_retained_level_four_after_noncompacting_turn",
+      "stored_levels": [
+        1,
+        2,
+        1,
+        1,
+        2
+      ],
+      "recorded_turn_levels": [
+        4
+      ],
+      "bootstrap_level": 2,
+      "selected_input_level": 2,
+      "route_level": 2,
+      "active_tokenizer": false,
+      "worker_has_current_tokenizer": false,
+      "reader_max": 3,
+      "worker_max": 3,
+      "effective_level": 4,
+      "envelope_floor": 2,
+      "read": false,
+      "claim": false
+    },
+    {
+      "name": "lower_explicit_follow_up_takes_precedence_over_level_four_bootstrap",
+      "stored_levels": [
+        1,
+        2,
+        1,
+        1,
+        2
+      ],
+      "recorded_turn_levels": [
+        4
+      ],
+      "bootstrap_level": 4,
+      "selected_input_level": 2,
+      "route_level": 2,
+      "active_tokenizer": false,
+      "worker_has_current_tokenizer": false,
+      "reader_max": 4,
+      "worker_max": 4,
+      "effective_level": 4,
+      "envelope_floor": 2,
+      "read": true,
+      "claim": true
+    }
+  ],
+  "digest_preimage_cases": [
+    {
+      "name": "tool",
+      "logical": [
+        {
+          "role": "tool",
+          "content": "fixture output",
+          "tool_call_id": "call-1"
+        }
+      ],
+      "projected": [
+        {
+          "role": "tool",
+          "content": "fixture output",
+          "tool_call_id": "call-1"
+        }
+      ],
+      "logical_digest": "8e12f3ccace9a63bc86c1b8281c8a6feb7d23c58d5fc5b46f54f681f42262631",
+      "projected_digest": "8e12f3ccace9a63bc86c1b8281c8a6feb7d23c58d5fc5b46f54f681f42262631"
+    },
+    {
+      "name": "tool_with_metadata",
+      "logical": [
+        {
+          "role": "tool",
+          "content": "fixture output",
+          "tool_call_id": "call-1",
+          "metadata": {
+            "sample": "fixture"
+          }
+        }
+      ],
+      "projected": [
+        {
+          "role": "tool",
+          "content": "fixture output",
+          "tool_call_id": "call-1"
+        }
+      ],
+      "logical_digest": "110653e8319aef48c948b29ae2af5851ddc7d0aac3681c1d0c3d8e6e944dd08a",
+      "projected_digest": "8e12f3ccace9a63bc86c1b8281c8a6feb7d23c58d5fc5b46f54f681f42262631"
+    },
+    {
+      "name": "tool_with_artifact",
+      "logical": [
+        {
+          "role": "tool",
+          "content": "fixture output",
+          "tool_call_id": "call-1",
+          "artifact_ref": {
+            "path": ".vv-agent/artifacts/run/fixture.txt",
+            "media_type": "text/plain",
+            "encoding": "utf-8",
+            "size_bytes": 14,
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        }
+      ],
+      "projected": [
+        {
+          "role": "tool",
+          "content": "fixture output",
+          "tool_call_id": "call-1"
+        }
+      ],
+      "logical_digest": "cb1bb56552fe8339d7f9fb4069c83742087584551b5c95bb770ce1518ff1e31e",
+      "projected_digest": "8e12f3ccace9a63bc86c1b8281c8a6feb7d23c58d5fc5b46f54f681f42262631"
+    },
+    {
+      "name": "image_before_projection",
+      "logical": [
+        {
+          "role": "user",
+          "content": "Look",
+          "image_url": "https://example.invalid/fixture.png"
+        }
+      ],
+      "projected": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Look"
+            },
+            {
+              "type": "image_url",
+              "image_url": {
+                "url": "https://example.invalid/fixture.png"
+              }
+            }
+          ]
+        }
+      ],
+      "logical_digest": "fe165ee806178824c4ba9b3d26cc71c5ca15ea93e657a0de8d3e7d9ae35c8a63",
+      "projected_digest": "94d8e82f869e35293db14c0528702fe19f7f70f92fb40316cf6bbbff664ac439"
+    }
+  ],
+  "turn_admission_cases": [
+    {
+      "name": "explicit_selected_level_four",
+      "bootstrap_level": 2,
+      "selected_input_level": 4,
+      "actual_level": 4,
+      "worker_max": 4,
+      "write_ceiling": 4,
+      "bound_has_tokenizer": true,
+      "actual_has_tokenizer": true,
+      "admit": true,
+      "level_four_compaction": true
+    },
+    {
+      "name": "legacy_input_uses_persistent_level_four_bootstrap",
+      "bootstrap_level": 4,
+      "selected_input_level": null,
+      "actual_level": 4,
+      "worker_max": 4,
+      "write_ceiling": 4,
+      "bound_has_tokenizer": true,
+      "actual_has_tokenizer": true,
+      "admit": true,
+      "level_four_compaction": true
+    },
+    {
+      "name": "bound_two_worker_four_ceiling_four_rejects_actual_four",
+      "bootstrap_level": 2,
+      "selected_input_level": 2,
+      "actual_level": 4,
+      "worker_max": 4,
+      "write_ceiling": 4,
+      "bound_has_tokenizer": true,
+      "actual_has_tokenizer": true,
+      "admit": false,
+      "level_four_compaction": false
+    },
+    {
+      "name": "lower_explicit_input_cannot_self_elevate_even_with_level_four_worker_and_ceiling",
+      "bootstrap_level": 4,
+      "selected_input_level": 2,
+      "actual_level": 4,
+      "worker_max": 4,
+      "write_ceiling": 4,
+      "bound_has_tokenizer": true,
+      "actual_has_tokenizer": true,
+      "admit": false,
+      "level_four_compaction": false
+    },
+    {
+      "name": "lower_explicit_input_admits_a_level_two_turn",
+      "bootstrap_level": 4,
+      "selected_input_level": 2,
+      "actual_level": 2,
+      "worker_max": 4,
+      "write_ceiling": 4,
+      "bound_has_tokenizer": true,
+      "actual_has_tokenizer": true,
+      "admit": true,
+      "level_four_compaction": false
+    },
+    {
+      "name": "level_four_selected_bound_must_have_the_tokenizer_capability",
+      "bootstrap_level": 4,
+      "selected_input_level": 4,
+      "actual_level": 4,
+      "worker_max": 4,
+      "write_ceiling": 4,
+      "bound_has_tokenizer": false,
+      "actual_has_tokenizer": true,
+      "admit": false,
+      "level_four_compaction": false
+    }
+  ]
+}

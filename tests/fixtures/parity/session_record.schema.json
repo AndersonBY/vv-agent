@@ -324,6 +324,24 @@
           }
         }
       ]
+    },
+    {
+      "allOf": [
+        {
+          "$ref": "#/$defs/RecordEnvelopeLevel4"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "context_compacted"
+            },
+            "payload": {
+              "$ref": "#/$defs/ContextCompactedPayloadLevel4"
+            }
+          }
+        }
+      ]
     }
   ],
   "$defs": {
@@ -4337,6 +4355,205 @@
         "operation_id",
         "attempt",
         "payload"
+      ]
+    },
+    "RecordEnvelopeLevel4": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {
+          "const": "S1",
+          "type": "string"
+        },
+        "feature_level": {
+          "const": 4,
+          "type": "integer"
+        },
+        "record_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "turn_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "operation_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "attempt": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "payload": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "schema_version",
+        "feature_level",
+        "record_id",
+        "kind",
+        "session_id",
+        "turn_id",
+        "operation_id",
+        "attempt",
+        "payload"
+      ]
+    },
+    "ContextCompactedPayloadLevel4": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64
+        },
+        "prefix_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "tail_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "micro",
+            "summary",
+            "emergency"
+          ]
+        },
+        "summary_operation_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "replacement": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ContentRef"
+          }
+        },
+        "evidence_manifest": {
+          "$ref": "#/$defs/ContentRef"
+        },
+        "micro_usage": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "archived_count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "reclaimed_tokens": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "artifact_failure_count": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "archived_count",
+            "reclaimed_tokens",
+            "artifact_failure_count"
+          ]
+        },
+        "counting_evidence": {
+          "$ref": "#/$defs/ContentRef"
+        }
+      },
+      "required": [
+        "source_digest",
+        "prefix_ids",
+        "tail_ids",
+        "mode",
+        "summary_operation_id",
+        "replacement",
+        "evidence_manifest",
+        "counting_evidence"
+      ]
+    },
+    "CompactionCountingEvidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tokenizer_binding_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64
+        },
+        "observations": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "input_digest": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$",
+                "maxLength": 64
+              },
+              "tokens": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              }
+            },
+            "required": [
+              "input_digest",
+              "tokens"
+            ]
+          }
+        }
+      },
+      "required": [
+        "tokenizer_binding_digest",
+        "observations"
       ]
     },
     "InboxEnvelope": {
