@@ -152,6 +152,8 @@ write ceiling. When both are enabled, ordinary root turn submissions with a
 stable model configuration receive a level-4 counting bound. Existing or
 queued model selections keep a new submission on the prior counting path. A
 pending or active level-4 route keeps its binding until the turn finishes.
+An ordinary input from a gateway without a trusted counting registration keeps
+its own lower bound, even while another turn has a level-4 route.
 Workers configured at level 4 can replay a completed receipt without its
 tokenizer and run a later turn that has lower requirements. The active route
 still requires its original tokenizer. Level 4 does not enable W3 execution.

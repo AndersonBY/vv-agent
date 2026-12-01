@@ -997,9 +997,8 @@ class SQLStore:
     ) -> _RoutingCache:
         state = prefix.reducer.state
         pending = self._ready_pending_inputs(prefix.stored_inputs, now)
-        has_model_selection = self.worker_level == 4 and (
-            state.model_selection is not None
-            or any(stored.consumed_seq is None and stored.item.kind == "model_selection" for stored in prefix.stored_inputs)
+        has_model_selection = state.model_selection is not None or any(
+            stored.consumed_seq is None and stored.item.kind == "model_selection" for stored in prefix.stored_inputs
         )
         format_floor = self._level_floor(
             prefix.records,
@@ -1288,6 +1287,12 @@ class SQLStore:
     def _require_draft_input_publication(self, item: InboxItem, input_level: int) -> None:
         if self.worker_level == 4 and (input_level == 3 or _w3_declaration(item.feature_level, item.requirements)):
             raise UnsupportedFeatureLevel("draft compaction counting worker cannot publish W3 inputs")
+
+    def _require_model_selection_route(self, item: InboxItem, routing: _RoutingCache) -> None:
+        if routing.route_level == 4:
+            raise Conflict("model selection requires the retained counting turn to finish")
+        if item.feature_level == 2 and self._inbox_requirements(item).handler_version != routing.requirements.handler_version:
+            raise Conflict("model selection handler does not match the current route")
 
     def _require_routing_cache(
         self,
@@ -3626,11 +3631,8 @@ class SQLSessionTx:
             if s._draft_worker_rejects_w3(prefix_before):
                 raise UnsupportedFeatureLevel("draft compaction counting worker cannot publish inputs to a W3 session")
             routing_before = s._require_routing_cache(session_id, row, prefix=prefix_before)
-            if item.kind == "model_selection" and item.feature_level == 2:
-                selection = s._inbox_requirements(item)
-                current_handler = routing_before.requirements.handler_version
-                if selection.handler_version != current_handler:
-                    raise Conflict("model selection handler does not match the current route")
+            if item.kind == "model_selection":
+                s._require_model_selection_route(item, routing_before)
             if item.admission_proof is not None:
                 raise InputAdmissionProofError("input admission proof is created inside the SQL transaction")
             required = s._admit_level(
@@ -3758,10 +3760,8 @@ class SQLSessionTx:
                     if s._draft_worker_rejects_w3(prefix_before):
                         raise UnsupportedFeatureLevel("draft compaction counting worker cannot publish inputs to a W3 session")
                     routing_before = s._require_routing_cache(session_id, row, prefix=prefix_before)
-                if item.kind == "model_selection" and item.feature_level == 2:
-                    selection = s._inbox_requirements(item)
-                    if selection.handler_version != routing_before.requirements.handler_version:
-                        raise Conflict("model selection handler does not match the current route")
+                if item.kind == "model_selection":
+                    s._require_model_selection_route(item, routing_before)
                 required = max(required, input_level)
                 new_items.append((item, body, next_seq))
                 next_seq += 1

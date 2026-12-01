@@ -162,6 +162,16 @@ def _verified_routing_cache(
     return sql_store._require_routing_cache(sid, row), ceiling
 
 
+def _without_retained_counting(requirements: SessionRequirements, *, route_level: int) -> SessionRequirements:
+    if requirements.level != 4:
+        return requirements
+    return replace(
+        requirements,
+        level=2 if route_level == 4 else route_level,
+        capabilities=tuple(tag for tag in requirements.capabilities if not tag.startswith("tokenizer:")),
+    )
+
+
 def _merge_registration_requirements(
     requirements: SessionRequirements,
     registration: _RuntimeRegistration | None,
@@ -2861,10 +2871,9 @@ class SessionDriver:
             )
         else:
             static_requirements = _session_requirements(self.store, sid)
-        # The reader still needs level 4 after a receipt, even if the next turn needs only level 2.
-        route_requirements = (
-            replace(routing.requirements, level=route_level) if routing.requirements.level == 4 else routing.requirements
-        )
+            static_requirements = _without_retained_counting(static_requirements, route_level=static_requirements.level)
+        # Only the input's trusted registration can add counting to its explicit bound.
+        route_requirements = _without_retained_counting(routing.requirements, route_level=route_level)
         session_requirements = _merge_registration_requirements(
             route_requirements,
             registration,

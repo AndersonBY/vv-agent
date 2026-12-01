@@ -1,6 +1,7 @@
 """Draft retained counting through the managed host entry point."""
 
 from contextlib import closing
+from threading import Event
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -17,11 +18,14 @@ from vv_agent.model import ScriptedModelProvider
 from vv_agent.session.content_store import LocalKeyProvider
 from vv_agent.session.ledger import Ed25519LedgerSigner
 from vv_agent.session.postgres import PostgresStore
+from vv_agent.session.records import InboxItem
+from vv_agent.session.result import project_result
 from vv_agent.session.surfaces import SessionDriver
 from vv_agent.types import LLMResponse
 
 from .conftest import open_store
 from .test_compaction import SUMMARY, history
+from .test_w4_cursor_worker import _wait_for
 
 
 @pytest.fixture
@@ -139,6 +143,66 @@ def test_host_summary_publishes_and_cold_worker_replays(managed_store, tmp_path,
             [second] = [entry for entry in rows[len(prefix) :] if entry.record.kind == "turn_started"]
             assert second.record.payload["tokenizer_binding"] is None
             assert cold_store.for_tenant(tenant).verify_ledger("s")
+
+
+def test_host_gateway_queues_ordinary_follow_up_during_bound_turn(managed_store, tmp_path):
+    open_host, tenant = managed_store
+    signer = Ed25519LedgerSigner("host-counting", Ed25519PrivateKey.generate())
+    agent = Agent("host", "Be precise.", model="deepseek-chat")
+    started, finish_first = Event(), Event()
+    answers = iter(("first", "second"))
+
+    def complete(_request):
+        answer = next(answers)
+        if answer == "first":
+            started.set()
+            if not finish_first.wait(45):
+                raise TimeoutError("the first model request was not released")
+        return LLMResponse(answer)
+
+    config = RunConfig(
+        workspace=tmp_path,
+        model_provider=ScriptedModelProvider.from_callback("deepseek", "deepseek-chat", complete),
+        session_memory_enabled=False,
+    )
+    with open_host() as store, closing(LocalKeyProvider(bytes(range(32)), state_path=tmp_path / "keys.sqlite")) as provider:
+        store.configure_input_admission(signer)
+        with closing(SessionDriver(store=store, tenant_id=tenant, worker_level=4, content_key_provider=provider)) as writer:
+            writer.create("s", str(tmp_path))
+            first = writer.start("s", agent, config, "go", input_id="initial")
+            try:
+                assert started.wait(45)
+                with open_host() as gateway_store:
+                    gateway_store.configure_input_admission(signer)
+                    with closing(
+                        SessionDriver(store=gateway_store, tenant_id=tenant, worker_level=4, content_key_provider=provider)
+                    ) as gateway:
+                        assert not any(cap.startswith("tokenizer:") for cap in gateway_store.worker_supports.capabilities)
+                        gateway.push("s", InboxItem("next", "follow_up", {"content": "continue"}))
+                        submitted = gateway.store.read_input("s", "next")
+                        assert submitted is not None and submitted.item.requirements is not None
+                        pending = normalize_requirements(submitted.item.requirements)
+                        assert pending.level == 2 and pending.handler_version == "1"
+                        assert not any(cap.startswith("tokenizer:") for cap in pending.capabilities)
+                        state, _, _ = gateway.store.read_state("s")
+                        assert state.active_turn_id == "s/turn/initial"
+                        assert state.turns[state.active_turn_id].start.payload["requirements"]["level"] == 4
+            finally:
+                finish_first.set()
+
+            assert first.result(timeout=45).final_output == "first"
+            next_turn = "s/turn/next"
+
+            def follow_up_ended():
+                state, _, _ = writer.store.read_state("s")
+                return next_turn in state.turns and state.turns[next_turn].ended
+
+            _wait_for(follow_up_ended, timeout=45)
+            assert project_result(writer.store, "s", next_turn).final_output == "second"
+            rows = writer.store.read("s").records
+            initial, follow_up = (row.record for row in rows if row.record.kind == "turn_started")
+            assert initial.payload["tokenizer_binding"] is not None
+            assert follow_up.payload["requirements"]["level"] == 2 and follow_up.payload["tokenizer_binding"] is None
 
 
 @pytest.mark.parametrize(("write_level", "tokenizer_available"), [(2, True), (4, False)])
