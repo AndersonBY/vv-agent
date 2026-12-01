@@ -42,7 +42,7 @@ from vv_agent.kernel._content_publication import (
     link_declared_input_content,
     publish_session_created_content,
 )
-from vv_agent.kernel._content_runtime import _root_content_publication, _uses_postgres_objects
+from vv_agent.kernel._content_runtime import _root_content_publication, _supports_postgres_root_turns, _uses_postgres_objects
 from vv_agent.kernel._driver_inputs import _pending_batch_in_state, _steer_held_in_state
 from vv_agent.kernel._postgres import PostgresStore as CorePostgresStore
 from vv_agent.kernel._postgres import _bind_tenant_context
@@ -756,10 +756,16 @@ class SessionDriver:
             getattr(self._root_store, "credential_isolation", False) and credential_tenant == tenant_id
         )
         runtime_mode = getattr(concrete_store, "runtime_mode", None)
-        self._execution_capable = not isinstance(concrete_store, CorePostgresStore) or runtime_mode in {
-            "worker",
-            "unbound-internal",
-        }
+        managed_root_turns = _supports_postgres_root_turns(self._root_store) and self.credential_isolation
+        self._execution_capable = (
+            managed_root_turns
+            or not isinstance(concrete_store, CorePostgresStore)
+            or runtime_mode
+            in {
+                "worker",
+                "unbound-internal",
+            }
+        )
         self._store = self._root_store if bound_tenant == self.tenant_id else self._root_store.for_tenant(self.tenant_id)
         bound_provider = content_key_provider_for(self._root_store)
         self.uses_development_content_key_provider = content_key_provider is None and bound_provider is None
@@ -813,12 +819,13 @@ class SessionDriver:
             WorkerSupport(
                 open_store=self._open_drive_store,
                 drive=self._drive_worker_session if self._execution_capable else None,
-                project=self._project_worker_session if self._execution_capable else None,
+                project=self._project_worker_session if self._execution_capable and not managed_root_turns else None,
                 observe=self._observe_registered_handles,
-                projection_consumers=("child_delivery",) if self._execution_capable else (),
+                projection_consumers=("child_delivery",) if self._execution_capable and not managed_root_turns else (),
                 level=worker_level,
                 handler_versions=self.handler_versions,
                 capabilities=self.capabilities,
+                _named_object_roots=(lambda: tuple(self._runtimes.copy())) if managed_root_turns else None,
             )
         )
         self._closed = False
@@ -2668,7 +2675,11 @@ class SessionDriver:
         if self._closed:
             raise RuntimeError("SessionDriver is closed")
         if _uses_postgres_objects(self.store):
-            raise ContentRuntimeUnavailable("PostgreSQL object worker activation is unavailable")
+            if not _supports_postgres_root_turns(self.store):
+                raise ContentRuntimeUnavailable("PostgreSQL object worker activation is unavailable")
+            if content is None or self._worker.support.level != 1:
+                raise ContentRuntimeUnavailable("PostgreSQL object drive requires initial input for a level-one root turn")
+            cast(Any, self._root_store)._require_object_root_session(sid)
         state, source_records, inbox_seq = self.store.read_state(sid)
         if state.closed or state.archived:
             raise RuntimeError("session is closed or archived")
@@ -2831,7 +2842,12 @@ class SessionDriver:
         """Bind one initial input under the session's existing SQL admission lock."""
 
         armed = replace(registration, armed=True)
-        with self.store.atomic() as tx:
+        with _root_content_publication(self.store, ("session/input", sid, item.input_id)) as tx:
+            if _uses_postgres_objects(self.store):
+                cast(Any, self._root_store)._require_object_root_session(sid)
+                cancellation = armed.config.cancellation_token
+                if cancellation is not None and cancellation.cancelled:
+                    raise ContentRuntimeUnavailable("PostgreSQL object drive requires an uncancelled initial input")
             writer = self._input_admission_writer(tx, sid)
             ceiling = cast(Any, self.store)._write_ceiling()
             tx.lock_session(sid)

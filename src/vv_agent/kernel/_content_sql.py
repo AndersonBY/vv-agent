@@ -376,6 +376,7 @@ class _ContentReadFrame:
         provider_id: str,
         validate_each_read: bool,
         object_content: _SQLiteObjectContent | _PostgresObjectContent | None = None,
+        object_budget: _ObjectCallBudget | None = None,
     ) -> None:
         self.tenant_id = _text(tenant_id, "tenant_id")
         self.session_id = _text(session_id, "session_id")
@@ -397,6 +398,7 @@ class _ContentReadFrame:
         self._cipher = cipher
         self._provider_id = provider_id
         self._object_content = object_content
+        self._object_budget = object_budget
         self._validate_each_read = validate_each_read
         self._session_key: SessionKeyRecord | None = None
         self._parsed_content: dict[str, tuple[ContentRef, ContentState, bytes, bytes | None, bytes | None]] = {}
@@ -557,7 +559,9 @@ class _ContentReadFrame:
         cached = self._plaintext.get(ref)
         if cached is not None:
             return cached
-        encrypted = _read_ciphertext(self._object_content, tenant_id, session_id, ref, nonce, ciphertext, locator)
+        encrypted = _read_ciphertext(
+            self._object_content, tenant_id, session_id, ref, nonce, ciphertext, locator, budget=self._object_budget
+        )
 
         if self._data_key is None:
             data_key = self._key_provider.unwrap(
@@ -666,6 +670,7 @@ class CoreSQLContentStore:
         self._transaction_active: Callable[[], None] | None = None
         self._object_content: _SQLiteObjectContent | _PostgresObjectContent | None = None
         self._check_object_write: Callable[[], None] | None = None
+        self._leased_read_budget: Callable[[str], _ObjectCallBudget | None] | None = None
         self._tx = None
 
     def _bind_object_content(
@@ -965,6 +970,7 @@ class CoreSQLContentStore:
         link_rows: list[tuple[Any, ...]] = []
         content_rows: list[tuple[Any, ...]] = []
         with self._read_snapshot() as stable_snapshot:
+            object_budget = self._leased_read_budget(session_id) if self._leased_read_budget is not None else None
             lifecycle = self._backend.fetchone(
                 _CONTENT_FRAME_LIFECYCLE_SQL,
                 (tenant_id, session_id),
@@ -1028,6 +1034,7 @@ class CoreSQLContentStore:
             provider_id=self._provider_id,
             validate_each_read=validate_each_read,
             object_content=self._object_content,
+            object_budget=object_budget,
         )
         try:
             yield frame
@@ -1257,11 +1264,14 @@ class CoreSQLContentStore:
         if not isinstance(ref, ContentRef):
             raise TypeError("ref must be ContentRef")
         with self._read_snapshot():
+            leased_budget = self._leased_read_budget(session_id) if self._leased_read_budget is not None else None
             binding = self._bound_content(tenant_id, session_id, ref)
             key, _row, stored, _state, nonce, ciphertext, locator = binding
 
         object_read = self._tx is not None and self._object_content is not None and locator is not None
         with self._object_budget() if object_read else nullcontext() as budget:
+            if budget is None:
+                budget = leased_budget
             encrypted = _read_ciphertext(
                 self._object_content, tenant_id, session_id, ref, nonce, ciphertext, locator, budget=budget
             )

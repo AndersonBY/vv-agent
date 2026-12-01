@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from queue import Empty, Queue
 from threading import Condition, Event, Thread, current_thread
 from time import monotonic
-from typing import Protocol
+from typing import Any, Protocol, cast
 from uuid import uuid4
 
 from vv_agent.kernel._sql import MAX_WORKER_FEATURE_LEVEL, UnsupportedFeatureLevel, _supports_worker_level
@@ -47,6 +47,7 @@ class WorkerSupport:
     handler_versions: tuple[str, ...] = ("1",)
     capabilities: tuple[str, ...] = ()
     all_tenants: bool = False
+    _named_object_roots: Callable[[], tuple[str, ...]] | None = None
 
     def __post_init__(self) -> None:
         if type(self.level) is not int or self.level < 1:
@@ -426,6 +427,14 @@ class LocalWorker:
                 future.add_done_callback(self._future_done)
 
         try:
+            if support._named_object_roots is not None:
+                claim_root = cast(Any, store)._claim_object_root
+                for sid in support._named_object_roots():
+                    lease = claim_root(sid, owner=self._owner, ttl_ms=support.lease_ttl_ms)
+                    if lease is not None:
+                        dispatch_claimed(sid, lease)
+                        break
+                return error
             _tick(
                 store,
                 dispatch_claimed=dispatch_claimed,

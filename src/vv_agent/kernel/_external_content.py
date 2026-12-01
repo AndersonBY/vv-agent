@@ -319,6 +319,7 @@ class _PostgresObjectContent(_ObjectContent[_PostgresContentJournal]):
     reserve_publication: Callable[[str], Callable[[], None]] | None = None
     reserve_deletion_fence: Callable[[str], Callable[[], None]] | None = None
     reserve_key_retirement: Callable[[str, str, str, str], Callable[[], None]] | None = None
+    root_model_turns: bool = False
 
 
 @dataclass(frozen=True, slots=True)

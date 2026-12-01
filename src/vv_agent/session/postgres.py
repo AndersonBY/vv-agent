@@ -548,6 +548,7 @@ class PostgresStore(CorePostgresStore, SQLStore):
             reserve_publication,
             reserve_deletion_fence,
             reserve_key_retirement,
+            restore_generation is not None and storage._has_retirement_inventory,
         )
 
     def _s3_reopen_source_id(self) -> str:
