@@ -16,6 +16,7 @@ from vv_agent.kernel._boundary_hydration import SessionHydration, hydrate_sessio
 from vv_agent.kernel._content import ContentRef, ContentSessionWriter
 from vv_agent.kernel._content_publication import make_record_before_publication, publish_turn_started
 from vv_agent.kernel._hydration import reference_digest
+from vv_agent.kernel._sql import SQLStore, _TenantSQLStore
 from vv_agent.session import _recovery_phase
 from vv_agent.session._driver_scope import _Scope
 from vv_agent.session.content_runtime import SessionContentWriter
@@ -212,10 +213,12 @@ def test_default_store_factories_preserve_reader_and_worker_levels(
         source.configure_worker(level=worker_level, handler_versions=("1",), capabilities=())
 
         with source.drive_store_factory()() as drive:
-            assert drive.reader_level == reader_level
-            assert drive.worker_level == worker_level
+            assert isinstance(drive, _TenantSQLStore)
+            assert drive._bound.reader_level == reader_level
+            assert drive._bound.worker_level == worker_level
 
         with source.heartbeat_store_factory()() as heartbeat:
+            assert isinstance(heartbeat, SQLStore)
             assert heartbeat.reader_level == reader_level
             assert heartbeat.worker_level == worker_level
 

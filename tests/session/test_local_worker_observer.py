@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
-from threading import Barrier, Event, current_thread
+from threading import Barrier, Event, current_thread, get_ident
 from threading import enumerate as thread_enumerate
 from time import monotonic, sleep
 from typing import Any, cast
@@ -15,12 +15,13 @@ from typing import Any, cast
 import pytest
 
 from vv_agent.kernel._requirements import SessionRequirements
-from vv_agent.session.postgres import PostgresStore
+from vv_agent.kernel._sql import _TenantSQLStore
 from vv_agent.session.records import SessionSpec
 from vv_agent.session.sqlite import SQLiteStore
 from vv_agent.session.store import Lease, SessionStore
 from vv_agent.session.worker import LocalWorker, WorkerSupport, _DriveCompletion
 
+from .conftest import open_store as _open_store
 from .helpers import content_ref, item, principal, record
 
 
@@ -31,14 +32,6 @@ def _wait_for(predicate, timeout: float = 3.0) -> None:
             return
         Event().wait(0.01)
     raise AssertionError("condition was not met before timeout")
-
-
-@contextmanager
-def _open_store(database: str | Path) -> Iterator[SQLiteStore | PostgresStore]:
-    manager = SQLiteStore.standalone(str(database)) if isinstance(database, Path) else PostgresStore.standalone(database)
-    with manager as store:
-        store.configure_input_admission(allow_unsigned=True)
-        yield store
 
 
 @contextmanager
@@ -80,7 +73,7 @@ def _consumer_rows(store: Any, session_id: str) -> dict[str, int]:
 
 
 @pytest.mark.sqlite_file
-def test_observer_only_starts_without_drive_thread_or_projection_claim(tmp_path: Path) -> None:
+def test_observer_only_starts_without_drive_thread_or_projection_claim(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     database = tmp_path / "observer.sqlite"
     with _installed_database(database) as database, _open_store(database) as store:
         _start(store, "observer", consumers=("events", "traces"))
@@ -90,13 +83,16 @@ def test_observer_only_starts_without_drive_thread_or_projection_claim(tmp_path:
         observed = 0
         observed_event = Event()
 
+        def unexpected_claim(*_args, **_kwargs):
+            pytest.fail("observer-only worker must not claim")
+
         @contextmanager
         def open_store():
             nonlocal opens, closes
             opens += 1
             try:
                 with _open_store(database) as worker_store:
-                    worker_store.claim_runnable = lambda *_args, **_kwargs: pytest.fail("observer-only worker must not claim")
+                    monkeypatch.setattr(worker_store, "claim_runnable", unexpected_claim)
                     yield worker_store
             finally:
                 closes += 1
@@ -178,41 +174,33 @@ def test_blocked_drive_does_not_stop_observer_or_share_its_store(tmp_path: Path)
         processed = Event()
         late_record_seen = Event()
         observe_calls = 0
+        open_roles: dict[int, tuple[str, int]] = {}
         observer_roles: list[tuple[str, int, int]] = []
         drive_roles: list[tuple[str, int, int]] = []
+
+        def connection_id(store: SessionStore) -> int:
+            root = store._root if isinstance(store, _TenantSQLStore) else store
+            assert isinstance(root, SQLiteStore)
+            return id(root.connection)
 
         @contextmanager
         def open_store():
             with _open_store(database) as worker_store:
-                worker_store._test_open_thread = current_thread().ident
-                worker_store._test_open_role = (
-                    "drive" if current_thread().name.startswith("observer-progress-drive") else "coordinator"
-                )
+                role = "drive" if current_thread().name.startswith("observer-progress-drive") else "coordinator"
+                open_roles[connection_id(worker_store)] = role, get_ident()
                 yield worker_store
 
         def observe(worker_store: SessionStore) -> None:
             nonlocal observe_calls
-            observed_store = cast(Any, worker_store)
             observe_calls += 1
             if worker_store.read("late-record", limit=1).head_seq > 1:
                 late_record_seen.set()
-            observer_roles.append(
-                (
-                    observed_store._test_open_role,
-                    observed_store._test_open_thread,
-                    id(worker_store),
-                )
-            )
+            connection = connection_id(worker_store)
+            observer_roles.append((*open_roles[connection], connection))
 
         def drive(store: SessionStore, session_id: str, *, lease) -> None:
-            drive_store = cast(Any, store)
-            drive_roles.append(
-                (
-                    drive_store._test_open_role,
-                    drive_store._test_open_thread,
-                    id(store),
-                )
-            )
+            connection = connection_id(store)
+            drive_roles.append((*open_roles[connection], connection))
             entered.set()
             assert release.wait(3)
             try:
@@ -657,7 +645,7 @@ def test_wait_idle_does_not_wait_for_a_remote_lease(tmp_path: Path) -> None:
 
 
 @pytest.mark.sqlite_file
-def test_wake_session_remains_visible_until_its_coordinate_pass_finishes(tmp_path: Path) -> None:
+def test_wake_session_remains_visible_until_its_coordinate_pass_finishes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     database = tmp_path / "wake-handoff.sqlite"
     first_enter, first_release, second_enter, second_release = Event(), Event(), Event(), Event()
     scan_calls = 0
@@ -683,7 +671,7 @@ def test_wake_session_remains_visible_until_its_coordinate_pass_finishes(tmp_pat
                 second_enter.set()
                 assert second_release.wait(3)
 
-        worker._periodic_scan = blocked_scan
+        monkeypatch.setattr(worker, "_periodic_scan", blocked_scan)
         try:
             worker.start()
             assert first_enter.wait(3)

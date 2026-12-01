@@ -7,6 +7,7 @@ from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import create_autospec
 from uuid import uuid4
 
 import pytest
@@ -64,9 +65,12 @@ def test_real_pg16_and_pg18_catalog_evidence_has_one_semantic_difference():
 
 
 def test_postgres_store_keeps_runtime_binding_checks(monkeypatch):
+    pytest.importorskip("psycopg")
+    from psycopg import Connection
+
     calls: list[tuple[str, object]] = []
-    worker_connection = object()
-    tenant_connection = object()
+    worker_connection = create_autospec(Connection, instance=True, spec_set=True)
+    tenant_connection = create_autospec(Connection, instance=True, spec_set=True)
 
     def schema_status(connection):
         calls.append(("schema", connection))

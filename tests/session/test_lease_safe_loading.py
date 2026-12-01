@@ -10,6 +10,7 @@ import pytest
 from vv_agent.session import kernel
 from vv_agent.session.reducer import Fold
 from vv_agent.session.store import LeaseLost, SequenceConflict
+from vv_agent.session.timing import LeaseKeeper
 from vv_agent.types import LLMResponse
 
 from .conftest import open_store
@@ -19,6 +20,8 @@ from .test_recovery_matrix import runtime, start
 
 class ManualStop:
     """Each heartbeat interval ends only when the test advances database time."""
+
+    keeper: LeaseKeeper
 
     def __init__(self):
         self.stopped = threading.Event()
@@ -415,7 +418,9 @@ def test_app_server_admission_folds_before_locking_session(store, database, cloc
     server, _, trusted_store, _ = server_for(store, database, monkeypatch)
     from vv_agent.kernel._content_runtime import content_runtime_binding_for
 
-    content_key_provider = content_runtime_binding_for(trusted_store).key_provider
+    binding = content_runtime_binding_for(trusted_store)
+    assert binding is not None
+    content_key_provider = binding.key_provider
     lease = store.acquire("s", owner="writer", ttl_ms=15000)
     assert lease is not None
     entered, finish = threading.Event(), threading.Event()

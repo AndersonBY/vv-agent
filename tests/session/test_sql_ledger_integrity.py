@@ -173,13 +173,15 @@ def test_projection_prefix_detaches_consumed_inputs_from_retained_fold(store):
             expected_seq=1,
             commit_id="apply-first",
             records=(
-                record(
-                    "input_applied",
-                    sid="s",
-                    tid=None,
-                    input=incoming.to_dict(),
-                    input_digest=incoming.digest,
-                    disposition="queued",
+                replace(
+                    record(
+                        "input_applied",
+                        sid="s",
+                        input=incoming.to_dict(),
+                        input_digest=incoming.digest,
+                        disposition="queued",
+                    ),
+                    turn_id=None,
                 ),
             ),
             consume_input_ids=("first",),

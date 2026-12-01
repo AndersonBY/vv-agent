@@ -6,6 +6,7 @@ from time import monotonic
 
 import pytest
 
+from vv_agent.kernel._sqlite import SQLiteStore as CoreSQLiteStore
 from vv_agent.session import children, kernel
 from vv_agent.session.kernel import drive, read_state
 from vv_agent.session.sqlite import SQLiteStore
@@ -63,6 +64,7 @@ def test_drive_store_factory_preserves_sqlite_timeouts_worker_and_admission(tmp_
         store.configure_input_admission(allow_unsigned=True)
 
         with store.drive_store_factory()() as drive:
+            assert isinstance(drive, CoreSQLiteStore)
             assert drive.connection.execute("PRAGMA busy_timeout").fetchone() == (8000,)
             assert drive.heartbeat_busy_timeout_ms == 125
             with drive.heartbeat_store() as heartbeat:
