@@ -232,13 +232,20 @@ def _verify_journal_definition(connection: Connection[Any], identity: JournalIde
     return definition[0][0]
 
 
+@dataclass(frozen=True, slots=True)
+class _RestoreJournalSnapshot:
+    digest: str
+    allocations: tuple[Allocation, ...]
+    key_intents: tuple[KeyIntent, ...]
+
+
 def _restore_journal_digest(connection: Connection[Any], *, identity: JournalIdentity, tenant_id: str) -> str:
-    return _restore_journal_snapshot(connection, identity=identity, tenant_id=tenant_id)[0]
+    return _restore_journal_snapshot(connection, identity=identity, tenant_id=tenant_id).digest
 
 
 def _restore_journal_snapshot(
     connection: Connection[Any], *, identity: JournalIdentity, tenant_id: str
-) -> tuple[str, tuple[Allocation, ...]]:
+) -> _RestoreJournalSnapshot:
     """Read one dedicated journal snapshot for a host already holding its restore fence."""
     from psycopg import Error
     from psycopg.pq import TransactionStatus
@@ -306,7 +313,9 @@ def _restore_journal_snapshot(
                     [(*owner, state, str(pin), evidence) for *owner, state, pin, evidence in key_intents],
                 ]
             )
-            return digest, _allocations_from_rows(identity, allocations)
+            return _RestoreJournalSnapshot(
+                digest, _allocations_from_rows(identity, allocations), _key_intents_from_rows(identity, key_intents)
+            )
     except (Error, ValueError):
         raise ContentUnavailable("restore journal evidence is unavailable") from None
 
@@ -324,6 +333,12 @@ def _allocations_from_rows(identity: JournalIdentity, rows: list[tuple[Any, ...]
             put_confirmed,
         )
         for allocation_id, state, pin, etag, delete_confirmed, put_confirmed, *owner in rows
+    )
+
+
+def _key_intents_from_rows(identity: JournalIdentity, rows: list[tuple[Any, ...]]) -> tuple[KeyIntent, ...]:
+    return tuple(
+        KeyIntent(identity.journal_id, _ExactKeyIntent(*owner), state, pin, evidence) for (*owner, state, pin, evidence) in rows
     )
 
 
@@ -881,10 +896,7 @@ class PostgresAllocationJournal:
                 raise ContentCleanupUnavailable("external key release scope changed")
 
     def _key_rows(self, rows: list[tuple[Any, ...]]) -> tuple[KeyIntent, ...]:
-        return tuple(
-            KeyIntent(self._identity.journal_id, _ExactKeyIntent(*owner), state, pin, evidence)
-            for (*owner, state, pin, evidence) in rows
-        )
+        return _key_intents_from_rows(self._identity, rows)
 
     def _get_key(self, connection: Connection[Any], provider: str, key_id: str, *, lock: bool = False) -> KeyIntent | None:
         suffix = " FOR UPDATE" if lock else ""

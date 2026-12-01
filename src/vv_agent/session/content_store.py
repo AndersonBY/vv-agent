@@ -73,6 +73,12 @@ _EXACT_KEY_SCHEMA = (
 
 
 def _restore_provider_digest(state_path: Path, *, provider_instance_id: str) -> str:
+    return _restore_provider_inventory(state_path, provider_instance_id=provider_instance_id)[0]
+
+
+def _restore_provider_inventory(
+    state_path: Path, *, provider_instance_id: str
+) -> tuple[str, dict[str, tuple[bytes, str | None]]]:
     """Read the full state of a dedicated development provider under the host restore fence."""
     try:
         with closing(sqlite3.connect(state_path.absolute().as_uri() + "?mode=ro", uri=True, timeout=1.0)) as connection:
@@ -96,7 +102,7 @@ def _restore_provider_digest(state_path: Path, *, provider_instance_id: str) -> 
             if singleton != 1 or connection.execute("SELECT 1 FROM local_content_keys LIMIT 1").fetchone() is not None:
                 raise ContentUnavailable("restore requires a dedicated exact-key provider")
 
-            inventory = []
+            inventory = {}
             for key_id, binding, evidence_id in connection.execute(
                 "SELECT key_id,binding,evidence_id FROM local_exact_keys ORDER BY key_id COLLATE BINARY"
             ):
@@ -108,15 +114,18 @@ def _restore_provider_digest(state_path: Path, *, provider_instance_id: str) -> 
                     or (evidence_id is not None and (not isinstance(evidence_id, str) or not evidence_id.strip()))
                 ):
                     raise ContentUnavailable("restore provider inventory is invalid")
-                inventory.append((key_id, binding.hex(), evidence_id))
-            return canonical_json_sha256(
+                if key_id in inventory:
+                    raise ContentUnavailable("restore provider inventory repeats a key")
+                inventory[key_id] = (binding, evidence_id)
+            digest = canonical_json_sha256(
                 [
                     "vv-agent/S1/local-restore-provider/v1",
                     validate_sha256(provider_instance_id, "provider instance"),
                     validate_sha256(fingerprint, "provider master fingerprint"),
-                    inventory,
+                    [(key_id, binding.hex(), evidence_id) for key_id, (binding, evidence_id) in inventory.items()],
                 ]
             )
+            return digest, inventory
     except (sqlite3.Error, ValueError):
         raise ContentUnavailable("restore provider evidence is unavailable") from None
 
@@ -301,6 +310,19 @@ class LocalKeyProvider:
     def _exact_key_binding(self, connection: sqlite3.Connection, intent: _ExactKeyIntent) -> bytes:
         if intent.provider_instance_id != self._exact_key_instance_id(connection):
             raise ContentBindingMismatch("exact key belongs to another provider instance")
+        return self._exact_key_owner_digest(intent)
+
+    def _restore_verified_keys(self, provider_instance_id: str, expected: dict[str, tuple[_ExactKeyIntent, str | None]]) -> str:
+        digest, inventory = _restore_provider_inventory(self._state_path, provider_instance_id=provider_instance_id)
+        if inventory.keys() != expected.keys():
+            raise ContentUnavailable("restore exact key inventory does not match the journal and erasure receipts")
+        for key_id, (intent, expected_receipt) in expected.items():
+            binding, receipt = inventory[key_id]
+            if not hmac.compare_digest(binding, self._exact_key_owner_digest(intent)) or receipt != expected_receipt:
+                raise ContentUnavailable("restore exact key owner or retirement receipt does not match")
+        return digest
+
+    def _exact_key_owner_digest(self, intent: _ExactKeyIntent) -> bytes:
         return hmac.digest(
             self._master_key,
             canonical_json_bytes(

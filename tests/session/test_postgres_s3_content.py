@@ -517,7 +517,7 @@ def _pending_publication(path):
 
 @pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
 def test_sealed_postgres_backup_requires_current_storage_evidence(
-    object_primary, publication_authority, postgres_admin_dsn, monkeypatch
+    object_primary, publication_authority, postgres_admin_dsn, monkeypatch, tmp_path
 ):
     import psycopg
     from psycopg import sql
@@ -542,12 +542,13 @@ def test_sealed_postgres_backup_requires_current_storage_evidence(
         else:
             assert register.seal_ticket() == ticket
 
-    def observe_objects(primary, allocations):
-        return PostgresStore._restore_object_digest(
+    def observe_objects(primary, snapshot, key_provider=provider):
+        return PostgresStore._restore_object_evidence(
             primary,
             objects=objects,
-            provider=provider,
-            allocations=allocations,
+            provider=key_provider,
+            snapshot=snapshot,
+            verifier=verifier,
             deadline_ns=monotonic_ns() + 20_000_000_000,
             check_fence=check_fence,
         )
@@ -557,14 +558,16 @@ def test_sealed_postgres_backup_requires_current_storage_evidence(
             psycopg.connect(candidate_dsn, autocommit=True) as primary,
             psycopg.connect(publication_authority["journal_dsn"], autocommit=True) as journal,
         ):
-            journal_digest, allocations = _restore_journal_snapshot(journal, identity=objects.journal.identity, tenant_id=TENANT)
+            snapshot = _restore_journal_snapshot(journal, identity=objects.journal.identity, tenant_id=TENANT)
+            objects_digest, provider_digest = observe_objects(primary, snapshot)
             return _RestoreEvidence(
                 primary=PostgresStore._restore_primary_digest(primary, objects=objects, verifier=verifier),
-                journal=journal_digest,
-                provider=_restore_provider_digest(provider._state_path, provider_instance_id=objects.provider_instance_id),
-                objects=observe_objects(primary, allocations),
+                journal=snapshot.digest,
+                provider=provider_digest,
+                objects=objects_digest,
             )
 
+    stale_key_path = tmp_path / "unretired-provider.sqlite"
     with open_store(dsn) as store, closing(SessionDriver(store=store)) as driver:
         store.configure_input_admission(Ed25519LedgerSigner("retained-ledger", ledger_key))
         driver.create("retained", "/retained")
@@ -575,6 +578,9 @@ def test_sealed_postgres_backup_requires_current_storage_evidence(
         ref = ContentRef.from_dict(retained_input.item.payload["content"])
         assert driver.read_input_content("retained", "durable", ref) == "retained after backup"
         driver.create("purged", "/purged")
+        (purged_key,) = objects.journal.key_intents_for_admission(TENANT, "purged", "purged", "session/create")
+        with closing(sqlite3.connect(stale_key_path)) as backup:
+            provider._state_connection().backup(backup)
         actor = Principal.from_dict(store.read("purged").records[0].record.payload["principal"])
         store.configure_input_admission(
             Ed25519LedgerSigner("deletion-ledger", deletion_key, retired_keys={**ledger_public, **input_public})
@@ -582,6 +588,9 @@ def test_sealed_postgres_backup_requires_current_storage_evidence(
         deletion = SessionDeletionStore(store, PostgresContentStore(store, provider))
         assert deletion.purge_session(TENANT, "purged", actor=actor).authenticity == "signed"
         assert not store._rows("SELECT 1 FROM sk_session WHERE session_id='purged'")
+        assert not objects.journal.key_intents_for_admission(TENANT, "purged", "purged", "session/create")
+        retirement = provider._verify_exact_retirement(purged_key.intent)
+        assert retirement is not None
 
     ticket = register.drain(active)
     current = observe(dsn)
@@ -594,11 +603,27 @@ def test_sealed_postgres_backup_requires_current_storage_evidence(
                 PostgresStore._restore_primary_digest(primary, objects=objects, verifier=Ed25519LedgerVerifier(incomplete_keys))
         with primary.transaction(), pytest.raises(ContentUnavailable, match="idle tenant connection"):
             PostgresStore._restore_primary_digest(primary, objects=objects, verifier=verifier)
-        _, allocations = _restore_journal_snapshot(journal, identity=objects.journal.identity, tenant_id=TENANT)
+        snapshot = _restore_journal_snapshot(journal, identity=objects.journal.identity, tenant_id=TENANT)
+        allocations = snapshot.allocations
         with pytest.raises(ContentUnavailable, match="independent owner evidence"):
-            observe_objects(primary, allocations[1:])
+            observe_objects(primary, replace(snapshot, allocations=allocations[1:]))
         with pytest.raises(ContentUnavailable, match="unconfirmed object"):
-            observe_objects(primary, (replace(allocations[0], put_confirmed=False), *allocations[1:]))
+            observe_objects(
+                primary, replace(snapshot, allocations=(replace(allocations[0], put_confirmed=False), *allocations[1:]))
+            )
+        with (
+            closing(LocalKeyProvider(b"p" * 32, state_path=stale_key_path)) as stale_provider,
+            pytest.raises(ContentUnavailable, match="owner or retirement receipt does not match"),
+        ):
+            observe_objects(primary, snapshot, stale_provider)
+        retired = replace(purged_key, state="retired", evidence_id=retirement)
+        assert observe_objects(primary, replace(snapshot, key_intents=(*snapshot.key_intents, retired))) == (
+            current.objects,
+            current.provider,
+        )
+        for invalid in (purged_key, replace(retired, evidence_id="different-terminal-receipt")):
+            with pytest.raises(ContentUnavailable, match="retirement is unresolved"):
+                observe_objects(primary, replace(snapshot, key_intents=(*snapshot.key_intents, invalid)))
 
         execute = transport.execute
 
@@ -615,7 +640,7 @@ def test_sealed_postgres_backup_requires_current_storage_evidence(
             for lost, error in ((True, CiphertextTemporarilyUnavailable), (False, ContentIntegrityError)):
                 patch.setattr(transport, "execute", partial(fault_read, lost=lost))
                 with pytest.raises(error):
-                    observe_objects(primary, allocations)
+                    observe_objects(primary, snapshot)
     with (
         psycopg.connect(foreign_dsn, autocommit=True) as foreign,
         pytest.raises(ContentUnavailable, match="primary evidence could not be verified"),
