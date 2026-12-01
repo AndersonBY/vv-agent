@@ -113,6 +113,14 @@ def bind_content_key_provider(store: SessionStore, key_provider: KeyProvider) ->
     bind_content_runtime(store, key_provider=key_provider, cipher=AESGCMCipher())
 
 
+def _require_inline_counting_content(store: SessionStore, level: int) -> None:
+    if level != 4:
+        return
+    binding = content_runtime_binding_for(store)
+    if binding is not None and binding._object_content is not None:
+        raise ContentRuntimeUnavailable("level-4 compaction counting requires inline SQL content")
+
+
 def durable_content_store(
     store: SessionStore,
     *,

@@ -152,8 +152,10 @@ write ceiling. When both are enabled, ordinary root turn submissions with a
 stable model configuration receive a level-4 counting bound. Existing or
 queued model selections keep a new submission on the prior counting path. A
 pending or active level-4 route keeps its binding until the turn finishes.
-Object-backed S3 stores reject this opt-in and level-4 input bounds at
-the managed entry point.
+Managed workers require inline SQL content when configured at level 4,
+including static support upgrades and custom drive stores. Object-backed S3
+stores reject level-4 session bootstrap before publication and level-4 input
+bounds during admission.
 An ordinary input from a gateway without a trusted counting registration keeps
 its own lower bound, even while another turn has a level-4 route.
 Workers configured at level 4 can replay a completed receipt without its

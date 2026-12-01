@@ -3,7 +3,7 @@ from __future__ import annotations
 import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, nullcontext
 from functools import partial
 from pathlib import Path
 from threading import Event
@@ -22,8 +22,9 @@ from vv_agent.model import ScriptedModelProvider
 from vv_agent.session import _sqlite_allocation_journal, kernel
 from vv_agent.session._s3_transport import _S3Reply, _S3TransportTimeout
 from vv_agent.session._sqlite_allocation_journal import SQLiteAllocationJournal
+from vv_agent.session.app_server import _KernelThreadStore
 from vv_agent.session.children import ChildSession
-from vv_agent.session.content_runtime import SESSION_WORKSPACE, ContentRuntimeUnavailable
+from vv_agent.session.content_runtime import SESSION_WORKSPACE, ContentRuntimeUnavailable, content_key_provider_for
 from vv_agent.session.content_store import LocalKeyProvider
 from vv_agent.session.deletion import SESSION_DELETION_TABLES, SessionDeletionStore
 from vv_agent.session.ledger import Ed25519LedgerSigner
@@ -102,6 +103,55 @@ def test_sqlite_s3_managed_host_rejects_level_four_before_admission(object_store
         assert driver.start("s", agent, config, "go", input_id="normal").result(timeout=15).final_output == "legacy"
         item = store.read_input("s", "normal")
         assert item is not None and item.item.requirements is None
+
+
+@pytest.mark.parametrize("entry", ["support", "session", "thread"])
+def test_sqlite_s3_managed_host_rejects_level_four_static_requirements(object_store_with_clock, tmp_path, entry):
+    store, transport, _clock = object_store_with_clock
+    store._rows("UPDATE sk_settings SET write_level=4 WHERE singleton=1")
+    bootstrap = SessionRequirements(4, "1", ())
+    with closing(SessionDriver(store=store)) as driver:
+        changes = store.connection.total_changes
+        writes = tuple(transport.calls)
+        with pytest.raises(ContentRuntimeUnavailable, match="requires inline SQL"):
+            if entry == "support":
+                driver._configure_static_worker(level=4, capabilities=(), requirements=SessionRequirements(2, "1", ()))
+            elif entry == "session":
+                driver._configure_static_worker(level=1, capabilities=(), requirements=bootstrap)
+                driver.create("root", "/fixture")
+            else:
+                _KernelThreadStore(driver).create_thread_receipt(input_id="root", agent_key="fixture", bootstrap=bootstrap)
+        assert driver._worker.support.level == 1
+        assert store.connection.total_changes == changes
+        assert tuple(transport.calls) == writes
+        with closing(sqlite3.connect(tmp_path / "journal.sqlite")) as journal:
+            assert journal.execute("SELECT count(*) FROM allocation").fetchone() == (0,)
+            assert journal.execute("SELECT count(*) FROM key_intent").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("already_open", [False, True])
+def test_sqlite_s3_custom_drive_rejects_level_four_before_worker_configuration(object_store_with_clock, already_open):
+    store, transport, _clock = object_store_with_clock
+    with closing(
+        SessionDriver(
+            worker_level=1 if already_open else 4,
+            open_store=lambda: nullcontext(store),
+            content_key_provider=content_key_provider_for(store),
+        )
+    ) as driver:
+        changes = store.connection.total_changes
+        writes = tuple(transport.calls)
+        if already_open:
+            with driver._open_drive_store() as drive_store:
+                driver._ensure_static_worker_support(level=4, capabilities=())
+                with pytest.raises(ContentRuntimeUnavailable, match="requires inline SQL"):
+                    driver._worker._periodic_scan(drive_store)
+        else:
+            with pytest.raises(ContentRuntimeUnavailable, match="requires inline SQL"):
+                driver._worker._scan()
+        assert store._worker_supports.max_level == 1
+        assert store.connection.total_changes == changes
+        assert tuple(transport.calls) == writes
 
 
 @pytest.mark.parametrize("failure", ["missing", "permission", "corrupt", "unconfirmed"])
