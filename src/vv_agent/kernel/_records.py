@@ -226,6 +226,9 @@ def validate_provider_lookup_evidence(item: InboxItem, lookup: dict[str, Any], *
 
 def copy_json(value: Any) -> Any:
     """Detach validated JSON at mutable input/output boundaries, without reparsing."""
+    kind = type(value)
+    if value is None or kind is str or kind is int or kind is bool or kind is float:
+        return value
     if isinstance(value, dict):
         return {key: copy_json(item) for key, item in value.items()}
     if isinstance(value, list | tuple):

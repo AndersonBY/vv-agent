@@ -8,8 +8,9 @@ import pytest
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from vv_agent.kernel._canonical_json import canonical_json_bytes
+from vv_agent.kernel._canonical_json import MAX_WIRE_INTEGER, canonical_json_bytes
 from vv_agent.kernel._content import ContentBindingMismatch
+from vv_agent.kernel._record_codec import RecordError
 from vv_agent.kernel._records import InboxItem
 from vv_agent.kernel._sql import (
     _INPUT_ITEM_PARSE_CACHE,
@@ -441,6 +442,33 @@ def test_signed_input_duplicate_reuses_and_verifies_the_original_proof(tmp_path)
 
         signer.reject_input_messages = True
         with pytest.raises(InputAdmissionProofError, match="signed input admission signature is invalid"):
+            store.read_input("s", "input")
+
+
+@pytest.mark.parametrize(
+    ("proof_column", "value", "reason"),
+    [
+        ("admission_key_id", "", "invalid session schema"),
+        ("admission_signature", b"", "invalid session schema"),
+        ("admission_signed_ms", MAX_WIRE_INTEGER + 1, "I-JSON safe range"),
+    ],
+)
+def test_cached_clear_input_still_validates_sql_proof_fields(tmp_path, monkeypatch, proof_column, value, reason):
+    signer = Signer()
+    with SQLiteStore.standalone(str(tmp_path / "malformed-proof.sqlite")) as store:
+        store.install_schema()
+        store.configure_input_admission(signer)
+        create(store)
+        with store.atomic() as tx:
+            tx.push("s", item("input"))
+        assert store.read_input("s", "input") is not None
+        store._rows(f"UPDATE sk_inbox SET {proof_column}=%s WHERE input_id='input'", (value,))
+
+        def unexpected_verify(*_args):
+            raise AssertionError("malformed proof reached signature verification")
+
+        monkeypatch.setattr(signer, "verify", unexpected_verify)
+        with pytest.raises(RecordError, match=reason):
             store.read_input("s", "input")
 
 

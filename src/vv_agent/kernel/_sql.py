@@ -21,8 +21,9 @@ from vv_agent.kernel._content import (
     TombstoneState,
     _tombstone_message,
 )
-from vv_agent.kernel._record_codec import RecordError
-from vv_agent.kernel._records import InboxItem, Record, SessionSpec, _MessageCache, copy_json
+from vv_agent.kernel._record_codec import RecordError, validate
+from vv_agent.kernel._record_schema import ADMISSION_PROOF
+from vv_agent.kernel._records import InboxItem, Record, SessionSpec, _MessageCache, _validate_admission_proof, copy_json
 from vv_agent.kernel._reducer import Fold
 from vv_agent.kernel._requirements import SessionRequirements, normalize_requirements
 from vv_agent.kernel._state import ExecutionState, queued_input_starts_turn
@@ -1456,8 +1457,9 @@ class SQLStore:
         # The clear body was already validated. Keep its cached nested values private.
         item = _copy_input_item(base)
         if proof is not None:
+            validate(proof, ADMISSION_PROOF)
+            _validate_admission_proof(proof)
             item = replace(item, admission_proof=proof)
-            item.encode()
         if item.actor is None or item.actor["tenant_id"] != self.tenant_id:
             raise InputAdmissionProofError(f"input actor belongs to another tenant at input_seq {seq}")
 
