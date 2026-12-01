@@ -6,6 +6,7 @@ import threading
 import time
 from typing import Any
 
+import pytest
 from support import FixedModelProvider, ModelMapProvider
 
 from vv_agent import AgentSessionOptions, InteractiveAgentClient, InteractiveAgentDefinition
@@ -14,6 +15,16 @@ from vv_agent.constants import CREATE_SUB_TASK_TOOL_NAME
 from vv_agent.llm import LlmRequest, ScriptedLLM
 from vv_agent.runtime import CancellationToken
 from vv_agent.types import AgentStatus, LLMResponse, SubAgentConfig, ToolCall
+
+
+@pytest.fixture
+def make_client(request):
+    def create(*, options: AgentSessionOptions) -> InteractiveAgentClient:
+        client = InteractiveAgentClient(options=options)
+        request.addfinalizer(client.driver.close)
+        return client
+
+    return create
 
 
 def _resolved(*, backend: str = "test", model: str = "test-model") -> ResolvedModelConfig:
@@ -34,8 +45,8 @@ def _model_provider() -> FixedModelProvider:
     )
 
 
-def test_interactive_session_emits_current_events_from_run_handle(tmp_path) -> None:
-    client = InteractiveAgentClient(
+def test_interactive_session_emits_current_events_from_run_handle(tmp_path, make_client) -> None:
+    client = make_client(
         options=AgentSessionOptions(
             model_provider=_model_provider(),
             workspace=tmp_path,
@@ -56,14 +67,14 @@ def test_interactive_session_emits_current_events_from_run_handle(tmp_path) -> N
     assert [payload.get("session_id") for payload in lifecycle_events] == ["session_1", "session_1"]
 
 
-def test_interactive_session_steering_queue_reaches_run_handle_runtime(tmp_path) -> None:
+def test_interactive_session_steering_queue_reaches_run_handle_runtime(tmp_path, make_client) -> None:
     seen_user_messages: list[list[str]] = []
 
     def respond(request: LlmRequest) -> LLMResponse:
         seen_user_messages.append([message.content for message in request.messages if message.role == "user"])
         return LLMResponse(content="done")
 
-    client = InteractiveAgentClient(
+    client = make_client(
         options=AgentSessionOptions(
             model_provider=FixedModelProvider(ScriptedLLM(steps=[respond]), _resolved()),
             workspace=tmp_path,
@@ -81,7 +92,7 @@ def test_interactive_session_steering_queue_reaches_run_handle_runtime(tmp_path)
     assert seen_user_messages == [["hello", "queued context"]]
 
 
-def test_interactive_session_derives_each_run_from_host_cancellation_token(tmp_path) -> None:
+def test_interactive_session_derives_each_run_from_host_cancellation_token(tmp_path, make_client) -> None:
     parent_token = CancellationToken()
     first_step_ready = threading.Event()
     release_first_step = threading.Event()
@@ -91,7 +102,7 @@ def test_interactive_session_derives_each_run_from_host_cancellation_token(tmp_p
         assert release_first_step.wait(timeout=3)
         return LLMResponse(content="continue", tool_calls=[])
 
-    client = InteractiveAgentClient(
+    client = make_client(
         options=AgentSessionOptions(
             model_provider=FixedModelProvider(ScriptedLLM(steps=[respond]), _resolved()),
             workspace=tmp_path,
@@ -124,7 +135,7 @@ def test_interactive_session_derives_each_run_from_host_cancellation_token(tmp_p
     assert [event.type for event in outcome.events if event.type == "run_cancelled"] == ["run_cancelled"]
 
 
-def test_active_run_handle_steer_queues_session_context(tmp_path) -> None:
+def test_active_run_handle_steer_queues_session_context(tmp_path, make_client) -> None:
     first_step_ready = threading.Event()
     first_step_can_finish = threading.Event()
     seen_user_messages: list[list[str]] = []
@@ -144,7 +155,7 @@ def test_active_run_handle_steer_queues_session_context(tmp_path) -> None:
 
     steps.extend([first_step, second_step])
 
-    client = InteractiveAgentClient(
+    client = make_client(
         options=AgentSessionOptions(
             model_provider=FixedModelProvider(ScriptedLLM(steps=steps), _resolved()),
             workspace=tmp_path,
@@ -179,7 +190,7 @@ def test_active_run_handle_steer_queues_session_context(tmp_path) -> None:
     ]
 
 
-def test_active_run_handle_follow_up_queues_next_session_turn(tmp_path) -> None:
+def test_active_run_handle_follow_up_queues_next_session_turn(tmp_path, make_client) -> None:
     first_step_ready = threading.Event()
     first_step_can_finish = threading.Event()
     seen_user_messages: list[list[str]] = []
@@ -196,7 +207,7 @@ def test_active_run_handle_follow_up_queues_next_session_turn(tmp_path) -> None:
 
     steps.extend([first_step, second_step])
 
-    client = InteractiveAgentClient(
+    client = make_client(
         options=AgentSessionOptions(
             model_provider=FixedModelProvider(ScriptedLLM(steps=steps), _resolved()),
             workspace=tmp_path,
@@ -231,7 +242,7 @@ def _wait_for_active_handle(session) -> Any:
     raise AssertionError("session did not expose an active run handle")
 
 
-def test_interactive_sub_agent_uses_model_provider_for_child_model(tmp_path) -> None:
+def test_interactive_sub_agent_uses_model_provider_for_child_model(tmp_path, make_client) -> None:
     parent_resolved = _resolved(model="parent-model")
     child_resolved = _resolved(model="child-model")
     model_provider = ModelMapProvider(
@@ -266,7 +277,7 @@ def test_interactive_sub_agent_uses_model_provider_for_child_model(tmp_path) -> 
         default_model="parent-model",
     )
 
-    client = InteractiveAgentClient(
+    client = make_client(
         options=AgentSessionOptions(
             model_provider=model_provider,
             workspace=tmp_path,
