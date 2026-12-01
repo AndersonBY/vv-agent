@@ -316,7 +316,8 @@ class _PostgresObjectContent(_ObjectContent[_PostgresContentJournal]):
     check_activation: Callable[[PostgresStore, KeyProvider], None]
     clock_ns: Callable[[], int]
     reserve_publication: Callable[[str], Callable[[], None]] | None = None
-    reserve_key_retirement: Callable[[str, str, str], Callable[[], None]] | None = None
+    reserve_deletion_fence: Callable[[str], Callable[[], None]] | None = None
+    reserve_key_retirement: Callable[[str, str, str, str], Callable[[], None]] | None = None
 
 
 @dataclass(frozen=True, slots=True)

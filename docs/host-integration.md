@@ -1017,9 +1017,10 @@ independent activation authority. See the
 
 The supported producer paths are signed level-one root creation and immediate
 root user input. Ciphertext publication uses a tenant advisory lock and the
-owning SQL transaction's persistence deadline. Retained content reads verify
-their SQL owner under the pinned binding. Worker, child, and generic host
-transaction writes reject object mode.
+owning SQL transaction's persistence deadline. Retained reads use store-owned
+SQL snapshots to check the owner and key lifecycle, with no SQL transaction
+held during the ciphertext fetch. The final read snapshot also rechecks
+activation. Worker, child, and generic host transaction writes reject object mode.
 
 If root creation fails after allocating an exact key, PostgreSQL retains the
 key intent even after a confirmed SQL rollback. A retry with the same root ID
@@ -1032,10 +1033,12 @@ With the private restore-generation activation and a dedicated tenant cleanup
 login supplied as `PostgresObjectJournal(..., _cleanup=...)`, signed forget and
 purge can retire the exact key of a fenced standalone root on the live primary.
 The restore register holds the operation through provider and journal
-confirmation and the synchronous SQL commit. An authorized retry can resume
-the same key and signed pending tombstone under that live generation. The
-tombstone, ciphertext, and allocation ownership remain pending until terminal
-storage evidence becomes available.
+confirmation and the synchronous SQL commit. Under that live generation, an
+authorized retry of the same operation, session and actor can finish fencing
+after a rollback. If the fence committed, the retry verifies its signed
+pending tombstone before continuing to exact-key retirement. The tombstone,
+ciphertext, and allocation ownership remain pending until terminal storage
+evidence becomes available.
 
 ## Model selection
 

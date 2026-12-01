@@ -395,9 +395,17 @@ def durable_content_store(
         source = store._store if isinstance(store, _ContentSessionStoreAdapter) else store
         if not isinstance(source, (PostgresStore, _TenantSQLStore)):
             raise ContentRuntimeUnavailable("PostgreSQL tenant view must retain its concrete runtime binding")
-        durable = CorePostgresContentStore(source, selected.key_provider, selected.cipher)
-        if selected._object_content is not None:
-            durable._bind_object_content(selected._object_content)
+        objects = selected._object_content
+        if isinstance(objects, _PostgresObjectContent):
+            durable = CorePostgresContentStore(
+                source,
+                selected.key_provider,
+                selected.cipher,
+                _check_read_activation=lambda: objects.check_activation(root, selected.key_provider),
+            )
+            durable._bind_object_content(objects)
+        else:
+            durable = CorePostgresContentStore(source, selected.key_provider, selected.cipher)
     else:
         raise ContentRuntimeUnavailable("content reads require a durable SQLite or PostgreSQL store")
     return cast(DurableContentStore, _ValidatedDurableContentStore(durable))

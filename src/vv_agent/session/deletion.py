@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Literal
 
-from vv_agent.kernel._canonical_json import canonical_json_bytes
+from vv_agent.kernel._canonical_json import canonical_json_bytes, canonical_json_sha256
 from vv_agent.kernel._content import (
     _EXACT_KEY_ID_PREFIX,
     ContentCleanupUnavailable,
@@ -411,9 +411,9 @@ class SessionDeletionStore:
         if binding is None or not isinstance(objects, _PostgresObjectContent):
             return
         journal = objects.journal._key_retirement_journal
-        reserve_publication = objects.reserve_publication
+        reserve_deletion_fence = objects.reserve_deletion_fence
         reserve_retirement = objects.reserve_key_retirement
-        if journal is None or reserve_publication is None or reserve_retirement is None:
+        if journal is None or reserve_deletion_fence is None or reserve_retirement is None:
             return
         root = _root_store(scoped)
         provider = binding.key_provider
@@ -438,17 +438,18 @@ class SessionDeletionStore:
         clock = objects.clock_ns
         content_digest = objects._binding_digest()
         expected_state = "forgetting" if operation == "forget" else "purging"
+        actor_digest = canonical_json_sha256(actor.to_dict())
+        fence_id = canonical_json_bytes(["session/deletion-fence", operation, session_id, actor_digest]).decode("utf-8")
         args = (tenant_id, session_id)
         state = scoped._rows("SELECT deletion_state FROM sk_session WHERE tenant_id=%s AND session_id=%s", args)
         if state != [(expected_state,)]:
-            operation_id = canonical_json_bytes(["session/deletion-fence", operation, session_id]).decode("utf-8")
             with root._object_publication_atomic(
                 objects.journal,
                 content_digest=content_digest,
                 deadline_ns=clock() + 5_000_000_000,
                 clock_ns=clock,
                 check_activation=check_activation,
-                reserve_publication=lambda: reserve_publication(operation_id),
+                reserve_publication=lambda: reserve_deletion_fence(fence_id),
             ) as (tx, _):
                 require_root()
                 begin = scoped.begin_forget if operation == "forget" else scoped.begin_purge
@@ -462,7 +463,7 @@ class SessionDeletionStore:
                 )
 
         def reserve_exact_retirement() -> Callable[[], None]:
-            return reserve_retirement(session_id, key_id, tombstone.signature)
+            return reserve_retirement(session_id, key_id, tombstone.signature, fence_id)
 
         with root._object_publication_atomic(
             objects.journal,

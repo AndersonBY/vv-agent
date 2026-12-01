@@ -1328,12 +1328,14 @@ class _PostgresContentBackend:
         credential_tenant_id: str | None = None,
         tenant_context_id: str | None = None,
         runtime_mode: RuntimeMode = "unbound-internal",
+        check_read_activation: Callable[[], None] | None = None,
     ) -> None:
         self.connection = connection
         self.connection_lock = connection_lock
         self.credential_tenant_id = credential_tenant_id
         self.tenant_context_id = tenant_context_id
         self.runtime_mode = runtime_mode
+        self._check_read_activation = check_read_activation
 
     @contextmanager
     def _serialized(self) -> Iterator[None]:
@@ -1352,6 +1354,8 @@ class _PostgresContentBackend:
         with self._serialized():
             status = self.connection.info.transaction_status
             if status == TransactionStatus.INTRANS:
+                if self._check_read_activation is not None:
+                    raise ContentUnavailable("retained PostgreSQL object reads require a store-owned snapshot")
                 _bind_tenant_context(self.connection, self.tenant_context_id)
                 yield False
                 return
@@ -1361,6 +1365,8 @@ class _PostgresContentBackend:
             try:
                 _bind_tenant_context(self.connection, self.tenant_context_id)
                 yield True
+                if self._check_read_activation is not None:
+                    self._check_read_activation()
             except BaseException:
                 with suppress(BaseException):
                     self.connection.rollback()
@@ -1428,6 +1434,7 @@ class CorePostgresContentStore(CoreSQLContentStore):
         cipher: ContentCipher,
         *,
         provider_id: str | None = None,
+        _check_read_activation: Callable[[], None] | None = None,
     ) -> None:
         connection: Any
         connection_lock: RLock | None = None
@@ -1472,6 +1479,7 @@ class CorePostgresContentStore(CoreSQLContentStore):
                 credential_tenant_id=credential_tenant_id,
                 tenant_context_id=tenant_context_id,
                 runtime_mode=runtime_mode,
+                check_read_activation=_check_read_activation,
             ),
             key_provider,
             cipher,

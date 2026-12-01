@@ -23,6 +23,7 @@ from vv_agent.kernel._content import (
     WrappedDataKey,
 )
 from vv_agent.kernel._content_runtime import SessionContentWriter
+from vv_agent.kernel._hydration import MissingContent
 from vv_agent.kernel._store import Conflict
 from vv_agent.session._postgres_allocation_journal import (
     JournalRole,
@@ -345,6 +346,66 @@ def test_postgres_s3_activation_ends_when_primary_owner_backend_exits(object_pri
             assert inspector.list_objects_v2(Bucket=bucket)["Contents"] == before
 
 
+@pytest.mark.parametrize("object_primary", ["generation"], indirect=True)
+@pytest.mark.parametrize("cut", ["after_record_get", "after_input_get"])
+def test_retained_postgres_s3_read_rechecks_activation_after_get(
+    object_primary, publication_authority, postgres_admin_dsn, monkeypatch, cut
+):
+    import psycopg
+    from psycopg.pq import TransactionStatus
+
+    owner, dsn, _, provider, objects, transport, _, _ = object_primary
+    register, active = publication_authority["generation"]
+    with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
+        store.configure_input_admission(Ed25519LedgerSigner("fixture", Ed25519PrivateKey.generate()))
+        with closing(SessionDriver(store=store)) as driver:
+            driver.create("root", "/fixture")
+            record = store.read("root", limit=1).records[0].record
+            workspace = ContentRef.from_dict(record.payload["workspace"])
+            if cut == "after_record_get":
+                read = partial(driver.read_record_content, "root", 1, workspace, slot=SESSION_WORKSPACE)
+                expected = "/fixture"
+
+                def finish_activation():
+                    with psycopg.connect(postgres_admin_dsn, autocommit=True) as admin:
+                        assert admin.execute(
+                            "SELECT pg_terminate_backend(%s, 5000)", (owner.connection.info.backend_pid,)
+                        ).fetchone() == (True,)
+                    assert not owner.connection.closed
+
+                reason = "original current primary"
+            else:
+                driver.push("root", InboxItem("input", "user", {"content": "fixture user input"}))
+                (stored,) = store.peek_inbox("root")
+                ref = ContentRef.from_dict(stored.item.payload["content"])
+                read = partial(driver.read_input_content, "root", "input", ref)
+                expected = "fixture user input"
+                finish_activation = partial(register.drain, active)
+                reason = "generation is no longer active"
+            assert read() == expected
+            with store.connection.transaction():
+                store.connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                with pytest.raises(ContentUnavailable, match="require a store-owned snapshot"):
+                    read()
+
+            execute = transport.execute
+
+            def finish_activation_after_get(request, **kwargs):
+                assert request.operation == "get_object"
+                assert store.connection.info.transaction_status == TransactionStatus.IDLE
+                response = execute(request, **kwargs)
+                assert response.status == 200
+                finish_activation()
+                return response
+
+            monkeypatch.setattr(transport, "execute", finish_activation_after_get)
+            with pytest.raises(MissingContent) as rejected:
+                read()
+            assert isinstance(rejected.value.__cause__, ContentUnavailable)
+            assert reason in str(rejected.value.__cause__)
+            assert store.connection.info.transaction_status == TransactionStatus.IDLE
+
+
 def test_postgres_s3_activation_rejects_provider_snapshot_with_current_signed_head(object_primary, tmp_path):
     owner, dsn, _, provider, objects, _, inspector, bucket = object_primary
     snapshot_path = tmp_path / "old-provider.sqlite"
@@ -386,6 +447,100 @@ def test_postgres_s3_activation_rejects_provider_snapshot_with_current_signed_he
 def _pending_publication(path):
     with closing(sqlite3.connect(path)) as authority:
         return authority.execute("SELECT pending FROM restore_generation").fetchone()[0]
+
+
+@pytest.mark.parametrize("object_primary", ["retirement"], indirect=True)
+@pytest.mark.parametrize(("operation", "cut"), [("forget", "signing_timeout"), ("purge", "after_fence_commit")])
+def test_registered_postgres_resumes_the_original_deletion_fence(
+    object_primary, publication_authority, monkeypatch, operation, cut
+):
+    _, dsn, _, provider, objects, _, inspector, bucket = object_primary
+    register, active = publication_authority["generation"]
+    path = publication_authority["path"]
+    signer = Ed25519LedgerSigner("fixture", Ed25519PrivateKey.generate())
+    open_store = partial(PostgresStore.s3_tenant_standalone, dsn, objects=objects, key_provider=provider)
+    with open_store() as store, open_store() as observer:
+        store.configure_input_admission(signer)
+        with closing(SessionDriver(store=store)) as driver:
+            driver.create("root", "/fixture")
+            actor = Principal.from_dict(store.read("root").records[0].record.payload["principal"])
+            key_id = store._one("SELECT key_id FROM sk_session_key WHERE session_id='root'")[0]
+            contents = inspector.list_objects_v2(Bucket=bucket)["Contents"]
+            deletion = SessionDeletionStore(store, PostgresContentStore(store, provider))
+            request = deletion.forget_session if operation == "forget" else deletion.purge_session
+
+            if cut == "signing_timeout":
+                authority = deletion._authority
+
+                class TimedOutSigner:
+                    def __init__(self, bound):
+                        self.key_id = bound.key_id
+                        self.sign = bound.sign
+
+                    def _sign_with_budget(self, _message, budget):
+                        with budget(reserve_ns=250_000_000):
+                            raise KeyUnavailable("fixture tombstone signing timed out")
+
+                def use_timed_out_signer(scoped):
+                    original = authority(scoped)
+                    return replace(original, bound=TimedOutSigner(original.bound))
+
+                with monkeypatch.context() as patch, pytest.raises(KeyUnavailable, match="tombstone signing timed out"):
+                    patch.setattr(deletion, "_authority", use_timed_out_signer)
+                    request(TENANT, "root", actor=actor)
+                committed = observer._tombstone("root")
+                assert committed is None
+                assert observer._one("SELECT deletion_state FROM sk_session WHERE session_id='root'") == ("live",)
+            else:
+                reserve = register._reserve_deletion_fence
+
+                def lose_fence_settlement(*args):
+                    reserve(*args)
+
+                    def interrupted():
+                        assert observer._one("SELECT deletion_state FROM sk_session WHERE session_id='root'") == ("purging",)
+                        raise ContentUnavailable("fixture interruption before deletion fence settlement")
+
+                    return interrupted
+
+                with (
+                    monkeypatch.context() as patch,
+                    pytest.raises(ContentUnavailable, match="interruption before deletion fence"),
+                ):
+                    patch.setattr(register, "_reserve_deletion_fence", lose_fence_settlement)
+                    request(TENANT, "root", actor=actor)
+                committed = observer._tombstone("root")
+                assert committed is not None and committed.state is TombstoneState.PENDING
+                observer._verify_tombstone_object(committed, signer, allow_unsigned=False)
+
+            pending = _pending_publication(path)
+            assert pending is not None and pending.startswith(f'["session/deletion-fence","{operation}","root",')
+            with pytest.raises(ContentUnavailable, match="still owns publication"):
+                register.drain(active)
+            with pytest.raises(ContentUnavailable, match="unavailable for publication"):
+                driver.create("blocked", "/blocked")
+            if committed is None:
+                with pytest.raises(ContentUnavailable, match="unavailable for publication"):
+                    request(TENANT, "root", actor=replace(actor, subject_id="other"))
+                assert observer._tombstone("root") is None
+            else:
+                with pytest.raises(ContentCleanupUnavailable, match="requires the original pending deletion"):
+                    request(TENANT, "root", actor=replace(actor, subject_id="other"))
+            assert _pending_publication(path) == pending
+
+            with pytest.raises(ContentCleanupUnavailable, match="pending terminal storage evidence"):
+                request(TENANT, "root", actor=actor)
+            tombstone = observer._tombstone("root")
+            assert tombstone is not None and tombstone.state is TombstoneState.PENDING
+            observer._verify_tombstone_object(tombstone, signer, allow_unsigned=False)
+            if committed is not None:
+                assert tombstone == committed
+            intent = objects.journal.get_key_intent(objects.provider_instance_id, key_id)
+            assert intent is not None and intent.state == "retired"
+            assert provider._verify_exact_retirement(intent.intent) == intent.evidence_id
+            assert inspector.list_objects_v2(Bucket=bucket)["Contents"] == contents
+            assert _pending_publication(path) is None
+            register.drain(active)
 
 
 @pytest.mark.parametrize("object_primary", ["retirement"], indirect=True)

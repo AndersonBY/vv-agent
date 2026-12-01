@@ -185,7 +185,8 @@ class PostgresStore(CorePostgresStore, SQLStore):
         owner_key = (secrets.randbits(31), secrets.randbits(31))
         check_generation: Callable[[], None] | None = None
         reserve_publication: Callable[[str], Callable[[], None]] | None = None
-        reserve_key_retirement: Callable[[str, str, str], Callable[[], None]] | None = None
+        reserve_deletion_fence: Callable[[str], Callable[[], None]] | None = None
+        reserve_key_retirement: Callable[[str, str, str, str], Callable[[], None]] | None = None
         if _restore_generation is not None:
             register, active = _restore_generation
             scope = (installation[0], journal.tenant_id)
@@ -201,8 +202,13 @@ class PostgresStore(CorePostgresStore, SQLStore):
 
             if journal._key_retirement_journal is not None:
 
-                def reserve_key_retirement(session_id: str, key_id: str, signature: str) -> Callable[[], None]:
-                    return register._reserve_key_retirement(active, session_id, key_id, signature)
+                def reserve_deletion_fence(operation_id: str) -> Callable[[], None]:
+                    return register._reserve_deletion_fence(active, operation_id)
+
+                def reserve_key_retirement(
+                    session_id: str, key_id: str, signature: str, committed_fence: str
+                ) -> Callable[[], None]:
+                    return register._reserve_key_retirement(active, session_id, key_id, signature, committed_fence)
 
             check_generation()
         provider_id = key_provider._provision_exact_key_lifecycle()
@@ -227,6 +233,7 @@ class PostgresStore(CorePostgresStore, SQLStore):
             check_activation,
             monotonic_ns,
             reserve_publication,
+            reserve_deletion_fence,
             reserve_key_retirement,
         )
         digest = objects.verify_installation(installation[0], key_provider)
