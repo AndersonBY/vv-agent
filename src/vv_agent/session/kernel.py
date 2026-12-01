@@ -393,7 +393,7 @@ class _Driver(CoreDriver):
             operation_turns.add(operation.turn_id)
             if operation.turn_id == active:
                 attempt = selected
-        if attempt is None or attempt.result is None:
+        if attempt is None or attempt.result is None or self.records[-1].record.record_id != attempt.result.record_id:
             return ()
         assert_link = getattr(hydration.reader, "assert_link", None)
         if not callable(assert_link) or self.runtime.hooks.has_hooks() or self.runtime.config.after_cycle_hooks:
@@ -405,7 +405,12 @@ class _Driver(CoreDriver):
         archived = []
         for row in self.records:
             record = row.record
-            if record.turn_id not in state.turns or record.turn_id == active:
+            if record.turn_id == active:
+                # Persisted context dependencies must be replayed even on a host without the original hooks.
+                if record.kind in {"boundary_recorded", "context_compacted"} and record._payload["source_digest"] is not None:
+                    return ()
+                continue
+            if record.turn_id not in state.turns:
                 continue
             if record.feature_level != 1:
                 return ()
@@ -461,7 +466,6 @@ class _Driver(CoreDriver):
                 retry_payloads = self._logical_retry_plan_payloads(hydration)
                 self._logical_retry_record_ids = set(retry_payloads)
                 self._logical_retry_source_record_ids = set(retry_source_ids)
-                self._logical_deep_record_ids = set(deep_record_ids)
                 with logical_operation_payloads(retry_payloads):
                     result = hydrate_and_fold_records(
                         self.records,
@@ -470,12 +474,18 @@ class _Driver(CoreDriver):
                         hydrated_records=archived or None,
                         deep_record_ids=deep_record_ids,
                     )
+            hydrated_records = result.hydrated_records
+            if archived:
+                archived_ids = {row.record.record_id for row in archived}
+                hydrated_records = tuple(row for row in hydrated_records if row.record.record_id not in archived_ids)
+                deep_record_ids.difference_update(archived_ids)
             self._logical_history_deferred = bool(archived)
             self._active_logical_fold = result.fold
-            self._logical_hydrated_records = result.hydrated_records
+            self._logical_hydrated_records = hydrated_records
+            self._logical_deep_record_ids = deep_record_ids
             self._logical_projected_state = self._logical_state_from_fold(result.fold)
-            self._logical_frame_verified_record_ids = {row.record.record_id for row in result.hydrated_records}
-            result = HydratedFoldResult(result.fold, self._logical_projected_state, result.hydrated_records)
+            self._logical_frame_verified_record_ids = {row.record.record_id for row in hydrated_records}
+            result = HydratedFoldResult(result.fold, self._logical_projected_state, hydrated_records)
         return result
 
     def _extend_logical_fold(self, records: tuple[StoredRecord, ...]) -> CoreFold:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -17,15 +18,29 @@ from vv_agent.kernel._reducer import Fold, TransitionError, _operation, logical_
 from vv_agent.kernel._state import Attempt, ExecutionState, Operation, Turn
 from vv_agent.kernel._tool_values import ToolDirective, ToolExecutionResult, ToolResultStatus
 from vv_agent.llm.scripted import ScriptedLLM
+from vv_agent.memory import MemoryManager
+from vv_agent.microcompaction import MicrocompactionPolicy
+from vv_agent.runtime.hooks import BeforeMemoryCompactEvent
+from vv_agent.session import _driver_recovery
 from vv_agent.session.kernel import _Driver as SessionDriver
 from vv_agent.session.kernel import drive
 from vv_agent.session.projection import hydrate_record_payload, hydration_for_session_store
 from vv_agent.session.records import InboxItem
 from vv_agent.session.runtime import Runtime
 from vv_agent.types import LLMResponse, ToolCall
+from vv_agent.workspace import MemoryWorkspaceBackend
 
 from .conftest import open_store
-from .helpers import content_ref, create_fixture_session, fixture_content_reader, push_fixture_input, record, wrap_fixture_store
+from .helpers import (
+    append_fixture_records,
+    content_ref,
+    create_fixture_session,
+    fixture_content_reader,
+    push_fixture_input,
+    record,
+    wrap_fixture_store,
+)
+from .test_compaction import tool_history
 
 SID = "s"
 WORKSPACE = Path("/workspace")
@@ -64,15 +79,64 @@ def _park_approval(database, effects: list[str]):
 
 
 @pytest.mark.postgres
-def test_closed_receipt_projection_matches_full_recovery_on_one_signed_prefix(database, store_backend, monkeypatch):
+@pytest.mark.parametrize("dependency", ["plain", "old-host-history-hook", "micro"])
+def test_closed_receipt_projection_matches_full_recovery_on_one_signed_prefix(database, store_backend, monkeypatch, dependency):
     del store_backend
     assert isinstance(database, str)
-    with benchmark._open_store(database, install_schema=True) as store:
+    authored = []
+
+    class HistoryHook:
+        def before_memory_compact(self, event: BeforeMemoryCompactEvent):
+            authored.append([message.to_dict() for message in event.messages])
+            return event.messages
+
+    create_runtime = benchmark._benchmark_runtime
+    turn_record = benchmark.turn_record
+
+    def author_runtime(*args, **kwargs):
+        runtime = create_runtime(*args, **kwargs)
+        if dependency == "old-host-history-hook":
+            runtime.hooks.hooks.append(HistoryHook())
+        elif dependency == "micro":
+            runtime.config = replace(runtime.config, workspace_backend=MemoryWorkspaceBackend())
+            runtime.memory_manager = MemoryManager(
+                compact_threshold=1000,
+                keep_recent_messages=1,
+                microcompaction_policy=MicrocompactionPolicy(keep_recent_cycles=1),
+            )
+        return runtime
+
+    def archived_tool_history(store, database, tid, text):
+        turn = turn_record(store, database, tid, text)
+        payload = turn.payload
+        payload["definition"]["task"]["initial_messages"] = [message.to_dict() for message in tool_history()]
+        return benchmark.make_record_before_publication("turn_started", session_id=SID, turn_id=tid, payload=payload)
+
+    with monkeypatch.context() as patches, benchmark._open_store(database, install_schema=True) as store:
+        patches.setattr(benchmark, "_benchmark_runtime", author_runtime)
+        if dependency == "micro":
+            patches.setattr(benchmark, "turn_record", archived_tool_history)
         seed = benchmark.seed_a12(store, database, turns=3, target_bytes_per_turn=4096)
         captured_head = store.verify_ledger(SID)
-        historical_body = tuple(row.record.encode() for row in store.read(SID).records)
+        prefix = store.read(SID).records
+        historical_body = tuple(row.record.encode() for row in prefix)
+        archive_ids = {row.record.record_id for row in prefix if row.record.turn_id in seed["turn_ids"]}
+        active = [row.record for row in prefix if row.record.turn_id == seed["active_turn_id"]]
+        dependencies = [r for r in active if r.kind in {"boundary_recorded", "context_compacted"} and r._payload["source_digest"]]
+        assert [r.kind for r in dependencies] == {
+            "plain": [],
+            "old-host-history-hook": ["boundary_recorded"],
+            "micro": ["context_compacted"],
+        }[dependency]
+        if dependency == "old-host-history-hook":
+            assert len(authored) == 1 and dependencies[0]._payload["stage"] == "before_memory"
+        if dependency == "micro":
+            assert dependencies[0]._payload["mode"] == "micro"
+            assert len([r for r in active if r.kind == "op_planned"]) == 1
+            assert dependencies[0]._payload["summary_operation_id"] is None
 
     select_archive = SessionDriver._archived_receipt_prefix
+    logical_view = SessionDriver._logical_view
     completed = []
     for use_scope in (False, True):
         selected = []
@@ -82,8 +146,21 @@ def test_closed_receipt_projection_matches_full_recovery_on_one_signed_prefix(da
             observed.extend(row.record.turn_id for row in archived)
             return archived
 
+        def check_materialized(driver, **kwargs):
+            assert not driver.runtime.hooks.has_hooks()
+            view = logical_view(driver, **kwargs)
+            if driver._logical_history_deferred:
+                assert archive_ids.isdisjoint(driver._logical_frame_verified_record_ids)
+                assert archive_ids.isdisjoint(driver._logical_deep_record_ids)
+                assert archive_ids.isdisjoint(row.record.record_id for row in driver._logical_hydrated_records)
+                assert archive_ids.isdisjoint(row.record.record_id for row in view.hydrated_records)
+            return view
+
         with monkeypatch.context() as patches, benchmark._open_store(database) as store:
             patches.setattr(SessionDriver, "_archived_receipt_prefix", select)
+            patches.setattr(SessionDriver, "_logical_view", check_materialized)
+            if dependency == "micro":
+                patches.setattr(benchmark, "_benchmark_runtime", author_runtime)
             benchmark._drive_only(store, database)
             state, rows, _ = store.read_state(SID)
             assert state.active_turn_id is None
@@ -91,13 +168,18 @@ def test_closed_receipt_projection_matches_full_recovery_on_one_signed_prefix(da
             assert [row.record.kind for row in rows[captured_head[0] :]] == ["usage_observed", "turn_ended"]
             assert store.verify_ledger(SID)[0] == captured_head[0] + 2
             completed.append(hydrate_record_payload(rows[-1], hydration_for_session_store(store, SID)))
-            expected_archive = [turn_id for turn_id in seed["turn_ids"] for _ in range(2)] if use_scope else []
+            expected_archive = (
+                [turn_id for turn_id in seed["turn_ids"] for _ in range(2)] if use_scope and dependency == "plain" else []
+            )
             assert selected == expected_archive
             benchmark.reset_measured_records(store, seed["base_head"], seed["reset_state"])
             assert store.verify_ledger(SID) == captured_head
     assert completed[0] == completed[1]
+    assert completed[1]["status"] == "completed", completed[1]
     assert completed[1]["result"] == "retained answer"
 
+    if dependency != "plain":
+        return
     with benchmark._open_store(database) as store:
         store._rows(
             "DELETE FROM sk_content_link WHERE tenant_id=%s AND session_id=%s AND record_seq=2 AND slot='definition'",
@@ -109,7 +191,8 @@ def test_closed_receipt_projection_matches_full_recovery_on_one_signed_prefix(da
 
 
 @pytest.mark.postgres
-def test_closed_receipt_projection_defers_an_earlier_real_model_turn(database, store_backend, monkeypatch):
+@pytest.mark.parametrize("post_receipt_commit", [False, True])
+def test_closed_receipt_projection_reads_an_earlier_real_model_turn(database, store_backend, monkeypatch, post_receipt_commit):
     del store_backend
     assert isinstance(database, str)
     with benchmark._open_store(database, install_schema=True) as store:
@@ -130,20 +213,42 @@ def test_closed_receipt_projection_defers_an_earlier_real_model_turn(database, s
         with pytest.raises(benchmark.ReceiptCut):
             drive(store, SID, runtime=runtime)
 
+        if post_receipt_commit:
+            active_turn_id = store.read_state(SID)[0].active_turn_id
+            append_fixture_records(
+                store,
+                SID,
+                [record("usage_observed", tid=active_turn_id, meter_id="post-receipt")],
+                commit_id="post-receipt-observation",
+            )
+            assert store.read(SID).records[-1].record.kind == "usage_observed"
+
     selected = []
     select_archive = SessionDriver._archived_receipt_prefix
+    run_step = _driver_recovery.step
 
     def capture(driver, hydration):
         archive = select_archive(driver, hydration)
         selected.extend(row.record.kind for row in archive)
         return archive
 
+    def read_archived_receipt(driver):
+        if driver._logical_history_deferred:
+            history = next(op for op in driver.state.operations.values() if op.turn_id != driver.state.active_turn_id)
+            receipt = history.attempts[1].result
+            assert receipt is not None
+            ref = receipt._payload["result"]
+            assert declared_content_ref(ref) is not None
+            assert driver.hydrate_record_field(receipt, "result", ref)["content"] == "first answer"
+        return run_step(driver)
+
     with benchmark._open_store(database) as store:
         monkeypatch.setattr(SessionDriver, "_archived_receipt_prefix", capture)
+        monkeypatch.setattr(_driver_recovery, "step", read_archived_receipt)
         benchmark._drive_only(store, database)
         state, rows, _ = store.read_state(SID)
         assert state.active_turn_id is None
-        assert "op_completed" in selected
+        assert ("op_completed" in selected) is not post_receipt_commit
         assert hydrate_record_payload(rows[-1], hydration_for_session_store(store, SID))["result"] == "second answer"
 
 
