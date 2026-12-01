@@ -3,13 +3,14 @@ import json
 import os
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 
 import pytest
 
-from vv_agent.kernel._canonical_json import canonical_json_sha256
+from vv_agent.kernel._canonical_json import canonical_json_bytes, canonical_json_sha256
 from vv_agent.kernel._child_store import ChildSession, create_child
 from vv_agent.kernel._content import (
     Classification,
@@ -588,10 +589,16 @@ def test_external_content_cleanup_requires_capability_and_remains_retryable(tmp_
         with store.atomic() as tx:
             content = SQLiteContentStore(tx, provider)
             ref = content.put("default", "session-a", b"remote object", ContentLabels())
+            content.link_record("default", "session-a", 1, ref, "external")
         store._rows(
             "UPDATE sk_content SET ciphertext=NULL,object_locator=%s WHERE tenant_id=%s AND session_id=%s AND content_id=%s",
             (b"remote://content/object-1", "default", "session-a", ref.content_id),
         )
+        with store.atomic() as tx:
+            existing = SQLiteContentStore(tx, provider)
+            assert existing.assert_link("default", "session-a", ref, "external", record_seq=1) == ref
+            with pytest.raises(ContentUnavailable, match="ciphertext is unavailable"):
+                existing.get("default", "session-a", ref)
         content_count = store._one(
             "SELECT COUNT(*) FROM sk_content WHERE tenant_id=%s AND session_id=%s",
             ("default", "session-a"),
@@ -707,6 +714,43 @@ def test_garbage_collection_external_locator_retry_on_each_sql_backend(store, tm
     with store.atomic():
         assert adapter.collect_garbage("default", "session-a") == 1
     assert deleted == [b"object://persistent/staged"]
+
+
+@pytest.mark.persistent_store
+@pytest.mark.parametrize("publication", ["driver_push", "record", "record_batch"])
+def test_external_locator_cannot_be_published_without_a_read_backend(store, tmp_path: Path, publication: str) -> None:
+    with closing(LocalKeyProvider(MASTER_KEY, state_path=tmp_path / "external-keys.sqlite3")) as provider:
+        driver = SessionDriver(store=store, content_key_provider=provider)
+        driver.create("session-a", "/workspace")
+        adapter_type = PostgresContentStore if isinstance(store, PostgresStore) else SQLiteContentStore
+        adapter = adapter_type(store, provider)
+        body = "remote input"
+        with store.atomic():
+            ref = adapter.put("default", "session-a", canonical_json_bytes(body), ContentLabels())
+        store._rows(
+            "UPDATE sk_content SET ciphertext=NULL,object_locator=%s WHERE tenant_id=%s AND session_id=%s AND content_id=%s",
+            (b"unregistered-object", "default", "session-a", ref.content_id),
+        )
+        identity = ("default", "session-a", ref.content_id)
+        state_sql = "SELECT state,pin_until_ms FROM sk_content WHERE tenant_id=%s AND session_id=%s AND content_id=%s"
+        prior_state = store._one(state_sql, identity)
+        with pytest.raises(ContentUnavailable, match="ciphertext is unavailable"):
+            if publication == "driver_push":
+                driver.push("session-a", InboxItem("external-input", "user", {"content": body}))
+            else:
+                with store.atomic():
+                    if publication == "record":
+                        adapter.link_record("default", "session-a", 1, ref, "external")
+                    else:
+                        adapter.link_records("default", "session-a", [(1, ref, "external")])
+
+        assert store._one(state_sql, identity) == prior_state
+        assert store._one(
+            "SELECT COUNT(*) FROM sk_content_link WHERE tenant_id=%s AND session_id=%s AND content_id=%s", identity
+        ) == (0,)
+        assert store._one("SELECT COUNT(*) FROM sk_inbox WHERE input_id=%s", ("external-input",)) == (0,)
+        with pytest.raises(ContentUnavailable, match="ciphertext is unavailable"):
+            adapter.get("default", "session-a", ref)
 
 
 def test_content_rejects_cross_tenant_and_cross_session_reads(tmp_path: Path) -> None:
