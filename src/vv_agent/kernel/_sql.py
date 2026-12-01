@@ -131,6 +131,10 @@ class SessionNotLive(Conflict):
     """Normal execution is closed while a session is being forgotten or purged."""
 
 
+class ConsumerNotRegistered(Conflict):
+    """The session exists without the requested consumer."""
+
+
 class LedgerSigner(Protocol):
     """The minimum signing capability used by transactional input admission."""
 
@@ -4212,13 +4216,17 @@ class SQLSessionTx:
         self._active()
         _positive(limit, "limit")
         s = self.store
-        last, head, inbox, level, deletion_state, handler_version, required_capabilities = s._one(
+        rows = s._rows(
             "SELECT c.last_seq,s.head_seq,s.inbox_seq,s.level,s.deletion_state,s.handler_version,"
             "s.required_capabilities FROM sk_consumer c "
             "JOIN sk_session s ON s.tenant_id=c.tenant_id AND s.session_id=c.session_id "
             f"WHERE c.tenant_id=%s AND c.session_id=%s AND c.consumer=%s{s.lock_clause}",
             (s.tenant_id, session_id, consumer),
         )
+        if not rows:
+            s._require_live(session_id, for_update=True)
+            raise ConsumerNotRegistered("session or cursor not found")
+        last, head, inbox, level, deletion_state, handler_version, required_capabilities = rows[0]
         if deletion_state != "live":
             raise SessionNotLive("session is fenced for deletion")
         s._require_reader_level(level)

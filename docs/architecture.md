@@ -696,7 +696,9 @@ Trace processors come from `RunConfig.tracing["processors"]`. The runtime
 builds `run`, `agent`, and `tool` spans from the session log and delivers them
 through their own consumer cursor. Delivery is at most once: the cursor
 advances before processors are called, so a crash can lose spans but never
-repeats them.
+repeats them. The local driver waits for its processor callbacks and flush
+attempts before reporting the observed prefix as caught up. A child configured
+with a trace consumer can deliver its retained spans on first observation.
 
 ## Workspace boundary
 

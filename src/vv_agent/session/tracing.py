@@ -104,26 +104,31 @@ def deliver_spans(store: SessionStore, session_id: str, processors: list[TracePr
         with transaction_store._connection_lock:
             if transaction_store._transaction_in_progress():
                 raise ValueError("span delivery requires its own top-level transaction")
-    with store.atomic() as tx:
-        batch = tx.consumer_batch(session_id, consumer)
-        if batch is None:
-            return 0
-        _, records, _ = store.read_state(session_id)
-        deliveries = [
-            row
-            for row in project_spans(tuple(r for r in records if r.seq <= batch.through_seq))
-            if batch.from_seq <= row[0] <= batch.through_seq
-        ]
-        tx.ack(batch)
-    for _, method, span in deliveries:
+    head_seq = store.lease_status(session_id)[0]
+    through_seq = delivered = 0
+    while through_seq < head_seq:
+        with store.atomic() as tx:
+            batch = tx.consumer_batch(session_id, consumer)
+            if batch is None:
+                break
+            _, records, _ = store.read_state(session_id)
+            deliveries = [
+                row
+                for row in project_spans(tuple(r for r in records if r.seq <= batch.through_seq))
+                if batch.from_seq <= row[0] <= batch.through_seq
+            ]
+            tx.ack(batch)
+        for _, method, span in deliveries:
+            for processor in processors:
+                try:
+                    getattr(processor, method)(replace(span, metadata=dict(span.metadata)))
+                except Exception:
+                    continue
         for processor in processors:
-            try:
-                getattr(processor, method)(replace(span, metadata=dict(span.metadata)))
-            except Exception:
-                continue
-    for processor in processors:
-        flush = getattr(processor, "flush", None)
-        if flush:
-            with suppress(Exception):
-                flush()
-    return len(deliveries)
+            flush = getattr(processor, "flush", None)
+            if flush:
+                with suppress(Exception):
+                    flush()
+        through_seq = batch.through_seq
+        delivered += len(deliveries)
+    return delivered

@@ -91,7 +91,7 @@ def test_observer_wakes_known_child_only_for_new_head_or_first_discovery(monkeyp
     driver = SessionDriver()
     store = driver.store
     reads = _ObserverReads(store, monkeypatch)
-    root = object()
+    root = _registration()
     wakes: list[str] = []
     try:
         driver._runtimes["root"] = _registration()
@@ -143,7 +143,7 @@ def test_deleted_child_is_pruned_without_stopping_live_child_observation(monkeyp
     driver = SessionDriver()
     store = driver.store
     reads = _ObserverReads(store, monkeypatch)
-    root = object()
+    root = _registration()
     observed: list[str] = []
     try:
         driver._runtimes.update(
@@ -190,7 +190,7 @@ def test_observer_propagates_non_deletion_conflicts(monkeypatch) -> None:
     driver = SessionDriver()
     store = driver.store
     reads = _ObserverReads(store, monkeypatch)
-    root = object()
+    root = _registration()
     try:
         driver._runtimes["root"] = _registration()
         reads.states["root"] = _state("broken-child")
