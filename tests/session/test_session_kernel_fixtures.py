@@ -1284,7 +1284,10 @@ def test_private_configured_resume_reuses_turn_and_rejects_closed_without_writes
             runner.resume("resume", "wrong")
         assert kernel.store.read_state("resume")[1] == rows
         kernel.control("resume", "close", "close", runtime=original_runtime)
-        closed = kernel.store.read_state("resume")[1]
+        kernel._worker.wait_idle(10)
+        state, closed, _ = kernel.store.read_state("resume")
+        assert state.closed and state.active_turn_id is None
+        assert closed[-1].record.kind == "turn_ended"
         with pytest.raises(ValueError, match="closed"):
             runner.resume("resume", tid)
         assert kernel.store.read_state("resume")[1] == closed
