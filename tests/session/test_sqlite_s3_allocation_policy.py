@@ -17,6 +17,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from vv_agent.kernel._content import ContentCleanupUnavailable, ContentRef, ContentUnavailable, KeyUnavailable, Principal
 from vv_agent.kernel._content_runtime import SessionContentWriter, content_runtime_binding_for
 from vv_agent.kernel._sql import SessionNotLive
+from vv_agent.session import _sqlite_allocation_journal
 from vv_agent.session._s3_transport import _S3Request, _S3TransportTimeout
 from vv_agent.session._sqlite_allocation_issuer import _SQLiteAllocationIssuer
 from vv_agent.session._sqlite_allocation_journal import SQLiteAllocationJournal
@@ -260,7 +261,7 @@ def test_current_primary_reopens_after_lost_checkpoint_settlement(enrolled_bucke
 
 
 @pytest.mark.parametrize("cut", ["grant", "prepare", "dispatch"])
-def test_enrolled_process_exit_preserves_the_exact_unfinished_boundary(enrolled_bucket, cut):
+def test_enrolled_process_exit_preserves_the_exact_unfinished_boundary(enrolled_bucket, monkeypatch, cut):
     open_store, issuer_path, journal_path, _ = enrolled_bucket
     with open_store(provision=True) as (_, driver, _, _):
         driver.create("root", "/outside")
@@ -313,6 +314,12 @@ def test_enrolled_process_exit_preserves_the_exact_unfinished_boundary(enrolled_
 
     with open_store() as (store, driver, _, _):
         assert not store.peek_inbox("root")
+        if cut == "grant":
+            with monkeypatch.context() as patch:
+                patch.setattr(_sqlite_allocation_journal, "_NOW_MS", str(orphan.pin_until_ms))
+                with pytest.raises(ContentCleanupUnavailable, match="retired write grant"):
+                    store.collect_s3_orphan("default", orphan.allocation_id)
+            assert journal.get(orphan.allocation_id) == orphan
         driver.push("neighbor", InboxItem("new", "user", {"content": "fresh ciphertext"}))
         with closing(sqlite3.connect(issuer_path)) as authority:
             assert authority.execute(
@@ -382,6 +389,86 @@ def test_enrolled_commit_rejection_and_expired_fence_settle_observed_rollbacks(e
             with store.atomic():
                 store._rows("UPDATE sk_session SET drive_retry_at_ms=41 WHERE session_id='root'")
         assert hashes == 1
+
+
+@pytest.mark.parametrize("lost_delete_reply", [False, True])
+def test_rustfs_collects_only_an_expired_confirmed_upload_without_sql_ownership(
+    enrolled_bucket,
+    monkeypatch,
+    lost_delete_reply,
+):
+    open_store, issuer_path, journal_path, _ = enrolled_bucket
+    with open_store(provision=True) as (store, driver, _, _):
+        driver.create("root", "/outside")
+        root = store.read("root", limit=1).records[0].record
+        workspace = ContentRef.from_dict(root.payload["workspace"])
+        journal = SQLiteAllocationJournal.open(journal_path)
+        original = set(journal.scoped_allocations("default", ("root",)))
+        live = next(
+            allocation
+            for allocation in original
+            if allocation.owner is not None and allocation.owner.content_id == workspace.content_id
+        )
+        original_link = SessionContentWriter.link_input
+
+        def fail_after_link(*args, **kwargs):
+            original_link(*args, **kwargs)
+            raise ValueError("cut after acknowledged upload")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(SessionContentWriter, "link_input", fail_after_link)
+            with pytest.raises(ValueError, match="after acknowledged upload"):
+                driver.push("root", InboxItem("rollback", "user", {"content": "confirmed orphan"}))
+        (orphan,) = set(journal.scoped_allocations("default", ("root",))) - original
+        assert orphan.put_confirmed and orphan.owner is not None
+        assert not store.peek_inbox("root")
+        assert not store.collect_s3_orphan("default", orphan.allocation_id)
+        assert journal.get(orphan.allocation_id) == orphan
+
+    with open_store(lose="ciphertext") as (store, driver, _, _):
+        with pytest.raises(CiphertextTemporarilyUnavailable):
+            driver.push("root", InboxItem("unconfirmed", "user", {"content": "unconfirmed orphan"}))
+        (uncertain,) = set(journal.scoped_allocations("default", ("root",))) - {*original, orphan}
+        assert not uncertain.put_confirmed
+
+    def observe(transport, allocation):
+        request = _S3Request("get_object", bucket, prefix + allocation.allocation_id.hex(), ciphertext_size=1)
+        return transport.execute(request, deadline_ns=monotonic_ns() + 5_000_000_000)
+
+    monkeypatch.setattr(_sqlite_allocation_journal, "_NOW_MS", str(uncertain.pin_until_ms))
+    with open_store(lose="delete" if lost_delete_reply else None) as (store, driver, _, _):
+        binding = content_runtime_binding_for(store)
+        assert binding is not None and binding._object_content is not None
+        adapter = binding._object_content.objects
+        assert isinstance(adapter, S3CiphertextStore)
+        _, bucket, prefix = adapter._storage_identity
+        assert observe(adapter._transport, orphan).status == 200
+        assert not store.collect_s3_orphan("another-tenant", orphan.allocation_id)
+        assert not store.collect_s3_orphan("default", live.allocation_id)
+        assert not store.collect_s3_orphan("default", uncertain.allocation_id)
+        if lost_delete_reply:
+            with pytest.raises(ContentCleanupUnavailable, match="could not verify terminal storage evidence"):
+                store.collect_s3_orphan("default", orphan.allocation_id)
+            claim = journal.get(orphan.allocation_id)
+            assert claim is not None and claim.state == "reaping" and not claim.delete_confirmed
+        else:
+            assert store.collect_s3_orphan("default", orphan.allocation_id)
+        assert observe(adapter._transport, orphan).error == "missing"
+        assert observe(adapter._transport, uncertain).status == 200
+        assert driver.read_record_content("root", 1, workspace, slot=SESSION_WORKSPACE) == "/outside"
+
+    with open_store() as (store, driver, _, _):
+        assert store.collect_s3_orphan("default", orphan.allocation_id)
+        assert store.collect_s3_orphan("default", orphan.allocation_id)
+        claim = journal.get(orphan.allocation_id)
+        assert claim is not None and claim.state == "reaping" and claim.delete_confirmed
+        with closing(sqlite3.connect(issuer_path)) as issuer:
+            assert issuer.execute(
+                "SELECT absence_confirmed FROM allocation_owner WHERE allocation_id=?", (orphan.allocation_id,)
+            ).fetchone() == (1,)
+        assert not store.peek_inbox("root")
+        driver.push("root", InboxItem("next", "user", {"content": "admissions still work"}))
+        assert tuple(row.item.input_id for row in store.peek_inbox("root")) == ("next",)
 
 
 @pytest.mark.parametrize("operation", ["forget", "purge"])

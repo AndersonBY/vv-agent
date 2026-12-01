@@ -457,6 +457,29 @@ class _SQLiteAllocationIssuer:
             policy.require(None, deadline_ns=deadline_ns)
         return digest, {scopes[scope][0]: (key_id, evidence_id) for scope, _, key_id, evidence_id in receipts}
 
+    def require_retired_allocation(self, allocation: Allocation, *, deadline_ns: int) -> bool:
+        """Verify one independently confirmed owner and return its terminal absence receipt."""
+        policy, owner = self._policy, allocation.owner
+        if policy is None or owner is None or not allocation.put_confirmed:
+            raise ContentUnavailable("orphan collection requires an independently confirmed PUT")
+        with self._transaction() as connection:
+            state = self._stable_policy_state(connection)
+            (address,) = connection.execute("SELECT high_water FROM issuer").fetchone()
+            high_water = self._allocation_id(address)
+            if not self._allocation_id(1) <= allocation.allocation_id <= high_water or (
+                state == "open" and allocation.allocation_id == high_water
+            ):
+                raise ContentUnavailable("orphan collection requires a retired PUT grant")
+            row = connection.execute(
+                "SELECT session_scope,admission_scope,owner_digest,put_confirmed,absence_confirmed "
+                "FROM allocation_owner WHERE allocation_id=?",
+                (allocation.allocation_id,),
+            ).fetchone()
+            if row is None or row[:-1] != (*_owner_digests(owner), 1):
+                raise ContentUnavailable("orphan collection allocation owner evidence does not match")
+            policy.require(self._object_key(address) if state == "open" else None, deadline_ns=deadline_ns)
+            return bool(row[-1])
+
     def close_confirmed_grant(self, allocation_id: bytes, *, deadline_ns: int) -> None:
         if self._policy is None:
             return

@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 
+from vv_agent.kernel._allocation_journal import _require_id
 from vv_agent.kernel._content import ContentCleanupUnavailable, ContentUnavailable, KeyProvider
 from vv_agent.kernel._external_content import _SQLiteObjectContent
 from vv_agent.kernel._sql import SQLSessionTx, _TenantSQLStore
@@ -22,7 +23,7 @@ from ._sqlite_allocation_issuer import _SQLiteAllocationIssuer
 from ._sqlite_allocation_journal import SQLiteAllocationJournal
 from .content_store import AESGCMCipher, LocalKeyProvider
 from .reducer import Fold
-from .s3_content import S3CiphertextStore, _allocation_root
+from .s3_content import _LOCATOR_VERSION, S3CiphertextStore, _allocation_root
 from .sql import SQLStore
 from .timing import Clock, SystemClock
 
@@ -241,6 +242,73 @@ class SQLiteStore(CoreSQLiteStore, SQLStore):
         if type(limit) is not int or not 1 <= limit <= 64:
             raise ValueError("S3 reservation cleanup limit must be between 1 and 64")
         raise ContentCleanupUnavailable("S3 reservation cleanup requires independent current ownership evidence")
+
+    def collect_s3_orphan(self, tenant_id: str, allocation_id: bytes) -> bool:
+        """Reclaim one expired confirmed upload for an active root of this enrolled primary."""
+        from vv_agent.kernel._content_runtime import _verify_content_binding, content_runtime_binding_for
+
+        _require_id(allocation_id)
+        issuer = self._current_issuer
+        binding = content_runtime_binding_for(self)
+        objects = binding._object_content if binding is not None else None
+        if issuer is None or binding is None or not isinstance(objects, _SQLiteObjectContent):
+            raise ContentCleanupUnavailable("orphan collection requires the active enrolled SQLite primary")
+        journal, adapter = objects.journal, objects.objects
+        if (
+            not isinstance(journal, SQLiteAllocationJournal)
+            or not isinstance(adapter, S3CiphertextStore)
+            or adapter._issuer is not issuer
+        ):
+            raise ContentCleanupUnavailable("orphan collection requires the enrolled SQLite object binding")
+
+        with self.atomic() as tx:
+            self._require_content_write_fence(tx)
+            _verify_content_binding(self, binding)
+            candidate = journal.expired_confirmed_bound(allocation_id)
+            owner = candidate.owner if candidate is not None else None
+            if candidate is None or owner is None or owner.tenant_id != tenant_id:
+                return False
+            scope = (tenant_id, owner.session_id)
+            if owner.admission_session_id != owner.session_id or owner.admission_id != "session/create":
+                return False
+            if self._rows(
+                "SELECT k.key_id,k.state,s.deletion_state,s.parent_session_id FROM sk_session_key k "
+                "JOIN sk_session s ON s.tenant_id=k.tenant_id AND s.session_id=k.session_id "
+                "WHERE k.tenant_id=%s AND k.session_id=%s",
+                scope,
+            ) != [(owner.key_id, "active", "live", None)]:
+                return False
+            if self._rows(
+                "SELECT 1 FROM sk_content WHERE object_locator=%s OR (tenant_id=%s AND session_id=%s AND content_id=%s) LIMIT 1",
+                (_LOCATOR_VERSION + allocation_id, *scope, owner.content_id),
+            ):
+                return False
+            clock = self.clock.monotonic_ns
+            tx._bind_persistence_deadline(clock() + 5_000_000_000, clock)
+            with tx._external_call_budget(reserve_ns=250_000_000) as (deadline, deadline_clock):
+                transport_deadline = adapter._transport_deadline(deadline, deadline_clock)
+                try:
+                    absent = issuer.require_retired_allocation(candidate, deadline_ns=transport_deadline)
+                except ContentUnavailable as exc:
+                    raise ContentCleanupUnavailable("S3 orphan deletion could not verify the retired write grant") from exc
+                tx._check_external_budget(deadline, deadline_clock)
+                if candidate.delete_confirmed:
+                    if not absent:
+                        raise ContentCleanupUnavailable("orphan deletion lacks its independent absence receipt")
+                    return True
+                claim = journal.claim_bound(candidate, require_expired_pin=True)
+                if claim is None:
+                    return False
+                if not absent:
+                    try:
+                        adapter._require_unversioned(transport_deadline)
+                        tx._check_external_budget(deadline, deadline_clock)
+                        issuer.erase_retired_object(allocation_id, deadline_ns=transport_deadline)
+                    except ContentUnavailable as exc:
+                        raise ContentCleanupUnavailable("S3 orphan deletion could not verify terminal storage evidence") from exc
+                tx._check_external_budget(deadline, deadline_clock)
+                journal.confirm_bound_delete(claim)
+            return True
 
 
 class SQLiteContentStore(CoreSQLiteContentStore):

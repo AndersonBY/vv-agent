@@ -1015,6 +1015,14 @@ enforces DELETE with the verified reservation's exact ETag at storage commit.
 An acknowledged DELETE leaves the journal identity pending while a delayed
 PUT could still commit.
 
+On the enrolled current primary, `collect_s3_orphan(tenant_id, allocation_id)`
+processes one registered upload for a live root. The pin must have expired,
+both the journal and issuer must confirm the PUT, and the current primary
+must have no content owner for the address. The issuer verifies that the write
+grant has retired and confirms physical absence in the unversioned bucket.
+Retry the same allocation after an interrupted deletion. The journal and
+issuer retain the terminal receipts for the root's eventual signed erasure.
+
 Standalone retained content reads check the owner in a short SQLite snapshot,
 release it before fetching ciphertext, and recheck the deletion and key state
 before returning plaintext. Object reads by the transaction's content writer

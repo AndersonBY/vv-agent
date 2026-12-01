@@ -398,7 +398,17 @@ class SQLiteAllocationJournal:
                 return claimed
             return None
 
-    def claim_bound(self, expected: Allocation) -> Allocation | None:
+    def expired_confirmed_bound(self, allocation_id: bytes) -> Allocation | None:
+        _require_id(allocation_id)
+        with self._transaction() as connection:
+            row = connection.execute(
+                f"SELECT {_ALLOCATION_COLUMNS} FROM allocation "
+                f"WHERE allocation_id=? AND put_confirmed=1 AND pin_until_ms<={_NOW_MS}",
+                (allocation_id,),
+            ).fetchone()
+            return self._allocation(row) if row is not None else None
+
+    def claim_bound(self, expected: Allocation, *, require_expired_pin: bool = False) -> Allocation | None:
         """Claim only the exact binding the caller found safe to reap under the primary fence."""
         _require_id(expected.allocation_id)
         if expected.journal_id != self._identity.journal_id or expected.state == "unbound" or expected.owner is None:
@@ -407,8 +417,9 @@ class SQLiteAllocationJournal:
             if self._get(connection, expected.allocation_id) != expected:
                 return None
             row = connection.execute(
-                f"UPDATE allocation SET state='reaping' WHERE allocation_id=? RETURNING {_ALLOCATION_COLUMNS}",
-                (expected.allocation_id,),
+                f"UPDATE allocation SET state='reaping' WHERE allocation_id=? "
+                f"AND (NOT ? OR pin_until_ms<={_NOW_MS}) RETURNING {_ALLOCATION_COLUMNS}",
+                (expected.allocation_id, require_expired_pin),
             ).fetchone()
             return self._allocation(row) if row is not None else None
 
