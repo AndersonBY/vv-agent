@@ -3,11 +3,13 @@ from __future__ import annotations
 import json
 from dataclasses import replace
 from hashlib import sha256
+from unittest.mock import Mock
 
 import pytest
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+import vv_agent.kernel._sql as ledger_sql
 from vv_agent.kernel._canonical_json import MAX_WIRE_INTEGER, canonical_json_bytes
 from vv_agent.kernel._content import ContentBindingMismatch
 from vv_agent.kernel._record_codec import RecordError
@@ -65,10 +67,15 @@ class Signer:
         return True
 
 
-def create(store: SQLStore) -> None:
+def create(store: SQLStore, session_id: str = "s") -> None:
     with store.atomic() as tx:
         tx.create(
-            SessionSpec("s", principal(), content_ref("workspace"), attributes=content_ref("attributes")),
+            SessionSpec(
+                session_id,
+                principal() | {"tenant_id": store.tenant_id},
+                content_ref("workspace"),
+                attributes=content_ref("attributes"),
+            ),
             consumers=(),
         )
 
@@ -322,6 +329,56 @@ def test_native_signature_cache_rejects_changed_warm_proofs_and_distrusted_keys(
     store.configure_input_admission(Ed25519LedgerSigner("new", new))
     with pytest.raises(LedgerIntegrityError, match="checkpoint signature is invalid"):
         store.verify_ledger("s", expected_head=head)
+
+
+def test_warm_checkpoint_preimages_recheck_live_verifier_and_signed_timestamp(store, database, monkeypatch) -> None:
+    signer = Signer()
+    store.configure_input_admission(signer)
+    create(store)
+    encode = Mock(wraps=ledger_sql._checkpoint_message)
+    verify = Mock(wraps=signer.verify)
+    monkeypatch.setattr(ledger_sql, "_checkpoint_message", encode)
+    monkeypatch.setattr(signer, "verify", verify)
+
+    state = store.read_state("s")
+    assert store.read_state("s") == state
+    assert encode.call_count == 1
+    assert verify.call_count == 2
+
+    signer.reject_signed_messages = True
+    with pytest.raises(LedgerIntegrityError, match="checkpoint signature is invalid at seq 1"):
+        store.read_state("s")
+    assert encode.call_count == 1
+    assert verify.call_count == 3
+    signer.reject_signed_messages = False
+
+    with open_store(database) as writer:
+        writer._rows("UPDATE sk_checkpoint SET signed_ms=signed_ms+1 WHERE seq=1")
+    with pytest.raises(LedgerIntegrityError, match="checkpoint signature is invalid at seq 1"):
+        store.read_state("s")
+    assert encode.call_count == 2
+    assert len(store._checkpoint_preimages) == 1
+
+
+def test_checkpoint_preimages_only_keep_bounded_closed_metadata(store, monkeypatch) -> None:
+    monkeypatch.setattr(ledger_sql, "_CHECKPOINT_PREIMAGE_CACHE_LIMIT", 1)
+    signer = Signer()
+    store.configure_input_admission(signer)
+
+    def create_session(target, session_id):
+        create(target, session_id)
+        assert target.verify_ledger(session_id)[0] == 1
+
+    tenant_view = store.for_tenant("other-tenant")
+    create_session(store, "first")
+    create_session(tenant_view, "first")
+    [(tenant_id, session_id, *_)] = store._checkpoint_preimages
+    assert (tenant_id, session_id) == (tenant_view.tenant_id, "first")
+
+    create_session(store, 'has "quotes"')
+    create_session(store, "x" * 1024)
+    [(tenant_id, session_id, *_)] = store._checkpoint_preimages
+    assert (tenant_id, session_id) == (tenant_view.tenant_id, "first")
 
 
 def test_signed_checkpoint_rejects_recomputed_keyless_chain(tmp_path):

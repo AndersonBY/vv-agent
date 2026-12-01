@@ -5,11 +5,13 @@ from __future__ import annotations
 import base64
 import hmac
 import json
+import re
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from copy import copy
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
+from threading import Lock
 from typing import Any, Protocol, cast
 
 from vv_agent.kernel._canonical_json import _stdlib_compatible, canonical_json_bytes, validate_sha256
@@ -63,6 +65,15 @@ _DRIVE_RUNNABLE_SQL = """
 _INPUT_ADMISSION_DOMAIN = "vv-agent/S1/input"
 _CHAIN_DOMAIN = b"vv-agent/S1"
 _CHECKPOINT_DOMAIN = "vv-agent/S1/checkpoint"
+_CHECKPOINT_PREIMAGE_CACHE_LIMIT = 1024
+_CACHEABLE_PROOF_BYTES = 1024
+_PROOF_ID = rb'"[A-Za-z0-9._:/-]+"'
+_PROOF_UINT = rb"(?:0|[1-9][0-9]{0,15})"
+_PROOF_DIGEST = rb'"[0-9a-f]{64}"'
+_CACHEABLE_CHECKPOINT_PROOF = re.compile(
+    rb'\{"chain_digest":%s,"domain":"%s","key_id":%s,"seq":%s,"session_id":%s,"signed_ms":%s,"tenant_id":%s\}'
+    % (_PROOF_DIGEST, re.escape(_CHECKPOINT_DOMAIN.encode()), _PROOF_ID, _PROOF_UINT, _PROOF_ID, _PROOF_UINT, _PROOF_ID)
+)
 _RECORD_READ_PAGE_SIZE = 256
 _COMMIT_PARSE_CACHE_LIMIT = 1024
 _INPUT_ITEM_PARSE_CACHE_LIMIT = 4096
@@ -419,6 +430,9 @@ class SQLStore:
         self.fold_factory = fold_factory
         self._transaction_state = _TransactionState()
         self._commit_parse_cache: dict[tuple[bytes, bytes], _CommitPayload] = {}
+        # Tenant views share this connection-local quota and include tenant ID in each key.
+        self._checkpoint_preimages: dict[tuple[str, str, int, str, str, int], bytes] = {}
+        self._checkpoint_preimages_lock = Lock()
         self._stored_input_body_cache: dict[tuple[str, str, int], bytes] = {}
         self._stored_input_digest_cache: dict[tuple[str, str, int], str] = {}
 
@@ -1211,6 +1225,9 @@ class SQLStore:
                 raise LedgerIntegrityError(f"ledger verifier is required to verify stored checkpoint at seq {rows[0][0]}")
             return
         assert verifier is not None
+        preimages = self._checkpoint_preimages
+        tenant_id = self.tenant_id
+        cacheable_scope = type(tenant_id) is str and type(session_id) is str
         for expected_seq in range(1, len(chains) + 1):
             if expected_seq > len(rows):
                 raise LedgerIntegrityError(f"ledger checkpoint is missing at seq {expected_seq}")
@@ -1226,9 +1243,29 @@ class SQLStore:
                 _natural(signed_ms, "checkpoint signed_ms")
             except ValueError as exc:
                 raise LedgerIntegrityError(f"ledger checkpoint has invalid signed_ms at seq {seq}") from exc
-            message = _checkpoint_message(self.tenant_id, session_id, seq, stored_chain, key_id, signed_ms)
+            fields = (tenant_id, session_id, seq, stored_chain, key_id, signed_ms)
+            cacheable = (
+                cacheable_scope
+                and type(seq) is int
+                and seq <= _CHECKPOINT_PREIMAGE_CACHE_LIMIT
+                and type(stored_chain) is str
+                and type(key_id) is str
+            )
+            cached_message = preimages.get(fields) if cacheable else None
+            message = cached_message if cached_message is not None else _checkpoint_message(*fields)
             if not verifier.verify(key_id, message, bytes(signature)):
                 raise LedgerIntegrityError(f"ledger checkpoint signature is invalid at seq {seq}")
+            # Only memoize canonical metadata. The current verifier decides trust on every read.
+            if (
+                cached_message is None
+                and cacheable
+                and len(message) <= _CACHEABLE_PROOF_BYTES
+                and _CACHEABLE_CHECKPOINT_PROOF.fullmatch(message)
+            ):
+                with self._checkpoint_preimages_lock:
+                    if len(preimages) >= _CHECKPOINT_PREIMAGE_CACHE_LIMIT and fields not in preimages:
+                        preimages.clear()
+                    preimages[fields] = message
         if len(rows) > len(chains):
             raise LedgerIntegrityError(f"ledger checkpoint outlives the record chain at seq {len(chains) + 1}")
 

@@ -10,20 +10,21 @@ from types import BuiltinMethodType
 from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
-from vv_agent.kernel._sql import _CHECKPOINT_DOMAIN, _INPUT_ADMISSION_DOMAIN, LedgerIntegrityError
+from vv_agent.kernel._sql import (
+    _CACHEABLE_CHECKPOINT_PROOF,
+    _CACHEABLE_PROOF_BYTES,
+    _INPUT_ADMISSION_DOMAIN,
+    _PROOF_DIGEST,
+    _PROOF_ID,
+    _PROOF_UINT,
+    LedgerIntegrityError,
+)
 
 _VERIFIED_SIGNATURE_LIMIT = 1024
-_CACHEABLE_MESSAGE_BYTES = 1024
-_PROOF_ID = rb'"[A-Za-z0-9._:/-]+"'
-_PROOF_UINT = rb"(?:0|[1-9][0-9]{0,15})"
-_PROOF_DIGEST = rb'"[0-9a-f]{64}"'
 
 # Only closed checkpoint and admission metadata with simple identifiers may be retained.
 _CACHEABLE_PROOFS = (
-    re.compile(
-        rb'\{"chain_digest":%s,"domain":"%s","key_id":%s,"seq":%s,"session_id":%s,"signed_ms":%s,"tenant_id":%s\}'
-        % (_PROOF_DIGEST, re.escape(_CHECKPOINT_DOMAIN.encode()), _PROOF_ID, _PROOF_UINT, _PROOF_ID, _PROOF_UINT, _PROOF_ID)
-    ),
+    _CACHEABLE_CHECKPOINT_PROOF,
     re.compile(
         rb'\{"body_digest":%s,"domain":"%s","input_id":%s,"input_seq":%s,"key_id":%s,"received_ms":%s,'
         rb'"session_id":%s,"signed_ms":%s,"tenant_id":%s\}'
@@ -83,7 +84,7 @@ class Ed25519LedgerVerifier:
             # Custom key implementations may enforce their own live policy.
             if (
                 type(message) is bytes
-                and len(message) <= _CACHEABLE_MESSAGE_BYTES
+                and len(message) <= _CACHEABLE_PROOF_BYTES
                 and type(signature) is bytes
                 and len(signature) == 64
                 and type(public_key) is _native_public_key_type()
