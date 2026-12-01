@@ -21,53 +21,68 @@ from contextlib import contextmanager, nullcontext, suppress
 from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 from unittest.mock import patch
 from uuid import uuid4
 
 import psycopg
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
-ROOT = Path(__file__).resolve().parents[1]
+_PRE_S1_WORKER_FLAG = "--_pre-s1-a12-worker"
+_PRE_S1_WORKER = __name__ == "__main__" and _PRE_S1_WORKER_FLAG in sys.argv[1:]
+ROOT = Path.cwd().resolve() if _PRE_S1_WORKER else Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
-from scripts.s1_fixture_values import (  # noqa: E402
-    content_ref,
-    fixture_content_reader,
-    fixture_key_provider_for_store,
-    principal,
-    wrap_fixture_store,
-)
 from tests.session import test_capacity  # noqa: E402
 from tests.session.helpers import record  # noqa: E402
-from tests.session.test_capacity import DEFAULT_BUDGET, turn_record  # noqa: E402
 from tests.session.test_recovery_matrix import runtime  # noqa: E402
-from tests.support.s1_fixture_values import (  # noqa: E402
-    append_fixture_records,
-    clear_fixture_state_cache,
-    create_fixture_session,
-    push_fixture_input,
-    read_fixture_state,
-)
-from vv_agent.kernel._boundary_hydration import hydrate_and_fold_records  # noqa: E402
 from vv_agent.kernel._canonical_json import canonical_json_bytes  # noqa: E402
-from vv_agent.kernel._content_publication import make_record_before_publication  # noqa: E402
 from vv_agent.session.kernel import _Scope, drive, read_state  # noqa: E402
-from vv_agent.session.ledger import Ed25519LedgerSigner  # noqa: E402
 from vv_agent.session.postgres import PostgresStore  # noqa: E402
-from vv_agent.session.projection import hydration_for_session_store  # noqa: E402
-from vv_agent.session.records import InboxItem, SessionSpec  # noqa: E402
+from vv_agent.session.records import InboxItem, SessionSpec, digest  # noqa: E402
 from vv_agent.session.reducer import _fold_factory_for, fold  # noqa: E402
 from vv_agent.session.store import LeaseLost, WorkCursor  # noqa: E402
 from vv_agent.types import LLMResponse  # noqa: E402
+
+if not _PRE_S1_WORKER:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from scripts.s1_fixture_values import (
+        content_ref,
+        fixture_content_reader,
+        fixture_key_provider_for_store,
+        principal,
+        wrap_fixture_store,
+    )
+    from tests.session.test_capacity import DEFAULT_BUDGET, turn_record
+    from tests.support.s1_fixture_values import (
+        append_fixture_records,
+        clear_fixture_state_cache,
+        create_fixture_session,
+        push_fixture_input,
+        read_fixture_state,
+    )
+    from vv_agent.kernel._boundary_hydration import hydrate_and_fold_records
+    from vv_agent.kernel._content_publication import make_record_before_publication
+    from vv_agent.session.ledger import Ed25519LedgerSigner
+    from vv_agent.session.projection import hydrate_record_payload, hydration_for_session_store
+else:
+
+    def clear_fixture_state_cache(store) -> None:
+        store._fold_cache = None
+
 
 DEFAULT_SIZES = [100, 1000, 5000, 20000]
 DEFAULT_SESSIONS = [1000, 10000]
 MIB = 1024 * 1024
 _BENCHMARK_PROTOCOL = "S1"
+_PRE_S1_REVISION = "54a437d1298ddcf400d7ec83f72bf508385ff9aa"
+_CROSS_MAJOR_PROTOCOL = "a12-inline-to-s1-v1"
+_CROSS_MAJOR_SEED_BATCH = 2
+_PRE_S1_WARM_FOLD_SEMANTICS = "logical_fold_from_inline_stored_records"
 _A12_WARM_FOLD_SEMANTICS = "authorized_hydration_and_fold_from_stored_records"
 _A12_WARM_TIMING_LIMIT_MS = 60_000.0
 _A12_COLD_TIMING_LIMIT_MS = 120_000.0
@@ -95,6 +110,9 @@ def _open_store(database: str, *, install_schema: bool = False) -> Iterator[Any]
     with PostgresStore.standalone(database) as raw:
         if install_schema:
             raw.install_schema()
+        if _PRE_S1_WORKER:
+            yield raw
+            return
         key = Ed25519PrivateKey.from_private_bytes(_FIXTURE_SIGNING_SEED)
         raw.configure_input_admission(Ed25519LedgerSigner(_FIXTURE_KEY_ID, key))
         yield wrap_fixture_store(raw, fixture_key_provider_for_store(raw))
@@ -207,11 +225,22 @@ def message_reuse_metrics(linked: Sequence[Any], physical: Sequence[Any]) -> dic
     }
 
 
-def collect_database_metrics(connection) -> dict[str, Any]:
+def record_storage_metrics(connection) -> dict[str, Any]:
     records = connection.execute(
         "SELECT count(*),coalesce(sum(octet_length(body)),0),coalesce(sum(pg_column_size(body)),0) "
         "FROM sk_record WHERE session_id='s'"
     ).fetchone()
+    assert records is not None
+    return {
+        "table": table_bytes(connection, "sk_record"),
+        "rows": int(records[0]),
+        "body_octet_bytes": int(records[1]),
+        "body_pg_column_bytes": int(records[2]),
+    }
+
+
+def collect_database_metrics(connection) -> dict[str, Any]:
+    records = record_storage_metrics(connection)
     content = connection.execute(
         "SELECT count(*),coalesce(sum(size),0),coalesce(sum(octet_length(ciphertext)),0) FROM sk_content WHERE session_id='s'"
     ).fetchone()
@@ -240,7 +269,6 @@ def collect_database_metrics(connection) -> dict[str, Any]:
     relations = {
         name: table_bytes(connection, name)
         for name in (
-            "sk_record",
             "sk_commit",
             "sk_checkpoint",
             "sk_content",
@@ -249,15 +277,11 @@ def collect_database_metrics(connection) -> dict[str, Any]:
             "sk_session",
         )
     }
+    relations["sk_record"] = records["table"]
     return {
         "database_size_bytes": int(database_size[0]),
         "relations": relations,
-        "sql_records": {
-            "table": relations["sk_record"],
-            "rows": int(records[0]),
-            "body_octet_bytes": int(records[1]),
-            "body_pg_column_bytes": int(records[2]),
-        },
+        "sql_records": records,
         "content_store": {
             "table": relations["sk_content"],
             "relations": {
@@ -290,63 +314,79 @@ def a12_message(target_bytes_per_turn: int) -> tuple[dict[str, str], int, int]:
     return message, logical_bytes, content_chars
 
 
-def seed_a12(store, database: str, turns: int, target_bytes_per_turn: int) -> dict[str, Any]:
+def seed_a12(store, database: str, turns: int, target_bytes_per_turn: int, *, cross_major: bool = False) -> dict[str, Any]:
     started_at = time.perf_counter()
-    create_fixture_session(store, "s")
+    attributes = {"seed": {"messages": [], "shared_state": {}, "unseen_input_protection": False}}
+    if _PRE_S1_WORKER:
+        with store.atomic() as tx:
+            # In the pre-S1 interpreter the principal and workspace are inline strings.
+            spec = SessionSpec("s", "fixture/host", "/tmp", attributes=attributes)  # ty: ignore[invalid-argument-type]
+            tx.create(spec, consumers=("events",))
+    else:
+        create_fixture_session(store, "s", attributes=attributes if cross_major else None)
     message, logical_message_bytes, content_chars = a12_message(target_bytes_per_turn)
-    rows = []
-    turn_ids = []
-    for index in range(turns):
-        tid = f"history-{index:03d}"
-        turn_ids.append(tid)
-        started = turn_record(store, database, tid, f"history turn {index}")
-        payload = deepcopy(started.payload)
-        definition = payload["definition"]
-        definition["task"]["initial_messages"].append(deepcopy(message))
-        payload["definition"] = definition
-        rows.append(
-            make_record_before_publication(
-                "turn_started",
-                session_id="s",
-                turn_id=tid,
-                payload=payload,
-            )
-        )
-        rows.append(
-            make_record_before_publication(
-                "turn_ended",
-                session_id="s",
-                turn_id=tid,
-                payload=record("turn_ended", tid=tid).payload | {"budget": DEFAULT_BUDGET},
-            )
-        )
-    append_fixture_records(store, "s", rows, commit_id="a12-history")
-    push_fixture_input(store, "s", InboxItem("input", "user", {"content": "go"}))
+    batch = _CROSS_MAJOR_SEED_BATCH if cross_major else turns
+    turn_ids = [f"history-{index:03d}" for index in range(turns)]
+    for start in range(0, turns, batch):
+        rows = []
+        for index, tid in enumerate(turn_ids[start : start + batch], start):
+            if _PRE_S1_WORKER:
+                rt = runtime(database, [])
+                definition = rt.definition(rt.compile(f"history turn {index}", tid))
+                definition["task"]["initial_messages"].append(message)
+                rows.extend(
+                    (
+                        record("turn_started", tid=tid, definition=definition, definition_digest=digest(definition)),
+                        record("turn_ended", tid=tid),
+                    )
+                )
+            else:
+                started = turn_record(store, database, tid, f"history turn {index}")
+                payload = deepcopy(started.payload)
+                payload["definition"]["task"]["initial_messages"].append(deepcopy(message))
+                rows.extend(
+                    (
+                        make_record_before_publication("turn_started", session_id="s", turn_id=tid, payload=payload),
+                        make_record_before_publication(
+                            "turn_ended",
+                            session_id="s",
+                            turn_id=tid,
+                            payload=record("turn_ended", tid=tid).payload | {"budget": DEFAULT_BUDGET},
+                        ),
+                    )
+                )
+        commit_id = f"a12-history/{start}" if cross_major else "a12-history"
+        if _PRE_S1_WORKER:
+            lease = store.acquire("s", owner="a12-seed", ttl_ms=600_000)
+            assert lease is not None
+            try:
+                with store.atomic() as tx:
+                    tx.append("s", lease=lease, expected_seq=start * 2 + 1, commit_id=commit_id, records=tuple(rows))
+            finally:
+                store.release(lease)
+        else:
+            append_fixture_records(store, "s", rows, commit_id=commit_id)
+
+    item = InboxItem("input", "user", {"content": "go"})
+    if _PRE_S1_WORKER:
+        with store.atomic() as tx:
+            tx.push("s", item)
+    else:
+        push_fixture_input(store, "s", item)
 
     def hook(point, value):
         if point == "after_commit" and value.kind == "op_completed":
             raise ReceiptCut
 
     with suppress(ReceiptCut):
-        drive(
-            store,
-            "s",
-            runtime=_benchmark_runtime(
-                database,
-                [LLMResponse("retained answer")],
-                content_reader=fixture_content_reader(store, "s"),
-                hook=hook,
-            ),
-        )
+        drive(store, "s", runtime=_a12_runtime(store, database, [LLMResponse("retained answer")], hook=hook))
+        raise AssertionError("model receipt cut was not observed")
     clear_fixture_state_cache(store)
-    state, hydrated, _ = read_fixture_state(store, "s")
+    state, hydrated, _ = read_state(store, "s") if _PRE_S1_WORKER else read_fixture_state(store, "s")
     assert state.active_turn_id is not None and state.phase == "active"
     assert sum(row.record.kind == "turn_ended" for row in hydrated) == turns
     base_head = store.read("s").head_seq
-    reset_row = store.connection.execute(
-        "SELECT head_seq,terminal_seq,level,handler_version,required_capabilities,active_turn_id,"
-        "next_drive_ms,drive_retry_at_ms,phase FROM sk_session WHERE session_id='s'"
-    ).fetchone()
+    reset_row = store.connection.execute(f"SELECT {_a12_reset_columns()} FROM sk_session WHERE session_id='s'").fetchone()
     assert reset_row is not None
     return {
         "setup_ms": (time.perf_counter() - started_at) * 1000,
@@ -360,19 +400,28 @@ def seed_a12(store, database: str, turns: int, target_bytes_per_turn: int) -> di
         "message_string_bytes": len(message["content"].encode()),
         "message_content_chars": content_chars,
         "turn_ids": turn_ids,
+        "history_sha256": sha256(canonical_json_bytes(message)).hexdigest() if cross_major else None,
     }
+
+
+def _a12_reset_columns() -> str:
+    if _PRE_S1_WORKER:
+        return "head_seq,terminal_seq,active_turn_id,next_drive_ms,drive_retry_at_ms,phase"
+    return (
+        "head_seq,terminal_seq,level,handler_version,required_capabilities,active_turn_id,next_drive_ms,drive_retry_at_ms,phase"
+    )
 
 
 def reset_measured_records(store, base_head: int, reset_state) -> dict[str, int]:
     with store.connection.transaction():
-        links = store.connection.execute(
-            "DELETE FROM sk_content_link WHERE session_id='s' AND record_seq>%s",
-            (base_head,),
-        ).rowcount
-        checkpoints = store.connection.execute(
-            "DELETE FROM sk_checkpoint WHERE session_id='s' AND seq>%s",
-            (base_head,),
-        ).rowcount
+        links = checkpoints = 0
+        if not _PRE_S1_WORKER:
+            links = store.connection.execute(
+                "DELETE FROM sk_content_link WHERE session_id='s' AND record_seq>%s", (base_head,)
+            ).rowcount
+            checkpoints = store.connection.execute(
+                "DELETE FROM sk_checkpoint WHERE session_id='s' AND seq>%s", (base_head,)
+            ).rowcount
         records = store.connection.execute(
             "DELETE FROM sk_record WHERE session_id='s' AND seq>%s",
             (base_head,),
@@ -381,12 +430,8 @@ def reset_measured_records(store, base_head: int, reset_state) -> dict[str, int]
             "DELETE FROM sk_commit WHERE session_id='s' AND head_seq>%s",
             (base_head,),
         ).rowcount
-        store.connection.execute(
-            "UPDATE sk_session SET head_seq=%s,terminal_seq=%s,level=%s,handler_version=%s,"
-            "required_capabilities=%s,active_turn_id=%s,next_drive_ms=%s,drive_retry_at_ms=%s,phase=%s "
-            "WHERE session_id='s'",
-            reset_state,
-        )
+        assignments = ",".join(f"{column}=%s" for column in _a12_reset_columns().split(","))
+        store.connection.execute(f"UPDATE sk_session SET {assignments} WHERE session_id='s'", reset_state)
     clear_fixture_state_cache(store)
     return {"content_links": links, "checkpoints": checkpoints, "records": records, "commits": commits}
 
@@ -402,8 +447,14 @@ def _append_once(store, lease, base_head: int, index: int, addition) -> None:
         )
 
 
+def _a12_runtime(store, database: str, steps: Sequence[Any], **kwargs: Any):
+    if not _PRE_S1_WORKER:
+        kwargs["content_reader"] = fixture_content_reader(store, "s")
+    return _benchmark_runtime(database, steps, **kwargs)
+
+
 def _drive_only(store, database: str) -> None:
-    rt = _benchmark_runtime(database, [], content_reader=fixture_content_reader(store, "s"))
+    rt = _a12_runtime(store, database, [])
     with patch.object(rt.llm, "complete", wraps=rt.llm.complete) as completion:
         drive(store, "s", runtime=rt)
     assert completion.call_count == 0
@@ -430,6 +481,10 @@ def restart_postgres(pg_ctl: Path, pgdata: Path, pglog: Path) -> float:
 
 def _measure_a12_warm_fold(store, samples: int) -> dict[str, Any]:
     _, stored_records, _ = read_state(store, "s")
+    if _PRE_S1_WORKER:
+        records = tuple(row.record for row in stored_records)
+        consumed = tuple(InboxItem(**r.payload["input"]) for r in records if r.kind == "input_applied")
+        return measure(lambda: fold(records, consumed_inputs=consumed), samples) | {"semantics": _PRE_S1_WARM_FOLD_SEMANTICS}
 
     def replay():
         return hydrate_and_fold_records(
@@ -439,6 +494,37 @@ def _measure_a12_warm_fold(store, samples: int) -> dict[str, Any]:
         ).state
 
     return measure(replay, samples) | {"semantics": _A12_WARM_FOLD_SEMANTICS}
+
+
+def _pre_s1_fixture_security(connection) -> dict[str, Any]:
+    (checkpoints, content, links) = connection.execute(
+        "SELECT to_regclass('sk_checkpoint'), to_regclass('sk_content'), to_regclass('sk_content_link')"
+    ).fetchone()
+    input_proof_columns = connection.execute(
+        "SELECT column_name FROM information_schema.columns WHERE table_schema=current_schema() "
+        "AND table_name='sk_inbox' AND column_name LIKE 'admission_%' ORDER BY column_name"
+    ).fetchall()
+    return {
+        "ledger_signer": None,
+        "checkpoint_relation": checkpoints is not None,
+        "content_relation": content is not None,
+        "content_link_relation": links is not None,
+        "input_proof_columns": [column for (column,) in input_proof_columns],
+    }
+
+
+def _check_a12_recovery(store, *, cross_major: bool) -> None:
+    state, rows, _ = store.read_state("s")
+    assert state.active_turn_id is None
+    if cross_major:
+        terminal = rows[-1]
+        assert terminal.record.kind == "turn_ended"
+        payload = (
+            terminal.record.payload
+            if _PRE_S1_WORKER
+            else hydrate_record_payload(terminal, hydration_for_session_store(store, "s"))
+        )
+        assert payload["status"] == "completed" and payload["result"] == "retained answer"
 
 
 def benchmark_a12(
@@ -453,13 +539,22 @@ def benchmark_a12(
     pg_ctl: Path | None,
     pgdata: Path | None,
     pglog: Path | None,
+    cross_major: bool = False,
 ) -> dict[str, Any]:
     target_bytes_per_turn = history_mb_per_turn * MIB
-    seeded = seed_a12(store, database, turns, target_bytes_per_turn)
+    seeded = (
+        seed_a12(store, database, turns, target_bytes_per_turn, cross_major=True)
+        if cross_major
+        else seed_a12(store, database, turns, target_bytes_per_turn)
+    )
     base_head = seeded["base_head"]
     reset_state = seeded["reset_state"]
-    storage = collect_database_metrics(store.connection)
-    security = fixture_security(store.connection)
+    if _PRE_S1_WORKER:
+        storage = {"sql_records": record_storage_metrics(store.connection)}
+        security = _pre_s1_fixture_security(store.connection)
+    else:
+        storage = collect_database_metrics(store.connection)
+        security = fixture_security(store.connection)
 
     clear_fixture_state_cache(store)
     read_state(store, "s")
@@ -497,8 +592,7 @@ def benchmark_a12(
         reset_measured_records(store, base_head, reset_state)
         duration, _ = elapsed(lambda: _drive_only(store, database))
         warm_drive_values.append(duration)
-        state, _, _ = store.read_state("s")
-        assert state.active_turn_id is None
+        _check_a12_recovery(store, cross_major=cross_major)
         counts = reset_measured_records(store, base_head, reset_state)
         for key, value in counts.items():
             drive_reset[key] += value
@@ -515,7 +609,7 @@ def benchmark_a12(
         "cold_mode": cold_mode,
         "cold_samples": cold_samples if cold_mode == "restart" else 0,
         "workload": {
-            "protocol": _BENCHMARK_PROTOCOL,
+            "protocol": "legacy-unsigned" if _PRE_S1_WORKER else _BENCHMARK_PROTOCOL,
             "semantic": "one fixed historical message referenced in full by every turn",
             "completed_turns": turns,
             "active_turn_after_history": 1,
@@ -538,6 +632,13 @@ def benchmark_a12(
         "fixture_security": security,
         "reset_counts": {"append": append_reset, "warm_drive": drive_reset},
     }
+    if cross_major:
+        (storage_major,) = store.connection.execute("SELECT schema_version FROM sk_session WHERE session_id='s'").fetchone()
+        result["storage_major"] = storage_major
+        result["workload"].update(history_sha256=seeded["history_sha256"], seed_turns_per_commit=_CROSS_MAJOR_SEED_BATCH)
+        if _PRE_S1_WORKER:
+            for name in ("content_dedup_key", "message_links_expected", "unique_messages_expected"):
+                del result["workload"][name]
 
     if cold_mode == "restart":
         assert pg_ctl is not None and pgdata is not None and pglog is not None
@@ -554,8 +655,7 @@ def benchmark_a12(
             with _open_store(database) as cold_store:
                 duration, _ = elapsed(lambda: _drive_only(cold_store, database))
                 cold_drives.append(duration)
-                state, _, _ = cold_store.read_state("s")
-                assert state.active_turn_id is None
+                _check_a12_recovery(cold_store, cross_major=cross_major)
             with _open_store(database) as repair_store:
                 reset_measured_records(repair_store, base_head, reset_state)
         timings["cold_read"] = timing(cold_reads)
@@ -764,7 +864,7 @@ def disposable_database(admin_dsn: str, cleanup: dict[str, int]) -> Iterator[str
         cleanup["database_dropped"] += 1
 
 
-def server_metadata(admin_dsn: str) -> dict[str, Any]:
+def server_metadata(admin_dsn: str, *, restart_data_directory: Path | None = None) -> dict[str, Any]:
     with psycopg.connect(admin_dsn) as admin:
         version = admin.execute("SELECT version()").fetchone()
         setting_names = (
@@ -783,6 +883,11 @@ def server_metadata(admin_dsn: str) -> dict[str, Any]:
             "max_wal_size",
             "checkpoint_timeout",
         )
+        if restart_data_directory is not None:
+            directory = admin.execute("SHOW data_directory").fetchone()
+            if directory is None or Path(directory[0]).resolve() != restart_data_directory.resolve():
+                raise ValueError("restart directory does not belong to the PostgreSQL server being benchmarked")
+            setting_names += ("wal_level",)
         settings = dict(
             admin.execute(
                 "SELECT name,setting FROM pg_settings WHERE name=ANY(%s)",
@@ -925,6 +1030,132 @@ def _timing_diagnostics(current: dict[str, Any], baseline: dict[str, Any]) -> di
             continue
         diagnostics[name] = {"baseline": baseline.get(name), "current": current.get(name)}
     return diagnostics
+
+
+def _cross_major_timing_valid(sample: Any, expected: int, limit: float) -> bool:
+    return (
+        isinstance(sample, dict)
+        and sample.get("n") == expected
+        and _timing_within_limit(sample, limit)
+        and all(type(value) in (int, float) and value < float("inf") for value in sample["samples_ms"])
+        and all(sample[key] == value for key, value in timing(sample["samples_ms"]).items())
+    )
+
+
+def compare_a12_cross_major(current: dict[str, Any], baseline: dict[str, Any]) -> dict[str, Any]:
+    """Compare one native sampling schedule with different, observed storage guarantees."""
+
+    if any(report.get("cross_major_protocol") != _CROSS_MAJOR_PROTOCOL for report in (baseline, current)):
+        return {
+            "baseline_revision": baseline.get("revision"),
+            "current_revision": current.get("revision"),
+            "tolerance": 1.0,
+            "passed": False,
+            "checks": {"same_sampler": False},
+            "failures": ["same_sampler"],
+            "time_checks": {},
+            "storage_checks": {},
+        }
+    before, after = baseline["a12"], current["a12"]
+    old_workload, new_workload = before["workload"], after["workload"]
+    common_keys = set(workload_signature(new_workload)) - {
+        "protocol",
+        "content_dedup_key",
+        "message_links_expected",
+        "unique_messages_expected",
+    }
+    common_keys.update(("history_sha256", "seed_turns_per_commit"))
+    old_security, new_security = before["fixture_security"], after["fixture_security"]
+    checks = {
+        "exact_pre_s1": baseline.get("revision") == _PRE_S1_REVISION and baseline["code"].get("revision") == _PRE_S1_REVISION,
+        "source_evidence": all(
+            _code_evidence_complete(report.get("code"))
+            and report["code"]["dirty"] is False
+            and report["code"]["revision"] == report["revision"]
+            for report in (baseline, current)
+        ),
+        "same_sampler": current["script_sha256"] == baseline["script_sha256"],
+        "same_environment": all(
+            baseline.get(key) is not None and baseline[key] == current.get(key)
+            for key in ("postgres", "python", "platform", "cpu_affinity")
+        ),
+        "same_workload": all(
+            old_workload.get(key) is not None and old_workload[key] == new_workload.get(key) for key in common_keys
+        )
+        and new_workload["seed_turns_per_commit"] == _CROSS_MAJOR_SEED_BATCH,
+        "same_sampling": baseline["cold_mode"] == current["cold_mode"] == "restart"
+        and all(
+            type(current[key]) is int and current[key] > 0 and baseline[key] == current[key]
+            for key in ("samples", "cold_samples")
+        ),
+        "pre_s1_format": type(before.get("storage_major")) is int
+        and before["storage_major"] == 1
+        and old_workload["protocol"] == "legacy-unsigned"
+        and old_security
+        == {
+            "ledger_signer": None,
+            "checkpoint_relation": False,
+            "content_relation": False,
+            "content_link_relation": False,
+            "input_proof_columns": [],
+        },
+        "s1_format": after.get("storage_major") == "S1"
+        and new_workload["protocol"] == _BENCHMARK_PROTOCOL
+        and new_security.get("ledger_signer") == "vv_agent.session.ledger.Ed25519LedgerSigner"
+        and new_security.get("checkpoint_rows") == new_workload["logical_records"]
+        and new_security.get("content_cipher") == "AES-GCM"
+        and all(capacity_failures(current, a12_requested=True).values()),
+        "fold_semantics": before["timings"].get("warm_fold", {}).get("semantics") == _PRE_S1_WARM_FOLD_SEMANTICS
+        and after["timings"].get("warm_fold", {}).get("semantics") == _A12_WARM_FOLD_SEMANTICS,
+        "disposable_databases": all(
+            report.get("cleanup") == {"database_created": 1, "database_dropped": 1} and report.get("failures") == []
+            for report in (baseline, current)
+        ),
+    }
+    time_checks = {}
+    storage_checks = {}
+    if all(checks.values()):
+        for name in sorted(_A12_STANDARD_TIMINGS):
+            old_sample, new_sample = before["timings"].get(name), after["timings"].get(name)
+            cold = name.startswith("cold_")
+            samples = current["cold_samples"] if cold else current["samples"]
+            limit = _A12_COLD_TIMING_LIMIT_MS if cold else _A12_WARM_TIMING_LIMIT_MS
+            valid = _cross_major_timing_valid(old_sample, samples, float("inf")) and _cross_major_timing_valid(
+                new_sample, samples, limit
+            )
+            checks[f"timing:{name}"] = valid and all(new_sample[key] <= old_sample[key] for key in ("median_ms", "max_ms"))
+            time_checks[name] = {"pre_s1": old_sample, "s1": new_sample}
+        for side, case in (("pre_s1", before), ("s1", after)):
+            restarts = case["timings"].get("postgres_restart_ms", [])
+            checks[f"cold_restarts:{side}"] = (
+                isinstance(restarts, list)
+                and len(restarts) == 2 * current["cold_samples"]
+                and all(type(value) in (float, int) and 0 <= value < float("inf") for value in restarts)
+            )
+        old_records, new_records = (case["bytes_and_reuse"]["sql_records"] for case in (before, after))
+        checks["same_record_count"] = old_records["rows"] == new_records["rows"] == new_workload["logical_records"]
+        old_storage, new_storage = (
+            records.get("table", {}) | {"body_octet_bytes": records.get("body_octet_bytes")}
+            for records in (old_records, new_records)
+        )
+        for key in ("body_octet_bytes", "table_bytes_including_toast", "total_bytes"):
+            first, second = old_storage.get(key), new_storage.get(key)
+            checks[f"storage:sk_record:{key}"] = (
+                all(type(value) is int and value > 0 for value in (first, second)) and second <= first
+            )
+            storage_checks[key] = {"pre_s1": first, "s1": second}
+
+    failures = [key for key, passed in checks.items() if not passed]
+    return {
+        "baseline_revision": baseline["revision"],
+        "current_revision": current["revision"],
+        "tolerance": 1.0,
+        "passed": not failures,
+        "checks": checks,
+        "failures": failures,
+        "time_checks": time_checks,
+        "storage_checks": storage_checks,
+    }
 
 
 def compare_a12_baseline(current: dict[str, Any], baseline: dict[str, Any], tolerance: float) -> dict[str, Any]:
@@ -1190,6 +1421,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="explicit A12 baseline JSON; comparison failure returns nonzero",
     )
     parser.add_argument(
+        "--cross-major-pre-s1-root",
+        type=Path,
+        help="run the same A12 schedule against a clean 54a437d checkout before running S1",
+    )
+    parser.add_argument(_PRE_S1_WORKER_FLAG, action="store_true", dest="pre_s1_worker", help=argparse.SUPPRESS)
+    parser.add_argument(
         "--regression-tolerance",
         type=float,
         default=1.0,
@@ -1218,6 +1455,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         parser.error("--cold-mode restart requires --pg-ctl, --pgdata and --pg-log")
     if args.regression_tolerance < 1.0:
         parser.error("--regression-tolerance must be at least 1.0")
+    if args.pre_s1_worker and (not _PRE_S1_WORKER or args.cross_major_pre_s1_root is not None):
+        parser.error("invalid pre-S1 worker invocation")
+    if args.cross_major_pre_s1_root is not None or args.pre_s1_worker:
+        if not args.a12_requested or args.cold_mode != "restart" or args.sizes is not None or args.sessions is not None:
+            parser.error("cross-major comparison requires only the A12 workload and PostgreSQL restart mode")
+        if args.baseline_json is not None or args.regression_tolerance != 1.0:
+            parser.error("cross-major comparison captures both reports and uses a fixed 1.0 tolerance")
     if args.sizes is None and args.sessions is None and not args.a12_requested:
         args.sizes = list(DEFAULT_SIZES)
         args.sessions = list(DEFAULT_SESSIONS)
@@ -1227,14 +1471,71 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return args
 
 
+def _validate_cross_major_source(code: dict[str, Any]) -> None:
+    if not _code_evidence_complete(code) or code["dirty"]:
+        raise ValueError("cross-major comparison requires clean Git worktrees")
+    package = sys.modules["vv_agent"].__file__
+    if package is None or not Path(package).resolve().is_relative_to(ROOT / "src"):
+        raise ValueError("cross-major comparison must import vv_agent from the measured checkout")
+    if _PRE_S1_WORKER and code["revision"] != _PRE_S1_REVISION:
+        raise ValueError(f"pre-S1 worker requires revision {_PRE_S1_REVISION}")
+
+
+def _run_pre_s1(args: argparse.Namespace, admin_dsn: str) -> dict[str, Any]:
+    root = args.cross_major_pre_s1_root.resolve(strict=True)
+    git = ["git", "-C", str(root)]
+    if (
+        subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip() != _PRE_S1_REVISION
+        or subprocess.check_output([*git, "status", "--porcelain=v1"], text=True).strip()
+    ):
+        raise ValueError(f"baseline must be the clean revision {_PRE_S1_REVISION}")
+    env = dict(os.environ)
+    for key in ("PYTHONPATH", "VIRTUAL_ENV", "UV_PROJECT", "UV_PROJECT_ENVIRONMENT"):
+        env.pop(key, None)
+    env.update(VV_AGENT_TEST_POSTGRES_DSN=admin_dsn, PYTHONDONTWRITEBYTECODE="1")
+    with TemporaryDirectory(prefix="vv-agent-a12-pre-s1-") as temp:
+        output = Path(temp) / "baseline.json"
+        command = [
+            "uv",
+            "run",
+            "--locked",
+            "--python",
+            str(Path(sys.executable).resolve()),
+            "python",
+            str(Path(__file__).resolve()),
+            _PRE_S1_WORKER_FLAG,
+            "--turns",
+            str(args.turns),
+            "--history-mb-per-turn",
+            str(args.history_mb_per_turn),
+            "--samples",
+            str(args.samples),
+            "--cold-mode",
+            "restart",
+            "--cold-samples",
+            str(args.cold_samples),
+            "--pg-ctl",
+            str(args.pg_ctl.resolve()),
+            "--pgdata",
+            str(args.pgdata.resolve()),
+            "--pg-log",
+            str(args.pg_log.resolve()),
+            "--output",
+            str(output),
+        ]
+        subprocess.run(command, cwd=root, env=env, check=True)
+        return json.loads(output.read_text())
+
+
 def run(args: argparse.Namespace) -> dict[str, Any]:
     admin_dsn = args.dsn or os.environ.get("VV_AGENT_TEST_POSTGRES_DSN", "dbname=postgres")
     cleanup = {"database_created": 0, "database_dropped": 0}
     code = code_provenance()
+    cross_major = args.cross_major_pre_s1_root is not None or args.pre_s1_worker
     payload: dict[str, Any] = {
         "schema_version": 3,
         "mode": "a12" if args.a12_requested else "capacity",
-        "protocol": _BENCHMARK_PROTOCOL,
+        "protocol": "legacy-unsigned" if _PRE_S1_WORKER else _BENCHMARK_PROTOCOL,
         "revision": code["revision"],
         "source_status": code["source_status"],
         "script_sha256": code["script_sha256"],
@@ -1251,7 +1552,17 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "cleanup": cleanup,
     }
     try:
-        payload["postgres"] = server_metadata(admin_dsn)
+        if cross_major:
+            _validate_cross_major_source(code)
+            payload["cross_major_protocol"] = _CROSS_MAJOR_PROTOCOL
+            payload["cpu_affinity"] = sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None
+            payload["uv_lock_sha256"] = sha256((ROOT / "uv.lock").read_bytes()).hexdigest()
+            payload["contract_lock"] = json.loads((ROOT / "contract.lock.json").read_text())
+        payload["postgres"] = (
+            server_metadata(admin_dsn, restart_data_directory=args.pgdata) if cross_major else server_metadata(admin_dsn)
+        )
+        if args.cross_major_pre_s1_root is not None:
+            payload["pre_s1"] = _run_pre_s1(args, admin_dsn)
         for size in args.sizes:
             with disposable_database(admin_dsn, cleanup) as database:
                 with _open_store(database, install_schema=True) as store:
@@ -1276,6 +1587,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                         pg_ctl=args.pg_ctl,
                         pgdata=args.pgdata,
                         pglog=args.pg_log,
+                        cross_major=cross_major,
                     )
                 payload["a12"] = value
                 payload["workload"] = value["workload"]
@@ -1283,7 +1595,11 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 payload["bytes_and_reuse"] = value["bytes_and_reuse"]
                 payload["fixture_security"] = value["fixture_security"]
                 payload["cold_method"] = value["cold_method"]
-        checks = capacity_failures(payload, a12_requested=args.a12_requested)
+        checks = capacity_failures(payload, a12_requested=args.a12_requested and not _PRE_S1_WORKER)
+        if args.cross_major_pre_s1_root is not None:
+            comparison = compare_a12_cross_major(payload, payload["pre_s1"])
+            payload["comparison"] = comparison
+            checks["cross_major:passed"] = comparison["passed"]
         if args.baseline_json is not None:
             baseline = json.loads(args.baseline_json.read_text())
             if not args.a12_requested:
@@ -1310,7 +1626,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     payload = run(args)
     if "comparison" in payload:
         print(json.dumps(payload["comparison"], indent=2, sort_keys=True), flush=True)
-    assert_required = args.assert_capacity or args.baseline_json is not None
+    assert_required = args.assert_capacity or args.baseline_json is not None or args.cross_major_pre_s1_root is not None
     if assert_required and not payload["hard_gate"]["passed"]:
         print(json.dumps(payload["hard_gate"], indent=2), file=sys.stderr)
         return 1
