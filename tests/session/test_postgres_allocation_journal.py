@@ -7,6 +7,7 @@ from time import monotonic_ns
 
 import pytest
 
+import vv_agent.session._postgres_allocation_journal as journal_module
 from vv_agent.kernel._allocation_journal import AllocationOwner, _JournalTemporarilyUnavailable
 from vv_agent.kernel._content import (
     ContentCleanupUnavailable,
@@ -16,7 +17,12 @@ from vv_agent.kernel._content import (
     _ExactKeyIntent,
 )
 from vv_agent.kernel._postgres import CLOCK
-from vv_agent.session._postgres_allocation_journal import JournalRole, PostgresAllocationJournal, PostgresObjectJournal
+from vv_agent.session._postgres_allocation_journal import (
+    JournalRole,
+    PostgresAllocationJournal,
+    PostgresObjectJournal,
+    _restore_journal_digest,
+)
 from vv_agent.session.s3_content import CiphertextTemporarilyUnavailable, S3CiphertextStore
 
 from .test_s3_reservation_adapter import _CIPHERTEXT, _Client, _pin
@@ -29,7 +35,7 @@ ETAG = '"marker"'
 
 
 @pytest.fixture
-def provisioned(database):
+def provisioned(database, request):
     import psycopg
     from psycopg import sql
     from psycopg.conninfo import make_conninfo
@@ -47,6 +53,7 @@ def provisioned(database):
             ("cleanup_a", JournalRole("cleanup", "tenant-a")),
             ("cleanup_b", JournalRole("cleanup", "tenant-b")),
         )
+        if not getattr(request, "param", False) or role.tenant_id in (None, OWNER.tenant_id)
     }
     outside_role = f"aj_outside_{token_hex(8)}"
     owner_role = f"aj_owner_{token_hex(8)}"
@@ -92,6 +99,111 @@ def provisioned(database):
 
 def _now(admin):
     return admin.execute(f"SELECT {CLOCK}").fetchone()[0]
+
+
+@pytest.mark.parametrize("provisioned", [True], indirect=True)
+def test_restore_journal_digest_tracks_reservations_claims_and_terminal_evidence(provisioned):
+    admin, identity, journals, _, _ = provisioned
+    tenant_id = OWNER.tenant_id
+    anonymous = journals[JournalRole("anonymous")]
+    binder, scope, keys, cleanup = (
+        journals[JournalRole(mode, tenant_id)] for mode in ("binder", "scope", "key-intent", "cleanup")
+    )
+    intent = _ExactKeyIntent("s1-exact-key-" + "a" * 64, OWNER.provider_instance_id, tenant_id, "child", "parent", "admission")
+    owner = replace(OWNER, key_id=intent.key_id)
+    pin = 2**63 - 1
+    allocation_id = bytes(32)
+    observed = set()
+
+    def observe_change():
+        digest = _restore_journal_digest(admin, identity=identity, tenant_id=tenant_id)
+        assert digest not in observed
+        observed.add(digest)
+        assert _restore_journal_digest(admin, identity=identity, tenant_id=tenant_id) == digest
+        return digest
+
+    initial = observe_change()
+    assert anonymous.reserve(allocation_id, pin_until_ms=pin)
+    observe_change()
+    reserved = keys.reserve_key_intent(intent, pin_until_ms=pin)
+    assert reserved is not None
+    observe_change()
+    allocating = keys.claim_key_allocation(reserved)
+    assert allocating is not None
+    observe_change()
+    assert binder.bind(allocation_id, owner, reservation_etag=ETAG)
+    observe_change()
+    allocation = scope.get(allocation_id)
+    assert allocation is not None
+    deletion = cleanup.claim_bound(allocation)
+    assert deletion is not None
+    observe_change()
+    confirmed = cleanup.confirm_bound_delete(deletion)
+    observe_change()
+    key_claim = cleanup.claim_key_intent(allocating, require_expired_pin=False)
+    assert key_claim is not None
+    observe_change()
+    retired = cleanup.record_key_retirement(key_claim, KeyDestroyOutcome(True, KeyDestroyStatus.DESTROYED, "receipt"))
+    assert retired is not None
+    observe_change()
+    assert cleanup.finish_reap(confirmed, remote_terminal=True)
+    observe_change()
+    assert cleanup.finish_key_intent(retired)
+    assert _restore_journal_digest(admin, identity=identity, tenant_id=tenant_id) == initial
+
+
+@pytest.mark.parametrize("provisioned", [True], indirect=True)
+def test_restore_journal_digest_cannot_mix_concurrent_component_states(provisioned, monkeypatch):
+    admin, identity, journals, _, _ = provisioned
+    tenant_id = OWNER.tenant_id
+    anonymous = journals[JournalRole("anonymous")]
+    keys = journals[JournalRole("key-intent", tenant_id)]
+    pin = _now(admin) + 60_000
+    intent = _ExactKeyIntent("s1-exact-key-" + "a" * 64, OWNER.provider_instance_id, tenant_id, "child", "parent", "admission")
+    reserved = keys.reserve_key_intent(intent, pin_until_ms=pin)
+    assert reserved is not None
+    original = _restore_journal_digest(admin, identity=identity, tenant_id=tenant_id)
+    query_rows = journal_module._query_rows
+    advanced = False
+
+    def advance_between_reads(connection, query, *args, **kwargs):
+        nonlocal advanced
+        rows = query_rows(connection, query, *args, **kwargs)
+        if connection is admin and query.endswith("ORDER BY allocation_id"):
+            assert admin.execute("SHOW transaction_read_only").fetchone() == ("on",)
+            assert anonymous.reserve(bytes(32), pin_until_ms=pin)
+            assert keys.claim_key_allocation(reserved) is not None
+            advanced = True
+        return rows
+
+    with monkeypatch.context() as patch:
+        patch.setattr(journal_module, "_query_rows", advance_between_reads)
+        assert _restore_journal_digest(admin, identity=identity, tenant_id=tenant_id) == original
+    assert advanced
+    assert _restore_journal_digest(admin, identity=identity, tenant_id=tenant_id) != original
+
+
+def test_restore_journal_digest_rejects_shared_journal_even_when_empty(provisioned):
+    admin, identity, _, _, _ = provisioned
+    with pytest.raises(ContentUnavailable, match="not dedicated"):
+        _restore_journal_digest(admin, identity=identity, tenant_id=OWNER.tenant_id)
+
+
+@pytest.mark.parametrize("provisioned", [True], indirect=True)
+def test_restore_journal_digest_requires_the_expected_binding_and_full_read_scope(provisioned):
+    import psycopg
+
+    admin, identity, _, logins, _ = provisioned
+    tenant_id = OWNER.tenant_id
+    with pytest.raises(ContentUnavailable, match="identity or policy"):
+        _restore_journal_digest(admin, identity=replace(identity, namespace="wrong"), tenant_id=tenant_id)
+    with admin.transaction(), pytest.raises(ContentUnavailable, match="idle host connection"):
+        _restore_journal_digest(admin, identity=identity, tenant_id=tenant_id)
+    with (
+        psycopg.connect(logins[JournalRole("scope", tenant_id)]) as limited,
+        pytest.raises(ContentUnavailable, match="evidence is unavailable"),
+    ):
+        _restore_journal_digest(limited, identity=identity, tenant_id=tenant_id)
 
 
 def _wait_for_row_lock(admin, query_pattern):

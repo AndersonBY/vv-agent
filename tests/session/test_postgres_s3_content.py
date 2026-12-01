@@ -14,7 +14,12 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from vv_agent.kernel._content import ContentCleanupUnavailable, ContentRef, ContentUnavailable, KeyUnavailable, Principal
 from vv_agent.kernel._content_runtime import SessionContentWriter
 from vv_agent.kernel._store import Conflict
-from vv_agent.session._postgres_allocation_journal import JournalRole, PostgresAllocationJournal, PostgresObjectJournal
+from vv_agent.session._postgres_allocation_journal import (
+    JournalRole,
+    PostgresAllocationJournal,
+    PostgresObjectJournal,
+    _restore_journal_digest,
+)
 from vv_agent.session._restore_generation import _RestoreEvidence, _RestoreGenerationRegister, _RestoreManifest
 from vv_agent.session._s3_transport import _S3TransportTimeout
 from vv_agent.session.content_runtime import SESSION_WORKSPACE, ContentRuntimeUnavailable
@@ -145,11 +150,13 @@ def object_primary(database, postgres_admin_dsn, rustfs, tmp_path, request):
                     register = _RestoreGenerationRegister(path, verifier=signing_key.public_key(), **scope)
                     register.provision()
                     target_id = owner._s3_publication_target_id()
+                    with psycopg.connect(journal_dsn, autocommit=True) as journal_admin:
+                        journal_digest = _restore_journal_digest(journal_admin, identity=identity, tenant_id=TENANT)
                     evidence = _RestoreEvidence(
-                        *(
-                            sha256(name).hexdigest()
-                            for name in (b"fixture-pg", b"fixture-journal", b"fixture-provider", b"fixture-object")
-                        )
+                        primary=sha256(b"fixture-pg").hexdigest(),
+                        journal=journal_digest,
+                        provider=sha256(b"fixture-provider").hexdigest(),
+                        objects=sha256(b"fixture-object").hexdigest(),
                     )
                     manifest = _RestoreManifest(
                         **scope, ticket=register.seal_ticket(), target_id=target_id, evidence=evidence, signature=b""

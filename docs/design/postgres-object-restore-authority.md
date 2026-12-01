@@ -107,6 +107,15 @@ all storage domains, a fence that includes every older external writer, and
 reconciliation of writes whose outcomes are unknown. The runtime checks the
 signed evidence digests against the host's observations under those constraints.
 
+The private PostgreSQL journal collector computes the journal component digest
+from an idle trusted host connection with complete table visibility. It checks
+the pinned journal binding and policies, rejects shared tenant journals, and
+reads all anonymous reservations, bindings, deletion claims and key intents in
+one read-only repeatable-read transaction. Terminal confirmations and receipts
+are included while their rows remain. Cleanup can remove those rows, so the
+digest attests to the observed snapshot and an independent authority still
+needs to retain lifecycle advances and hold the host restore fence.
+
 ## Acceptance
 
 - Independently advance only the journal after a lost object acknowledgement

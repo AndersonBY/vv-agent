@@ -18,6 +18,7 @@ from vv_agent.kernel._allocation_journal import (
     _require_id,
     _require_text,
 )
+from vv_agent.kernel._canonical_json import canonical_json_sha256
 from vv_agent.kernel._content import (
     _EXACT_KEY_ID_PREFIX,
     ContentCleanupUnavailable,
@@ -207,6 +208,87 @@ def _role_state(connection: Connection[Any], login: str) -> list[tuple[Any, ...]
         """,
         (_SCHEMA, _SCHEMA, login),
     )
+
+
+def _verify_journal_definition(connection: Connection[Any], identity: JournalIdentity) -> str:
+    definition = _query_rows(connection, _SECURITY_DEFINITION, (_SCHEMA,))
+    if not definition or _query_rows(
+        connection, f"SELECT revision,journal_id,database_id,namespace,security_definition FROM {_IDENTITY}"
+    ) != [(_VERSION, *astuple(identity), definition[0][0])]:
+        raise ContentUnavailable("allocation journal identity or policy does not match")
+    return definition[0][0]
+
+
+def _restore_journal_digest(connection: Connection[Any], *, identity: JournalIdentity, tenant_id: str) -> str:
+    """Read one dedicated journal snapshot for a host already holding its restore fence."""
+    from psycopg import Error
+    from psycopg.pq import TransactionStatus
+
+    _require_text(tenant_id)
+    if connection.info.transaction_status != TransactionStatus.IDLE:
+        raise ContentUnavailable("restore journal evidence requires an idle host connection")
+    required = {
+        role.marker(identity)
+        for role in (
+            JournalRole("anonymous"),
+            JournalRole("binder", tenant_id),
+            JournalRole("scope", tenant_id),
+            JournalRole("key-intent", tenant_id),
+        )
+    }
+    allowed = required | {JournalRole("cleanup", tenant_id).marker(identity)}
+    relations = (_TABLE, _KEY_TABLE)
+    try:
+        with connection.transaction():
+            connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            connection.execute("SET LOCAL search_path = pg_catalog")
+            connection.execute("SET LOCAL row_security = off")
+            definition = _verify_journal_definition(connection, identity)
+            if _query_rows(
+                connection,
+                "SELECT relrowsecurity,relforcerowsecurity FROM pg_class WHERE oid IN (%s::regclass,%s::regclass)",
+                relations,
+            ) != [(True, True), (True, True)]:
+                raise ContentUnavailable("restore journal row policies are unavailable")
+            markers = {
+                marker
+                for (marker,) in _query_rows(
+                    connection,
+                    """
+                    SELECT DISTINCT shobj_description(principal.role_id,'pg_authid')
+                    FROM pg_policy p CROSS JOIN LATERAL unnest(p.polroles) principal(role_id)
+                    WHERE p.polrelid IN (%s::regclass,%s::regclass)
+                    """,
+                    relations,
+                )
+            }
+            if not required <= markers <= allowed or _query_rows(
+                connection,
+                f"SELECT EXISTS(SELECT 1 FROM {_TABLE} WHERE tenant_id<>%s) "
+                f"OR EXISTS(SELECT 1 FROM {_KEY_TABLE} WHERE tenant_id<>%s)",
+                (tenant_id, tenant_id),
+            ) != [(False,)]:
+                raise ContentUnavailable("restore journal is not dedicated to this tenant")
+
+            allocations = _query_rows(connection, f"SELECT {_COLUMNS} FROM {_TABLE} ORDER BY allocation_id")
+            key_intents = _query_rows(
+                connection,
+                f'SELECT {_KEY_COLUMNS} FROM {_KEY_TABLE} ORDER BY provider_instance_id COLLATE "C",key_id COLLATE "C"',
+            )
+            # Pins are signed 64-bit SQL integers and can exceed the canonical JSON safe integer range.
+            return canonical_json_sha256(
+                [
+                    "vv-agent/S1/postgres-restore-journal/v1",
+                    _VERSION,
+                    astuple(identity),
+                    tenant_id,
+                    definition,
+                    [(allocation_id.hex(), state, str(pin), *fields) for allocation_id, state, pin, *fields in allocations],
+                    [(*owner, state, str(pin), evidence) for *owner, state, pin, evidence in key_intents],
+                ]
+            )
+    except (Error, ValueError):
+        raise ContentUnavailable("restore journal evidence is unavailable") from None
 
 
 def _install_role(connection: Connection[Any], login: str, role: JournalRole, identity: JournalIdentity) -> None:
@@ -408,11 +490,9 @@ class PostgresAllocationJournal:
                     """,
                     (_SCHEMA,),
                 )
-                definition = _query_rows(connection, _SECURITY_DEFINITION, (_SCHEMA,))
-                if flags != [(True, True, False)] or _query_rows(
-                    connection, f"SELECT revision,journal_id,database_id,namespace,security_definition FROM {_IDENTITY}"
-                ) != [(_VERSION, *astuple(self._identity), definition[0][0] if definition else None)]:
+                if flags != [(True, True, False)]:
                     raise ContentUnavailable("allocation journal identity or policy does not match")
+                _verify_journal_definition(connection, self._identity)
                 yield connection
                 body_completed = True
         except psycopg.Error as exc:
