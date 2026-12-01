@@ -12,6 +12,7 @@ from contextlib import AbstractContextManager, contextmanager
 from copy import copy
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
+from time import monotonic_ns
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from vv_agent.kernel._canonical_json import _stdlib_compatible, canonical_json_bytes, validate_sha256
@@ -2816,6 +2817,7 @@ class SQLStore:
         *,
         scope_root_session_id: str,
         bound_signer: Any | None,
+        transaction: SQLSessionTx,
         verifier: Any | None,
         allow_unsigned: bool,
         now: int,
@@ -2867,7 +2869,7 @@ class SQLStore:
             signature = sha256(message).digest()
         else:
             assert bound_signer is not None
-            signature = bound_signer.sign(message)
+            signature = transaction._sign(bound_signer, message)
         if not isinstance(signature, bytes) or not signature:
             raise LedgerIntegrityError("ledger signer returned an invalid tombstone signature")
         tombstone = replace(
@@ -2909,12 +2911,14 @@ class SQLStore:
         bound_signer: Any | None,
         verifier: Any | None,
         allow_unsigned: bool,
+        _outer_tx: SQLSessionTx | None = None,
     ) -> tuple[str, ...]:
         """Fence a forget scope and durably bind its pending tombstone."""
         self._require_configured_ledger("session forget")
         if actor.tenant_id != self.tenant_id:
             raise ContentBindingMismatch("deletion actor belongs to another tenant")
-        with self._transaction():
+        with SQLStore.atomic(self) as tx:
+            signing_tx = _outer_tx or tx
             scope = self._deletion_scope(session_id)
             if not scope:
                 raise Conflict("session not found in tenant")
@@ -2947,6 +2951,7 @@ class SQLStore:
                         actor,
                         scope_root_session_id=session_id,
                         bound_signer=bound_signer,
+                        transaction=signing_tx,
                         verifier=verifier,
                         allow_unsigned=allow_unsigned,
                         now=now,
@@ -2960,6 +2965,7 @@ class SQLStore:
                     actor,
                     scope_root_session_id=session_id,
                     bound_signer=bound_signer,
+                    transaction=signing_tx,
                     verifier=verifier,
                     allow_unsigned=allow_unsigned,
                     now=now,
@@ -3005,12 +3011,14 @@ class SQLStore:
         bound_signer: Any | None,
         verifier: Any | None,
         allow_unsigned: bool,
+        _outer_tx: SQLSessionTx | None = None,
     ) -> tuple[str, ...]:
         """Freeze root/descendants, persist pending tombstones, and start purge."""
         self._require_configured_ledger("session purge")
         if actor.tenant_id != self.tenant_id:
             raise ContentBindingMismatch("deletion actor belongs to another tenant")
-        with self._transaction():
+        with SQLStore.atomic(self) as tx:
+            signing_tx = _outer_tx or tx
             scope = self._deletion_scope(session_id)
             now = self._now()
             if not scope:
@@ -3038,6 +3046,7 @@ class SQLStore:
                     actor,
                     scope_root_session_id=session_id,
                     bound_signer=bound_signer,
+                    transaction=signing_tx,
                     verifier=verifier,
                     allow_unsigned=allow_unsigned,
                     now=now,
@@ -3179,6 +3188,15 @@ class SQLSessionTx:
             self._external_budget_expired = True
             raise KeyUnavailable("external persistence deadline expired")
 
+    def _sign(self, bound: Any, message: bytes) -> bytes:
+        bounded_sign = getattr(bound, "_sign_with_budget", None)
+        if callable(bounded_sign):
+            timeout_ns = getattr(bound, "_persistence_timeout_ns", None)
+            if self._persistence_deadline is None and timeout_ns is not None:
+                self._bind_persistence_deadline(monotonic_ns() + timeout_ns, monotonic_ns)
+            return bounded_sign(message, self._external_call_budget)
+        return bound.sign(message)
+
     def _active(self) -> None:
         if self.store._transaction_id() != self.transaction_id:
             raise RuntimeError("SessionTx must be used within its original caller transaction")
@@ -3319,7 +3337,7 @@ class SQLSessionTx:
     def _checkpoint(self, bound: Any, *, session_id: str, seq: int, chain_digest: str, now: int) -> None:
         key_id = bound.key_id
         message = _checkpoint_message(self.store.tenant_id, session_id, seq, chain_digest, key_id, now)
-        signature = bound.sign(message)
+        signature = self._sign(bound, message)
         if not isinstance(signature, bytes) or not signature:
             raise LedgerIntegrityError("ledger signer returned an invalid signature")
         verifier = self.store._input_admission_policy()[2]
@@ -3513,7 +3531,7 @@ class SQLSessionTx:
                     key_id,
                     now,
                 )
-                signature = bound.sign(message)
+                signature = self._sign(bound, message)
                 if not isinstance(signature, bytes) or not signature:
                     raise InputAdmissionProofError("ledger signer returned an invalid signature")
                 if not signer.verify(key_id, message, signature):
@@ -3634,7 +3652,7 @@ class SQLSessionTx:
                             key_id,
                             now,
                         )
-                        signature = bound.sign(message)
+                        signature = self._sign(bound, message)
                         if not isinstance(signature, bytes) or not signature or not signer.verify(key_id, message, signature):
                             raise InputAdmissionProofError("ledger signer returned an invalid input signature")
                         signed_ms = now

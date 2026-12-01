@@ -25,6 +25,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+aliyun-kms = ["alibabacloud-kms20160120>=3.3.2,<4"]
 postgres = ["psycopg[binary]>=3.2"]
 s3 = ["boto3>=1.35"]
 

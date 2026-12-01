@@ -19,6 +19,7 @@ from vv_agent.kernel._sql import (
     _PROOF_UINT,
     LedgerIntegrityError,
 )
+from vv_agent.session._aliyun_kms_ledger import aliyun_kms_ledger_signer as aliyun_kms_ledger_signer
 
 _VERIFIED_SIGNATURE_LIMIT = 1024
 

@@ -707,12 +707,44 @@ configuration outside the session database. Pass public keys needed to read
 existing proofs as `retired_keys`. Rotate by configuring each connection with
 a new signer, retaining the old public key under its original identifier.
 
+For Aliyun KMS, install the `vv-agent[aliyun-kms]` extra. Pass an Alibaba SDK
+`Config` from trusted host configuration to `aliyun_kms_ledger_signer` and
+configure the resulting signer on each SQL connection.
+
+```python
+from vv_agent.session.ledger import aliyun_kms_ledger_signer
+
+signer = aliyun_kms_ledger_signer(
+    kms_config,
+    key_id=cmk_id,
+    key_version_id=version_id,
+    retired_keys=retained_rsa_keys,
+)
+store.configure_input_admission(signer)
+```
+
+The factory fetches the active public key over HTTPS. Give it exact key and
+version IDs for an RSA-2048 or RSA-3072 signing key. Retain the old public key
+under its original ledger ID at each rotation. Reads verify locally with this
+key set. The configured signing connection makes bounded KMS requests with SDK
+retries disabled and checks the returned version and signature before commit.
+Run these synchronous store writes on a worker thread when hosting them from an
+async application. `timeout_ms` bounds initial key retrieval and the fallback
+signing budget for SQL transactions without an existing deadline. The signing
+budget reserves 250 ms for commit.
+
 ### CLI verification
 
-For a signed local SQLite ledger, supply the trusted Ed25519 public key for
-each signing key ID used by the target scope. Use PEM SubjectPublicKeyInfo and
-repeat `--public-key` for keys retained after rotation. Signature verification
-uses the retained ledger and admission proofs. The CLI takes public keys only.
+For a signed SQLite ledger, supply a trusted public key for each signing key ID
+used by the target scope. Use PEM SubjectPublicKeyInfo and repeat `--public-key`
+for keys retained after rotation. Signature verification uses the retained ledger
+and admission proofs. The CLI takes public keys only.
+
+For Aliyun KMS RSA ledger proofs, retain each RSA-2048 or RSA-3072 public PEM
+under the exact ledger identity `aliyun-kms-rsa-v1/<KeyId>/<KeyVersionId>`. The CLI
+verifies `RSA_PKCS1_SHA_256` signatures offline and accepts these keys alongside
+Ed25519 PEMs.
+
 An explicitly selected forgotten session also verifies its complete tombstone
 without loading a content key.
 

@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, NoReturn
 
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
 from cryptography.hazmat.primitives.serialization import load_pem_public_key
 
 from vv_agent import Agent, RunConfig
@@ -27,11 +28,12 @@ from vv_agent.app_server.schema import generate_json_schema, generate_typescript
 from vv_agent.config import ConfigError, ResolvedModelConfig
 from vv_agent.events import DiagnosticEvent, RunEvent
 from vv_agent.kernel._content import ContentBindingMismatch
-from vv_agent.kernel._sql import InputAdmissionProofError, LedgerIntegrityError, SessionNotLive
+from vv_agent.kernel._sql import InputAdmissionProofError, LedgerIntegrityError, LedgerSigner, SessionNotLive
 from vv_agent.kernel._store import DEFAULT_TENANT_ID, Conflict
 from vv_agent.model import ModelRef, VvLlmModelProvider
 from vv_agent.model_settings import ModelSettings
 from vv_agent.prompt import build_system_prompt_bundle
+from vv_agent.session._aliyun_kms_ledger import _AliyunKmsLedgerVerifier, _is_aliyun_ledger_key_id, _supports_public_key
 from vv_agent.session.ledger import Ed25519LedgerVerifier
 from vv_agent.session.sqlite import SQLiteStore
 from vv_agent.session.surfaces import _read_snapshot
@@ -158,19 +160,39 @@ def _parse_ledger_public_key(value: str) -> tuple[str, Path]:
     return key_id, Path(path)
 
 
-def _load_ledger_verifier(public_key_paths: dict[str, Path]) -> Ed25519LedgerVerifier:
-    keys = {}
+class _OfflineLedgerVerifier:
+    def __init__(self, verifiers: tuple[LedgerSigner, ...]) -> None:
+        self._verifiers = verifiers
+
+    def bind_key(self) -> NoReturn:
+        raise LedgerIntegrityError("public-key ledger verification cannot sign")
+
+    def verify(self, key_id: str, message: bytes, signature: bytes) -> bool:
+        return any(verifier.verify(key_id, message, signature) for verifier in self._verifiers)
+
+
+def _load_ledger_verifier(public_key_paths: dict[str, Path]) -> LedgerSigner:
+    local_keys: dict[str, Ed25519PublicKey] = {}
+    aliyun_keys: dict[str, RSAPublicKey] = {}
     for key_id, path in public_key_paths.items():
         try:
             if not path.is_file():
                 raise OSError("not a file")
             key = load_pem_public_key(path.read_bytes())
         except (OSError, ValueError, UnsupportedAlgorithm):
-            raise _LedgerPublicKeyError("could not read an Ed25519 public key from the supplied PEM file") from None
-        if not isinstance(key, Ed25519PublicKey):
-            raise _LedgerPublicKeyError("supplied public key must be Ed25519")
-        keys[key_id] = key
-    return Ed25519LedgerVerifier(keys)
+            raise _LedgerPublicKeyError("could not read a public key from the supplied PEM file") from None
+        if isinstance(key, Ed25519PublicKey):
+            local_keys[key_id] = key
+        elif isinstance(key, RSAPublicKey) and _is_aliyun_ledger_key_id(key_id) and _supports_public_key(key):
+            aliyun_keys[key_id] = key
+        else:
+            raise _LedgerPublicKeyError("supplied public key must be Ed25519 or RSA with an explicit Aliyun KMS key version")
+    verifiers: list[LedgerSigner] = []
+    if local_keys:
+        verifiers.append(Ed25519LedgerVerifier(local_keys))
+    if aliyun_keys:
+        verifiers.append(_AliyunKmsLedgerVerifier(aliyun_keys))
+    return _OfflineLedgerVerifier(tuple(verifiers))
 
 
 def _build_app_server_parser() -> _AppServerArgumentParser:
@@ -334,7 +356,7 @@ def _build_ledger_verify_parser() -> _LedgerArgumentParser:
         action="append",
         type=_parse_ledger_public_key,
         metavar="KEY_ID=PEM_PATH",
-        help="Trusted Ed25519 public key in PEM format. Repeat for retained key IDs.",
+        help="Trusted Ed25519 or versioned Aliyun KMS RSA public key in PEM format. Repeat for retained key IDs.",
     )
     return parser
 

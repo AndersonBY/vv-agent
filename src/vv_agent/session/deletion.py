@@ -418,10 +418,17 @@ class SessionDeletionStore:
                 clock_ns=clock,
                 check_activation=check_activation,
                 reserve_publication=lambda: reserve_publication(operation_id),
-            ):
+            ) as (tx, _):
                 require_root()
                 begin = scoped.begin_forget if operation == "forget" else scoped.begin_purge
-                begin(session_id, actor, bound_signer=authority.bound, verifier=authority.verifier, allow_unsigned=False)
+                begin(
+                    session_id,
+                    actor,
+                    bound_signer=authority.bound,
+                    verifier=authority.verifier,
+                    allow_unsigned=False,
+                    _outer_tx=tx,
+                )
 
         def reserve_exact_retirement() -> Callable[[], None]:
             return reserve_retirement(session_id, key_id, tombstone.signature)
