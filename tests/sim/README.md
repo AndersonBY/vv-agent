@@ -36,14 +36,14 @@ uv run pytest tests/sim/test_import_boundary.py -q -s
 ```
 
 The unqualified CLI and full smoke gate run 1,000 seeds. The full smoke gate
-requires 20 workers, every registered scenario and invariants I1–I11.
-Local timing defaults to `VV_AGENT_SIM_TIMING=enforce`, which requires a full
-campaign to finish in under 60 seconds. For a development sample, use
-`VV_AGENT_SIM_SEEDS` below 1,000 or pass `--seeds` to the CLI.
-`VV_AGENT_SIM_WORKERS` selects sample workers. The CLI uses `--workers` and
-`--workers 1` runs serially. On Linux and WSL, SQLite uses a warmed `fork` pool
-when the parent has no live worker threads or SQLite connections. Other
-platforms, PostgreSQL, and unsafe parents use `spawn`.
+requires every registered scenario and invariants I1–I11.
+Local timing defaults to `VV_AGENT_SIM_TIMING=enforce`, which requires 1,000
+seeds to finish in under 60 seconds. Use 20 workers on the reference host.
+For a development sample, set `VV_AGENT_SIM_SEEDS` below 1,000 or pass `--seeds`
+to the CLI. `VV_AGENT_SIM_WORKERS` selects smoke workers. The CLI uses
+`--workers` and `--workers 1` runs serially. On Linux and WSL, SQLite uses a
+warmed `fork` pool when the parent has no live worker threads or SQLite
+connections. Other platforms, PostgreSQL, and unsafe parents use `spawn`.
 
 The smoke gate uses `TMPDIR=/dev/shm` so its real SQLite files and WAL live in
 tmpfs. The coordinator keeps at most `2 * workers` futures in flight.
@@ -62,9 +62,10 @@ TMPDIR=/dev/shm VV_AGENT_SIM_SEEDS=1000 VV_AGENT_SIM_WORKERS=20 \
   timeout 90s uv run --no-sync pytest tests/sim -k simulation_smoke -q -s
 ```
 
-GitHub Actions uses `VV_AGENT_SIM_TIMING=report` for the same full workload.
-The step summary records campaign time and the command has a 300-second
-watchdog. Campaign errors or missing coverage fail the step.
+The GitHub Actions conformance and release jobs use `VV_AGENT_SIM_TIMING=report`
+for exactly 1,000 seeds with 20 workers. Report mode requires GitHub Actions and
+a step summary. The summary records campaign time and the command has a
+300-second watchdog. Campaign errors or missing coverage fail the step.
 
 Independent seeds use standard-library processes with a guarded, warmed `fork` start
 method on Linux and a `spawn` fallback elsewhere. Each world stays single-threaded.

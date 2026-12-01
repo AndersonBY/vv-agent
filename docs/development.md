@@ -120,12 +120,14 @@ uv run python scripts/session_simulation.py --seeds 5 --workers 2
 uv run pytest tests/sim/test_mutations.py -k sqlite -q
 ```
 
-The full smoke gate runs 1,000 independent SQLite-file seeds with 20 workers
-and requires all registered scenarios and invariants I1–I11. Local acceptance
+The reference smoke command runs 1,000 independent SQLite-file seeds with 20
+workers and requires all registered scenarios and invariants I1–I11. Local acceptance
 requires campaign time below 60 seconds, including process startup, tokenizer
-initialization and process shutdown. GitHub Actions PR and release jobs use
-`VV_AGENT_SIM_TIMING=report`, record elapsed time in the step summary and
-allow up to 300 seconds for the smoke command. Each world uses one thread.
+initialization and process shutdown. GitHub Actions conformance and release jobs
+run exactly 1,000 seeds with 20 workers in `VV_AGENT_SIM_TIMING=report` mode.
+This mode requires GitHub Actions and a step summary, records campaign time and
+keeps the coverage checks. The smoke command has a 300-second watchdog.
+Each world uses one thread.
 On Linux and WSL, the simulator uses a warmed `fork` pool when the parent is
 single-threaded and has no open SQLite connection. It falls back to `spawn`
 elsewhere and keeps at most `2 * workers` jobs in flight.
