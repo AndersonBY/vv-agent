@@ -204,7 +204,7 @@ def spawn_worker(database, **kwargs):
 
 
 def receive(pipe, expected, timeout=12):
-    assert pipe.poll(timeout), f"worker never reached {expected}"
+    assert pipe.poll(timeout), f"worker never reached {expected} within {timeout}s"
     kind, value = pipe.recv()
     if kind == "error":
         pytest.fail(value)
@@ -310,20 +310,24 @@ def test_parked_job_survives_kill_with_same_handle(store, database):
 
 @pytest.mark.parametrize("cooperative", [True, False])
 @pytest.mark.persistent_store
-def test_heartbeat_cancels_blocked_tool_under_two_seconds(store, database, cooperative):
+def test_heartbeat_cancels_blocked_tool_under_two_seconds(store, database, cooperative, record_property, *, readiness_timeout=12):
     start(store)
+    spawning = time.monotonic()
     proc, pipe = spawn_worker(database, long_tool="cooperative" if cooperative else "unstoppable", two_tools=True)
     try:
-        receive(pipe, "tool_running")
+        receive(pipe, "tool_running", readiness_timeout)
+        record_property("tool_readiness_wait_s", time.monotonic() - spawning)
         before = time.monotonic()
         push_item(
             store,
             helper_item("cancel", "control", actor=principal("test"), action="cancel", target_turn_id="s/turn/initial"),
         )
         observed = receive(pipe, "token", 2)
+        record_property("cancel_latency_s", observed - before)
         assert observed - before <= 2
         receive(pipe, "done")
         proc.join(5)
+        assert proc.exitcode == 0
         assert records_of(store, "turn_ended")[0].payload["status"] == "cancelled"
         starts = records_of(store, "op_started")
         assert len(starts) == 2  # one model, one tool; B and the next model never dispatch
@@ -334,6 +338,7 @@ def test_heartbeat_cancels_blocked_tool_under_two_seconds(store, database, coope
     finally:
         if proc.is_alive():
             kill(proc, pipe, database)
+        pipe.close()
 
 
 @pytest.mark.persistent_store
@@ -357,19 +362,24 @@ def test_acceptance_before_park_commit_recovers_from_durable_evidence(store, dat
 
 @pytest.mark.parametrize("idempotent", [False, True])
 @pytest.mark.persistent_store
-def test_zombie_after_admission_is_fenced_but_external_call_can_still_happen(store, database, idempotent):
+def test_zombie_after_admission_is_fenced_but_external_call_can_still_happen(
+    store, database, idempotent, record_property, *, readiness_timeout=12
+):
     provider = ControlledProvider(database, idempotent=idempotent)
     provider.install()
     start(store)
+    spawning = time.monotonic()
     proc, pipe = spawn_worker(database, stop_point="before_external_call", stop_tool=True, idempotent=idempotent)
     try:
-        receive(pipe, "barrier")
+        receive(pipe, "barrier", readiness_timeout)
+        record_property("barrier_readiness_wait_s", time.monotonic() - spawning)
         # Acquire the row first: SIGSTOP must never freeze a heartbeat holding its lock.
         with store.atomic():
             store._lock("s")
             os.kill(proc.pid, signal.SIGSTOP)
             assert os.WIFSTOPPED(os.waitpid(proc.pid, os.WUNTRACED)[1])
             store.connection.execute("UPDATE sk_session SET lease_until_ms=0 WHERE session_id='s'")
+        recovering = time.monotonic()
         drive(
             store,
             "s",
@@ -377,12 +387,16 @@ def test_zombie_after_admission_is_fenced_but_external_call_can_still_happen(sto
                 database, [LLMResponse("done")], [effect_tool(idempotent=idempotent)], providers={"effect": provider}
             ),
         )
+        record_property("replacement_drive_s", time.monotonic() - recovering)
         before = len(read_state(store, "s")[1])
         assert provider.counts()[0] == int(idempotent)
         pipe.send("continue")
+        resuming = time.monotonic()
         os.kill(proc.pid, signal.SIGCONT)
         receive(pipe, "fenced")
+        record_property("zombie_fence_latency_s", time.monotonic() - resuming)
         proc.join(5)
+        assert proc.exitcode == 0
         assert len(read_state(store, "s")[1]) == before
         assert provider.counts() == (2 if idempotent else 1, 1)
         assert len(records_of(store, "op_unknown")) == 1
@@ -390,6 +404,7 @@ def test_zombie_after_admission_is_fenced_but_external_call_can_still_happen(sto
         if proc.is_alive():
             os.kill(proc.pid, signal.SIGCONT)
             kill(proc, pipe, database)
+        pipe.close()
 
 
 @pytest.mark.parametrize("when", ["before_unknown", "after_unknown", "after_consumed", "after_terminal"])
