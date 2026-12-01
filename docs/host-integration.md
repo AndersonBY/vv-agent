@@ -811,10 +811,16 @@ publishes no locator. The journal retains the original allocation for reconcilia
 The private SQLite allocation journal uses version 5. Version 4 sidecars require
 a fresh development installation. An old bound row carries no PUT confirmation.
 
-Managed local workers can drive root sessions. Child admission in
-this configuration rejects before reserving a child key or uploading child
-ciphertext. Existing inline sessions still read their SQL ciphertext. An
-uncertain upload can leave a journal entry after a primary rollback.
+Managed local workers can drive root sessions. After a process exits, a
+replacement host worker can open the same current installation with the
+original key authority, supply a compatible trusted runtime, and resume a root
+through `session.kernel.drive` after the lease expires. It reuses a committed
+model receipt from the bucket to complete the original turn. See the
+[process handoff test](../tests/session/test_sqlite_s3_worker_handoff.py).
+
+Child admission in this configuration rejects before reserving a child key or
+uploading child ciphertext. Existing inline sessions still read their SQL
+ciphertext. An uncertain upload can leave a journal entry after a primary rollback.
 `collect_unbound_s3_reservations(limit=..., after=...)` raises
 `ContentCleanupUnavailable` and preserves the journal and object. A historical
 journal can show an expired unbound reservation while the current journal has
