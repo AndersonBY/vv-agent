@@ -973,6 +973,11 @@ The full-image checkpoint is an isolated experimental implementation. A
 changing transaction serializes and hashes its staged image. It can reuse the
 last verified image digest when the connection's SQLite data version and change
 count are unchanged, and reuse the staged digest after a confirmed commit.
+The checkpoint verifies the serialized page size, page count, matching header
+change counters and SQLite writer version. It normalizes the two counter fields
+and writer version, which SQLite can update during a WAL commit. On reopen, the
+issuer upgrades an earlier raw-image checkpoint only when the exact image
+matches the digest authorized by its recorded commit state.
 An intervening write on another connection triggers another full-image check.
 The cost grows with the SQLite image and warrants separate evaluation at the
 intended workload.

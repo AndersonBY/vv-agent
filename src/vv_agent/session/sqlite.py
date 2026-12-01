@@ -33,6 +33,31 @@ class _PrimaryImageCache:
     snapshot: tuple[tuple[int, int], bytes] | None = None
 
 
+def _primary_image_digest(image: bytes) -> bytes:
+    data = memoryview(image)
+    page_size = int.from_bytes(data[16:18], "big")
+    if page_size == 1:
+        page_size = 65536
+    if (
+        data[:16] != b"SQLite format 3\x00"
+        or page_size < 512
+        or page_size > 65536
+        or page_size & (page_size - 1)
+        or len(data) < page_size
+        or int.from_bytes(data[28:32], "big") * page_size != len(data)
+        or data[24:28] != data[92:96]
+        or not 3_007_000 <= int.from_bytes(data[96:100], "big") < 4_000_000
+    ):
+        raise ContentUnavailable("external content current SQLite image header is invalid")
+    # A WAL commit that updates page 1 can write both counters and the library version.
+    digest = sha256(data[:24])
+    digest.update(b"\x00" * 4)
+    digest.update(data[28:92])
+    digest.update(b"\x00" * 8)
+    digest.update(data[100:])
+    return digest.digest()
+
+
 class SQLiteStore(CoreSQLiteStore, SQLStore):
     def __init__(
         self,
@@ -53,7 +78,7 @@ class SQLiteStore(CoreSQLiteStore, SQLStore):
         )
 
     def _primary_digest(self) -> bytes:
-        return sha256(self.connection.serialize()).digest()
+        return _primary_image_digest(self.connection.serialize())
 
     def _primary_image_stamp(self) -> tuple[int, int]:
         (version,) = self.connection.execute("PRAGMA data_version").fetchone()
@@ -228,8 +253,13 @@ class SQLiteStore(CoreSQLiteStore, SQLStore):
             if provision:
                 store._provision_object_content(lambda database_id: objects.verify_installation(database_id, key_provider))
             if issuer is not None and issuer.policy_managed:
-                initial = store._current_primary_digest(store._primary_image_stamp())
-                with issuer.activate_primary(Path(path), initial, provision=provision):
+                stamp = store._primary_image_stamp()
+                image = store.connection.serialize()
+                initial = _primary_image_digest(image)
+                historical = None if provision else sha256(image).digest()
+                del image
+                store._primary_image.snapshot = (stamp, initial)
+                with issuer.activate_primary(Path(path), initial, provision=provision, historical_digest=historical):
                     store._current_issuer = issuer
                     bind_content_runtime(store, key_provider=key_provider, cipher=AESGCMCipher(), _object_content=objects)
                     yield store

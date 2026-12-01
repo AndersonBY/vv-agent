@@ -159,7 +159,7 @@ class _SQLiteAllocationIssuer:
         return canonical_json_bytes([str(canonical), str(file.st_dev), str(file.st_ino)]).decode()
 
     @contextmanager
-    def activate_primary(self, path: Path, digest: bytes, *, provision: bool) -> Iterator[None]:
+    def activate_primary(self, path: Path, digest: bytes, *, provision: bool, historical_digest: bytes | None) -> Iterator[None]:
         """Hold the issuer's exclusive live target through all primary transactions."""
         if self._policy is None:
             yield
@@ -182,7 +182,7 @@ class _SQLiteAllocationIssuer:
                         "INSERT INTO current_primary(target,current_digest,singleton) VALUES (?,?,1)", (target, digest)
                     )
                 else:
-                    self._require_primary(connection, target, digest)
+                    self._require_primary(connection, target, digest, historical_digest=historical_digest)
             self._active_primary = target
             file = os.fstat(descriptor)
             self._active_file = (file.st_dev, file.st_ino)
@@ -194,13 +194,16 @@ class _SQLiteAllocationIssuer:
                 os.close(descriptor)
 
     @staticmethod
-    def _require_primary(connection: sqlite3.Connection, target: str, digest: bytes) -> None:
+    def _require_primary(
+        connection: sqlite3.Connection, target: str, digest: bytes, *, historical_digest: bytes | None = None
+    ) -> None:
         row = connection.execute("SELECT target,current_digest,prepared_digest,commit_dispatched FROM current_primary").fetchone()
         if row == (target, digest, None, 0):
             return
         if row is not None and row[0] == target:
             _, current, prepared, dispatched = row
-            if (not dispatched and current == digest) or (dispatched and prepared == digest):
+            expected = prepared if dispatched else current
+            if expected == digest or (historical_digest is not None and expected == historical_digest):
                 connection.execute(
                     "UPDATE current_primary SET current_digest=?,prepared_digest=NULL,commit_dispatched=0", (digest,)
                 )

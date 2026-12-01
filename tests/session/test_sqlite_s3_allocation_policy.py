@@ -7,6 +7,7 @@ import sqlite3
 from collections import Counter
 from contextlib import closing, contextmanager
 from functools import partial
+from hashlib import sha256
 from pathlib import Path
 from time import monotonic_ns
 from uuid import uuid4
@@ -27,7 +28,7 @@ from vv_agent.session.deletion import SessionDeletionStore
 from vv_agent.session.ledger import Ed25519LedgerSigner
 from vv_agent.session.records import InboxItem
 from vv_agent.session.s3_content import CiphertextTemporarilyUnavailable, S3CiphertextStore, S3ProcessTransport
-from vv_agent.session.sqlite import SQLiteContentStore, SQLiteStore
+from vv_agent.session.sqlite import SQLiteContentStore, SQLiteStore, _primary_image_digest
 from vv_agent.session.surfaces import SessionDriver
 
 from .test_postgres_s3_content import _client
@@ -258,6 +259,98 @@ def test_current_primary_reopens_after_lost_checkpoint_settlement(enrolled_bucke
         restarted.push("root", InboxItem("later", "user", {"content": "continued after restart"}))
         with closing(sqlite3.connect(issuer_path)) as authority:
             assert authority.execute("SELECT prepared_digest FROM current_primary").fetchone() == (None,)
+
+
+def test_primary_image_digest_keeps_page_geometry_schema_and_content(tmp_path):
+    with closing(sqlite3.connect(tmp_path / "primary.sqlite")) as connection:
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("CREATE TABLE events(payload BLOB)")
+        connection.execute("INSERT INTO events VALUES (zeroblob(8192))")
+        image = connection.serialize()
+    digest = _primary_image_digest(image)
+    changed = bytearray(image)
+    counter = (int.from_bytes(changed[24:28], "big") + 1) % (1 << 32)
+    changed[24:28] = changed[92:96] = counter.to_bytes(4, "big")
+    changed[96:100] = (3_037_002).to_bytes(4, "big")
+    assert _primary_image_digest(bytes(changed)) == digest
+
+    for offset in (40, len(image) - 1):
+        changed = bytearray(image)
+        changed[offset] ^= 1
+        assert _primary_image_digest(bytes(changed)) != digest
+    for offset in (17, 27, 31, 95):
+        changed = bytearray(image)
+        changed[offset] ^= 1
+        with pytest.raises(ContentUnavailable, match="SQLite image header is invalid"):
+            _primary_image_digest(bytes(changed))
+    changed = bytearray(image)
+    changed[96:100] = b"\x00" * 4
+    with pytest.raises(ContentUnavailable, match="SQLite image header is invalid"):
+        _primary_image_digest(bytes(changed))
+
+
+def test_enrolled_primary_checkpoint_accepts_page_growth_on_other_connections(enrolled_bucket):
+    open_store, issuer_path, _, _ = enrolled_bucket
+    with open_store(provision=True) as (store, driver, _, _):
+        driver.create("root", "/outside")
+        lease = store.acquire("root", owner="growth", ttl_ms=60_000)
+        assert lease is not None
+        pages = store._one("PRAGMA page_count")[0]
+        with store.atomic():
+            store._rows("CREATE TABLE host_payload(value BLOB)")
+            store._rows("INSERT INTO host_payload VALUES (zeroblob(65536))")
+        assert store._one("PRAGMA page_count")[0] > pages
+        with store.heartbeat_store() as heartbeat:
+            renewed = heartbeat.renew(lease, ttl_ms=60_000).lease
+            assert renewed.owner == lease.owner and renewed.epoch == lease.epoch
+        open_worker = store.drive_store_factory()
+        with open_worker() as worker, worker.atomic():
+            assert worker._one("SELECT length(value) FROM host_payload") == (65536,)
+        assert store.release(renewed)
+    with open_store() as (store, _, _, _), closing(sqlite3.connect(issuer_path)) as authority:
+        assert authority.execute("SELECT current_digest,prepared_digest,commit_dispatched FROM current_primary").fetchone() == (
+            store._primary_digest(),
+            None,
+            0,
+        )
+
+
+@pytest.mark.parametrize("state", ["current", "confirmed", "ambiguous"])
+def test_enrolled_primary_upgrades_only_verified_historical_checkpoints(enrolled_bucket, state):
+    open_store, issuer_path, _, _ = enrolled_bucket
+    with open_store(provision=True) as (store, driver, _, _):
+        driver.create("root", "/outside")
+        path = store.path
+    with closing(sqlite3.connect(path)) as original:
+        image = original.serialize()
+    historical = sha256(image).digest()
+    current = _primary_image_digest(image)
+    assert historical != current
+    other = sha256(b"an unverified primary image").digest()
+    row = {
+        "current": (historical, None, 0),
+        "confirmed": (other, historical, 1),
+        "ambiguous": (historical, other, 1),
+    }[state]
+    with closing(sqlite3.connect(issuer_path, autocommit=True)) as authority:
+        authority.execute("UPDATE current_primary SET current_digest=?,prepared_digest=?,commit_dispatched=?", row)
+        if state == "ambiguous":
+            with pytest.raises(ContentUnavailable, match="checkpoint does not match"), open_store():
+                pytest.fail("an unconfirmed historical dispatch reopened")
+            assert (
+                authority.execute("SELECT current_digest,prepared_digest,commit_dispatched FROM current_primary").fetchone()
+                == row
+            )
+            return
+        with open_store() as (reopened, _, _, _):
+            assert reopened.list_sessions() == ("root",)
+            assert authority.execute(
+                "SELECT current_digest,prepared_digest,commit_dispatched FROM current_primary"
+            ).fetchone() == (current, None, 0)
+    with closing(sqlite3.connect(path, autocommit=True)) as stale:
+        stale.execute("UPDATE sk_session SET drive_retry_at_ms=12345 WHERE session_id='root'")
+    with pytest.raises(ContentUnavailable, match="checkpoint does not match"), open_store():
+        pytest.fail("a primary changed outside the issuer reopened")
 
 
 @pytest.mark.parametrize("cut", ["grant", "prepare", "dispatch"])
