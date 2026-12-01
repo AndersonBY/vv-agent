@@ -324,8 +324,22 @@ def test_descendant_oracle_detects_missing_second_generation_cancel(sim_database
 
     monkeypatch.setattr(_child_store, "cancel_children", omit_grandchild)
     with SimWorld(sim_database, seed=17) as world:
+        if isinstance(sim_database, str):
+            provider = world.connection("provider")
+            provider_rows = provider._rows
+
+            def slow_provider_setup(query, params=()):
+                if query.startswith("CREATE TABLE sim_effect "):
+                    provider_rows("SELECT pg_sleep(0.15)")
+                return provider_rows(query, params)
+
+            monkeypatch.setattr(provider, "_rows", slow_provider_setup)
         with pytest.raises(InvariantViolation, match="I7: cancellation did not propagate to grandchild"):
             run_scenario(world, "cancel_descendants")
+        if isinstance(sim_database, str):
+            assert world.connection("provider")._one(
+                "SELECT current_setting('statement_timeout'),current_setting('lock_timeout')"
+            ) == ("100ms", "10ms")
         assert read_logical_state(world, "child")[0].active_turn_id is None
         assert read_logical_state(world, "grandchild")[0].active_turn_id == "grandchild/turn/start"
 
