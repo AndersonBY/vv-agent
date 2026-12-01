@@ -100,7 +100,7 @@ def export_session(
         "_one",
         "_rows",
         "_stored",
-        "_stored_input",
+        "_snapshot_inbox",
         "_tombstone",
         "_verified_records",
         "_chain_anchor",
@@ -155,13 +155,7 @@ def export_session(
         if len(stored_rows) != head_seq or len(chains) != head_seq or head_seq < 1:
             raise InvalidExport("export requires a complete non-empty session ledger")
 
-        inbox_rows = store._rows(
-            "SELECT body,input_seq,received_ms,consumed_seq,digest,admission_key_id,"
-            "admission_signature,admission_signed_ms FROM sk_inbox "
-            "WHERE tenant_id=%s AND session_id=%s ORDER BY input_seq",
-            (tenant_id, session_id),
-        )
-        inboxes = tuple(store._stored_input(session_id, row, verifier=verifier, signed=signed) for row in inbox_rows)
+        inboxes = store._snapshot_inbox(session_id, verifier=verifier, signed=signed)
         if len(inboxes) != inbox_seq:
             raise InvalidExport("export inbox snapshot does not match the captured head")
 

@@ -21,6 +21,7 @@ from vv_agent.kernel._sql import (
     SQLStore,
     UnsupportedFeatureLevel,
 )
+from vv_agent.session.export import export_session
 from vv_agent.session.ledger import Ed25519LedgerSigner
 from vv_agent.session.records import SessionSpec
 from vv_agent.session.sqlite import SQLiteContentStore, SQLiteStore
@@ -97,6 +98,8 @@ def test_verify_ledger_rejects_input_sql_identity_mismatch(store, column, value)
     store._rows(f"UPDATE sk_inbox SET {column}=%s WHERE session_id=%s", (value, "s"))
     with pytest.raises(InputAdmissionProofError, match="SQL identity does not match its body at input_seq 1"):
         store.verify_ledger("s")
+    with pytest.raises(InputAdmissionProofError, match="SQL identity does not match its body at input_seq 1"):
+        export_session(store, "s")
 
 
 @pytest.mark.parametrize("repair_digest", [False, True])

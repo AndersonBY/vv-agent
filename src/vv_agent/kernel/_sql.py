@@ -297,6 +297,12 @@ def _copy_input_item(item: InboxItem) -> InboxItem:
     )
 
 
+def _verify_inbox_identity(row: tuple[Any, ...], stored: StoredInput) -> StoredInput:
+    if row[8:] != (stored.item.input_id, stored.item.kind):
+        raise InputAdmissionProofError(f"stored input SQL identity does not match its body at input_seq {stored.input_seq}")
+    return stored
+
+
 def _require_expected_head(
     expected_head: SessionHead | tuple[int, str] | None,
     *,
@@ -1714,6 +1720,20 @@ class SQLStore:
                 raise InputAdmissionProofError(f"signed input admission signature is invalid at input_seq {seq}")
         return StoredInput(item, seq, received, consumed)
 
+    def _snapshot_inbox(
+        self, session_id: str, *, verifier: Any = _CONFIGURED_VERIFIER, signed: bool | None = None
+    ) -> tuple[StoredInput, ...]:
+        """Read every inbox row under the session lock, including rows beyond a corrupt watermark."""
+        rows = self._rows(
+            "SELECT body,input_seq,received_ms,consumed_seq,digest,admission_key_id,"
+            "admission_signature,admission_signed_ms,input_id,kind FROM sk_inbox "
+            "WHERE tenant_id=%s AND session_id=%s ORDER BY input_seq",
+            (self.tenant_id, session_id),
+        )
+        return tuple(
+            _verify_inbox_identity(row, self._stored_input(session_id, row[:8], verifier=verifier, signed=signed)) for row in rows
+        )
+
     def _stored_inputs(self, session_id: str, inbox_seq: int) -> tuple[StoredInput, ...]:
         """Validate the complete contiguous inbox snapshot used by a ledger boundary."""
 
@@ -1738,13 +1758,6 @@ class SQLStore:
         if len(rows) != inbox_seq:
             raise InputAdmissionProofError(f"stored input count exceeds session inbox_seq at input_seq {inbox_seq + 1}")
 
-        def verify_identity(row: tuple[Any, ...], stored: StoredInput) -> StoredInput:
-            if row[8:] != (stored.item.input_id, stored.item.kind):
-                raise InputAdmissionProofError(
-                    f"stored input SQL identity does not match its body at input_seq {stored.input_seq}"
-                )
-            return stored
-
         cached = self._cached_prefix(session_id)
         if (
             cached is not None
@@ -1758,7 +1771,7 @@ class SQLStore:
             # pushes linear in the inbox size while retaining tamper detection.
             for row, stored in zip(rows[: cached.inbox_seq], cached.stored_inputs, strict=True):
                 body, seq, received, _consumed, checksum, key_id, signature, signed_ms = row[:8]
-                verify_identity(row, stored)
+                _verify_inbox_identity(row, stored)
                 expected_body = self._stored_input_body_cache.get((self.tenant_id, session_id, seq))
                 expected_digest = self._stored_input_digest_cache.get((self.tenant_id, session_id, seq))
                 if (
@@ -1789,13 +1802,15 @@ class SQLStore:
                 StoredInput(stored.item, stored.input_seq, stored.received_ms, row[3])
                 for row, stored in zip(rows[: cached.inbox_seq], cached.stored_inputs, strict=True)
             )
-            appended = tuple(verify_identity(row, self._stored_input(session_id, row[:8])) for row in rows[cached.inbox_seq :])
+            appended = tuple(
+                _verify_inbox_identity(row, self._stored_input(session_id, row[:8])) for row in rows[cached.inbox_seq :]
+            )
             for row in rows[cached.inbox_seq :]:
                 cache_key = (self.tenant_id, session_id, row[1])
                 self._stored_input_body_cache[cache_key] = row[0]
                 self._stored_input_digest_cache[cache_key] = row[4]
             return retained + appended
-        stored = tuple(verify_identity(row, self._stored_input(session_id, row[:8])) for row in rows)
+        stored = tuple(_verify_inbox_identity(row, self._stored_input(session_id, row[:8])) for row in rows)
         for row in rows:
             cache_key = (self.tenant_id, session_id, row[1])
             self._stored_input_body_cache[cache_key] = row[0]

@@ -788,20 +788,16 @@ class SessionDeletionStore:
         scoped = self._scoped(tenant_id)
         authority = self._authority(scoped)
         with scoped._transaction():
-            row = scoped._session_row(session_id)
+            row = scoped._lock(session_id)
             if row[7] not in {"forgetting", "forgotten"}:
                 raise SessionNotLive("skeleton access requires a fenced forget state")
             scoped._require_reader_row(row)
             head_seq, inbox_seq = row[:2]
             verified, chains = scoped._verified_records(session_id, head_seq)
             records = tuple(scoped._stored(session_id, item) for item in verified)
-            input_rows = scoped._rows(
-                "SELECT body,input_seq,received_ms,consumed_seq,digest,admission_key_id,"
-                "admission_signature,admission_signed_ms FROM sk_inbox "
-                "WHERE tenant_id=%s AND session_id=%s ORDER BY input_seq",
-                (tenant_id, session_id),
-            )
-            inputs = tuple(scoped._stored_input(session_id, item) for item in input_rows)
+            inputs = scoped._snapshot_inbox(session_id)
+            if len(inputs) != inbox_seq or any(item.input_seq != seq for seq, item in enumerate(inputs, start=1)):
+                raise LedgerIntegrityError("skeleton inbox snapshot does not match the captured head")
             tombstone = scoped._tombstone(session_id)
             if tombstone is not None:
                 scoped._verify_tombstone_object(
