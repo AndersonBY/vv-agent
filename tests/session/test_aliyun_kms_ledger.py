@@ -3,14 +3,24 @@
 import asyncio
 import base64
 import json
-from contextlib import contextmanager
+import ssl
+from contextlib import contextmanager, suppress
+from copy import copy
+from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import import_module
+from ipaddress import IPv4Address
+from secrets import token_hex
+from threading import Event, Thread
+from urllib.parse import parse_qsl, urlsplit
 
 import pytest
+from cryptography import x509
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa, utils
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, PublicFormat
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 from vv_agent import cli
 from vv_agent.kernel._content import KeyUnavailable, Principal
@@ -251,8 +261,106 @@ def sdk_fixture(monkeypatch):
     return config, emulator, attempted, stall
 
 
-def test_sdk_signer_on_ordinary_store_rotates_and_verifies_tombstone(tmp_path, sdk_fixture, capsys):
-    config, emulator, attempted, _ = sdk_fixture
+@pytest.fixture
+def https_sdk_fixture(tmp_path, monkeypatch):
+    pytest.importorskip("alibabacloud_kms20160120.client")
+    sdk_config = import_module("alibabacloud_tea_openapi.utils_models").Config
+    for variable in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"):
+        monkeypatch.delenv(variable, raising=False)
+
+    ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    server_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "vv-agent KMS test CA")])
+    now = datetime.now(UTC)
+
+    def certificate(name, key):
+        return (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(ca_name)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(days=1))
+            .not_valid_after(now + timedelta(days=1))
+            .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
+        )
+
+    ca = (
+        certificate(ca_name, ca_key)
+        .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+        .add_extension(x509.KeyUsage(False, False, False, False, False, True, True, False, False), critical=True)
+        .sign(ca_key, hashes.SHA256())
+    )
+    server_cert = (
+        certificate(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "KMS test endpoint")]), server_key)
+        .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()), critical=False)
+        .add_extension(x509.SubjectAlternativeName([x509.IPAddress(IPv4Address("127.0.0.1"))]), critical=False)
+        .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+        .sign(ca_key, hashes.SHA256())
+    )
+    ca_path, cert_path, key_path = (tmp_path / name for name in ("ca.pem", "server.pem", "server.key"))
+    ca_path.write_bytes(ca.public_bytes(Encoding.PEM))
+    cert_path.write_bytes(server_cert.public_bytes(Encoding.PEM))
+    key_path.write_bytes(server_key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()))
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(cert_path, key_path)
+
+    emulator = _KmsEmulator(ManualClock())
+    access_key_id = f"fixture-{token_hex(16)}"
+    trickle_signature = Event()
+    stop = Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+        def do_POST(self) -> None:
+            assert self.headers["x-acs-version"] == "2016-01-20"
+            authorized = f"Credential={access_key_id}," in self.headers.get("Authorization", "")
+            assert authorized, "KMS request must use the fixture access key"
+            action = self.headers["x-acs-action"]
+            request = dict(parse_qsl(urlsplit(self.path).query, strict_parsing=True))
+            body = json.dumps(emulator.execute(action, request, deadline_ns=0, clock_ns=emulator.clock.monotonic_ns)).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            with suppress(BrokenPipeError, ConnectionResetError, ssl.SSLEOFError):
+                if action != "AsymmetricSign" or not trickle_signature.is_set():
+                    self.wfile.write(body)
+                    return
+                # Keep each socket read active while the full response exceeds the transaction budget.
+                for offset in range(0, len(body), 32):
+                    self.wfile.write(body[offset : offset + 32])
+                    if stop.wait(0.06):
+                        break
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+        config = sdk_config(
+            endpoint=f"127.0.0.1:{server.server_port}",
+            protocol="HTTP",
+            ca=str(ca_path),
+            access_key_id=access_key_id,
+            access_key_secret=token_hex(32),
+        )
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        try:
+            yield config, emulator, trickle_signature
+        finally:
+            stop.set()
+            server.shutdown()
+            thread.join()
+
+
+def test_https_sdk_signer_on_ordinary_store_rotates_and_verifies_tombstone(tmp_path, https_sdk_fixture, capsys):
+    config, emulator, _ = https_sdk_fixture
+    untrusted_config = copy(config)
+    untrusted_config.ca = None
+    with pytest.raises(KeyUnavailable, match="Aliyun KMS request unavailable"):
+        aliyun_kms_ledger_signer(untrusted_config, key_id=_KEY.cmk_id, key_version_id=_KEY.version_id)
+    assert emulator.calls == []
     path = tmp_path / "sessions.sqlite3"
     provider = fixture_key_provider()
     public_keys = {key.ledger_id: value.public_key() for key, value in emulator.keys.items()}
@@ -284,10 +392,30 @@ def test_sdk_signer_on_ordinary_store_rotates_and_verifies_tombstone(tmp_path, s
         pem.write_bytes(key.public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo))
         key_arguments.extend(("--public-key", f"{key_id}={pem}"))
     args = ["ledger", "verify", "--sqlite", str(path), "--session", "target", "--expected-head", f"{head_seq},{digest}"]
-    count = len(attempted)
+    actions = [action for action, *_ in emulator.calls]
+    assert actions.count("GetPublicKey") == 2
+    assert "AsymmetricSign" in actions
     assert cli.main([*args, *key_arguments]) == 0
     assert json.loads(capsys.readouterr().out)["suffix_completeness"] is True
-    assert len(attempted) == count
+    assert [action for action, *_ in emulator.calls] == actions
+
+
+def test_https_sdk_signature_deadline_rolls_back_admission(tmp_path, https_sdk_fixture):
+    config, emulator, trickle_signature = https_sdk_fixture
+    with SQLiteStore.standalone(str(tmp_path / "sessions.sqlite3")) as root:
+        root.install_schema()
+        signer = aliyun_kms_ledger_signer(config, key_id=_KEY.cmk_id, key_version_id=_KEY.version_id, timeout_ms=500)
+        root.configure_input_admission(signer)
+        store = wrap_fixture_store(root)
+        create_fixture_session(store, "target")
+        counts = root._one("SELECT (SELECT count(*) FROM sk_content),(SELECT count(*) FROM sk_inbox)")
+
+        trickle_signature.set()
+        with pytest.raises(KeyUnavailable, match="Aliyun KMS request unavailable"):
+            push_fixture_input(store, "target", item("late"))
+        assert root._one("SELECT (SELECT count(*) FROM sk_content),(SELECT count(*) FROM sk_inbox)") == counts
+        assert root.verify_ledger("target")[0] == 1
+    assert [action for action, *_ in emulator.calls] == ["GetPublicKey", "AsymmetricSign", "AsymmetricSign"]
 
 
 def test_sdk_signature_timeout_does_not_commit_ordinary_admission(tmp_path, sdk_fixture):
