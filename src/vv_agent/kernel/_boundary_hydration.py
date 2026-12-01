@@ -250,9 +250,19 @@ class SessionHydration:
         validated_refs = self._validated_json_refs
         if decoded is not None or validated_refs is None or ref not in validated_refs:
             reader = self.reader
+            definition = slot == HydrationSlot.DEFINITION
+            if (
+                definition
+                and type(reader) is _ScopedContentFrameReader
+                and reader._values.get((*hydrator.binding, slot, ref)) is body
+            ):
+                # A fallback read never populates the authenticated frame values.
+                reader = reader.reader
             macs = (
                 reader._canonical_json_macs
-                if type(reader) is DurableContentReader and reader._framed and len(body) >= _CANONICAL_JSON_MEMO_MIN_BYTES
+                if type(reader) is DurableContentReader
+                and reader._framed
+                and (definition or len(body) >= _CANONICAL_JSON_MEMO_MIN_BYTES)
                 else None
             )
             # Every frame authenticates the exact bytes with the current tenant/session MAC before this lookup.

@@ -457,6 +457,65 @@ def test_large_json_canonical_proof_reuses_only_authenticated_bytes_across_frame
     assert canonical.call_count == 3
 
 
+@pytest.mark.parametrize("scoped", [False, True], ids=["durable", "driver-scoped"])
+def test_small_definition_memo_reuses_only_canonical_proof(content_setup, database: Database, monkeypatch, scoped: bool) -> None:
+    store, _wrapped, reader, provider, cipher = content_setup
+    driver_runtime = runtime(database, [])
+    driver_runtime.model_binding(driver_runtime.llm, driver_runtime.resolved)
+    value = driver_runtime.definition(driver_runtime.compile("resume", "turn"))
+    noncanonical = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
+    with store.atomic() as tx:
+        writer = SessionContentWriter.bind(tx, tenant_id=store.tenant_id, session_id=SESSION)
+        ref = writer.put_json(value)
+        writer.link_record(1, ref, "definition")
+    assert len(noncanonical) == ref.size < 64 * 1024
+    assert noncanonical != _boundary_hydration.canonical_json_bytes(value)
+
+    canonical = Mock(wraps=_boundary_hydration.canonical_json_bytes)
+    authenticate = Mock(wraps=_content_sql._content_mac)
+    parse_definition = Mock(wraps=_boundary_hydration._parse_definition)
+    monkeypatch.setattr(_boundary_hydration, "canonical_json_bytes", canonical)
+    monkeypatch.setattr(_boundary_hydration, "_parse_definition", parse_definition)
+    monkeypatch.setattr(_content_sql, "_content_mac", authenticate)
+    before = cipher.decrypt_calls
+
+    def read(seq: int, fallback=reader):
+        with reader._read_frame(record_seqs=(1,)) as framed:
+            selected = (
+                _boundary_hydration._ScopedContentFrameReader(framed, fallback, None, Mock(), record_seqs=(1,))
+                if scoped
+                else framed
+            )
+            return SessionHydration(selected, tenant_id=store.tenant_id, session_id=SESSION).read(
+                record_owner(seq),
+                "definition",
+                ref,
+                record_kind="turn_started",
+                record_payload={"definition": ref.to_dict()},
+            )
+
+    first = read(1)
+    first["task"]["initial_shared_state"]["changed"] = True
+    assert read(1) == value
+    assert list(store._canonical_json_macs) == [ref.mac]
+    assert canonical.call_count == 1
+    assert cipher.decrypt_calls == before + 2
+    assert authenticate.call_count == parse_definition.call_count == 2
+
+    if scoped:
+        fallback = Mock()
+        fallback.read.return_value = noncanonical
+        with pytest.raises(TypedSchemaFailure, match="is not canonical JSON"):
+            read(2, fallback)
+    else:
+        with pytest.raises(MissingContentLink):
+            read(2)
+
+    assert provider.destroy(store.tenant_id, ref.key_id).accepted
+    with pytest.raises(KeyUnavailable):
+        read(1)
+
+
 @pytest.mark.sqlite_file
 @pytest.mark.parametrize("failure", [None, "missing-link", "revoked-key"])
 def test_record_batch_reuses_only_authorized_nested_json(
