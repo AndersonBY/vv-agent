@@ -372,9 +372,13 @@ def test_host_sqlite_s3_store_publishes_and_preserves_pending_cleanup(tmp_path: 
                     driver.create("unbound", "/outside")
                 with monkeypatch.context() as scope:
                     scope.setattr(_sqlite_allocation_journal, "_NOW_MS", str(reopened._pin_until_ms(10_000)))
-                    assert store.collect_unbound_s3_reservations(limit=1) is not None
-                    (claim,) = reopened.anonymous_candidates(limit=1)
-                    assert claim.state == "reaping" and not claim.delete_confirmed
+                    (candidate,) = reopened.anonymous_candidates(limit=1)
+                    assert candidate.state == "unbound" and not candidate.delete_confirmed
+                    before_cleanup = transport.objects.copy()
+                    with pytest.raises(ContentCleanupUnavailable, match="independent current ownership evidence"):
+                        store.collect_unbound_s3_reservations(limit=1)
+                    assert reopened.anonymous_candidates(limit=1) == (candidate,)
+                    assert transport.objects == before_cleanup
                 assert reopened.get(orphan.allocation_id) == orphan
                 transport.fail = ""
 

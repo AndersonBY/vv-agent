@@ -6,7 +6,6 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import cast
 
 from vv_agent.kernel._content import ContentCleanupUnavailable, ContentUnavailable, KeyProvider
 from vv_agent.kernel._external_content import _SQLiteObjectContent
@@ -114,36 +113,10 @@ class SQLiteStore(CoreSQLiteStore, SQLStore):
             yield store
 
     def collect_unbound_s3_reservations(self, *, limit: int = 8, after: tuple[int, bytes] = (0, b"")) -> tuple[int, bytes] | None:
-        """Retry deletion of expired unowned reservations and keep claims for reconciliation."""
-        from vv_agent.kernel._content_runtime import _verify_content_binding, content_runtime_binding_for
-
+        """Reject cleanup until current ownership can be verified independently."""
         if type(limit) is not int or not 1 <= limit <= 64:
             raise ValueError("S3 reservation cleanup limit must be between 1 and 64")
-        binding = content_runtime_binding_for(self)
-        if binding is None or binding._object_content is None:
-            raise ContentCleanupUnavailable("SQLite S3 content is unavailable")
-        objects = binding._object_content
-        clock = self.clock.monotonic_ns
-        with self.atomic() as tx:
-            self._require_content_write_fence(tx)
-            tx._bind_persistence_deadline(clock() + 5_000_000_000, clock)
-            with tx._external_call_budget(reserve_ns=250_000_000) as (deadline, deadline_clock):
-
-                def check_fence() -> None:
-                    self._require_content_write_fence(tx)
-                    tx._check_external_budget(deadline, deadline_clock)
-
-                _verify_content_binding(self, binding)
-                journal = cast(SQLiteAllocationJournal, objects.journal)
-                candidates = journal.anonymous_candidates(limit=limit, after=after)
-                for candidate in candidates:
-                    check_fence()
-                    claim = journal.claim_anonymous(candidate.allocation_id)
-                    if claim is not None:
-                        objects.objects.delete_claimed(
-                            claim, check_fence=check_fence, deadline_ns=deadline, clock_ns=deadline_clock
-                        )
-        return (candidates[-1].pin_until_ms, candidates[-1].allocation_id) if candidates else None
+        raise ContentCleanupUnavailable("S3 reservation cleanup requires independent current ownership evidence")
 
 
 class SQLiteContentStore(CoreSQLiteContentStore):

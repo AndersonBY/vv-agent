@@ -273,7 +273,7 @@ def test_lost_journal_ack_requires_exact_durable_readback(
         assert len(client.calls) == (0 if operation == "reserve" else 1)
 
 
-def test_anonymous_delete_ack_keeps_claim_for_late_marker(adapter, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_anonymous_delete_preserves_marker_and_claim_without_current_ownership(adapter, monkeypatch: pytest.MonkeyPatch) -> None:
     journal, client, store = adapter
     deadline = _pin()
     client.fail = "marker"
@@ -284,13 +284,10 @@ def test_anonymous_delete_ack_keeps_claim_for_late_marker(adapter, monkeypatch: 
     monkeypatch.setattr(_sqlite_allocation_journal, "_NOW_MS", str(deadline))
     claim = journal.claim_anonymous(allocation_id)
     assert claim is not None and claim.owner is None
-    store.delete_claimed(claim, check_fence=client.fence)
-    assert request["Key"] not in client.objects
-    # A late completion after the DELETE must still be discoverable.
-    client.objects[request["Key"]] = request["Body"]
+    with pytest.raises(ContentCleanupUnavailable, match="independent current ownership evidence"):
+        store.delete_claimed(claim, check_fence=client.fence)
+    assert client.objects[request["Key"]] == request["Body"]
     assert journal.anonymous_candidates(limit=1) == (claim,)
-    store.delete_claimed(claim, check_fence=client.fence)
-    assert request["Key"] not in client.objects
     assert journal.get(allocation_id) == claim
 
 

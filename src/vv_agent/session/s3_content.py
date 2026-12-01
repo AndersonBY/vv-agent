@@ -275,10 +275,10 @@ class S3CiphertextStore:
         deadline_ns: int | None = None,
         clock_ns: Callable[[], int] = time.monotonic_ns,
     ) -> None:
-        """Delete an exact committed claim without completing the journal entry.
-
-        A DELETE acknowledgement alone cannot exclude a late anonymous marker PUT.
-        """
+        """Delete an exact owned claim without completing the journal entry."""
+        if claim.owner is None:
+            # A historical journal can call an allocation anonymous while its current owner still uses this marker.
+            raise ContentCleanupUnavailable("S3 reservation cleanup requires independent current ownership evidence")
         transport_deadline_ns = self._transport_deadline(deadline_ns, clock_ns)
         check_fence()
         try:

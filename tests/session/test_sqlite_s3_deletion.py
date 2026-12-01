@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 from contextlib import closing
 from functools import partial
 from time import monotonic_ns
@@ -10,6 +11,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from vv_agent.kernel._content import ContentCleanupUnavailable, ContentRef, ContentUnavailable, KeyUnavailable, Principal
+from vv_agent.session import _sqlite_allocation_journal
 from vv_agent.session._s3_transport import _S3Request, _S3TransportTimeout
 from vv_agent.session._sqlite_allocation_journal import SQLiteAllocationJournal
 from vv_agent.session.content_runtime import SESSION_WORKSPACE
@@ -32,6 +34,7 @@ class _ObjectRequestCut:
         self.delay_ciphertext = False
         self.lose_delete_ack = False
         self.ciphertext = None
+        self.after_marker = None
 
     def execute(self, request, *, deadline_ns, authorize=None):
         if self.delay_ciphertext and request.operation == "put_object" and request.if_match is not None:
@@ -40,6 +43,8 @@ class _ObjectRequestCut:
             self.ciphertext = request
             raise _S3TransportTimeout(may_have_dispatched=True)
         reply = self.transport.execute(request, deadline_ns=deadline_ns, authorize=authorize)
+        if self.after_marker is not None and request.operation == "put_object" and request.if_none_match == "*":
+            self.after_marker()
         if self.lose_delete_ack and request.operation == "delete_object":
             assert reply.status == 204
             raise _S3TransportTimeout(may_have_dispatched=True)
@@ -86,6 +91,61 @@ def object_sqlite(tmp_path):
 
 def _deadline() -> int:
     return monotonic_ns() + 5_000_000_000
+
+
+def test_rustfs_historical_unbound_reservation_preserves_current_bound_marker(object_sqlite, tmp_path, monkeypatch):
+    store, driver, provider, journal, _, cut = object_sqlite
+    driver.create("root", "/outside")
+    historical_primary = tmp_path / "historical-primary.sqlite"
+    historical_journal = tmp_path / "historical-allocation.sqlite"
+
+    def snapshot_before_bind():
+        for path, snapshot in ((store.path, historical_primary), (tmp_path / "allocation.sqlite", historical_journal)):
+            snapshot.touch(mode=0o600)
+            with closing(sqlite3.connect(path)) as source, closing(sqlite3.connect(snapshot)) as destination:
+                source.backup(destination)
+
+    cut.after_marker = snapshot_before_bind
+    cut.delay_ciphertext = True
+    with pytest.raises(CiphertextTemporarilyUnavailable):
+        driver.push("root", InboxItem("late", "user", {"content": "unconfirmed ciphertext publication"}))
+    ciphertext = cut.ciphertext
+    assert ciphertext is not None and ciphertext.key is not None and ciphertext.body is not None
+    allocation_id = bytes.fromhex(ciphertext.key.rsplit("/", 1)[1])
+    bound = journal.get(allocation_id)
+    assert bound is not None and bound.state == "bound" and bound.owner is not None
+    assert store._rows("SELECT 1 FROM sk_content WHERE content_id=%s", (bound.owner.content_id,)) == []
+    marker = _S3Request("get_object", ciphertext.bucket, ciphertext.key, ciphertext_size=8)
+    current_marker = cut.transport.execute(marker, deadline_ns=_deadline())
+    assert current_marker.status == 200 and current_marker.etag == bound.reservation_etag == ciphertext.if_match
+    assert current_marker.etag is not None and current_marker.body is not None
+
+    historical = SQLiteAllocationJournal.open(historical_journal)
+    candidate = historical.get(allocation_id)
+    assert candidate is not None and candidate.state == "unbound" and candidate.reservation_etag is None
+    with (
+        SQLiteStore.s3_standalone(
+            str(historical_primary),
+            journal_path=historical_journal,
+            namespace="deletion",
+            bucket=ciphertext.bucket,
+            transport=cut,
+            key_provider=provider,
+        ) as reopened,
+        monkeypatch.context() as expiry,
+    ):
+        expiry.setattr(_sqlite_allocation_journal, "_NOW_MS", str(candidate.pin_until_ms))
+        assert historical.anonymous_candidates(limit=1) == (candidate,)
+        with pytest.raises(ContentCleanupUnavailable, match="independent current ownership evidence"):
+            reopened.collect_unbound_s3_reservations(limit=1)
+        assert historical.get(allocation_id) == candidate
+        assert cut.transport.execute(marker, deadline_ns=_deadline()) == current_marker
+        assert cut.transport.execute(ciphertext, deadline_ns=_deadline()).status == 200
+        with pytest.raises(ContentCleanupUnavailable, match="independent current ownership evidence"):
+            reopened.collect_unbound_s3_reservations(limit=1)
+    probe = _S3Request("get_object", ciphertext.bucket, ciphertext.key, ciphertext_size=len(ciphertext.body))
+    assert cut.transport.execute(probe, deadline_ns=_deadline()).body == ciphertext.body
+    assert journal.get(allocation_id) == bound
 
 
 def _assert_pending(store, deletion, operation, actor) -> None:

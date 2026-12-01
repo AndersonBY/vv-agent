@@ -807,9 +807,16 @@ together. Managed local workers can drive root sessions. Child admission in
 this configuration rejects before reserving a child key or uploading child
 ciphertext. Existing inline sessions still read their SQL ciphertext. An
 uncertain upload can leave a journal entry after a primary rollback.
-`collect_unbound_s3_reservations(limit=..., after=...)` retries deletion of
-expired anonymous reservations and returns a cursor for the next page. It
-retains every cleanup claim because a delayed reservation can still arrive.
+`collect_unbound_s3_reservations(limit=..., after=...)` raises
+`ContentCleanupUnavailable` and preserves the journal and object. A historical
+journal can show an expired unbound reservation while the current journal has
+bound it and a PUT using the original marker's ETag is still in flight. The
+published marker and its exact ETag can therefore match even for an allocation
+with a current owner. Cleanup needs current ownership evidence outside the
+restore set, a fence against binding through the delete, and a provider that
+enforces DELETE with the verified reservation's exact ETag at storage commit.
+An acknowledged DELETE leaves the journal identity pending while a delayed
+PUT could still commit.
 
 Standalone retained content reads check the owner in a short SQLite snapshot,
 release it before fetching ciphertext, and recheck the deletion and key state
@@ -821,7 +828,7 @@ safety deadline, including the reserve for final SQL validation and commit.
 After an acknowledged local key allocation, a root creation whose savepoint
 rolls back under its original SQLite writer lock can retire that exact key. A
 later create can use a fresh key once the journal confirms the retired key
-owns no objects. The anonymous reservation collector still owns unbound markers.
+owns no objects. Unbound markers stay in the journal pending reconciliation.
 Bound objects and their retired key intents remain pending until terminal
 storage evidence is available. An intent from an interrupted process or an
 allocation whose provider reply was lost requires independent evidence before
