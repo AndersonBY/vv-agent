@@ -42,7 +42,7 @@ from ._content_store import (
     SessionKeyRecord,
     SessionKeyState,
 )
-from ._external_content import _SQLiteObjectContent
+from ._external_content import _PostgresObjectContent, _SQLiteObjectContent
 
 _DATA_KEY_BYTES = 32
 _NONCE_BYTES = 12
@@ -263,7 +263,7 @@ def _require_inline_ciphertext(ciphertext: bytes | None, locator: bytes | None) 
 
 
 def _read_ciphertext(
-    objects: _SQLiteObjectContent | None,
+    objects: _SQLiteObjectContent | _PostgresObjectContent | None,
     tenant_id: str,
     session_id: str,
     ref: ContentRef,
@@ -275,6 +275,8 @@ def _read_ciphertext(
         raise ContentIntegrityError("content nonce is malformed")
     if locator is not None and objects is not None:
         return objects.get(tenant_id, session_id, ref.content_id, ref.key_id, locator, size=ref.size)
+    if isinstance(objects, _PostgresObjectContent):
+        raise ContentUnavailable("PostgreSQL object content requires an exact object locator")
     if ref.key_id.startswith(_EXACT_KEY_ID_PREFIX):
         raise ContentUnavailable("external content requires its bound object runtime")
     inline = _require_inline_ciphertext(ciphertext, locator)
@@ -341,7 +343,7 @@ class _ContentReadFrame:
         cipher: ContentCipher,
         provider_id: str,
         validate_each_read: bool,
-        object_content: _SQLiteObjectContent | None = None,
+        object_content: _SQLiteObjectContent | _PostgresObjectContent | None = None,
     ) -> None:
         self.tenant_id = _text(tenant_id, "tenant_id")
         self.session_id = _text(session_id, "session_id")
@@ -651,11 +653,13 @@ class CoreSQLContentStore:
         self._object_locator_cleaner = object_locator_cleaner
         self._write_memo: _ContentWriteMemo | None = None
         self._transaction_active: Callable[[], None] | None = None
-        self._object_content: _SQLiteObjectContent | None = None
+        self._object_content: _SQLiteObjectContent | _PostgresObjectContent | None = None
         self._check_object_write: Callable[[], None] | None = None
         self._tx = None
 
-    def _bind_object_content(self, objects: _SQLiteObjectContent, *, check_write: Callable[[], None] | None = None) -> None:
+    def _bind_object_content(
+        self, objects: _SQLiteObjectContent | _PostgresObjectContent, *, check_write: Callable[[], None] | None = None
+    ) -> None:
         self._object_content = objects
         self._check_object_write = check_write
 
@@ -782,6 +786,8 @@ class CoreSQLContentStore:
                     self._object_content._key(tenant_id, session_id, key.key_id)
                     self._restore_key(key)
             else:
+                if isinstance(self._object_content, _PostgresObjectContent):
+                    raise KeyUnavailable("PostgreSQL object content requires an exact object key")
                 self._restore_key(key)
         except BaseException:
             self._discard_session_memo(tenant_id, session_id)

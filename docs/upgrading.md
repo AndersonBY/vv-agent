@@ -18,9 +18,9 @@ stale, unknown or partially initialized schemas are not selected for
 compatibility, and old rows are not rewritten in place. SQLite also compares a
 versioned fingerprint of the tables, columns, constraints and indexes that form
 its read/write contract, so a matching table list cannot hide schema drift.
-The SQLite S3 development layout includes the installation identity and object
-binding in that fingerprint. Earlier unreleased SQLite S1 fingerprints still
-require a fresh store for the S1 cutover.
+The SQLite and PostgreSQL S3 development layouts include the installation
+identity and object binding in their fingerprints. Earlier unreleased S1
+fingerprints require a fresh store for the S1 cutover.
 
 Within S1, a release may add optional fields, enum values and record kinds only
 with a higher feature level. The defaults for omitted additions must preserve

@@ -815,6 +815,25 @@ is available. Restored primaries and their independently held journal and
 provider state require separate currentness evidence before activation. The
 development constructor supports local validation with a current primary.
 
+### PostgreSQL S3 development configuration
+
+Before installing tenant RLS, use a quiesced, empty S1 schema and its owner
+connection to call `provision_s3_content(...)`. The journal uses a separate
+database and authenticated tenant-scoped roles. Pass the returned activation to
+`PostgresStore.s3_tenant_standalone(...)` after installing the matching tenant
+login. Keep the original owner connection open during this isolated development
+run. The binding checks the primary database and schema, server start time,
+tenant, journal, endpoint, bucket and exact key provider. Recovery or restart
+requires a separately verified activation procedure.
+
+The supported producer paths are signed level-one root creation and immediate
+root user input. Ciphertext publication uses a tenant advisory lock and the
+owning SQL transaction's persistence deadline. Retained content reads verify
+their SQL owner under the pinned binding. Worker, child, and generic host
+transaction writes reject object mode. Authorized forget and purge requests
+retain the SQL deletion fence and pending tombstone until storage currentness
+and terminal deletion evidence become available.
+
 ## Model selection
 
 A user can switch the model for the next cycle while a session runs. The host

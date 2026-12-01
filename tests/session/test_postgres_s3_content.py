@@ -1,0 +1,224 @@
+from __future__ import annotations
+
+import os
+from contextlib import closing
+from functools import partial
+from uuid import uuid4
+
+import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from vv_agent.kernel import _content_runtime
+from vv_agent.kernel._content import ContentCleanupUnavailable, ContentRef, ContentUnavailable, KeyUnavailable, Principal
+from vv_agent.kernel._postgres_allocation_journal import JournalRole, PostgresAllocationJournal, PostgresObjectJournal
+from vv_agent.kernel._store import Conflict
+from vv_agent.session._s3_transport import _S3TransportTimeout
+from vv_agent.session.content_runtime import SESSION_WORKSPACE, ContentRuntimeUnavailable
+from vv_agent.session.content_store import LocalKeyProvider
+from vv_agent.session.deletion import SessionDeletionStore
+from vv_agent.session.ledger import Ed25519LedgerSigner
+from vv_agent.session.postgres import PostgresContentStore, PostgresStore
+from vv_agent.session.records import InboxItem
+from vv_agent.session.s3_content import CiphertextTemporarilyUnavailable, S3ProcessTransport
+from vv_agent.session.surfaces import SessionDriver
+
+pytestmark = pytest.mark.postgres
+TENANT = "s3-fixture"
+
+
+def _client(endpoint, access, secret):
+    boto3 = pytest.importorskip("boto3")
+    config = pytest.importorskip("botocore.config")
+    return boto3.client(
+        "s3",
+        endpoint_url=endpoint,
+        aws_access_key_id=access,
+        aws_secret_access_key=secret,
+        region_name="us-east-1",
+        config=config.Config(
+            retries={"total_max_attempts": 1},
+            connect_timeout=2,
+            read_timeout=2,
+            proxies={},
+            s3={"addressing_style": "path"},
+        ),
+    )
+
+
+class _LosePutAck:
+    def __init__(self, transport):
+        self._transport = transport
+        self.endpoint_url = transport.endpoint_url
+        self.fail = False
+
+    def execute(self, request, *, deadline_ns, authorize=None):
+        response = self._transport.execute(request, deadline_ns=deadline_ns, authorize=authorize)
+        if self.fail and request.operation == "put_object" and request.if_match is not None:
+            assert response.status == 200
+            raise _S3TransportTimeout(may_have_dispatched=True)
+        return response
+
+
+@pytest.fixture
+def rustfs():
+    port = os.environ.get("VV_AGENT_TEST_LOOPBACK_RUSTFS_PORT")
+    if port is None:
+        pytest.skip("a disposable loopback RustFS server is required")
+    endpoint = f"http://127.0.0.1:{int(port)}"
+    client = partial(_client, endpoint, os.environ["VV_AGENT_TEST_RUSTFS_ACCESS"], os.environ["VV_AGENT_TEST_RUSTFS_SECRET"])
+    bucket = f"w2d-pg-{uuid4().hex}"
+    with closing(client()) as inspector, S3ProcessTransport(client, endpoint_url=endpoint) as transport:
+        inspector.create_bucket(Bucket=bucket)
+        try:
+            yield bucket, _LosePutAck(transport), inspector
+        finally:
+            for entry in inspector.list_objects_v2(Bucket=bucket).get("Contents", ()):
+                inspector.delete_object(Bucket=bucket, Key=entry["Key"])
+            inspector.delete_bucket(Bucket=bucket)
+
+
+@pytest.fixture
+def object_primary(database, postgres_admin_dsn, rustfs, tmp_path):
+    import psycopg
+    from psycopg import sql
+    from psycopg.conninfo import make_conninfo
+
+    nonce = uuid4().hex
+    journal_db = f"journal_{nonce}"
+    tenant_role = f"tenant_{nonce}"
+    foreign_role = f"foreign_{nonce}"
+    roles = {
+        f"journal_{index}_{nonce}": role
+        for index, role in enumerate(
+            (
+                JournalRole("anonymous"),
+                JournalRole("binder", TENANT),
+                JournalRole("scope", TENANT),
+                JournalRole("key-intent", TENANT),
+            )
+        )
+    }
+    password = uuid4().hex
+    bucket, transport, inspector = rustfs
+    with psycopg.connect(postgres_admin_dsn, autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(journal_db)))
+        try:
+            for role in roles:
+                admin.execute(
+                    sql.SQL("CREATE ROLE {} LOGIN PASSWORD {} NOINHERIT").format(sql.Identifier(role), sql.Literal(password))
+                )
+            with (
+                PostgresStore.schema_admin_standalone(database) as owner,
+                closing(LocalKeyProvider(b"p" * 32, state_path=tmp_path / "provider.sqlite")) as provider,
+            ):
+                owner.install_schema()
+                (database_id,) = owner._one("SELECT database_id FROM sk_settings")
+                journal_dsn = make_conninfo(postgres_admin_dsn, dbname=journal_db)
+                with psycopg.connect(journal_dsn, autocommit=True) as journal_admin:
+                    identity = PostgresAllocationJournal.provision(
+                        journal_admin, database_id=database_id, namespace=bucket, roles=roles
+                    )
+                credentials = {
+                    role: PostgresAllocationJournal(make_conninfo(journal_dsn, user=login, password=password), identity, role)
+                    for login, role in roles.items()
+                }
+                journal = PostgresObjectJournal(
+                    anonymous=credentials[JournalRole("anonymous")],
+                    binder=credentials[JournalRole("binder", TENANT)],
+                    scope=credentials[JournalRole("scope", TENANT)],
+                    keys=credentials[JournalRole("key-intent", TENANT)],
+                )
+                objects = owner.provision_s3_content(journal=journal, transport=transport, bucket=bucket, key_provider=provider)
+                owner.install_tenant_rls(TENANT, tenant_role, password)
+                owner.install_tenant_rls("foreign", foreign_role, password)
+                dsn = make_conninfo(database, user=tenant_role, password=password)
+                foreign_dsn = make_conninfo(database, user=foreign_role, password=password)
+                yield owner, dsn, foreign_dsn, provider, objects, transport, inspector, bucket
+        finally:
+            admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(journal_db)))
+            with psycopg.connect(database, autocommit=True) as primary_admin:
+                for role in (tenant_role, foreign_role):
+                    primary_admin.execute(sql.SQL("DROP OWNED BY {}").format(sql.Identifier(role)))
+            for role in (*roles, tenant_role, foreign_role):
+                admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role)))
+
+
+def test_signed_postgres_s3_root_publication_retained_read_and_failure_guards(object_primary, monkeypatch):
+    owner, dsn, foreign_dsn, provider, objects, transport, inspector, bucket = object_primary
+    journal = objects.journal
+    signer = Ed25519LedgerSigner("fixture", Ed25519PrivateKey.generate())
+    open_store = partial(PostgresStore.s3_tenant_standalone, objects=objects, key_provider=provider)
+    with pytest.raises((ContentUnavailable, ValueError)), open_store(foreign_dsn):
+        pytest.fail("a foreign role acquired the journal tenant's object runtime")
+    with (
+        PostgresStore.tenant_standalone(dsn, tenant_id=TENANT) as raw,
+        pytest.raises(ContentRuntimeUnavailable, match="requires its external content binding"),
+    ):
+        SessionDriver(store=raw, content_key_provider=provider)
+    with open_store(dsn) as store, open_store(dsn) as contender:
+        store.configure_input_admission(signer)
+        contender.configure_input_admission(signer)
+        with closing(SessionDriver(store=store)) as driver, closing(SessionDriver(store=contender)) as competing_driver:
+            with driver.store._root_publication(), pytest.raises(Conflict, match="publication is busy"):
+                competing_driver.create("busy", "/rejected")
+            assert not inspector.list_objects_v2(Bucket=bucket).get("Contents")
+            assert not journal.key_intents_for_admission(TENANT, "busy", "busy", "session/create")
+
+            driver.create("root", "/fixture")
+            record = store.read("root", limit=1).records[0].record
+            workspace = ContentRef.from_dict(record.payload["workspace"])
+            item = InboxItem("input", "user", {"content": "synthetic PostgreSQL S3 content"})
+            assert not driver.push("root", item).replayed
+            assert driver.push("root", item).replayed
+            assert store._rows("SELECT DISTINCT ciphertext IS NULL,octet_length(object_locator) FROM sk_content") == [(True, 33)]
+            assert driver.read_record_content("root", 1, workspace, slot=SESSION_WORKSPACE) == "/fixture"
+            with pytest.raises(ContentRuntimeUnavailable, match="immediate root user"):
+                driver.push("root", InboxItem("unsupported", "user", {"content": "later"}, available_ms=1))
+            with pytest.raises(ContentRuntimeUnavailable, match="fenced root publication"), driver.store.atomic():
+                pytest.fail("an unfenced transaction acquired the object runtime")
+
+            clock = [1]
+            push = driver._push_in_transaction
+
+            def expire_after_staging(*args, **kwargs):
+                receipt = push(*args, **kwargs)
+                clock[0] += 5_000_000_001
+                return receipt
+
+            with monkeypatch.context() as patch:
+                patch.setattr(_content_runtime, "monotonic_ns", lambda: clock[0])
+                patch.setattr(driver, "_push_in_transaction", expire_after_staging)
+                with pytest.raises(KeyUnavailable, match="external persistence deadline expired"):
+                    driver.push("root", InboxItem("expired", "user", {"content": "synthetic PostgreSQL S3 content"}))
+            assert tuple(row.item.input_id for row in store.peek_inbox("root")) == ("input",)
+
+            transport.fail = True
+            with pytest.raises(CiphertextTemporarilyUnavailable) as raised:
+                driver.create("orphan", "/failed-ack")
+            assert raised.value.may_have_dispatched
+            assert store._rows("SELECT session_id FROM sk_session WHERE session_id='orphan'") == []
+            assert store._rows("SELECT content_id FROM sk_content WHERE session_id='orphan'") == []
+            (intent,) = journal.key_intents_for_admission(TENANT, "orphan", "orphan", "session/create")
+            assert intent.state == "allocating"
+            transport.fail = False
+
+    with open_store(dsn) as cold:
+        cold.configure_input_admission(signer)
+        with closing(SessionDriver(store=cold)) as driver:
+            assert driver.read_record_content("root", 1, workspace, slot=SESSION_WORKSPACE) == "/fixture"
+            inbox = cold.peek_inbox("root")[0].item
+            ref = ContentRef.from_dict(inbox.payload["content"])
+            assert driver.read_input_content("root", "input", ref) == "synthetic PostgreSQL S3 content"
+            objects_before = inspector.list_objects_v2(Bucket=bucket)["KeyCount"]
+            deletion = SessionDeletionStore(cold, PostgresContentStore(cold, provider))
+            for _ in range(2):
+                with pytest.raises(ContentCleanupUnavailable, match="pending currentness and terminal storage evidence"):
+                    deletion.forget_session(TENANT, "root", actor=Principal.from_dict(record.payload["principal"]))
+            assert cold._one("SELECT state FROM sk_tombstone WHERE session_id='root'") == ("pending",)
+            assert inspector.list_objects_v2(Bucket=bucket)["KeyCount"] == objects_before
+            with pytest.raises(ContentUnavailable):
+                driver.read_record_content("root", 1, workspace, slot=SESSION_WORKSPACE)
+
+    owner.connection.close()
+    with pytest.raises(ContentUnavailable, match="original current primary"), open_store(dsn):
+        pytest.fail("a closed activation allowed object publication")

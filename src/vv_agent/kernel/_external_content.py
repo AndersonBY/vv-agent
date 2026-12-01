@@ -7,11 +7,12 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
-from typing import Protocol, cast
+from typing import TYPE_CHECKING, Protocol, cast
 
 from ._allocation_journal import (
     Allocation,
     AllocationOwner,
+    JournalIdentity,
     KeyIntent,
     SQLiteAllocationJournal,
     _JournalTemporarilyUnavailable,
@@ -32,6 +33,9 @@ from ._content import (
 
 _AES_GCM_TAG_BYTES = 16
 _ALLOCATION_PIN_MS = 5_000
+
+if TYPE_CHECKING:
+    from ._postgres import PostgresStore
 
 
 @contextmanager
@@ -72,9 +76,27 @@ class _ExactAllocator(KeyProvider, Protocol):
     def _allocate_exact_key(self, intent: _ExactKeyIntent) -> WrappedDataKey: ...
 
 
+class _ContentJournal(Protocol):
+    @property
+    def identity(self) -> JournalIdentity: ...
+    def verify_identity(self) -> JournalIdentity: ...
+    def _pin_until_ms(self, ttl_ms: int) -> int: ...
+    def get_key_intent(self, provider_instance_id: str, key_id: str) -> KeyIntent | None: ...
+    def key_intents_for_admission(
+        self, tenant_id: str, session_id: str, admission_root_id: str, admission_id: str
+    ) -> tuple[KeyIntent, ...]: ...
+    def reserve_key_intent(self, intent: _ExactKeyIntent, *, pin_until_ms: int) -> KeyIntent | None: ...
+    def claim_key_allocation(self, expected: KeyIntent) -> KeyIntent | None: ...
+
+
+class _PostgresContentJournal(_ContentJournal, Protocol):
+    @property
+    def tenant_id(self) -> str: ...
+
+
 @dataclass(frozen=True, slots=True)
-class _SQLiteObjectContent:
-    journal: SQLiteAllocationJournal
+class _ObjectContent[JournalT: _ContentJournal]:
+    journal: JournalT
     objects: _ObjectStore
     provider_instance_id: str
 
@@ -92,7 +114,7 @@ class _SQLiteObjectContent:
         with _journal_key_access():
             identity = self.journal.verify_identity()
         if identity.database_id != database_id:
-            raise ContentUnavailable("external content journal belongs to a different SQLite installation")
+            raise ContentUnavailable("external content journal belongs to a different primary installation")
         if not self.objects._uses_journal(self.journal):
             raise ContentUnavailable("external content object adapter requires the same allocation journal")
         provider_instance_id = getattr(provider, "_exact_key_provider_instance_id", None)
@@ -207,6 +229,14 @@ class _SQLiteObjectContent:
         key = self._key(tenant_id, session_id, key_id).intent
         self.objects._bound_allocation(self._owner(key, content_id), locator)
 
+
+@dataclass(frozen=True, slots=True)
+class _PostgresObjectContent(_ObjectContent[_PostgresContentJournal]):
+    check_activation: Callable[[PostgresStore], None]
+
+
+@dataclass(frozen=True, slots=True)
+class _SQLiteObjectContent(_ObjectContent[SQLiteAllocationJournal]):
     def retire_root_key(
         self, provider: KeyProvider, tenant_id: str, session_id: str, key_id: str, *, check_fence: Callable[[], None]
     ) -> None:

@@ -14,6 +14,7 @@ from typing import Any
 from vv_agent.kernel._content import _EXACT_KEY_ID_PREFIX, ContentCleanupUnavailable, ForgetTombstone, Principal, TombstoneState
 from vv_agent.kernel._content_runtime import _root_store, _verify_content_binding, content_runtime_binding_for
 from vv_agent.kernel._content_sql import CoreSQLContentStore
+from vv_agent.kernel._external_content import _PostgresObjectContent
 from vv_agent.kernel._sql import LedgerIntegrityError, LedgerSigner, SessionNotLive, SQLStore
 from vv_agent.kernel._sqlite import SQLiteStore
 from vv_agent.kernel._store import (
@@ -324,6 +325,8 @@ class SessionDeletionStore:
         if binding is None or binding._object_content is None:
             return False
         objects = binding._object_content
+        if isinstance(objects, _PostgresObjectContent):
+            raise ContentCleanupUnavailable("PostgreSQL external erasure is pending currentness and terminal storage evidence")
         root = _root_store(scoped)
         if not isinstance(root, SQLiteStore):
             raise ContentCleanupUnavailable("external erasure requires its bound SQLite primary")

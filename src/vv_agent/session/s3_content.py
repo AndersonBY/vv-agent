@@ -19,12 +19,13 @@ from vv_agent.kernel._content import (
 )
 
 from ._s3_transport import _disable_region_redirect as _disable_region_redirect
-from ._s3_transport import _S3Reply, _S3Request, _S3Transport, _S3TransportError, _S3TransportTimeout
+from ._s3_transport import _S3ProcessTransport, _S3Reply, _S3Request, _S3Transport, _S3TransportError, _S3TransportTimeout
 
 _OPERATION_NS = 5_000_000_000
 _LOCATOR_VERSION = b"\x01"
 _MARKER_BYTES = 8
 _STRONG_ETAG = re.compile(r'"[\x21\x23-\x2b\x2d-\x7e]+"')
+S3ProcessTransport = _S3ProcessTransport
 
 
 class CiphertextTemporarilyUnavailable(KeyUnavailable):
