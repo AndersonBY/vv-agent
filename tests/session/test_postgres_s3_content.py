@@ -84,10 +84,11 @@ class _LosePutAck:
 
 
 @pytest.fixture
-def rustfs():
+def rustfs(monkeypatch):
     port = os.environ.get("VV_AGENT_TEST_LOOPBACK_RUSTFS_PORT")
     if port is None:
         pytest.skip("a disposable loopback RustFS server is required")
+    monkeypatch.setattr("vv_agent.session._s3_transport._STARTUP_NS", 20_000_000_000)
     endpoint = f"http://127.0.0.1:{int(port)}"
     client = partial(_client, endpoint, os.environ["VV_AGENT_TEST_RUSTFS_ACCESS"], os.environ["VV_AGENT_TEST_RUSTFS_SECRET"])
     bucket = f"w2d-pg-{uuid4().hex}"
@@ -255,7 +256,8 @@ def object_primary(database, postgres_admin_dsn, rustfs, tmp_path, request):
             admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(journal_db)))
             with psycopg.connect(database, autocommit=True) as primary_admin:
                 for role in (tenant_role, foreign_role):
-                    primary_admin.execute(sql.SQL("DROP OWNED BY {}").format(sql.Identifier(role)))
+                    if primary_admin.execute("SELECT 1 FROM pg_roles WHERE rolname=%s", (role,)).fetchone() is not None:
+                        primary_admin.execute(sql.SQL("DROP OWNED BY {}").format(sql.Identifier(role)))
             for role in (*roles, tenant_role, foreign_role):
                 admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role)))
 
