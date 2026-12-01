@@ -121,11 +121,33 @@ pending. Settlement requires the outer COMMIT, even after successful savepoints.
 The active generation is checked again before the SQL commit, and draining cannot
 advance it while work is pending.
 
-This opt-in provisions a fresh isolated primary. Enabling a recovered primary
-still requires complete evidence collection, live target attestation across
-all storage domains, a fence that includes every older external writer, and
-reconciliation of writes whose outcomes are unknown. The runtime checks the
-signed evidence digests against the host's observations under those constraints.
+The private planned-reopen path supports a Python owner process handoff on the
+same running PostgreSQL server with the original dedicated journal, key provider,
+allocation issuer and unversioned policy-managed bucket. The old owner drains
+the register and retains the ticket. It can repeat evidence collection for
+that ticket while its original owner connection holds the advisory lock. The
+independent host signs and
+retains that baseline outside the component backups. It also signs a manifest
+for the new owner and the same ticket and evidence. A baseline binds the
+PostgreSQL system identifier, database and schema OIDs and postmaster start
+time. The schema owner needs permission to read the server system identifier.
+The replacement owner acquires the tenant owner advisory lock after the old
+backend exits, verifies the original placement and recomputes all four
+components before atomically persisting the target manifest and consuming the
+drained generation. Tenant connections continue
+to use the existing authenticated root publication path.
+
+The host pins the original journal endpoint, provider and issuer files, and
+bucket behind the object endpoint. It retains exclusion across all storage
+components and writer credentials for the handoff and maintains the supplied
+fence for the active owner. The SDK enforces the generation and PostgreSQL
+owner checks for cooperating runtimes. The external fence callback runs
+inside the activation transaction just before commit and must avoid re-entering
+the register. A failed fence check rolls back activation and leaves the ticket
+available for fresh verification. An unresolved operation prevents draining
+and remains pending. Recovering after a PostgreSQL restart,
+failover or cross-backup restore still requires its own target and complete
+external writer evidence.
 
 The private PostgreSQL journal collector computes the journal component digest
 from an idle trusted host connection with complete table visibility. It checks

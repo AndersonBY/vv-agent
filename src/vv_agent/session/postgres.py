@@ -5,6 +5,8 @@ from __future__ import annotations
 import secrets
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import replace
+from datetime import UTC
 from hashlib import sha256
 from os import getpid
 from time import monotonic_ns
@@ -37,6 +39,8 @@ from vv_agent.kernel._postgres import PostgresStore as CorePostgresStore
 from vv_agent.kernel._postgres import _connection_conninfo as _connection_conninfo
 from vv_agent.kernel._sql import LedgerIntegrityError, _level
 
+from ._postgres_allocation_journal import _restore_journal_snapshot
+from ._restore_generation import _RestoreEvidence, _RestoreManifest
 from ._s3_allocation_policy import _S3AllocationPolicy
 from ._s3_transport import _S3Transport
 from ._sqlite_allocation_issuer import _erasure_id, _SQLiteAllocationIssuer
@@ -50,10 +54,11 @@ if TYPE_CHECKING:
 
     from psycopg import Connection
 
+    from vv_agent.kernel._external_content import _PostgresContentJournal
     from vv_agent.kernel._sql import LedgerSigner
 
     from ._postgres_allocation_journal import PostgresObjectJournal, _RestoreJournalSnapshot
-    from ._restore_generation import _RestoreActivation, _RestoreGenerationRegister
+    from ._restore_generation import _RestoreActivation, _RestoreGenerationRegister, _SealTicket
 
 
 _SETTINGS_LOCK_VIEW = "vv_settings_ceiling"
@@ -432,17 +437,73 @@ class PostgresStore(CorePostgresStore, SQLStore):
         epoch = self._object_primary_epoch()
         if epoch[-1] is not False:
             raise ContentUnavailable("PostgreSQL object provisioning requires a writable primary")
+        if _restore_generation is not None:
+            register, active = _restore_generation
+            register._require_active(
+                active, scope=(installation[0], journal.tenant_id), target_id=self._s3_publication_target_id()
+            )
+        if _allocation_policy is not None and (_restore_generation is None or journal._key_retirement_journal is None):
+            raise ContentUnavailable("PostgreSQL terminal erasure requires its restore generation and tenant cleanup role")
+        storage = self._s3_storage(journal, transport, bucket, _allocation_policy, provision=True)
+        provider_id = key_provider._provision_exact_key_lifecycle()
+        owner_key = self._s3_owner_key(journal)
+        objects = self._s3_content_activation(journal, storage, key_provider, provider_id, owner_key, epoch, _restore_generation)
+        digest = objects.verify_installation(installation[0], key_provider)
+        self._provision_object_journal(journal, content_digest=digest, owner_key=owner_key)
+        return objects
 
+    @staticmethod
+    def _s3_storage(
+        journal: PostgresObjectJournal,
+        transport: _S3Transport,
+        bucket: str,
+        allocation_policy: tuple[Path, _S3Transport] | None,
+        *,
+        provision: bool,
+    ) -> S3CiphertextStore:
+        issuer = None
+        if allocation_policy is not None:
+            issuer_path, policy_transport = allocation_policy
+            if policy_transport is transport or policy_transport.endpoint_url != transport.endpoint_url:
+                raise ContentUnavailable("PostgreSQL allocation policy requires a separate transport on the same endpoint")
+            issuer = _SQLiteAllocationIssuer(
+                issuer_path,
+                journal.identity,
+                (transport.endpoint_url, bucket, _allocation_root(journal.identity.namespace)),
+                provision=provision,
+                policy=_S3AllocationPolicy(policy_transport, bucket),
+            )
+            issuer.pin_live_file()
+        return S3CiphertextStore(transport, bucket=bucket, journal=journal, _issuer=issuer)
+
+    @staticmethod
+    def _s3_owner_key(journal: _PostgresContentJournal) -> tuple[int, int]:
+        digest = sha256(
+            canonical_json_bytes(["vv-agent/S1/postgres-object-owner/v1", journal.identity.database_id, journal.tenant_id])
+        ).digest()
+        return int.from_bytes(digest[:4], "big") >> 1, int.from_bytes(digest[4:8], "big") >> 1
+
+    def _s3_content_activation(
+        self,
+        journal: PostgresObjectJournal,
+        storage: S3CiphertextStore,
+        key_provider: LocalKeyProvider,
+        provider_id: str,
+        owner_key: tuple[int, int],
+        epoch: tuple[Any, ...],
+        restore_generation: tuple[_RestoreGenerationRegister, _RestoreActivation] | None,
+        *,
+        check_host_fence: Callable[[], None] | None = None,
+    ) -> _PostgresObjectContent:
         owner_process = getpid()
         owner_pid = self.connection.info.backend_pid
-        owner_key = (secrets.randbits(31), secrets.randbits(31))
         check_generation: Callable[[], None] | None = None
         reserve_publication: Callable[[str], Callable[[], None]] | None = None
         reserve_deletion_fence: Callable[[str], Callable[[], None]] | None = None
         reserve_key_retirement: Callable[[str, str, str, str], Callable[[], None]] | None = None
-        if _restore_generation is not None:
-            register, active = _restore_generation
-            scope = (installation[0], journal.tenant_id)
+        if restore_generation is not None:
+            register, active = restore_generation
+            scope = (journal.identity.database_id, journal.tenant_id)
             target_id = self._s3_publication_target_id()
 
             def check_generation() -> None:
@@ -463,24 +524,6 @@ class PostgresStore(CorePostgresStore, SQLStore):
                 ) -> Callable[[], None]:
                     return register._reserve_key_retirement(active, session_id, key_id, signature, committed_fence)
 
-            check_generation()
-        issuer = None
-        if _allocation_policy is not None:
-            if reserve_key_retirement is None:
-                raise ContentUnavailable("PostgreSQL terminal erasure requires its restore generation and tenant cleanup role")
-            issuer_path, policy_transport = _allocation_policy
-            if policy_transport is transport or policy_transport.endpoint_url != transport.endpoint_url:
-                raise ContentUnavailable("PostgreSQL allocation policy requires a separate transport on the same endpoint")
-            issuer = _SQLiteAllocationIssuer(
-                issuer_path,
-                journal.identity,
-                (transport.endpoint_url, bucket, _allocation_root(journal.identity.namespace)),
-                provision=True,
-                policy=_S3AllocationPolicy(policy_transport, bucket),
-            )
-            issuer.pin_live_file()
-        provider_id = key_provider._provision_exact_key_lifecycle()
-
         def check_activation(store: CorePostgresStore, provider: KeyProvider) -> None:
             # A provider snapshot preserves the instance ID.
             if provider is not key_provider:
@@ -493,10 +536,12 @@ class PostgresStore(CorePostgresStore, SQLStore):
                 raise ContentUnavailable("PostgreSQL object activation requires the original current primary")
             if check_generation is not None:
                 check_generation()
+            if check_host_fence is not None:
+                check_host_fence()
 
-        objects = _PostgresObjectContent(
+        return _PostgresObjectContent(
             journal,
-            S3CiphertextStore(transport, bucket=bucket, journal=journal, _issuer=issuer),
+            storage,
             provider_id,
             check_activation,
             monotonic_ns,
@@ -504,9 +549,204 @@ class PostgresStore(CorePostgresStore, SQLStore):
             reserve_deletion_fence,
             reserve_key_retirement,
         )
-        digest = objects.verify_installation(installation[0], key_provider)
-        self._provision_object_journal(journal, content_digest=digest, owner_key=owner_key)
-        return objects
+
+    def _s3_reopen_source_id(self) -> str:
+        from psycopg import Error
+
+        database, schema, started, recovery = self._object_primary_epoch()
+        if recovery is not False:
+            raise ContentUnavailable("planned PostgreSQL reopen requires the same writable server")
+        try:
+            (system_id,) = self._one("SELECT system_identifier::text FROM pg_catalog.pg_control_system()")
+        except Error:
+            raise ContentUnavailable("planned PostgreSQL reopen requires the server system identity") from None
+        return "planned-postgres:" + canonical_json_sha256([system_id, database, schema, started.astimezone(UTC).isoformat()])
+
+    def _s3_reopen_evidence(
+        self,
+        tenant_connection: Connection[Any],
+        journal_connection: Connection[Any],
+        *,
+        objects: _PostgresObjectContent,
+        key_provider: LocalKeyProvider,
+        verifier: LedgerSigner,
+        deadline_ns: int,
+        check_fence: Callable[[], None],
+    ) -> _RestoreEvidence:
+        check_fence()
+        with self._restore_snapshot(tenant_connection, objects) as tenant:
+            if tenant._object_primary_epoch() != self._object_primary_epoch():
+                raise ContentUnavailable("planned PostgreSQL reopen tenant connection belongs to a different database")
+        journal = _restore_journal_snapshot(
+            journal_connection, identity=objects.journal.identity, tenant_id=objects.journal.tenant_id
+        )
+        primary = self._restore_primary_digest(tenant_connection, objects=objects, verifier=verifier)
+        ciphertext, provider = self._restore_object_evidence(
+            tenant_connection,
+            objects=objects,
+            provider=key_provider,
+            snapshot=journal,
+            verifier=verifier,
+            deadline_ns=deadline_ns,
+            check_fence=check_fence,
+        )
+        check_fence()
+        return _RestoreEvidence(primary, journal.digest, provider, ciphertext)
+
+    def _drain_s3_for_reopen(
+        self,
+        *,
+        objects: _PostgresObjectContent,
+        key_provider: LocalKeyProvider,
+        register: _RestoreGenerationRegister,
+        active: _RestoreActivation,
+        check_host_fence: Callable[[], None],
+    ) -> _SealTicket:
+        """Stop the original owner and return the exact durable ticket for evidence collection."""
+        check_host_fence()
+        if (
+            objects.reserve_key_retirement is None
+            or not isinstance(objects.objects, S3CiphertextStore)
+            or not objects.objects._has_retirement_inventory
+        ):
+            raise ContentUnavailable("planned PostgreSQL reopen requires the policy-managed restore generation")
+        objects.check_activation(self, key_provider)
+        scope = (objects.journal.identity.database_id, objects.journal.tenant_id)
+        register._require_active(active, scope=scope, target_id=self._s3_publication_target_id())
+        self._s3_reopen_source_id()
+        return register.drain(active)
+
+    def _s3_reopen_baseline(
+        self,
+        *,
+        objects: _PostgresObjectContent,
+        key_provider: LocalKeyProvider,
+        register: _RestoreGenerationRegister,
+        ticket: _SealTicket,
+        tenant_connection: Connection[Any],
+        journal_connection: Connection[Any],
+        verifier: LedgerSigner,
+        deadline_ns: int,
+        check_host_fence: Callable[[], None],
+    ) -> _RestoreManifest:
+        """Collect or retry one drained baseline while the original owner connection holds its lock."""
+
+        def check_fence() -> None:
+            check_host_fence()
+            if register.seal_ticket() != ticket:
+                raise ContentUnavailable("planned PostgreSQL reopen lost the drained generation")
+
+        check_fence()
+        scope = (objects.journal.identity.database_id, objects.journal.tenant_id)
+        if register._scope != scope or not self._object_owner_active(
+            self.connection.info.backend_pid, self._s3_owner_key(objects.journal)
+        ):
+            raise ContentUnavailable("planned PostgreSQL reopen baseline requires the original drained owner")
+        source = self._s3_reopen_source_id()
+        evidence = self._s3_reopen_evidence(
+            tenant_connection,
+            journal_connection,
+            objects=objects,
+            key_provider=key_provider,
+            verifier=verifier,
+            deadline_ns=deadline_ns,
+            check_fence=check_fence,
+        )
+        if self._s3_reopen_source_id() != source:
+            raise ContentUnavailable("planned PostgreSQL reopen lost the original database")
+        check_fence()
+        return _RestoreManifest(*scope, ticket, source, evidence, b"")
+
+    def _reopen_s3_content(
+        self,
+        *,
+        journal: PostgresObjectJournal,
+        transport: _S3Transport,
+        bucket: str,
+        key_provider: LocalKeyProvider,
+        allocation_policy: tuple[Path, _S3Transport],
+        register: _RestoreGenerationRegister,
+        baseline: _RestoreManifest,
+        manifest: _RestoreManifest,
+        tenant_connection: Connection[Any],
+        journal_connection: Connection[Any],
+        verifier: LedgerSigner,
+        deadline_ns: int,
+        check_host_fence: Callable[[], None],
+    ) -> tuple[_PostgresObjectContent, _RestoreActivation]:
+        """Admit a new owner only for the same database after an authorized planned drain."""
+        check_host_fence()
+        ticket = register.seal_ticket()
+        if self._transaction_in_progress() or self.runtime_mode != "unbound-internal" or journal._key_retirement_journal is None:
+            raise ContentUnavailable("planned PostgreSQL reopen requires an idle schema owner and tenant cleanup role")
+        self._require_object_schema_owner()
+        register._verify_manifest(baseline)
+        register._verify_manifest(manifest)
+        scope = (journal.identity.database_id, journal.tenant_id)
+        if (
+            (baseline.installation_id, baseline.tenant_id) != scope
+            or baseline.ticket != ticket
+            or baseline.target_id != self._s3_reopen_source_id()
+            or manifest != replace(baseline, target_id=self._s3_publication_target_id(), signature=manifest.signature)
+        ):
+            raise ContentUnavailable("planned PostgreSQL reopen baseline or target does not match")
+
+        owner_key = self._s3_owner_key(journal)
+        if self._object_owner_active(self.connection.info.backend_pid, owner_key) or self._one(
+            "SELECT pg_catalog.pg_try_advisory_lock(%s::int,%s::int)", owner_key
+        ) != (True,):
+            raise ContentUnavailable("planned PostgreSQL reopen requires the old owner to exit")
+
+        def check_fence() -> None:
+            check_host_fence()
+            if register.seal_ticket() != ticket:
+                raise ContentUnavailable("planned PostgreSQL reopen lost the drained generation")
+
+        def inactive(_: CorePostgresStore, __: KeyProvider) -> None:
+            raise ContentUnavailable("planned PostgreSQL reopen has not activated")
+
+        admitted = False
+        try:
+            storage = self._s3_storage(journal, transport, bucket, allocation_policy, provision=False)
+            provider_id = key_provider._exact_key_provider_instance_id()
+            candidate = _PostgresObjectContent(journal, storage, provider_id, inactive, monotonic_ns)
+            digest = candidate.verify_installation(scope[0], key_provider)
+            if self._object_installation() != (scope[0], self._object_journal_digest(journal.identity, digest)):
+                raise ContentUnavailable("planned PostgreSQL reopen does not match the original placement")
+            observed = self._s3_reopen_evidence(
+                tenant_connection,
+                journal_connection,
+                objects=candidate,
+                key_provider=key_provider,
+                verifier=verifier,
+                deadline_ns=deadline_ns,
+                check_fence=check_fence,
+            )
+            if observed != baseline.evidence or self._s3_reopen_source_id() != baseline.target_id:
+                raise ContentUnavailable("planned PostgreSQL reopen evidence does not match the retained baseline")
+            epoch = self._object_primary_epoch()
+            check_fence()
+            active = register._activate_drained(
+                manifest,
+                target_id=self._s3_publication_target_id(),
+                observed=observed,
+                check_host_fence=check_host_fence,
+            )
+            objects = self._s3_content_activation(
+                journal,
+                storage,
+                key_provider,
+                provider_id,
+                owner_key,
+                epoch,
+                (register, active),
+                check_host_fence=check_host_fence,
+            )
+            admitted = True
+            return objects, active
+        finally:
+            if not admitted and not self.connection.closed:
+                self._one("SELECT pg_catalog.pg_advisory_unlock(%s::int,%s::int)", owner_key)
 
     @classmethod
     @contextmanager

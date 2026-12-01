@@ -7,11 +7,12 @@ from contextlib import closing, contextmanager
 from dataclasses import replace
 from functools import partial
 from hashlib import sha256
+from multiprocessing import get_context
 from time import monotonic_ns
 from uuid import uuid4
 
 import pytest
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
 from vv_agent.kernel._content import (
     ContentCleanupUnavailable,
@@ -221,7 +222,7 @@ def object_primary(database, postgres_admin_dsn, rustfs, tmp_path, request):
                     register.seal(manifest)
                     generation = (register, register.activate(manifest, target_id=target_id, observed=evidence))
                     request.getfixturevalue("publication_authority").update(
-                        path=path, generation=generation, signing_key=signing_key, journal_dsn=journal_dsn
+                        path=path, generation=generation, signing_key=signing_key, journal_dsn=journal_dsn, manifest=manifest
                     )
                     with (
                         PostgresStore.schema_admin_standalone(database) as other_owner,
@@ -513,6 +514,236 @@ def test_postgres_s3_activation_rejects_provider_snapshot_with_current_signed_he
 def _pending_publication(path):
     with closing(sqlite3.connect(path)) as authority:
         return authority.execute("SELECT pending FROM restore_generation").fetchone()[0]
+
+
+def _planned_reopen_child(channel, config, journal, publisher, baseline, host_fence):
+    import psycopg
+
+    def check_fence():
+        if not host_fence.is_set():
+            raise ContentUnavailable("test host lost storage writer exclusion")
+
+    key = Ed25519PrivateKey.from_private_bytes(config["ledger_key"])
+    signer = Ed25519LedgerSigner("reopen-ledger", key)
+    register = _RestoreGenerationRegister(
+        config["register"],
+        installation_id=journal.identity.database_id,
+        tenant_id=TENANT,
+        verifier=Ed25519PublicKey.from_public_bytes(config["authority_key"]),
+    )
+    endpoint = config["endpoint"]
+    policy_client = partial(
+        _client, endpoint, os.environ["VV_AGENT_TEST_RUSTFS_ACCESS"], os.environ["VV_AGENT_TEST_RUSTFS_SECRET"]
+    )
+    with (
+        PostgresStore.schema_admin_standalone(config["owner"]) as owner,
+        psycopg.connect(config["tenant"], autocommit=True) as tenant,
+        psycopg.connect(config["journal"], autocommit=True) as journal_admin,
+        closing(LocalKeyProvider(b"p" * 32, state_path=config["provider"])) as provider,
+        S3ProcessTransport(publisher, endpoint_url=endpoint) as upload,
+        S3ProcessTransport(policy_client, endpoint_url=endpoint) as policy,
+    ):
+        channel.send(owner._s3_publication_target_id())
+        assert channel.poll(45)
+        manifest = channel.recv()
+        transport = _LosePutAck(upload)
+        reopen = partial(
+            owner._reopen_s3_content,
+            journal=journal,
+            transport=transport,
+            bucket=config["bucket"],
+            key_provider=provider,
+            allocation_policy=(config["issuer"], policy),
+            register=register,
+            baseline=baseline,
+            manifest=manifest,
+            tenant_connection=tenant,
+            journal_connection=journal_admin,
+            verifier=signer,
+            deadline_ns=monotonic_ns() + 25_000_000_000,
+            check_host_fence=check_fence,
+        )
+        activate_drained = register._activate_drained
+
+        def lose_fence_before_commit(*args, **kwargs):
+            host_fence.clear()
+            try:
+                return activate_drained(*args, **kwargs)
+            finally:
+                host_fence.set()
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(register, "_activate_drained", lose_fence_before_commit)
+            with pytest.raises(ContentUnavailable, match="lost storage writer exclusion"):
+                reopen()
+        assert register.seal_ticket() == baseline.ticket
+        objects, active = reopen(deadline_ns=monotonic_ns() + 25_000_000_000)
+        with PostgresStore.s3_tenant_standalone(config["tenant"], objects=objects, key_provider=provider) as store:
+            store.configure_input_admission(signer)
+            with closing(SessionDriver(store=store)) as driver:
+                assert store.verify_ledger("root", expected_head=config["head"]) == config["head"]
+                (old,) = store.peek_inbox("root")
+                ref = ContentRef.from_dict(old.item.payload["content"])
+                assert driver.read_input_content("root", "old", ref) == "retained before process restart"
+                assert driver.push("root", InboxItem("old", "user", {"content": "retained before process restart"})).replayed
+                assert not driver.push("root", InboxItem("new", "user", {"content": "published after process restart"})).replayed
+                store.verify_ledger("root", expected_head=config["head"])
+                assert [(item.input_seq, item.item.input_id) for item in store.peek_inbox("root")] == [(1, "old"), (2, "new")]
+                assert store.peek_inbox("root")[1].item.admission_proof["admission_key_id"] == "reopen-ledger"
+
+                transport.fail = True
+                with pytest.raises(CiphertextTemporarilyUnavailable) as failure:
+                    driver.push("root", InboxItem("unknown", "user", {"content": "unconfirmed after restart"}))
+                assert failure.value.may_have_dispatched
+                assert store.read_input("root", "unknown") is None
+                with pytest.raises(ContentUnavailable, match="still owns publication"):
+                    owner._drain_s3_for_reopen(
+                        objects=objects,
+                        key_provider=provider,
+                        register=register,
+                        active=active,
+                        check_host_fence=check_fence,
+                    )
+        channel.send(active)
+        channel.close()
+
+
+@pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
+def test_planned_postgres_owner_process_restart_reuses_verified_original_storage(object_primary, publication_authority):
+    import psycopg
+
+    owner, dsn, _, provider, objects, transport, _, bucket = object_primary
+    register, active = publication_authority["generation"]
+    authority_key = publication_authority["signing_key"]
+    ledger_key = Ed25519PrivateKey.generate()
+    signer = Ed25519LedgerSigner("reopen-ledger", ledger_key)
+    verifier = Ed25519LedgerVerifier({"reopen-ledger": ledger_key.public_key()})
+    context = get_context("spawn")
+    host_fence = context.Event()
+    host_fence.set()
+
+    def check_fence():
+        if not host_fence.is_set():
+            raise ContentUnavailable("test host lost storage writer exclusion")
+
+    def sign(manifest):
+        return replace(manifest, signature=authority_key.sign(manifest.signing_bytes()))
+
+    with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
+        store.configure_input_admission(signer)
+        with closing(SessionDriver(store=store)) as driver:
+            driver.create("root", "/retained")
+            assert not driver.push("root", InboxItem("old", "user", {"content": "retained before process restart"})).replayed
+            head = store.verify_ledger("root")
+
+    config = {
+        "owner": owner._conninfo,
+        "tenant": dsn,
+        "journal": publication_authority["journal_dsn"],
+        "register": publication_authority["path"],
+        "provider": provider._state_path,
+        "issuer": publication_authority["issuer_path"],
+        "bucket": bucket,
+        "endpoint": transport.endpoint_url,
+        "authority_key": authority_key.public_key().public_bytes_raw(),
+        "ledger_key": ledger_key.private_bytes_raw(),
+        "head": head,
+    }
+    initial = publication_authority["manifest"]
+    with (
+        psycopg.connect(dsn, autocommit=True) as tenant,
+        psycopg.connect(config["journal"], autocommit=True) as journal,
+        PostgresStore.schema_admin_standalone(config["owner"]) as premature,
+    ):
+        reopen = partial(
+            premature._reopen_s3_content,
+            journal=objects.journal,
+            transport=transport,
+            bucket=bucket,
+            key_provider=provider,
+            allocation_policy=(config["issuer"], publication_authority["policy"]),
+            register=register,
+            tenant_connection=tenant,
+            journal_connection=journal,
+            verifier=verifier,
+            deadline_ns=monotonic_ns() + 25_000_000_000,
+            check_host_fence=check_fence,
+        )
+        with pytest.raises(ContentUnavailable, match="not drained"):
+            reopen(baseline=initial, manifest=initial)
+        drain = partial(
+            owner._drain_s3_for_reopen,
+            objects=objects,
+            key_provider=provider,
+            register=register,
+            active=active,
+            check_host_fence=check_fence,
+        )
+        ticket = drain()
+        collect = partial(
+            owner._s3_reopen_baseline,
+            objects=objects,
+            key_provider=provider,
+            register=register,
+            ticket=ticket,
+            tenant_connection=tenant,
+            journal_connection=journal,
+            verifier=verifier,
+            deadline_ns=monotonic_ns() + 25_000_000_000,
+            check_host_fence=check_fence,
+        )
+        host_fence.clear()
+        with pytest.raises(ContentUnavailable, match="lost storage writer exclusion"):
+            collect()
+        host_fence.set()
+        with pytest.raises(ContentUnavailable, match="generation is no longer active"):
+            drain()
+        baseline = sign(collect())
+        with pytest.raises(ContentUnavailable, match="baseline or target"):
+            reopen(baseline=baseline, manifest=sign(replace(baseline, target_id=active.target_id)))
+        target = premature._s3_publication_target_id()
+        desired = sign(replace(baseline, target_id=target))
+        with pytest.raises(ContentUnavailable, match="baseline or target"):
+            reopen(baseline=sign(replace(baseline, target_id="planned-postgres:other")), manifest=desired)
+        host_fence.clear()
+        with pytest.raises(ContentUnavailable, match="lost storage writer exclusion"):
+            reopen(baseline=baseline, manifest=desired)
+        host_fence.set()
+        with pytest.raises(ContentUnavailable, match="old owner to exit"):
+            reopen(baseline=baseline, manifest=desired)
+    with (
+        pytest.raises(ContentUnavailable, match="generation is no longer active"),
+        PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider),
+    ):
+        pytest.fail("the drained activation stayed available")
+    owner.connection.close()
+    provider.close()
+
+    parent, child = context.Pipe()
+    process = context.Process(
+        target=_planned_reopen_child,
+        args=(child, config, objects.journal, publication_authority["publisher"], baseline, host_fence),
+    )
+    process.start()
+    child.close()
+    try:
+        assert parent.poll(45)
+        target = parent.recv()
+        assert target != active.target_id
+        parent.send(sign(replace(baseline, target_id=target)))
+        assert parent.poll(60)
+        successor = parent.recv()
+        process.join(10)
+        assert process.exitcode == 0
+        assert successor.generation > active.generation and successor.target_id == target
+        assert _pending_publication(config["register"]) == '["session/input","root","unknown"]'
+        with pytest.raises(ContentUnavailable, match="still owns publication"):
+            register.drain(successor)
+    finally:
+        parent.close()
+        if process.is_alive():
+            process.kill()
+            process.join(10)
 
 
 @pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
