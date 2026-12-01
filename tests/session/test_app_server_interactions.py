@@ -765,6 +765,7 @@ def test_direct_typed_inbox_cannot_bypass_envelope_or_answer_validation(store, m
             replace(bad, payload={"content": content}),
         )
         drive(store, THREAD, runtime=server.server.kernel._build_runtime_for_claim(store, THREAD), _one_turn=True)
+        server.join()
         assert store.read_state(THREAD)[0].applied_inputs["bad-direct"].payload["disposition"] == "rejected"
         assert server.form() == form and server.host.calls == before
     finally:
