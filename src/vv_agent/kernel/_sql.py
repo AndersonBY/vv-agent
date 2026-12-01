@@ -3210,6 +3210,7 @@ class SQLStore:
         verifier: Any | None,
         allow_unsigned: bool,
         _outer_tx: SQLSessionTx | None = None,
+        _preserved_tombstones: dict[str, ForgetTombstone] | None = None,
     ) -> tuple[str, ...]:
         """Freeze root/descendants, persist pending tombstones, and start purge."""
         self._require_configured_ledger("session purge")
@@ -3218,6 +3219,10 @@ class SQLStore:
         with SQLStore.atomic(self) as tx:
             signing_tx = _outer_tx or tx
             scope = self._deletion_scope(session_id)
+            preserved = _preserved_tombstones or {}
+            descendants = {entry.session_id for entry in scope} - {session_id}
+            if preserved and (allow_unsigned or not preserved.keys() <= descendants):
+                raise LedgerIntegrityError("preserved purge tombstone is outside the signed descendant scope")
             now = self._now()
             if not scope:
                 tombstones = self._rows(
@@ -3233,29 +3238,46 @@ class SQLStore:
                     self._verify_tombstone_object(tombstone, verifier, allow_unsigned=allow_unsigned)
                 return tuple(sorted(row[0] for row in tombstones))
             for entry in scope:
+                original = preserved.get(entry.session_id)
+                if original is not None:
+                    if (
+                        entry.deletion_state not in {"forgotten", "purging"}
+                        or original.state is not TombstoneState.COMPLETE
+                        or self._tombstone(entry.session_id, for_update=True) != original
+                        or original.final_seq != entry.head_seq
+                        or original.chain_digest != self._chain_anchor(entry.session_id, entry.head_seq)
+                    ):
+                        raise LedgerIntegrityError("preserved purge tombstone does not match the completed descendant")
+                    self._verify_tombstone_object(original, verifier, allow_unsigned=False)
                 self._rows(
                     "UPDATE sk_session SET deletion_state='purging',lease_epoch=lease_epoch+1,lease_owner=NULL,"
                     "lease_until_ms=NULL,next_drive_ms=NULL,drive_retry_at_ms=0 "
                     "WHERE tenant_id=%s AND session_id=%s AND deletion_state!='purging'",
                     (self.tenant_id, entry.session_id),
                 )
-                self._write_pending_tombstone(
-                    entry,
-                    actor,
-                    scope_root_session_id=session_id,
-                    bound_signer=bound_signer,
-                    transaction=signing_tx,
-                    verifier=verifier,
-                    allow_unsigned=allow_unsigned,
-                    now=now,
-                )
+                if original is None:
+                    self._write_pending_tombstone(
+                        entry,
+                        actor,
+                        scope_root_session_id=session_id,
+                        bound_signer=bound_signer,
+                        transaction=signing_tx,
+                        verifier=verifier,
+                        allow_unsigned=allow_unsigned,
+                        now=now,
+                    )
             return tuple(entry.session_id for entry in scope)
 
-    def complete_purge(self, session_id: str) -> tuple[str, ...]:
+    def complete_purge(
+        self, session_id: str, *, _preserved_tombstones: dict[str, ForgetTombstone] | None = None
+    ) -> tuple[str, ...]:
         """Delete a fenced scope child-first and retain only complete tombstones."""
         self._require_configured_ledger("session purge completion")
         with self._transaction():
             scope = self._deletion_scope(session_id)
+            preserved = _preserved_tombstones or {}
+            if not preserved.keys() <= ({entry.session_id for entry in scope} - {session_id}):
+                raise LedgerIntegrityError("preserved purge tombstone is outside the locked descendant scope")
             if not scope:
                 rows = self._rows(
                     "SELECT session_id FROM sk_tombstone WHERE tenant_id=%s AND scope_root_session_id=%s "
@@ -3271,12 +3293,15 @@ class SQLStore:
                 tombstone = self._tombstone(entry.session_id, for_update=True)
                 if tombstone is None or tombstone.state not in {TombstoneState.PENDING, TombstoneState.COMPLETE}:
                     raise LedgerIntegrityError("purge tombstone is missing or incomplete")
-                if (
-                    tombstone.final_seq != entry.head_seq
-                    or tombstone.chain_digest != self._chain_anchor(entry.session_id, entry.head_seq)
-                    or tombstone.scope_root_session_id != session_id
+                if tombstone.final_seq != entry.head_seq or tombstone.chain_digest != self._chain_anchor(
+                    entry.session_id, entry.head_seq
                 ):
                     raise LedgerIntegrityError("purge tombstone does not match the fenced scope or final head")
+                original = preserved.get(entry.session_id)
+                if (original is not None and (tombstone != original or tombstone.state is not TombstoneState.COMPLETE)) or (
+                    original is None and tombstone.scope_root_session_id != session_id
+                ):
+                    raise LedgerIntegrityError("purge tombstone does not match its retained scope")
             for entry in scope:
                 for table in SESSION_PURGE_DELETE_ORDER:
                     self._rows(

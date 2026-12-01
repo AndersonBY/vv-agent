@@ -451,3 +451,108 @@ def test_restore_erasure_scope_validates_a_directly_purged_child_and_rejects_cyc
         PostgresStore._verify_restore_erasure_scopes(
             {"child": "child", "parent": "parent"}, {"child": "parent", "parent": "child"}, {}
         )
+
+
+@pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
+def test_registered_postgres_purge_parent_preserves_separately_forgotten_child(
+    object_primary, publication_authority, monkeypatch
+):
+    import psycopg
+
+    owner, dsn, _, provider, objects, _, inspector, bucket = object_primary
+    assert objects.supports_child_turns
+    key = Ed25519PrivateKey.generate()
+    signer = Ed25519LedgerSigner("cross-scope-deletion", key)
+    verifier = Ed25519LedgerVerifier({"cross-scope-deletion": key.public_key()})
+    issuer = objects.objects._issuer
+    assert issuer is not None
+    register, _ = publication_authority["generation"]
+    with (
+        PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store,
+        closing(SessionDriver(store=store)) as driver,
+        closing(sqlite3.connect(publication_authority["issuer_path"])) as receipts,
+    ):
+        store.configure_input_admission(signer)
+        _seed_signed_child(driver, monkeypatch)
+        actor = Principal.from_dict(store.read("parent", limit=1).records[0].record.payload["principal"])
+        parent_actor = replace(actor, subject_id="parent-deletion-service")
+        deletion = SessionDeletionStore(store, PostgresContentStore(store, provider))
+        assert deletion.forget_session(TENANT, "child", actor=actor).session_ids == ("child",)
+        skeleton = deletion.read_skeleton(TENANT, "child")
+        child_tombstone = skeleton.tombstone
+        assert child_tombstone is not None and child_tombstone.scope_root_session_id == "child"
+        assert child_tombstone.state is TombstoneState.COMPLETE
+        assert store._one("SELECT deletion_state FROM sk_session WHERE session_id='parent'") == ("live",)
+        child_scope = _scope_digest(TENANT, "child")
+        (prior_digest,) = receipts.execute("SELECT digest FROM subtree_erasure WHERE scope=?", (child_scope,)).fetchone()
+        with receipts:
+            receipts.execute("UPDATE subtree_erasure SET digest=? WHERE scope=?", ("0" * 64, child_scope))
+        with pytest.raises(ContentUnavailable, match="does not match its signed scope receipt"):
+            deletion.purge_session(TENANT, "parent", actor=parent_actor)
+        assert store._tombstone("parent") is None
+        assert _pending_publication(publication_authority["path"]) is None
+        with receipts:
+            receipts.execute("UPDATE subtree_erasure SET digest=? WHERE scope=?", (prior_digest, child_scope))
+
+        def stop_after_parent_fence(*_args):
+            raise ContentUnavailable("injected stop after parent fence")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(register, "_reserve_subtree_retirement", stop_after_parent_fence)
+            with pytest.raises(ContentUnavailable, match="stop after parent fence"):
+                deletion.purge_session(TENANT, "parent", actor=parent_actor)
+        assert store._tombstone("parent").state is TombstoneState.PENDING
+        assert store._tombstone("child") == child_tombstone
+        assert _pending_publication(publication_authority["path"]).startswith('["session/deletion-fence","purge","parent",')
+
+        retire = provider._retire_exact_key
+        release = issuer.release_erased_owners
+
+        def retire_parent(intent):
+            assert intent.session_id == "parent"
+            return retire(intent)
+
+        def stop_after_parent_commit(*args, **kwargs):
+            release(*args, **kwargs)
+            raise ContentUnavailable("injected stop after parent SQL commit")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(provider, "_retire_exact_key", retire_parent)
+            patch.setattr(issuer, "release_erased_owners", stop_after_parent_commit)
+            with pytest.raises(ContentUnavailable, match="stop after parent SQL commit"):
+                deletion.purge_session(TENANT, "parent", actor=parent_actor)
+        assert not store._rows("SELECT 1 FROM sk_session")
+        assert store._tombstone("child") == child_tombstone
+
+        purged = deletion.purge_session(TENANT, "parent", actor=parent_actor)
+        assert purged.session_ids == ("child", "parent")
+        assert deletion.purge_session(TENANT, "parent", actor=parent_actor) == purged
+        assert store._tombstone("child") == child_tombstone
+        assert store._tombstone("parent").actor == parent_actor
+        assert deletion.verify_tombstones(TENANT, "parent") == (child_tombstone, store._tombstone("parent"))
+        assert deletion.verify_tombstones(TENANT, "child") == (child_tombstone,)
+        parent_scope = _scope_digest(TENANT, "parent")
+        with receipts:
+            receipts.execute("DELETE FROM subtree_inherited_erasure WHERE scope=?", (parent_scope,))
+        with pytest.raises(ContentUnavailable, match="does not match its signed scope receipt"):
+            deletion.purge_session(TENANT, "parent", actor=parent_actor)
+        assert _pending_publication(publication_authority["path"]) is None
+        with receipts:
+            receipts.execute("INSERT INTO subtree_inherited_erasure VALUES (?,?)", (parent_scope, "child"))
+        assert not store._rows("SELECT 1 FROM sk_session")
+        assert not inspector.list_objects_v2(Bucket=bucket).get("Contents")
+        assert _pending_publication(publication_authority["path"]) is None
+
+    with (
+        psycopg.connect(dsn, autocommit=True) as tenant,
+        psycopg.connect(publication_authority["journal_dsn"], autocommit=True) as journal,
+    ):
+        owner._s3_reopen_evidence(
+            tenant,
+            journal,
+            objects=objects,
+            key_provider=provider,
+            verifier=verifier,
+            deadline_ns=monotonic_ns() + 20_000_000_000,
+            check_fence=lambda: None,
+        )

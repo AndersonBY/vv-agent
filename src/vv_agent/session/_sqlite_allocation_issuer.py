@@ -69,6 +69,11 @@ _SUBTREE_ERASURE_SCHEMA = """CREATE TABLE subtree_erasure (
     operation BLOB NOT NULL CHECK (length(operation)=32),
     digest TEXT NOT NULL CHECK (length(digest)=64)
 ) STRICT"""
+_INHERITED_ERASURE_SCHEMA = """CREATE TABLE subtree_inherited_erasure (
+    scope BLOB NOT NULL CHECK (length(scope)=32),
+    member_session_id TEXT NOT NULL CHECK (length(member_session_id)>0),
+    PRIMARY KEY (scope,member_session_id)
+) STRICT"""
 
 
 def _scope_digest(tenant_id: str, session_id: str) -> bytes:
@@ -304,7 +309,7 @@ class _SQLiteAllocationIssuer:
                     if not provision:
                         schema = {row[0] for row in connection.execute("SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL")}
                         if self._policy is not None:
-                            schema.difference_update((_CHILD_ERASURE_SCHEMA, _SUBTREE_ERASURE_SCHEMA))
+                            schema.difference_update((_CHILD_ERASURE_SCHEMA, _SUBTREE_ERASURE_SCHEMA, _INHERITED_ERASURE_SCHEMA))
                         if schema != self._schema:
                             raise ContentUnavailable("allocation issuer schema does not match")
                         rows = connection.execute("SELECT identity,binding FROM issuer").fetchall()
@@ -481,15 +486,35 @@ class _SQLiteAllocationIssuer:
             subtrees = self._subtree_erasures(connection)
             if any(_scope_digest(tenant_id, scope_roots[scopes[scope][0]]) not in subtrees for scope in children):
                 raise ContentUnavailable("restore issuer lacks a child erasure scope receipt")
-            members: dict[bytes, list[tuple[str, str, str, str, str]]] = {scope: [] for scope in subtrees}
+            inherited = self._inherited_erasure_members(connection)
+            if not inherited.keys() <= subtrees.keys():
+                raise ContentUnavailable("restore issuer has orphaned inherited erasure members")
+            members: dict[bytes, set[str]] = {scope: set() for scope in subtrees}
+            member_evidence = {}
             for scope, operation, key_id, _ in receipts:
                 sid = scopes[scope][0]
                 root_scope = _scope_digest(tenant_id, scope_roots[sid])
+                parent, admission = children.get(scope, (sid, "session/create"))
+                member_evidence[sid] = (sid, key_id, parent, admission, operation.hex())
                 if root_scope in members:
-                    parent, admission = children.get(scope, (sid, "session/create"))
-                    members[root_scope].append((sid, key_id, parent, admission, operation.hex()))
+                    members[root_scope].add(sid)
             for scope, (operation, digest) in subtrees.items():
-                if scope not in scopes or scopes[scope][1] != operation or digest != _subtree_erasure_digest(members[scope]):
+                prior = inherited.get(scope, ())
+                if scope not in scopes or not set(prior) <= member_evidence.keys() or set(prior) & members[scope]:
+                    raise ContentUnavailable("restore issuer has inconsistent inherited erasure members")
+                root, root_operation = scopes[scope]
+                all_members = members[scope] | set(prior)
+                for sid in prior:
+                    current = sid
+                    seen = set()
+                    while current != root:
+                        if current not in all_members or current in seen:
+                            raise ContentUnavailable("restore inherited erasure member is outside its signed subtree")
+                        seen.add(current)
+                        current = member_evidence[current][2]
+                if root_operation != operation or digest != _subtree_erasure_digest(
+                    [member_evidence[sid] for sid in all_members]
+                ):
                     raise ContentUnavailable("restore issuer subtree receipt does not match its signed scope")
             evidence = [
                 "vv-agent/S1/s3-restore-issuer/v1",
@@ -612,16 +637,45 @@ class _SQLiteAllocationIssuer:
         rows = connection.execute(query) if scope is None else connection.execute(query + " WHERE scope=?", (scope,))
         return {saved_scope: (operation, digest) for saved_scope, operation, digest in rows}
 
-    def require_subtree_erasure(self, tenant_id: str, session_id: str, operation: bytes, digest: str, *, terminal: bool) -> None:
+    @staticmethod
+    def _inherited_erasure_members(connection: sqlite3.Connection, scope: bytes | None = None) -> dict[bytes, list[str]]:
+        if connection.execute("SELECT 1 FROM sqlite_schema WHERE name='subtree_inherited_erasure'").fetchone() is None:
+            return {}
+        query = "SELECT scope,member_session_id FROM subtree_inherited_erasure"
+        rows = (
+            connection.execute(query + " ORDER BY member_session_id")
+            if scope is None
+            else connection.execute(query + " WHERE scope=? ORDER BY member_session_id", (scope,))
+        )
+        members: dict[bytes, list[str]] = {}
+        for saved_scope, member in rows:
+            members.setdefault(saved_scope, []).append(member)
+        return members
+
+    def inherited_erasure_members(self, tenant_id: str, session_id: str) -> tuple[str, ...]:
+        scope = _scope_digest(tenant_id, session_id)
+        with self._transaction() as connection:
+            members = self._inherited_erasure_members(connection, scope).get(scope, [])
+            if members and scope not in self._subtree_erasures(connection, scope):
+                raise ContentUnavailable("external subtree has orphaned inherited erasure members")
+            return tuple(members)
+
+    def require_subtree_erasure(
+        self, tenant_id: str, session_id: str, operation: bytes, digest: str, *, terminal: bool, inherited: tuple[str, ...] = ()
+    ) -> None:
         scope = _scope_digest(tenant_id, session_id)
         with self._transaction() as connection:
             observed = self._subtree_erasures(connection, scope).get(scope)
-            if observed == (operation, digest):
+            saved = self._inherited_erasure_members(connection, scope).get(scope, [])
+            if observed == (operation, digest) and saved == sorted(inherited):
                 return
-            if observed is not None or terminal:
+            if observed is not None or saved or terminal:
                 raise ContentUnavailable("external subtree erasure does not match its signed scope receipt")
             connection.execute(_SUBTREE_ERASURE_SCHEMA.replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS", 1))
             connection.execute("INSERT INTO subtree_erasure VALUES (?,?,?)", (scope, operation, digest))
+            if inherited:
+                connection.execute(_INHERITED_ERASURE_SCHEMA.replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS", 1))
+                connection.executemany("INSERT INTO subtree_inherited_erasure VALUES (?,?)", ((scope, sid) for sid in inherited))
 
     def has_subtree_erasure(self, tenant_id: str, session_id: str) -> bool:
         with self._transaction() as connection:

@@ -123,6 +123,21 @@ class _PostgresErasureMember:
     evidence_id: str | None
 
 
+def _postgres_subtree_erasure_digest(members: tuple[_PostgresErasureMember, ...]) -> str:
+    return _subtree_erasure_digest(
+        [
+            (
+                item.owner.session_id,
+                item.owner.key_id,
+                item.owner.admission_root_id,
+                item.owner.admission_id,
+                item.operation.hex(),
+            )
+            for item in members
+        ]
+    )
+
+
 class SessionDeletionStore:
     """Fence, erase, and converge one tenant's session without hidden retries."""
 
@@ -1015,19 +1030,52 @@ class SessionDeletionStore:
         if state not in ([(expected,)], terminal_state):
             with publication(lambda: reserve_fence(fence_id)) as (tx, _):
                 scope = scoped._deletion_scope(session_id)
+                preserved = {}
                 for row in scope:
                     existing = scoped._tombstone(row.session_id, for_update=True)
                     if existing is not None and (existing.actor, existing.scope_root_session_id) != (actor, session_id):
-                        raise ContentCleanupUnavailable("PostgreSQL subtree erasure requires its original signed scope and actor")
-                begin = scoped.begin_forget if operation == "forget" else scoped.begin_purge
-                begin(
-                    session_id,
-                    actor,
-                    bound_signer=authority.bound,
-                    verifier=authority.verifier,
-                    allow_unsigned=False,
-                    _outer_tx=tx,
-                )
+                        if (
+                            operation != "purge"
+                            or row.session_id == session_id
+                            or row.deletion_state not in {"forgotten", "purging"}
+                            or existing.state is not TombstoneState.COMPLETE
+                            or existing.scope_root_session_id == session_id
+                        ):
+                            raise ContentCleanupUnavailable(
+                                "PostgreSQL subtree erasure requires its original signed scope and actor"
+                            )
+                        preserved[row.session_id] = existing
+                if preserved:
+                    with _journal_key_access():
+                        prior = self._prepare_postgres_subtree_erasure(
+                            scoped,
+                            objects,
+                            provider,
+                            journal,
+                            issuer,
+                            tuple(preserved.values()),
+                            root._restore_key_admissions(set(preserved)),
+                        )
+                    self._require_inherited_postgres_erasure(issuer, tenant_id, prior, preserved)
+                if operation == "purge":
+                    scoped.begin_purge(
+                        session_id,
+                        actor,
+                        bound_signer=authority.bound,
+                        verifier=authority.verifier,
+                        allow_unsigned=False,
+                        _outer_tx=tx,
+                        _preserved_tombstones=preserved,
+                    )
+                else:
+                    scoped.begin_forget(
+                        session_id,
+                        actor,
+                        bound_signer=authority.bound,
+                        verifier=authority.verifier,
+                        allow_unsigned=False,
+                        _outer_tx=tx,
+                    )
 
         members: tuple[_PostgresErasureMember, ...]
         scope_digest: str
@@ -1037,7 +1085,8 @@ class SessionDeletionStore:
 
             def settle_subtree() -> None:
                 for item in members:
-                    issuer.release_erased_owners(tenant_id, item.owner.session_id, item.operation, owned_only=True)
+                    if item.owner.session_id not in preserved:
+                        issuer.release_erased_owners(tenant_id, item.owner.session_id, item.operation, owned_only=True)
                 settle()
 
             return settle_subtree
@@ -1048,13 +1097,7 @@ class SessionDeletionStore:
             terminal = state == ("forgotten" if operation == "forget" else None)
             ids = tuple(row.session_id for row in scope)
             if terminal and not scope:
-                ids = tuple(
-                    row[0]
-                    for row in scoped._rows(
-                        "SELECT session_id FROM sk_tombstone WHERE tenant_id=%s AND scope_root_session_id=%s ORDER BY session_id",
-                        args,
-                    )
-                )
+                ids = self._postgres_purge_tombstone_ids(scoped, issuer, session_id)
                 if not ids:
                     raise Conflict("session not found in tenant")
             tombstones = self._verify_scope_evidence(
@@ -1068,8 +1111,13 @@ class SessionDeletionStore:
                 authority=authority,
             )
             required = TombstoneState.COMPLETE if terminal else TombstoneState.PENDING
-            if any((item.actor, item.scope_root_session_id, item.state) != (actor, session_id, required) for item in tombstones):
-                raise ContentCleanupUnavailable("PostgreSQL subtree erasure requires its original signed scope and actor")
+            preserved = {}
+            for item in tombstones:
+                if item.scope_root_session_id == session_id and (item.actor, item.state) == (actor, required):
+                    continue
+                if operation != "purge" or item.scope_root_session_id == session_id or item.state is not TombstoneState.COMPLETE:
+                    raise ContentCleanupUnavailable("PostgreSQL subtree erasure requires its original signed scope and actor")
+                preserved[item.session_id] = item
             admissions = root._restore_key_admissions(set(ids)) if scope else {}
             members = self._prepare_postgres_subtree_erasure(
                 scoped,
@@ -1079,26 +1127,17 @@ class SessionDeletionStore:
                 issuer,
                 tombstones,
                 admissions,
-                terminal=terminal,
             )
+            self._require_inherited_postgres_erasure(issuer, tenant_id, members, preserved)
             if terminal and not scope:
                 members = self._order_purged_subtree(scoped, session_id, members)
                 ids = tuple(item.owner.session_id for item in members)
-            scope_digest = _subtree_erasure_digest(
-                [
-                    (
-                        item.owner.session_id,
-                        item.owner.key_id,
-                        item.owner.admission_root_id,
-                        item.owner.admission_id,
-                        item.operation.hex(),
-                    )
-                    for item in members
-                ]
-            )
+            scope_digest = _postgres_subtree_erasure_digest(members)
             root_operation = next(item.operation for item in members if item.owner.session_id == session_id)
             if terminal:
-                issuer.require_subtree_erasure(tenant_id, session_id, root_operation, scope_digest, terminal=True)
+                issuer.require_subtree_erasure(
+                    tenant_id, session_id, root_operation, scope_digest, terminal=True, inherited=tuple(preserved)
+                )
             with tx._external_call_budget(reserve_ns=250_000_000) as (deadline, deadline_clock):
 
                 def check_fence() -> None:
@@ -1117,10 +1156,12 @@ class SessionDeletionStore:
                     deadline_ns=transport_deadline,
                 )
                 if not terminal:
-                    issuer.require_subtree_erasure(tenant_id, session_id, root_operation, scope_digest, terminal=False)
+                    issuer.require_subtree_erasure(
+                        tenant_id, session_id, root_operation, scope_digest, terminal=False, inherited=tuple(preserved)
+                    )
                 for item in members:
                     check_fence()
-                    if not terminal:
+                    if not terminal and item.owner.session_id not in preserved:
                         self._erase_postgres_subtree_member(
                             item,
                             scoped,
@@ -1137,7 +1178,7 @@ class SessionDeletionStore:
                         raise ContentCleanupUnavailable("PostgreSQL subtree retained external journal ownership")
                     if operation == "forget":
                         scoped.complete_forget(session_id)
-                    elif scoped.complete_purge(session_id) != ids:
+                    elif scoped.complete_purge(session_id, _preserved_tombstones=preserved) != ids:
                         raise LedgerIntegrityError("purge completion returned a different session scope")
                 if operation == "forget":
                     self._verify_forget_outcome(scoped, tenant_id, session_id, ids, authority)
@@ -1145,6 +1186,39 @@ class SessionDeletionStore:
                     self._verify_purge_outcome(scoped, tenant_id, session_id, ids, authority)
                 check_fence()
         return DeletionReceipt(operation, session_id, ids, authority.authenticity)
+
+    @staticmethod
+    def _postgres_purge_tombstone_ids(scoped: SQLStore, issuer: _SQLiteAllocationIssuer, root: str) -> tuple[str, ...]:
+        own = {
+            sid
+            for (sid,) in scoped._rows(
+                "SELECT session_id FROM sk_tombstone WHERE tenant_id=%s AND scope_root_session_id=%s", (scoped.tenant_id, root)
+            )
+        }
+        inherited = issuer.inherited_erasure_members(scoped.tenant_id, root)
+        if own.intersection(inherited):
+            raise ContentCleanupUnavailable("PostgreSQL purge repeated an inherited tombstone")
+        return tuple(sorted(own.union(inherited)))
+
+    @staticmethod
+    def _require_inherited_postgres_erasure(
+        issuer: _SQLiteAllocationIssuer,
+        tenant_id: str,
+        members: tuple[_PostgresErasureMember, ...],
+        preserved: dict[str, ForgetTombstone],
+    ) -> None:
+        by_scope: dict[str, list[_PostgresErasureMember]] = {}
+        for member in members:
+            original = preserved.get(member.owner.session_id)
+            if original is not None:
+                by_scope.setdefault(original.scope_root_session_id, []).append(member)
+        for root, group in by_scope.items():
+            anchor = next((member for member in group if member.owner.session_id == root), None)
+            if anchor is None:
+                raise ContentCleanupUnavailable("PostgreSQL preserved tombstones lack their original scope root")
+            issuer.require_subtree_erasure(
+                tenant_id, root, anchor.operation, _postgres_subtree_erasure_digest(tuple(group)), terminal=True
+            )
 
     @staticmethod
     def _order_purged_subtree(
@@ -1191,8 +1265,6 @@ class SessionDeletionStore:
         issuer: _SQLiteAllocationIssuer,
         tombstones: tuple[ForgetTombstone, ...],
         admissions: dict[str, tuple[str, str]],
-        *,
-        terminal: bool,
     ) -> tuple[_PostgresErasureMember, ...]:
         tenant_id = scoped.tenant_id
         ids = tuple(item.session_id for item in tombstones)
@@ -1213,6 +1285,7 @@ class SessionDeletionStore:
             for tombstone in tombstones:
                 sid = tombstone.session_id
                 args = tenant_id, sid
+                complete = tombstone.state is TombstoneState.COMPLETE
                 operation = _erasure_id(sid, tombstone.signature)
                 evidence = issuer.erasure_owner_evidence(tenant_id, sid, operation)
                 sql_keys = scoped._rows(
@@ -1224,7 +1297,7 @@ class SessionDeletionStore:
                     not key_id.startswith(objects._key_prefix())
                     or (sql_keys and sql_keys != [(key_id, provider.provider_id, "active")])
                     or (evidence is not None and evidence[0] != key_id)
-                    or (terminal and (sql_keys or exact_key is not None or allocations[sid]))
+                    or (complete and (sql_keys or exact_key is not None or allocations[sid]))
                 ):
                     raise ContentCleanupUnavailable("PostgreSQL subtree exact key does not match its primary")
                 lineage = admissions.get(sid, evidence[2] if evidence else None) or (sid, "session/create")
@@ -1772,6 +1845,48 @@ class SessionDeletionStore:
         """Authenticate every complete tombstone retained by a purge scope."""
         scoped = self._scoped(tenant_id)
         authority = self._authority(scoped)
+        binding = content_runtime_binding_for(scoped)
+        objects = binding._object_content if binding is not None else None
+        if binding is not None and isinstance(objects, _PostgresObjectContent) and isinstance(objects.objects, S3CiphertextStore):
+            issuer = objects.objects._issuer
+            if issuer is not None and (
+                issuer.has_subtree_erasure(tenant_id, root_session_id)
+                or issuer.inherited_erasure_members(tenant_id, root_session_id)
+            ):
+                provider, journal = binding.key_provider, objects.journal._key_retirement_journal
+                if (
+                    not isinstance(provider, LocalKeyProvider)
+                    or not isinstance(journal, PostgresAllocationJournal)
+                    or authority.allow_unsigned
+                ):
+                    raise ContentCleanupUnavailable("PostgreSQL tombstone verification requires its signed erasure binding")
+                with scoped._transaction(), _journal_key_access():
+                    ids = self._postgres_purge_tombstone_ids(scoped, issuer, root_session_id)
+                    tombstones = self._verify_scope_evidence(
+                        scoped,
+                        tenant_id,
+                        root_session_id,
+                        ids,
+                        require_present=False,
+                        expected_states={"forgotten"},
+                        require_complete=True,
+                        authority=authority,
+                    )
+                    members = self._prepare_postgres_subtree_erasure(scoped, objects, provider, journal, issuer, tombstones, {})
+                    preserved = {item.session_id: item for item in tombstones if item.scope_root_session_id != root_session_id}
+                    self._require_inherited_postgres_erasure(issuer, tenant_id, members, preserved)
+                    if preserved:
+                        self._order_purged_subtree(scoped, root_session_id, members)
+                    anchor = next(item for item in members if item.owner.session_id == root_session_id)
+                    issuer.require_subtree_erasure(
+                        tenant_id,
+                        root_session_id,
+                        anchor.operation,
+                        _postgres_subtree_erasure_digest(members),
+                        terminal=True,
+                        inherited=tuple(preserved),
+                    )
+                    return tombstones
         rows = scoped._rows(
             "SELECT session_id FROM sk_tombstone WHERE tenant_id=%s AND scope_root_session_id=%s ORDER BY session_id",
             (tenant_id, root_session_id),
