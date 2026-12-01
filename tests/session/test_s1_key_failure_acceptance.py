@@ -383,6 +383,10 @@ def test_session_worker_defers_preturn_key_outage_then_completes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from vv_llm.chat_clients.utils import get_gpt_4o_encoding
+
+    # Start the outage window after the scripted model's token counter is ready.
+    get_gpt_4o_encoding()
     _set_default_retry_window(monkeypatch)
     key_provider = _provider(tmp_path, "worker-preturn")
     reader = _ToggleContentReader()
