@@ -2354,6 +2354,7 @@ s3 = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "alibabacloud-kms20160120" },
     { name = "httpx" },
     { name = "psycopg", extra = ["binary"] },
     { name = "pytest" },
@@ -2387,6 +2388,7 @@ provides-extras = ["aliyun-kms", "postgres", "s3"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "alibabacloud-kms20160120", specifier = ">=3.3.2,<4" },
     { name = "httpx", specifier = ">=0.28.1,<1" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2" },
     { name = "pytest", specifier = ">=8.4.0" },

@@ -31,6 +31,7 @@ s3 = ["boto3>=1.35"]
 
 [dependency-groups]
 dev = [
+    "alibabacloud-kms20160120>=3.3.2,<4",
     "httpx>=0.28.1,<1",
     "psycopg[binary]>=3.2",
     "pytest>=8.4.0",
