@@ -3,8 +3,6 @@
 # Fork-free subprocesses communicate exact fault positions through duplex pipes.
 import json
 import multiprocessing
-import os
-import signal
 import time
 import traceback
 from dataclasses import replace
@@ -23,6 +21,7 @@ from vv_agent.session.kernel import Runtime, drive, read_state
 from vv_agent.session.records import InboxItem
 from vv_agent.session.store import LeaseLost
 from vv_agent.session.supervisor import tick
+from vv_agent.session.timing import ThreadLeaseKeeper
 from vv_agent.tools.function import FunctionTool, function_tool
 from vv_agent.tools.metadata import ToolIdempotency, ToolMetadata
 from vv_agent.tools.outputs import ToolOutputText
@@ -116,6 +115,17 @@ def force_expire(database):
         store._rows("UPDATE sk_session SET lease_until_ms=0 WHERE lease_owner IS NOT NULL")
 
 
+class _BarrierLeaseKeeper(ThreadLeaseKeeper):
+    def start(self, heartbeat):
+        self.heartbeat = heartbeat
+        super().start(heartbeat)
+
+    def stop_renewing(self):
+        # Drain the live renewal connection while retaining the drive's last receipt.
+        self.close(self.heartbeat)
+        assert not self.is_alive(self.heartbeat)
+
+
 def worker(
     database,
     pipe,
@@ -129,8 +139,10 @@ def worker(
     stop_tool=None,
     retain_model=False,
     signal_ready=False,
+    stop_renewing_at_barrier=False,
 ):
     provider = ControlledProvider(database, mode, idempotent=idempotent)
+    keeper = _BarrierLeaseKeeper() if stop_renewing_at_barrier else ThreadLeaseKeeper()
 
     def function(context, args):
         if long_tool:
@@ -165,6 +177,8 @@ def worker(
             and (stop_tool is None or ("/tool/" in (record.operation_id or "")) == stop_tool)
         ):
             fired = True
+            if isinstance(keeper, _BarrierLeaseKeeper):
+                keeper.stop_renewing()
             pipe.send(("barrier", record.to_dict() if record else None))
             assert pipe.recv() == "continue"
 
@@ -182,6 +196,7 @@ def worker(
         [tool],
         hook=hook,
         providers={} if long_tool else {"effect": provider},
+        lease_keeper=keeper,
     )
     try:
         if signal_ready:
@@ -194,8 +209,8 @@ def worker(
                 pipe.send(("ready", None))
             drive(wrap_fixture_store(raw_store), "s", runtime=rt)
         pipe.send(("done", None))
-    except LeaseLost:
-        pipe.send(("fenced", None))
+    except LeaseLost as exc:
+        pipe.send(("fenced", (str(exc), traceback.format_exc())))
     except BaseException:
         pipe.send(("error", traceback.format_exc()))
         raise
@@ -217,6 +232,8 @@ def receive(pipe, expected, timeout=12):
     kind, value = pipe.recv()
     if kind == "error":
         pytest.fail(value)
+    if kind == "fenced" and expected != "fenced":
+        pytest.fail(f"worker was fenced before {expected}:\n{value[1]}")
     assert kind == expected, (kind, value)
     return value
 
@@ -378,18 +395,31 @@ def test_zombie_after_admission_is_fenced_but_external_call_can_still_happen(
     provider.install()
     start(store)
     spawning = time.monotonic()
-    proc, pipe = spawn_worker(database, stop_point="before_external_call", stop_tool=True, idempotent=idempotent)
+    proc, pipe = spawn_worker(
+        database,
+        stop_point="before_external_call",
+        stop_tool=True,
+        idempotent=idempotent,
+        signal_ready=True,
+        stop_renewing_at_barrier=True,
+    )
     try:
-        receive(pipe, "barrier", readiness_timeout)
-        record_property("barrier_readiness_wait_s", time.monotonic() - spawning)
-        # Acquire the row first: SIGSTOP must never freeze a heartbeat holding its lock.
-        with store.atomic():
-            store._lock("s")
-            os.kill(proc.pid, signal.SIGSTOP)
-            assert os.WIFSTOPPED(os.waitpid(proc.pid, os.WUNTRACED)[1])
-            store.connection.execute("UPDATE sk_session SET lease_until_ms=0 WHERE session_id='s'")
+        receive(pipe, "ready", WORKER_STARTUP_TIMEOUT)
+        ready = time.monotonic()
+        record_property("worker_startup_wait_s", ready - spawning)
+        plan = receive(pipe, "barrier", readiness_timeout)
+        record_property("barrier_readiness_wait_s", time.monotonic() - ready)
+        head, old_epoch, remaining_ms = store.lease_status("s")
+        assert remaining_ms > 0
+        [stored_start] = store.read("s", after_seq=head - 1, limit=1).records
+        assert stored_start.record.kind == "op_started"
+        assert stored_start.record.operation_id == plan["operation_id"]
+        assert stored_start.record.attempt == plan["attempt"]
+        assert stored_start.record.payload["epoch"] == old_epoch
+        assert provider.counts() == (0, 0)
+        force_expire(database)
         recovering = time.monotonic()
-        drive(
+        assert drive(
             store,
             "s",
             runtime=runtime(
@@ -397,21 +427,21 @@ def test_zombie_after_admission_is_fenced_but_external_call_can_still_happen(
             ),
         )
         record_property("replacement_drive_s", time.monotonic() - recovering)
-        before = len(read_state(store, "s")[1])
+        assert store.lease_status("s")[1] == old_epoch + 1
+        before = store.verify_ledger("s")
         assert provider.counts()[0] == int(idempotent)
-        pipe.send("continue")
         resuming = time.monotonic()
-        os.kill(proc.pid, signal.SIGCONT)
-        receive(pipe, "fenced")
+        pipe.send("continue")
+        reason, fence_trace = receive(pipe, "fenced")
+        assert reason == "lease expired or fenced", fence_trace
         record_property("zombie_fence_latency_s", time.monotonic() - resuming)
         proc.join(5)
         assert proc.exitcode == 0
-        assert len(read_state(store, "s")[1]) == before
+        assert store.verify_ledger("s") == before
         assert provider.counts() == (2 if idempotent else 1, 1)
         assert len(records_of(store, "op_unknown")) == 1
     finally:
         if proc.is_alive():
-            os.kill(proc.pid, signal.SIGCONT)
             kill(proc, pipe, database)
         pipe.close()
 
