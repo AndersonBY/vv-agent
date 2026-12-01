@@ -279,7 +279,7 @@ def test_cached_record_body_requires_matching_fresh_sql_identity(tmp_path, colum
         ("commit", "commit body digest mismatch"),
     ],
 )
-def test_warm_record_bytes_still_revalidate_chain_checkpoints_and_commits(store, target, message):
+def test_warm_record_bytes_still_revalidate_chain_checkpoints_and_commits(store, target, message, monkeypatch):
     signer = Ed25519LedgerSigner("ledger-key", Ed25519PrivateKey.generate())
     store.configure_input_admission(signer)
     create(store)
@@ -287,7 +287,13 @@ def test_warm_record_bytes_still_revalidate_chain_checkpoints_and_commits(store,
     assert lease is not None
     with store.atomic() as tx:
         tx.append("s", lease=lease, expected_seq=1, commit_id="turn", records=(record("turn_started", sid="s"),))
-    assert store.read("s").head_seq == 2
+    store.read_state("s")
+    query = Mock(wraps=store._rows)
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_rows", query)
+        _, records, _ = store.read_state("s")
+    assert records[-1].seq == 2
+    assert query.call_count == 4
     assert signer._verified_signature.cache_info().hits > 0
 
     if target == "chain":
@@ -298,7 +304,7 @@ def test_warm_record_bytes_still_revalidate_chain_checkpoints_and_commits(store,
         store._rows("UPDATE sk_commit SET body=%s WHERE commit_id='turn'", (b"{}",))
 
     with pytest.raises(LedgerIntegrityError, match=message):
-        store.read("s")
+        store.read_state("s")
 
 
 def test_native_signature_cache_rejects_changed_warm_proofs_and_distrusted_keys(store) -> None:

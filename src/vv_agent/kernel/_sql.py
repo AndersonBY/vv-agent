@@ -1226,19 +1226,14 @@ class SQLStore:
         self,
         session_id: str,
         chains: tuple[str, ...],
+        rows: list[tuple[Any, ...]],
         *,
-        through: int,
         verifier: Any = _CONFIGURED_VERIFIER,
         signed: bool | None = None,
     ) -> None:
         signed, verifier = self._resolve_ledger_verifier(verifier, signed)
         if signed and verifier is None:
             raise LedgerIntegrityError("ledger verifier is unavailable for checkpoint verification")
-        rows = self._rows(
-            "SELECT seq,chain_digest,key_id,signature,signed_ms FROM sk_checkpoint "
-            "WHERE tenant_id=%s AND session_id=%s AND seq<=%s ORDER BY seq",
-            (self.tenant_id, session_id, through),
-        )
         if not signed:
             if rows:
                 raise LedgerIntegrityError(f"ledger verifier is required to verify stored checkpoint at seq {rows[0][0]}")
@@ -1376,8 +1371,8 @@ class SQLStore:
         self,
         session_id: str,
         chains: tuple[str, ...],
+        inventory: list[tuple[Any, ...]],
         *,
-        through: int,
         record_rows: list[tuple[Any, ...]],
     ) -> None:
         if len(record_rows) != len(chains):
@@ -1387,18 +1382,6 @@ class SQLStore:
         if len(records_by_seq) != len(record_rows) or len(records_by_id) != len(record_rows):
             raise LedgerIntegrityError("duplicate ledger record identity")
 
-        # Read one current inventory at the captured head, with inputs and consumers
-        # ordered before the commits that refer to them.
-        scope = (self.tenant_id, session_id)
-        inventory = self._rows(
-            "SELECT 2 AS row_kind,commit_id AS identity,body,digest,record_sequences,head_seq AS seq,created_ms "
-            "FROM sk_commit WHERE tenant_id=%s AND session_id=%s AND head_seq<=%s "
-            "UNION ALL SELECT 0,input_id,NULL,NULL,NULL,consumed_seq,NULL FROM sk_inbox "
-            "WHERE tenant_id=%s AND session_id=%s AND consumed_seq IS NOT NULL AND consumed_seq<=%s "
-            "UNION ALL SELECT 1,consumer,NULL,NULL,NULL,NULL,NULL FROM sk_consumer "
-            "WHERE tenant_id=%s AND session_id=%s ORDER BY row_kind,created_ms,identity",
-            (*scope, through, *scope, through, *scope),
-        )
         consumed_by_id: dict[str, Any] = {}
         committed_consumers: set[str] = set()
         claimed: dict[int, tuple[str, str, int]] = {}
@@ -1460,20 +1443,50 @@ class SQLStore:
         if set(claimed) != set(range(1, len(chains) + 1)):
             raise LedgerIntegrityError("ledger sequence is not fully claimed by commits")
 
-    def _verify_head_bounds(self, session_id: str) -> None:
-        """Reject append-only rows that are not covered by the session head."""
+    def _read_ledger_proofs(
+        self, session_id: str, through: int
+    ) -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...]], tuple[Any, ...] | None]:
+        """Read proof metadata and current head bounds in one statement."""
 
-        head, checkpoint, record, commit = self._one(
-            "SELECT s.head_seq,"
+        scope = (self.tenant_id, session_id)
+        # Commit verification needs consumption and consumer rows before their commit references.
+        rows = self._rows(
+            "SELECT 2 AS row_kind,commit_id AS identity,body,digest,record_sequences,head_seq AS seq,"
+            "created_ms AS proof_order,created_ms,CAST(NULL AS BIGINT),CAST(NULL AS BIGINT),CAST(NULL AS BIGINT) "
+            "FROM sk_commit WHERE tenant_id=%s AND session_id=%s AND head_seq<=%s "
+            "UNION ALL SELECT 0,input_id,NULL,NULL,NULL,consumed_seq,NULL,NULL,NULL,NULL,NULL FROM sk_inbox "
+            "WHERE tenant_id=%s AND session_id=%s AND consumed_seq IS NOT NULL AND consumed_seq<=%s "
+            "UNION ALL SELECT 1,consumer,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL FROM sk_consumer "
+            "WHERE tenant_id=%s AND session_id=%s "
+            "UNION ALL SELECT 3,key_id,signature,chain_digest,NULL,seq,seq,signed_ms,NULL,NULL,NULL FROM sk_checkpoint "
+            "WHERE tenant_id=%s AND session_id=%s AND seq<=%s "
+            "UNION ALL SELECT 4,NULL,NULL,NULL,NULL,s.head_seq,NULL,NULL,"
             "(SELECT COALESCE(MAX(c.seq),0) FROM sk_checkpoint c "
-            "WHERE c.tenant_id=%s AND c.session_id=%s),"
+            "WHERE c.tenant_id=s.tenant_id AND c.session_id=s.session_id),"
             "(SELECT COALESCE(MAX(r.seq),0) FROM sk_record r "
-            "WHERE r.tenant_id=%s AND r.session_id=%s),"
+            "WHERE r.tenant_id=s.tenant_id AND r.session_id=s.session_id),"
             "(SELECT COALESCE(MAX(k.head_seq),0) FROM sk_commit k "
-            "WHERE k.tenant_id=%s AND k.session_id=%s) "
-            "FROM sk_session s WHERE s.tenant_id=%s AND s.session_id=%s",
-            (self.tenant_id, session_id, self.tenant_id, session_id, self.tenant_id, session_id, self.tenant_id, session_id),
+            "WHERE k.tenant_id=s.tenant_id AND k.session_id=s.session_id) "
+            "FROM sk_session s WHERE s.tenant_id=%s AND s.session_id=%s ORDER BY row_kind,proof_order,identity",
+            (*scope, through, *scope, through, *scope, *scope, through, *scope),
         )
+        checkpoints, inventory, bounds = [], [], None
+        for kind, identity, body, digest, record_sequences, seq, _, created_ms, checkpoint, record, commit in rows:
+            if kind == 3:
+                checkpoints.append((seq, digest, identity, body, created_ms))
+            elif kind == 4:
+                bounds = (seq, checkpoint, record, commit)
+            else:
+                inventory.append((kind, identity, body, digest, record_sequences, seq, created_ms))
+        return checkpoints, inventory, bounds
+
+    @staticmethod
+    def _verify_head_bounds(bounds: tuple[Any, ...] | None) -> None:
+        """Reject append-only rows that are not covered by the current session head."""
+
+        if bounds is None:
+            raise Conflict("session or cursor not found")
+        head, checkpoint, record, commit = bounds
         if checkpoint > head:
             raise LedgerIntegrityError(f"ledger checkpoint outlives the session head at seq {checkpoint}")
         if record > head:
@@ -1868,10 +1881,12 @@ class SQLStore:
         # ``through`` is the caller's logical snapshot boundary. These tables are
         # append-only and committed with the session head, so bounded queries
         # validate that exact prefix without holding a transaction across hydration.
-        self._verify_checkpoints(session_id, tuple(chains), through=through, verifier=verifier, signed=signed)
-        self._verify_commits(session_id, tuple(chains), through=through, record_rows=commit_record_rows)
-        self._verify_head_bounds(session_id)
-        return stored_rows, tuple(chains)
+        chain_digests = tuple(chains)
+        checkpoints, inventory, bounds = self._read_ledger_proofs(session_id, through)
+        self._verify_checkpoints(session_id, chain_digests, checkpoints, verifier=verifier, signed=signed)
+        self._verify_commits(session_id, chain_digests, inventory, record_rows=commit_record_rows)
+        self._verify_head_bounds(bounds)
+        return stored_rows, chain_digests
 
     def _prefix(self, session_id: str, row: tuple[Any, ...], *, require_worker: bool = True) -> _Prefix:
         head, epoch = row[0], row[2]
