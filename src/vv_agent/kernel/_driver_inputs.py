@@ -35,7 +35,7 @@ from ._requirements import (
     normalize_requirements,
 )
 from ._sql import stored_input_proof
-from ._state import Attempt, queued_input_starts_turn
+from ._state import Attempt, queued_input_starts_turn, queued_turn_inputs
 from ._store import Conflict
 from ._summary_requests import compaction_request
 from ._token_count import _StopIterationTransport
@@ -1312,11 +1312,8 @@ def _validate_actual_requirements(bound, actual) -> None:
 
 
 def start_turn(self: CoreDriver) -> Generator[object, Any, bool]:
-    inputs = sorted(self.state.applied_inputs.items(), key=lambda pair: pair[1]._payload["input"]["kind"] == "follow_up")
     attributes = self.session_attributes()
-    for input_id, applied in inputs:
-        if input_id in self.state.admitted_inputs or not queued_input_starts_turn(applied):
-            continue
+    for input_id, applied in queued_turn_inputs(self.state):
         item = applied._payload["input"]
         tid = item["target_turn_id"] or f"{self.sid}/turn/{input_id}"
         retained_content = item["payload"]["content"]

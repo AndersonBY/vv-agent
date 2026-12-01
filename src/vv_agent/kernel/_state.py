@@ -120,3 +120,14 @@ def queued_input_starts_turn(applied: Record) -> bool:
     kind = payload["input"]["kind"]
     # Only compaction queues a user input against an already active turn.
     return payload["disposition"] == "queued" and (kind == "follow_up" or (kind == "user" and applied.turn_id is None))
+
+
+def queued_turn_inputs(state: ExecutionState) -> list[tuple[str, Record]]:
+    return sorted(
+        (
+            (input_id, applied)
+            for input_id, applied in state.applied_inputs.items()
+            if input_id not in state.admitted_inputs and queued_input_starts_turn(applied)
+        ),
+        key=lambda pair: pair[1]._payload["input"]["kind"] == "follow_up",
+    )
