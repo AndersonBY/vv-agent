@@ -26,6 +26,7 @@ from vv_agent.session.result import project_result
 from vv_agent.types import AgentTask, Message
 
 from .fold_history import (
+    add_legacy_turn_requirements,
     extend_logical,
     growing_history,
     logical_record,
@@ -74,6 +75,7 @@ def test_cold_snapshot_matches_030_field_by_field(store, steps):
     values = []
     for body in bodies:
         value = json.loads(body)
+        add_legacy_turn_requirements(value)
         if value["kind"] == "session_created":
             value["payload"] = value["payload"] | {
                 "principal": principal("legacy"),
@@ -91,8 +93,9 @@ def test_cold_snapshot_matches_030_field_by_field(store, steps):
     fold.extend(saved, bodies=bodies)
     state = fold.state
     rows = tuple(fold.history)
+    assert state._draft_counting_possible is False
     for f in fields(state):
-        if f.name == "_protection":
+        if f.name in {"_protection", "_draft_counting_possible"}:
             continue
         assert snapshot_value(getattr(state, f.name)) == expected[f.name], f.name
     assert list(saved) == [stored.record for stored in fold.history]

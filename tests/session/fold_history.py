@@ -8,6 +8,7 @@ from support.s1_fixture_values import append_fixture_records
 from vv_agent.kernel._budget_values import RunBudgetLimits
 from vv_agent.kernel._canonical_json import canonical_json_bytes
 from vv_agent.kernel._record_codec import _load
+from vv_agent.kernel._requirements import SessionRequirements
 from vv_agent.session.records import InboxItem, Record, copy_json, digest, record_identity
 from vv_agent.session.reducer import Fold
 from vv_agent.types import AgentTask, Message, ToolCall, ToolExecutionResult
@@ -41,10 +42,19 @@ def logical_input_digest(item: InboxItem) -> str:
     return digest(item.to_dict())
 
 
+def add_legacy_turn_requirements(value: dict) -> None:
+    """Supply baseline requirements in the reducer view of historical fixtures."""
+    if value.get("schema_version") == 1 and value["kind"] == "turn_started":
+        payload = value["payload"]
+        if "requirements" not in payload:
+            payload["requirements"] = SessionRequirements(1, payload["handler_version"], ()).to_dict()
+
+
 def parse_logical_record(source: bytes | str, *, cache=None) -> Record:
     """Parse reducer-only logical fixtures without entering the S1 record codec."""
     body = source.encode() if isinstance(source, str) else source
     value = _load(body)
+    add_legacy_turn_requirements(value)
     payload = value["payload"]
     if value.get("schema_version") == 1 and value["kind"] == "session_created" and isinstance(payload.get("principal"), str):
         # Contract 39 fixtures use the historical principal shorthand. Keep
