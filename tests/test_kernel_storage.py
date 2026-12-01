@@ -3,6 +3,7 @@
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -152,7 +153,11 @@ def test_sdk_storage_defaults_and_actual_sql_inheritance(tmp_path):
         with store.heartbeat_store() as heartbeat:
             assert type(heartbeat) is SQLiteStore
             assert heartbeat.fold_factory is Fold and heartbeat.clock is store.clock
-    assert SQLiteStore._transaction is CoreSQLiteStore._transaction
+        with patch.object(CoreSQLiteStore, "_transaction", autospec=True, side_effect=CoreSQLiteStore._transaction) as core_tx:
+            with store.atomic() as tx:
+                assert type(tx) is CoreTx and store.connection.in_transaction
+            core_tx.assert_called_once_with(store)
+        assert not store.connection.in_transaction
     assert PostgresStore._transaction is CorePostgresStore._transaction
     assert PostgresStore._bound_append is CorePostgresStore._bound_append
     with pytest.raises(ValueError, match=r"requires a file path.*:memory:.*not supported"):
