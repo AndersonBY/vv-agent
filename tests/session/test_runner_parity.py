@@ -81,11 +81,12 @@ def observe(agent, steps, config, *, kernel, provider_settings=None):
         _, records, _ = read_state(store, "parity")
         result = project_result(store, "parity", "parity/turn/input", runtime=rt)
         hydration = hydration_for_session_store(store, "parity")
+        events = project_records(records, hydration=hydration)
         return {
             "output": result.final_output,
             "tools": [(m.tool_call_id, m.content) for m in result.raw_result.messages if m.role == "tool"],
-            "events": [e.type for e in project_records(records, hydration=hydration) if e.type in COMMON_EVENTS],
-            "tool_lifecycle": tool_lifecycle(project_records(records, hydration=hydration)),
+            "events": [e.type for e in events if e.type in COMMON_EVENTS],
+            "tool_lifecycle": tool_lifecycle(events),
             "budget": normalized_budget(result.budget_usage.to_dict() if result.budget_usage else {}),
             "shared": result.raw_result.shared_state,
         }

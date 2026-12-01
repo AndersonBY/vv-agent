@@ -254,11 +254,11 @@ def long_prefix(monkeypatch, database):
         original_start(store, sid)
         seed_completed_prefix(store, database)
 
-    def records_of(store, kind):
+    def records_of(store, kind=None):
         _, rows, _ = store.read_state("s")
         suffix = tuple(row for row in rows if row.seq > 5000)
         hydrated = hydrate_records(suffix, hydration_for_session_store(store, "s"))
-        return [row.record for row in hydrated if row.record.kind == kind]
+        return [row.record for row in hydrated if kind is None or row.record.kind == kind]
 
     monkeypatch.setattr(recovery, "start", start)
     monkeypatch.setattr(recovery, "records_of", records_of)

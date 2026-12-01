@@ -259,8 +259,8 @@ def effect_tool(*, idempotent=False, approval=False):
     )
 
 
-def records_of(store, kind):
-    return [r.record for r in read_fixture_state(store, "s")[1] if r.record.kind == kind]
+def records_of(store, kind=None):
+    return [r.record for r in read_fixture_state(store, "s")[1] if kind is None or r.record.kind == kind]
 
 
 def push_item(store, item):
@@ -356,13 +356,12 @@ def test_heartbeat_cancels_blocked_tool_under_two_seconds(store, database, coope
         receive(pipe, "done")
         proc.join(5)
         assert proc.exitcode == 0
-        assert records_of(store, "turn_ended")[0].payload["status"] == "cancelled"
-        starts = records_of(store, "op_started")
-        assert len(starts) == 2  # one model, one tool; B and the next model never dispatch
-        unknowns = records_of(store, "op_unknown")
-        assert bool(unknowns) is not cooperative
+        records = records_of(store)
+        assert next(r for r in records if r.kind == "turn_ended").payload["status"] == "cancelled"
+        assert sum(r.kind == "op_started" for r in records) == 2  # one model, one tool; B and the next model never dispatch
+        assert any(r.kind == "op_unknown" for r in records) is not cooperative
         if cooperative:
-            assert any(r.payload["evidence"] == ["cooperative-stop"] for r in records_of(store, "op_completed"))
+            assert any(r.kind == "op_completed" and r.payload["evidence"] == ["cooperative-stop"] for r in records)
     finally:
         if proc.is_alive():
             kill(proc, pipe, database)
