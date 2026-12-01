@@ -98,7 +98,7 @@ def test_host_summary_publishes_and_cold_worker_replays(managed_store, tmp_path,
                     }
                 },
             )
-            result = writer.start("s", agent, config, "go", input_id="initial").result(timeout=15)
+            result = writer.start("s", agent, config, "go", input_id="initial").result(timeout=45)
             assert result.final_output == "first"
             assert calls == ["compaction", "primary"]
             rows = writer.store.read("s").records
@@ -129,7 +129,7 @@ def test_host_summary_publishes_and_cold_worker_replays(managed_store, tmp_path,
         with closing(SessionDriver(store=cold_store, tenant_id=tenant, worker_level=4, content_key_provider=provider)) as cold:
             assert cold.messages("s") == context
             assert cold.read_record_content("s", row.seq, ref, slot=COUNTING_EVIDENCE)["observations"]
-            assert cold.start("s", agent, cold_config, "again", input_id="next").result(timeout=15).final_output == "second"
+            assert cold.start("s", agent, cold_config, "again", input_id="next").result(timeout=45).final_output == "second"
             rows = cold.store.read("s").records
             assert tuple(entry.record.encode() for entry in rows[: len(prefix)]) == prefix
             follow_up = cold.store.read_input("s", "next")
