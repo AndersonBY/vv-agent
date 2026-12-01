@@ -229,7 +229,12 @@ class AliyunKmsKeyProvider:
             with self._with_persistence_budget(*deadline):
                 return self._destroy(name, version, key_id)
         except KeyUnavailable:
-            return KeyDestroyOutcome(False, KeyDestroyStatus.KEY_UNAVAILABLE, None, "Aliyun secret erasure is unconfirmed")
+            return KeyDestroyOutcome(
+                False,
+                KeyDestroyStatus.KEY_UNAVAILABLE,
+                self._retirement_evidence.get(key_id),
+                "Aliyun secret erasure is unconfirmed",
+            )
 
     def _destroy(self, name: str, version: str, key_id: str) -> KeyDestroyOutcome:
         try:

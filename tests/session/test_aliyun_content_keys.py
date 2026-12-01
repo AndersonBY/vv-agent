@@ -66,7 +66,7 @@ def kms(tmp_path, monkeypatch):
                 return
             status = 200
             body = {"SecretName": name, "RequestId": token_hex(16), "SecretType": "Generic"}
-            if mode.get(action) == "unavailable":
+            if mode.get(action) == "unavailable" or (mode.get(action) == "unavailable_after_delete" and name in delete_receipts):
                 status, body = 500, {"Code": "InternalFailure", "Message": "fixture private diagnostics"}
             elif name not in vault or (mode.get(action) == "propagated" and name in delete_receipts):
                 status, body = 404, {"Code": "Forbidden.ResourceNotFound", "Message": "absent", "RequestId": token_hex(16)}
@@ -201,15 +201,18 @@ def test_https_content_key_erasure_blocks_restored_sql(tmp_path, kms, lose_reply
     assert sum(action == "DeleteSecret" for action, _ in calls) == 1
 
 
-def test_https_acknowledged_delete_only_polls_for_absence(kms):
+@pytest.mark.parametrize("status_after_delete", ["visible", "unavailable_after_delete"])
+def test_https_acknowledged_delete_only_polls_for_absence(kms, status_after_delete):
     factory, bindings, calls, mode, receipts = kms
     provider = factory()
     wrapped = provider.generate_data_key("default", "target")
     key_id = wrapped.key_id
     name = bindings["default", "target"][0]
     mode["DeleteSecret"] = "delayed"
+    mode["DescribeSecret"] = status_after_delete
     pending = provider.destroy("default", key_id)
-    assert (pending.status.value, pending.evidence_id) == ("destroying", receipts[name])
+    expected = "destroying" if status_after_delete == "visible" else "key_unavailable"
+    assert (pending.status.value, pending.evidence_id) == (expected, receipts[name])
     restored = factory(retirement_evidence={key_id: pending.evidence_id})
     before = len(calls)
     for active in (provider, restored):
