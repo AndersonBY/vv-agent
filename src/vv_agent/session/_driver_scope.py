@@ -194,6 +194,13 @@ class _LeaseHeartbeat[TokenT: CancellationSink](LeaseOwnership[TokenT]):
 
 class _Scope(_LeaseHeartbeat[CancellationToken]):
     def __init__(self, lease: Lease, runtime: Runtime, *, now_ms: int | None = None):
+        def new_token() -> CancellationToken:
+            token = CancellationToken()
+            host_token = runtime.config.cancellation_token
+            if host_token is not None:
+                host_token._attach_scoped_child(token)
+            return token
+
         super().__init__(
             lease,
             runtime.heartbeat_store,
@@ -202,7 +209,7 @@ class _Scope(_LeaseHeartbeat[CancellationToken]):
             now_ms=now_ms,
             clock=runtime.clock,
             lease_keeper=runtime.lease_keeper,
-            token_factory=lambda: runtime.config.cancellation_token or CancellationToken(),
+            token_factory=new_token,
             sqlite_heartbeat_retry_budget_seconds=runtime.sqlite_heartbeat_retry_budget_seconds,
             sqlite_heartbeat_retry_delay_seconds=runtime.sqlite_heartbeat_retry_delay_seconds,
         )

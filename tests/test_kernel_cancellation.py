@@ -158,6 +158,34 @@ def test_callback_block_does_not_hold_lock_or_delay_late_registration(token_fact
     assert trace == ["first-enter", "late", "first-exit", "second"]
 
 
+def test_scoped_child_registered_while_host_drains_cancellation(token_factory):
+    from threading import Event, Thread
+
+    host = token_factory()
+    entered, release = Event(), Event()
+
+    def pause_drain():
+        entered.set()
+        release.wait(3)
+
+    host.on_cancel(pause_drain)
+    before = token_factory()
+    host._attach_scoped_child(before)
+    worker = Thread(target=lambda: host.cancel("host cancelled"), daemon=True)
+    worker.start()
+    try:
+        assert entered.wait(2)
+        during = token_factory()
+        host._attach_scoped_child(during)
+        assert during.reason == "host cancelled"
+        assert not before.cancelled
+    finally:
+        release.set()
+        worker.join(2)
+    assert not worker.is_alive()
+    assert before.reason == "host cancelled"
+
+
 def test_sdk_child_stays_sdk_type_for_subclass_parent():
     from vv_agent.runtime.cancellation import CancellationToken
 
