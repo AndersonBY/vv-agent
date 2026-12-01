@@ -65,10 +65,18 @@ lifetime, or any component mismatch rejects before activation or rolls back
 publication. External outcomes with an unknown acknowledgement stay pending
 under their original identities.
 
-Initially, this could authorize tenant-scoped retained reads and the existing
-signed level-one root creation and immediate user input paths. Worker, generic
-transaction, child and cleanup operations would require separate authorization
-and evidence.
+The private policy-managed PostgreSQL activation authorizes tenant-scoped
+retained reads, signed root creation and immediate input, and a named
+level-one root turn started through the local session driver. Its existing
+worker claims only roots registered with that driver. Lease mutations and
+record batches share the generation and PostgreSQL publication fences.
+Transactional hydration of retained ciphertext is scoped to the current
+leased session, shares the commit's external deadline, and reassesses
+activation before reads. Continue to use the normal lease, ledger, and
+provider outcome checks. Cross-tenant worker claims, arbitrary caller
+transactions and child creation require separate authorization. The host
+quiesces the old local driver before a planned owner handoff. The current
+entry point supports new turns and retained reads after that handoff.
 
 ## Durable generation register prototype
 

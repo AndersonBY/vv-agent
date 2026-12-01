@@ -26,6 +26,7 @@ from ._content import (
     ContentLabels,
     ContentRef,
     ContentSessionWriter,
+    ContentUnavailable,
     KeyProvider,
     Principal,
     SessionHead,
@@ -49,10 +50,10 @@ from ._content_publication import (
     publish_session_created_content,
 )
 from ._content_reader import _LinkValidatedContentStore, _OwnerBoundContentStore
-from ._content_sql import CoreSQLContentStore, _ContentWriteMemo
+from ._content_sql import _EXTERNAL_COMMIT_RESERVE_NS, CoreSQLContentStore, _ContentWriteMemo
 from ._content_store import ContentCipher, DurableContentStore
-from ._external_content import _PostgresObjectContent, _SQLiteObjectContent
-from ._postgres import CorePostgresContentStore, PostgresStore
+from ._external_content import _ObjectCallBudget, _PostgresObjectContent, _SQLiteObjectContent
+from ._postgres import CorePostgresContentStore, PostgresStore, _ObjectPublicationBusy
 from ._records import Record, SessionSpec
 from ._sql import SQLSessionTx, _TenantSQLStore
 from ._sqlite import CoreSQLiteContentStore, SQLiteStore
@@ -63,6 +64,9 @@ from ._store import (
     CreateReceipt,
     InputReceipt,
     Lease,
+    LeaseLost,
+    LeasePoll,
+    SequenceConflict,
     SessionStore,
     SessionTx,
 )
@@ -399,13 +403,30 @@ def durable_content_store(
             raise ContentRuntimeUnavailable("PostgreSQL tenant view must retain its concrete runtime binding")
         objects = selected._object_content
         if isinstance(objects, _PostgresObjectContent):
+
+            def check_leased_read() -> None:
+                active = root._leased_object_read
+                if active is None:
+                    raise ContentUnavailable("retained PostgreSQL object reads require a store-owned snapshot")
+                active[1][2]()
+
+            def leased_read_budget(session_id: str) -> _ObjectCallBudget | None:
+                active = root._leased_object_read
+                if active is None:
+                    return None
+                if active[0] != session_id:
+                    raise ContentUnavailable("leased object snapshot belongs to another session")
+                return active[1]
+
             durable = CorePostgresContentStore(
                 source,
                 selected.key_provider,
                 selected.cipher,
                 _check_read_activation=lambda: objects.check_activation(root, selected.key_provider),
+                _check_leased_read=check_leased_read,
             )
             durable._bind_object_content(objects)
+            durable._leased_read_budget = leased_read_budget
         else:
             durable = CorePostgresContentStore(source, selected.key_provider, selected.cipher)
     else:
@@ -1075,13 +1096,29 @@ class _ContentSessionStoreAdapter:
     def _root(self):
         return _root_store(self._store)
 
+    @property
+    def _object_commit_requires_lease(self) -> bool:
+        return _supports_postgres_root_turns(self)
+
     def for_tenant(self, tenant_id: str) -> SessionStore:
         return cast(SessionStore, _ContentSessionStoreAdapter(self._store.for_tenant(tenant_id), self._binding))
 
     @contextmanager
     def heartbeat_store(self) -> Iterator[SessionStore]:
         with self._store.heartbeat_store() as store:
-            yield cast(SessionStore, _ContentSessionStoreAdapter(store, self._binding))
+            yield wrap_session_content_store(store, self._binding)
+
+    def heartbeat_store_factory(self) -> Callable[[], AbstractContextManager[SessionStore]]:
+        factory = self._store.heartbeat_store_factory()
+        if not _supports_postgres_root_turns(self):
+            return factory
+
+        @contextmanager
+        def open_store() -> Iterator[SessionStore]:
+            with factory() as store:
+                yield wrap_session_content_store(store, self._binding)
+
+        return open_store
 
     def drive_store_factory(self) -> Callable[[], AbstractContextManager[SessionStore]]:
         root_factory = cast(_DriveStoreFactoryProvider, self._store).drive_store_factory()
@@ -1106,7 +1143,13 @@ class _ContentSessionStoreAdapter:
                 adapter._published_refs.clear()
 
     @contextmanager
-    def _root_publication(self, operation: tuple[str, ...] | None = None) -> Iterator[SessionTx]:
+    def _root_publication(
+        self,
+        operation: tuple[str, ...] | None = None,
+        *,
+        lease_budget: tuple[int, Callable[[], int]] | None = None,
+        read_session_id: str | None = None,
+    ) -> Iterator[SessionTx]:
         root = self._root
         objects = self._binding._object_content
         if not isinstance(root, PostgresStore) or not isinstance(objects, _PostgresObjectContent):
@@ -1115,6 +1158,11 @@ class _ContentSessionStoreAdapter:
         if not configured or allow_unsigned or signer is None:
             raise ContentRuntimeUnavailable("PostgreSQL object publication requires signed ledger admission")
         clock_ns = objects.clock_ns
+        started_ns = clock_ns()
+        duration_ns = 5_000_000_000
+        if lease_budget is not None:
+            lease_deadline_ns, lease_clock_ns = lease_budget
+            duration_ns = min(duration_ns, lease_deadline_ns - lease_clock_ns())
         reserve = objects.reserve_publication
         reserve_publication = None
         if reserve is not None:
@@ -1128,17 +1176,105 @@ class _ContentSessionStoreAdapter:
         with root._object_publication_atomic(
             objects.journal,
             content_digest=objects._binding_digest(),
-            deadline_ns=clock_ns() + 5_000_000_000,
+            deadline_ns=started_ns + duration_ns,
             clock_ns=clock_ns,
             check_activation=lambda: objects.check_activation(root, self._binding.key_provider),
             reserve_publication=reserve_publication,
         ) as (tx, fence):
             adapter = _ContentSessionTxAdapter(tx, self._binding, check_publication=fence)
+            if read_session_id is not None:
+                assert tx._persistence_deadline is not None
+                deadline, clock = tx._persistence_deadline
+                cutoff = deadline - _EXTERNAL_COMMIT_RESERVE_NS
+
+                def check_read() -> None:
+                    fence()
+                    objects.check_activation(root, self._binding.key_provider)
+                    tx._check_external_budget(cutoff, clock)
+
+                root._leased_object_read = read_session_id, (cutoff, clock, check_read)
             try:
                 yield cast(SessionTx, adapter)
             finally:
+                root._leased_object_read = None
                 adapter._write_memo.clear()
                 adapter._published_refs.clear()
+
+    @contextmanager
+    def _leased_object_publication(
+        self, lease: Lease, expected_seq: int, deadline_ns: int, clock_ns: Callable[[], int]
+    ) -> Iterator[SessionTx]:
+        if not _supports_postgres_root_turns(self):
+            raise ContentRuntimeUnavailable("PostgreSQL object worker activation is unavailable")
+        root = self._root
+        sid = lease.session_id
+        try:
+            with self._root_publication(
+                ("session/append", sid, str(lease.epoch), str(expected_seq)),
+                lease_budget=(deadline_ns, clock_ns),
+                read_session_id=sid,
+            ) as tx:
+                root._require_object_root_session(sid)
+                row = root._lock(sid)
+                root._check_lease(sid, lease, row, root._now())
+                if row[0] != expected_seq:
+                    raise SequenceConflict("head changed before leased object publication")
+                yield tx
+        except _ObjectPublicationBusy as exc:
+            raise SequenceConflict(str(exc)) from exc
+
+    @contextmanager
+    def _object_lease_write(self, sid: str, kind: str, *identity: str) -> Iterator[None]:
+        with self._root_publication((kind, sid, *identity)):
+            self._root._require_object_root_session(sid)
+            yield
+
+    def _claim_object_root(self, sid: str, *, owner: str, ttl_ms: int) -> Lease | None:
+        if not _supports_postgres_root_turns(self):
+            raise ContentRuntimeUnavailable("PostgreSQL object worker activation is unavailable")
+        if not self._store.is_runnable(sid):
+            return None
+        try:
+            with self._object_lease_write(sid, "session/lease-acquire", owner):
+                return self._root._acquire_named(sid, owner=owner, ttl_ms=ttl_ms, check_claim=False)
+        except (_ObjectPublicationBusy, ContentUnavailable):
+            return None
+
+    def renew(self, lease: Lease, *, ttl_ms: int) -> LeasePoll:
+        if not _supports_postgres_root_turns(self):
+            return self._store.renew(lease, ttl_ms=ttl_ms)
+        try:
+            with self._object_lease_write(lease.session_id, "session/lease-renew", str(lease.epoch)):
+                return self._store.renew(lease, ttl_ms=ttl_ms)
+        except _ObjectPublicationBusy as exc:
+            raise TimeoutError(str(exc)) from exc
+
+    def release(self, lease: Lease) -> bool:
+        if not _supports_postgres_root_turns(self):
+            return self._store.release(lease)
+        try:
+            with self._object_lease_write(lease.session_id, "session/lease-release", str(lease.epoch)):
+                return self._store.release(lease)
+        except (_ObjectPublicationBusy, ContentUnavailable):
+            return False
+
+    def defer_drive(self, lease: Lease, *, retry_after_ms: int) -> None:
+        if not _supports_postgres_root_turns(self):
+            return self._store.defer_drive(lease, retry_after_ms=retry_after_ms)
+        try:
+            with self._object_lease_write(lease.session_id, "session/lease-defer", str(lease.epoch)):
+                self._store.defer_drive(lease, retry_after_ms=retry_after_ms)
+        except (_ObjectPublicationBusy, ContentUnavailable) as exc:
+            raise LeaseLost("drive deferral lost its object publication fence") from exc
+
+    def defer_idle_drive(self, lease: Lease, *, poll_ms: int) -> bool:
+        if not _supports_postgres_root_turns(self):
+            return self._store.defer_idle_drive(lease, poll_ms=poll_ms)
+        try:
+            with self._object_lease_write(lease.session_id, "session/lease-idle", str(lease.epoch)):
+                return self._store.defer_idle_drive(lease, poll_ms=poll_ms)
+        except (_ObjectPublicationBusy, ContentUnavailable) as exc:
+            raise LeaseLost("idle deferral lost its object publication fence") from exc
 
     def __getattr__(self, name: str):
         return getattr(self._store, name)
@@ -1158,6 +1294,12 @@ def wrap_session_content_store(
 def _uses_postgres_objects(store: SessionStore) -> bool:
     binding = content_runtime_binding_for(store)
     return binding is not None and isinstance(binding._object_content, _PostgresObjectContent)
+
+
+def _supports_postgres_root_turns(store: object) -> bool:
+    binding = content_runtime_binding_for(store)
+    objects = None if binding is None else binding._object_content
+    return isinstance(objects, _PostgresObjectContent) and objects.root_model_turns
 
 
 def _uses_sqlite_objects(store: SessionStore) -> bool:

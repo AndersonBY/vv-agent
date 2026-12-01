@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import replace
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 from vv_agent.kernel._boundary_hydration import validate_logical_preflight
 from vv_agent.kernel._content import INPUT_CONTENT, SESSION_ATTRIBUTES, ContentRef, ContentSessionWriter, SessionHead
@@ -29,7 +29,7 @@ from vv_agent.kernel._lease_scope import Clock
 from vv_agent.kernel._record_codec import RecordError
 from vv_agent.kernel._records import InboxItem, Record, copy_json, digest, make_record, record_identity
 from vv_agent.kernel._reducer import Fold
-from vv_agent.kernel._store import Conflict, ContentSessionTx, Lease, LeasePoll, SessionStore, SessionTx, StoredRecord
+from vv_agent.kernel._store import Conflict, ContentSessionTx, Lease, LeaseLost, LeasePoll, SessionStore, SessionTx, StoredRecord
 from vv_agent.kernel._tool_values import ToolExecutionResult
 
 ConfiguredChildResultProjector = Callable[
@@ -538,9 +538,18 @@ class CoreDriver:
                 timings.append((name, (self.clock.monotonic_ns() - begin) / 1_000_000, "error" if error else "ok", error))
 
         try:
-            with ExitStack() as latch, self.store.atomic() as tx:
+            leased_objects = getattr(self.store, "_object_commit_requires_lease", False)
+            if leased_objects:
+                if safety_deadline is None:
+                    raise LeaseLost("object publication requires a confirmed lease deadline")
+                atomic = cast(Any, self.store)._leased_object_publication(
+                    self.scope.lease, self.records[-1].seq, int(safety_deadline * 1_000_000_000), self.clock.monotonic_ns
+                )
+            else:
+                atomic = self.store.atomic()
+            with ExitStack() as latch, atomic as tx:
                 bind_deadline = getattr(tx, "_bind_persistence_deadline", None)
-                if callable(bind_deadline) and safety_deadline is not None:
+                if not leased_objects and callable(bind_deadline) and safety_deadline is not None:
                     bind_deadline(int(safety_deadline * 1_000_000_000), self.clock.monotonic_ns)
                 if prepare is not None:
                     with phase("prepare"):

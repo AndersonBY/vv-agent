@@ -8,12 +8,14 @@ from dataclasses import replace
 from functools import partial
 from hashlib import sha256
 from multiprocessing import get_context
+from threading import Event
 from time import monotonic_ns
 from uuid import uuid4
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
+from vv_agent import Agent, RunConfig
 from vv_agent.kernel._content import (
     ContentCleanupUnavailable,
     ContentIntegrityError,
@@ -29,7 +31,8 @@ from vv_agent.kernel._content import (
 from vv_agent.kernel._content_runtime import SessionContentWriter
 from vv_agent.kernel._hydration import MissingContent
 from vv_agent.kernel._sql import SQLStore
-from vv_agent.kernel._store import Conflict
+from vv_agent.kernel._store import Conflict, Lease, LeaseLost
+from vv_agent.model import ScriptedModelProvider
 from vv_agent.session import _postgres_allocation_journal
 from vv_agent.session._postgres_allocation_journal import (
     JournalRole,
@@ -45,9 +48,12 @@ from vv_agent.session.content_store import LocalKeyProvider, _restore_provider_d
 from vv_agent.session.deletion import SessionDeletionStore
 from vv_agent.session.ledger import Ed25519LedgerSigner, Ed25519LedgerVerifier
 from vv_agent.session.postgres import PostgresContentStore, PostgresStore
+from vv_agent.session.projection import hydrate_record_payload, hydration_for_session_store
 from vv_agent.session.records import InboxItem
 from vv_agent.session.s3_content import CiphertextTemporarilyUnavailable, S3ProcessTransport
 from vv_agent.session.surfaces import SessionDriver
+from vv_agent.tools.function import function_tool
+from vv_agent.types import LLMResponse, ToolCall
 
 pytestmark = pytest.mark.postgres
 TENANT = "s3-fixture"
@@ -515,6 +521,158 @@ def test_postgres_s3_activation_rejects_provider_snapshot_with_current_signed_he
 def _pending_publication(path):
     with closing(sqlite3.connect(path)) as authority:
         return authority.execute("SELECT pending FROM restore_generation").fetchone()[0]
+
+
+@pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
+def test_signed_postgres_s3_root_model_turn_reopens_with_authenticated_content(object_primary, publication_authority):
+    import psycopg
+
+    owner, dsn, _, provider, objects, transport, inspector, bucket = object_primary
+    ledger_key = Ed25519PrivateKey.generate()
+    signer = Ed25519LedgerSigner("object-model-ledger", ledger_key)
+    verifier = Ed25519LedgerVerifier({"object-model-ledger": ledger_key.public_key()})
+    register, active = publication_authority["generation"]
+    authority_key = publication_authority["signing_key"]
+    request = "unique-managed-object-model-request"
+    response = "unique-managed-object-model-response"
+    tool_result = "unique-managed-object-tool-result"
+    calls = []
+
+    @function_tool
+    def report_fixture() -> str:
+        calls.append("called")
+        return tool_result
+
+    model = ScriptedModelProvider.new(
+        "scripted", "m", [LLMResponse("", [ToolCall("fetch", "report_fixture", {})]), LLMResponse(response)]
+    )
+    agent = Agent("fixture", "Call the tool, then respond.", model="m", tools=[report_fixture])
+    with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
+        store.configure_input_admission(signer)
+        with closing(SessionDriver(store=store)) as driver:
+            driver.create("root", "/fixture")
+            stale = Lease("root", "expired-owner", 0, 1, TENANT)
+            with (
+                pytest.raises(LeaseLost),
+                driver.store._leased_object_publication(stale, 1, monotonic_ns() + 5_000_000_000, monotonic_ns),
+            ):
+                pytest.fail("an expired lease acquired object publication")
+            assert _pending_publication(publication_authority["path"]) is None
+            handle = driver.start("root", agent, RunConfig(model_provider=model), request)
+            assert handle.result(timeout=60).final_output == response
+        assert calls == ["called"]
+        head = store.verify_ledger("root")
+        epoch, lease_owner = store._one("SELECT lease_epoch,lease_owner FROM sk_session WHERE session_id='root'")
+        assert epoch > 0 and lease_owner is None
+        assert _pending_publication(publication_authority["path"]) is None
+        assert store._one("SELECT count(*) FROM sk_checkpoint WHERE session_id='root'") == (head[0],)
+        assert store._rows("SELECT DISTINCT ciphertext IS NULL,octet_length(object_locator) FROM sk_content") == [(True, 33)]
+        bodies = store._rows("SELECT body FROM sk_record UNION ALL SELECT body FROM sk_inbox")
+        assert all(marker.encode() not in body for (body,) in bodies for marker in (request, response, tool_result))
+        assert inspector.list_objects_v2(Bucket=bucket)["KeyCount"] == store._one("SELECT count(*) FROM sk_content")[0]
+
+    def sign(manifest):
+        return replace(manifest, signature=authority_key.sign(manifest.signing_bytes()))
+
+    def isolated_host():
+        # The test owns all backing services and runs one owner at a time.
+        pass
+
+    owner_dsn = owner._conninfo
+    with (
+        psycopg.connect(dsn, autocommit=True) as tenant,
+        psycopg.connect(publication_authority["journal_dsn"], autocommit=True) as journal,
+    ):
+        ticket = owner._drain_s3_for_reopen(
+            objects=objects, key_provider=provider, register=register, active=active, check_host_fence=isolated_host
+        )
+        baseline = sign(
+            owner._s3_reopen_baseline(
+                objects=objects,
+                key_provider=provider,
+                register=register,
+                ticket=ticket,
+                tenant_connection=tenant,
+                journal_connection=journal,
+                verifier=verifier,
+                deadline_ns=monotonic_ns() + 25_000_000_000,
+                check_host_fence=isolated_host,
+            )
+        )
+        owner.connection.close()
+        with (
+            PostgresStore.schema_admin_standalone(owner_dsn) as successor,
+            closing(LocalKeyProvider(b"p" * 32, state_path=provider._state_path)) as reopened_provider,
+        ):
+            manifest = sign(replace(baseline, target_id=successor._s3_publication_target_id()))
+            reopened_objects, _ = successor._reopen_s3_content(
+                journal=objects.journal,
+                transport=transport,
+                bucket=bucket,
+                key_provider=reopened_provider,
+                allocation_policy=(publication_authority["issuer_path"], publication_authority["policy"]),
+                register=register,
+                baseline=baseline,
+                manifest=manifest,
+                tenant_connection=tenant,
+                journal_connection=journal,
+                verifier=verifier,
+                deadline_ns=monotonic_ns() + 25_000_000_000,
+                check_host_fence=isolated_host,
+            )
+            with PostgresStore.s3_tenant_standalone(dsn, objects=reopened_objects, key_provider=reopened_provider) as reopened:
+                reopened.configure_input_admission(verifier)
+                assert reopened.verify_ledger("root", expected_head=head) == head
+                records = reopened.read("root", limit=256).records
+                hydration = hydration_for_session_store(reopened, "root")
+                planned = [hydrate_record_payload(row, hydration) for row in records if row.record.kind == "op_planned"]
+                completed = [hydrate_record_payload(row, hydration) for row in records if row.record.kind == "op_completed"]
+                assert request in json.dumps(planned)
+                assert response in json.dumps(completed)
+                assert tool_result in json.dumps(completed)
+
+
+@pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
+def test_unknown_postgres_s3_model_result_put_keeps_the_generation_pending(object_primary, publication_authority, monkeypatch):
+    owner, dsn, _, provider, objects, transport, _, _ = object_primary
+    register, active = publication_authority["generation"]
+    signer = Ed25519LedgerSigner("object-model-ledger", Ed25519PrivateKey.generate())
+    observed = Event()
+    execute = transport.execute
+
+    def lose_result_reply(request, **kwargs):
+        try:
+            return execute(request, **kwargs)
+        except _S3TransportTimeout:
+            observed.set()
+            raise
+
+    monkeypatch.setattr(transport, "execute", lose_result_reply)
+
+    def complete(_request):
+        transport.fail = True
+        return LLMResponse("unconfirmed-managed-model-response")
+
+    model = ScriptedModelProvider.from_callback("scripted", "m", complete)
+    with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
+        store.configure_input_admission(signer)
+        with closing(SessionDriver(store=store)) as driver:
+            driver.create("root", "/fixture")
+            driver.start("root", Agent("fixture", "Return a response.", model="m"), RunConfig(model_provider=model), "go")
+            assert observed.wait(35)
+            driver._worker.wait_idle(timeout=15)
+        head = store.verify_ledger("root")
+        assert store._one("SELECT kind FROM sk_record WHERE session_id='root' AND seq=%s", (head[0],)) == ("op_started",)
+        assert not store._rows("SELECT seq FROM sk_record WHERE kind='op_completed'")
+        assert json.loads(_pending_publication(publication_authority["path"]))[:2] == ["session/append", "root"]
+        with pytest.raises(ContentUnavailable, match="still owns publication"):
+            owner._drain_s3_for_reopen(
+                objects=objects,
+                key_provider=provider,
+                register=register,
+                active=active,
+                check_host_fence=lambda: None,
+            )
 
 
 def _planned_reopen_child(channel, config, journal, publisher, baseline, host_fence):

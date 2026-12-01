@@ -24,7 +24,7 @@ from vv_agent.kernel._store import Conflict, Lease, SessionStore
 if TYPE_CHECKING:
     from psycopg import Connection
 
-    from vv_agent.kernel._external_content import _PostgresContentJournal
+    from vv_agent.kernel._external_content import _ObjectCallBudget, _PostgresContentJournal
 
 CLOCK = "floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint"
 STORAGE_MAJOR = "S1"
@@ -624,6 +624,10 @@ def _schema_is_current(connection: Connection[Any]) -> bool:
     return _schema_status(connection) == "current"
 
 
+class _ObjectPublicationBusy(Conflict):
+    pass
+
+
 class PostgresStore(SQLStore):
     """A serialized connection; atomic() nests as a savepoint in host transactions."""
 
@@ -652,6 +656,7 @@ class PostgresStore(SQLStore):
         super().__init__(fold_factory=fold_factory)
         self.connection = connection
         self._connection_lock = RLock()
+        self._leased_object_read: tuple[str, _ObjectCallBudget] | None = None
         binding = runtime_binding or _read_runtime_binding(connection)
         if binding.mode == "tenant":
             assert binding.tenant_id is not None
@@ -1041,8 +1046,9 @@ class PostgresStore(SQLStore):
                 if remaining_ms <= 0:
                     raise KeyUnavailable("external persistence deadline expired")
                 self._rows(
-                    "SELECT set_config('statement_timeout',%s,true),set_config('lock_timeout','250ms',true)",
-                    (f"{remaining_ms}ms",),
+                    "SELECT set_config('statement_timeout',LEAST(%s,NULLIF(setting::bigint,0))::text || 'ms',true),"
+                    "set_config('lock_timeout','250ms',true) FROM pg_catalog.pg_settings WHERE name='statement_timeout'",
+                    (remaining_ms,),
                 )
                 settings = self._one(
                     "SELECT current_setting('transaction_isolation'), current_setting('transaction_read_only'), "
@@ -1057,7 +1063,7 @@ class PostgresStore(SQLStore):
                 )
                 lock_id = int.from_bytes(sha256(frame).digest()[:8], "big", signed=True)
                 if self._one("SELECT pg_catalog.pg_try_advisory_xact_lock(%s::bigint)", (lock_id,)) != (True,):
-                    raise Conflict("object publication is busy for this tenant")
+                    raise _ObjectPublicationBusy("object publication is busy for this tenant")
                 if reserve_publication is not None:
                     self._rows("SELECT set_config('synchronous_commit','on',true)")
                 tx = SQLSessionTx(self, owns_commit=owns_commit)
@@ -1332,6 +1338,7 @@ class _PostgresContentBackend:
         tenant_context_id: str | None = None,
         runtime_mode: RuntimeMode = "unbound-internal",
         check_read_activation: Callable[[], None] | None = None,
+        check_leased_read: Callable[[], None] | None = None,
     ) -> None:
         self.connection = connection
         self.connection_lock = connection_lock
@@ -1339,6 +1346,7 @@ class _PostgresContentBackend:
         self.tenant_context_id = tenant_context_id
         self.runtime_mode = runtime_mode
         self._check_read_activation = check_read_activation
+        self._check_leased_read = check_leased_read
 
     @contextmanager
     def _serialized(self) -> Iterator[None]:
@@ -1358,9 +1366,13 @@ class _PostgresContentBackend:
             status = self.connection.info.transaction_status
             if status == TransactionStatus.INTRANS:
                 if self._check_read_activation is not None:
-                    raise ContentUnavailable("retained PostgreSQL object reads require a store-owned snapshot")
+                    if self._check_leased_read is None:
+                        raise ContentUnavailable("retained PostgreSQL object reads require a store-owned snapshot")
+                    self._check_leased_read()
                 _bind_tenant_context(self.connection, self.tenant_context_id)
                 yield False
+                if self._check_leased_read is not None:
+                    self._check_leased_read()
                 return
             if status != TransactionStatus.IDLE:
                 raise RuntimeError(f"PostgreSQL content snapshot cannot join transaction status {status.name}")
@@ -1438,6 +1450,7 @@ class CorePostgresContentStore(CoreSQLContentStore):
         *,
         provider_id: str | None = None,
         _check_read_activation: Callable[[], None] | None = None,
+        _check_leased_read: Callable[[], None] | None = None,
     ) -> None:
         connection: Any
         connection_lock: RLock | None = None
@@ -1483,6 +1496,7 @@ class CorePostgresContentStore(CoreSQLContentStore):
                 tenant_context_id=tenant_context_id,
                 runtime_mode=runtime_mode,
                 check_read_activation=_check_read_activation,
+                check_leased_read=_check_leased_read,
             ),
             key_provider,
             cipher,
