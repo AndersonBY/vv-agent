@@ -438,12 +438,11 @@ def durable_content_reader(store: SessionStore, *, tenant_id: str, session_id: s
     from ._content_reader import DurableContentReader
 
     durable = durable_content_store(store)
-    root = cast(SQLiteStore | PostgresStore, _root_store(store))
     return DurableContentReader(
         durable,
         tenant_id=tenant_id,
         session_id=session_id,
-        _canonical_json_macs=root._canonical_json_macs,
+        _canonical_json_macs=getattr(_root_store(store), "_canonical_json_macs", None),
     )
 
 
