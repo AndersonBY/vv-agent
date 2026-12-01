@@ -501,7 +501,8 @@ def test_registered_postgres_purge_parent_preserves_separately_forgotten_child(
             patch.setattr(register, "_reserve_subtree_retirement", stop_after_parent_fence)
             with pytest.raises(ContentUnavailable, match="stop after parent fence"):
                 deletion.purge_session(TENANT, "parent", actor=parent_actor)
-        assert store._tombstone("parent").state is TombstoneState.PENDING
+        pending_parent = store._tombstone("parent")
+        assert pending_parent is not None and pending_parent.state is TombstoneState.PENDING
         assert store._tombstone("child") == child_tombstone
         assert _pending_publication(publication_authority["path"]).startswith('["session/deletion-fence","purge","parent",')
 
@@ -528,8 +529,9 @@ def test_registered_postgres_purge_parent_preserves_separately_forgotten_child(
         assert purged.session_ids == ("child", "parent")
         assert deletion.purge_session(TENANT, "parent", actor=parent_actor) == purged
         assert store._tombstone("child") == child_tombstone
-        assert store._tombstone("parent").actor == parent_actor
-        assert deletion.verify_tombstones(TENANT, "parent") == (child_tombstone, store._tombstone("parent"))
+        completed_parent = store._tombstone("parent")
+        assert completed_parent is not None and completed_parent.actor == parent_actor
+        assert deletion.verify_tombstones(TENANT, "parent") == (child_tombstone, completed_parent)
         assert deletion.verify_tombstones(TENANT, "child") == (child_tombstone,)
         parent_scope = _scope_digest(TENANT, "parent")
         with receipts:
