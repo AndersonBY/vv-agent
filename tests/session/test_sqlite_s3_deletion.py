@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import os
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from functools import partial
+from threading import Barrier
 from time import monotonic_ns
 from uuid import uuid4
 
@@ -228,4 +230,69 @@ def test_rustfs_delete_ack_loss_does_not_confirm_bound_deletion(object_sqlite):
     with pytest.raises(ContentCleanupUnavailable, match="deletion did not confirm success"):
         objects.delete_claimed(claim, check_fence=lambda: None)
     assert journal.get(claim.allocation_id) == claim and not claim.delete_confirmed
+    _assert_pending(store, deletion, "forget", actor)
+
+
+def test_rustfs_unversioned_retirement_value_wins_conditional_write_conflict(object_sqlite):
+    store, driver, provider, journal, _, cut = object_sqlite
+    client_error = pytest.importorskip("botocore.exceptions").ClientError
+    factory = partial(
+        _client, cut.endpoint_url, os.environ["VV_AGENT_TEST_RUSTFS_ACCESS"], os.environ["VV_AGENT_TEST_RUSTFS_SECRET"]
+    )
+    driver.create("root", "/outside")
+    actor = Principal.from_dict(store.read("root", limit=1).records[0].record.payload["principal"])
+    cut.delay_ciphertext = True
+    with pytest.raises(CiphertextTemporarilyUnavailable):
+        driver.push("root", InboxItem("late", "user", {"content": "unconfirmed ciphertext publication"}))
+    ciphertext = cut.ciphertext
+    assert ciphertext is not None and ciphertext.key is not None
+    assert ciphertext.body is not None and ciphertext.if_match is not None
+    allocation = journal.get(bytes.fromhex(ciphertext.key.rsplit("/", 1)[1]))
+    assert allocation is not None and allocation.reservation_etag == ciphertext.if_match
+
+    target = {"Bucket": ciphertext.bucket, "Key": ciphertext.key}
+    retired_value = b"\x00"
+    competing = Barrier(2)
+
+    def put(body: bytes) -> int:
+        with closing(factory()) as client:
+            competing.wait(timeout=5)
+            try:
+                return client.put_object(**target, Body=body, IfMatch=allocation.reservation_etag)["ResponseMetadata"][
+                    "HTTPStatusCode"
+                ]
+            except client_error as exc:
+                return exc.response["ResponseMetadata"]["HTTPStatusCode"]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        retirement = pool.submit(put, retired_value)
+        publication = pool.submit(put, ciphertext.body)
+        retirement_status, publication_status = retirement.result(timeout=10), publication.result(timeout=10)
+    assert {retirement_status, publication_status} == {200, 412}
+
+    with closing(factory()) as client:
+        # Recover using the current object after the first writer's response.
+        # The original ETag must never serve as the retirement evidence.
+        current = client.get_object(**target)
+        with closing(current["Body"]) as body:
+            assert body.read() == (retired_value if retirement_status == 200 else ciphertext.body)
+        if retirement_status != 200:
+            client.put_object(**target, Body=retired_value, IfMatch=current["ETag"])
+
+    with closing(factory()) as client:
+        versioning = client.get_bucket_versioning(Bucket=ciphertext.bucket)
+        assert "Status" not in versioning
+        recovered = client.get_object(**target)
+        assert "VersionId" not in recovered and recovered["ETag"] != allocation.reservation_etag
+        with closing(recovered["Body"]) as body:
+            assert body.read() == retired_value
+        with pytest.raises(client_error) as stale_delete:
+            client.delete_object(**target, IfMatch=allocation.reservation_etag)
+        assert stale_delete.value.response["ResponseMetadata"]["HTTPStatusCode"] == 412
+        with pytest.raises(client_error) as already_present:
+            client.put_object(**target, Body=retired_value, IfNoneMatch="*")
+        assert already_present.value.response["ResponseMetadata"]["HTTPStatusCode"] == 412
+        assert client.head_object(**target)["ETag"] == recovered["ETag"]
+
+    deletion = SessionDeletionStore(store, SQLiteContentStore(store, provider))
     _assert_pending(store, deletion, "forget", actor)

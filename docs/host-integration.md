@@ -858,6 +858,30 @@ acknowledgments. The
 exercise pending forget and purge against RustFS under delayed PUT and lost
 DELETE acknowledgment.
 
+A same-key retirement value is a candidate for forget in a restricted
+deployment. It replaces the ciphertext with a constant containing neither
+content nor identity. A conditional PUT installs the value against the
+observed current ETag, or with `If-None-Match: *` when the key is absent. Resolve
+a conflict or a lost PUT reply by reading the current value and its validator.
+Terminal evidence requires the exact constant under a validator that fails
+every earlier reservation's `If-Match`. A strong ETag by itself does not
+identify the bytes or guarantee that two values get different validators. The
+provider must enforce the conditions atomically at commit and keep the target
+unversioned throughout. RustFS 1.0.4 satisfies the tested single-object
+conditions in the [conditional-write integration case](../tests/session/test_sqlite_s3_deletion.py).
+
+The existing anonymous collector uses unconditional DELETE. A historical
+journal can classify a currently bound allocation as anonymous, so the
+collector's old claim could remove a retirement value. An earlier journal may
+also omit an allocation entirely, including a bound PUT after SQL rollback.
+Protecting the value still leaves that inventory gap. A supported deployment
+needs a current scoped inventory established outside the restore set and an
+enforced write policy that preserves retirement values across GC, in-flight
+legacy deletes, bypass routes and restore. A candidate cleanup path may delete
+only an identified reservation with its exact validator and must preserve
+retirement values. Purge still requires removal of the allocation object and
+independent enforcement of write retirement after that removal.
+
 Restored primaries and their independently held journal and provider state
 require separate currentness evidence before activation. The development
 constructor supports local validation with a current primary.
