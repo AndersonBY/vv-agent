@@ -887,6 +887,19 @@ RustFS 1.0.4 rejects bucket policies with either `s3:if-match` or
 tombstone and allocation claims. Purge requires removal of the allocation
 object and independent enforcement of write retirement after removal.
 
+RustFS 1.0.4 accepts a bucket policy that denies `s3:PutObject` when
+`s3:ExistingObjectTag/vv-retired` is `true`. A conditional PUT can install the
+replacement value together with this tag. The tested policy also denies
+`s3:DeleteObject`, `s3:PutObjectTagging`, and `s3:DeleteObjectTagging` in the
+allocation namespace. Subsequent requests to overwrite the replacement,
+remove its tag, or delete it receive HTTP 403. A neighboring session can
+still allocate ciphertext. A supported completion path needs a documented
+commit-time guarantee covering requests already authorized before replacement
+and a deployment authority that preserves the policy and live inventory
+across restarts. That policy retains the replacement object, so physical
+purge needs provider-enforced retirement state independent of the object.
+[Integration case](../tests/session/test_sqlite_s3_deletion.py)
+
 Restored primaries and their independently held journal and provider state
 require separate currentness evidence before activation. The development
 constructor supports local validation with a current primary.

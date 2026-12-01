@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
@@ -384,6 +385,57 @@ def test_rustfs_unversioned_retirement_value_wins_conditional_write_conflict(obj
 
     deletion = SessionDeletionStore(store, SQLiteContentStore(store, provider))
     _assert_pending(store, deletion, "forget", actor)
+
+
+def test_rustfs_tag_policy_protects_retirement_value_without_completing_forget(object_sqlite):
+    store, driver, provider, journal, objects, cut = object_sqlite
+    _, bucket, prefix = objects._storage_identity
+    rule = {"Effect": "Deny", "Principal": "*", "Resource": f"arn:aws:s3:::{bucket}/{prefix}*"}
+    policy = {
+        "Version": "2012-10-17",
+        "Statement": [
+            {**rule, "Action": "s3:PutObject", "Condition": {"StringEquals": {"s3:ExistingObjectTag/vv-retired": "true"}}},
+            {**rule, "Action": ["s3:DeleteObject", "s3:PutObjectTagging", "s3:DeleteObjectTagging"]},
+        ],
+    }
+    factory = partial(
+        _client, cut.endpoint_url, os.environ["VV_AGENT_TEST_RUSTFS_ACCESS"], os.environ["VV_AGENT_TEST_RUSTFS_SECRET"]
+    )
+    client_error = pytest.importorskip("botocore.exceptions").ClientError
+    with closing(factory()) as inspector:
+        inspector.put_bucket_policy(Bucket=bucket, Policy=json.dumps(policy))
+        try:
+            driver.create("root", "/outside")
+            actor = Principal.from_dict(store.read("root", limit=1).records[0].record.payload["principal"])
+            deletion = SessionDeletionStore(store, SQLiteContentStore(store, provider))
+            _assert_pending(store, deletion, "forget", actor)
+
+            allocation = journal.scoped_allocations("default", ("root",))[0]
+            assert allocation.put_confirmed
+            target = {"Bucket": bucket, "Key": objects._key(allocation.allocation_id)}
+            previous = inspector.head_object(**target)
+            inspector.put_object(**target, Body=b"\x00", IfMatch=previous["ETag"], Tagging="vv-retired=true")
+            retired = inspector.get_object(**target)
+            with closing(retired["Body"]) as body:
+                assert body.read() == b"\x00"
+            assert inspector.get_object_tagging(**target)["TagSet"] == [{"Key": "vv-retired", "Value": "true"}]
+            assert retired["ETag"] != allocation.reservation_etag
+
+            with pytest.raises(client_error) as rejected_put:
+                inspector.put_object(**target, Body=b"another value", IfMatch=retired["ETag"])
+            with pytest.raises(client_error) as rejected_tag_removal:
+                inspector.delete_object_tagging(**target)
+            with pytest.raises(client_error) as rejected_delete:
+                inspector.delete_object(**target)
+            for rejection in (rejected_put, rejected_tag_removal, rejected_delete):
+                assert rejection.value.response["ResponseMetadata"]["HTTPStatusCode"] == 403
+            driver.create("neighbor", "/neighbor")
+            assert store.read("neighbor", limit=1).records
+
+            _assert_pending(store, deletion, "forget", actor)
+            assert journal.get(allocation.allocation_id) == allocation
+        finally:
+            inspector.delete_bucket_policy(Bucket=bucket)
 
 
 @pytest.mark.parametrize("remove_marker", [False, True], ids=["reservation", "absent"])
