@@ -960,17 +960,30 @@ issuer file so its inventory covers the entire publication history.
 The profile enrolls one current POSIX-local primary under a process-lifetime
 exclusive lock on the independent issuer. The issuer binds the exact primary
 file and its full SQLite image digest. Each changing write prepares a digest
-before SQL commit and settles it after commit. Reopening a prepared write
-requires the exact prepared image. Host backup and maintenance processes must
-keep the issuer outside candidate restores and avoid writing directly to the
-enrolled primary. The image check is intended for small installations. A
-different target, rolled-back image, or ambiguous checkpoint rejects
-activation. This enrollment covers the original live installation.
+before SQL commit, records possible commit dispatch, then runs the final lease
+and deadline checks immediately before issuing COMMIT. An acknowledged COMMIT
+settles the prepared digest. An acknowledged ROLLBACK can discard that digest
+after checking the original image. Reopening at the original image also clears
+a preparation that never reached the dispatch record. After possible dispatch,
+reopening requires the exact prepared image. Host backup and maintenance
+processes must keep the issuer outside candidate restores and avoid writing
+directly to the enrolled primary.
+
+The full-image checkpoint is an isolated experimental implementation. A
+changing transaction serializes and hashes its staged image. It can reuse the
+last verified image digest when the connection's SQLite data version and change
+count are unchanged, and reuse the staged digest after a confirmed commit.
+An intervening write on another connection triggers another full-image check.
+The cost grows with the SQLite image and warrants separate evaluation at the
+intended workload.
 
 Rotating an acknowledged grant prevents fresh authorization at its former
 address. An already dispatched, unconfirmed PUT still needs storage-commit
 evidence. A lost ciphertext acknowledgment retains its exact journal allocation
-even after a later grant closes the older address. Under a verified signed
+even after a later grant closes the older address. If the journal durably
+confirmed the PUT before the issuer could close the grant, the publisher
+consumes that exact owner's confirmation before reissuing an address or
+verifying retirement. Under a verified signed
 deletion fence, the runtime checks the complete inventory and its retired
 addresses, then verifies exact key retirement and physical object absence.
 The original pending operation can retry a missing DELETE acknowledgment by

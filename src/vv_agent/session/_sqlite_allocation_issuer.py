@@ -18,7 +18,7 @@ from vv_agent.kernel._canonical_json import canonical_json_bytes, canonical_json
 from vv_agent.kernel._content import ContentUnavailable
 
 from ._s3_allocation_policy import _S3AllocationPolicy
-from ._sqlite_allocation_journal import _check_owner_only
+from ._sqlite_allocation_journal import SQLiteAllocationJournal, _check_owner_only
 
 _MAX_ADDRESS = (1 << 63) - 1
 _SCHEMA = """CREATE TABLE issuer (
@@ -48,7 +48,10 @@ _PRIMARY_SCHEMA = """CREATE TABLE current_primary (
     singleton INTEGER PRIMARY KEY CHECK (singleton=1),
     target TEXT NOT NULL,
     current_digest BLOB NOT NULL CHECK (length(current_digest)=32),
-    prepared_digest BLOB CHECK (length(prepared_digest)=32)
+    prepared_digest BLOB CHECK (length(prepared_digest)=32),
+    commit_dispatched INTEGER NOT NULL DEFAULT 0 CHECK (
+        commit_dispatched IN (0,1) AND (commit_dispatched=0 OR prepared_digest IS NOT NULL)
+    )
 ) STRICT"""
 _ERASURE_SCHEMA = """CREATE TABLE scoped_erasure (
     scope BLOB PRIMARY KEY NOT NULL CHECK (length(scope)=32),
@@ -175,7 +178,9 @@ class _SQLiteAllocationIssuer:
                 raise ContentUnavailable("external content current primary activation is unavailable") from exc
             with self._transaction() as connection:
                 if provision:
-                    connection.execute("INSERT INTO current_primary VALUES (1,?,?,NULL)", (target, digest))
+                    connection.execute(
+                        "INSERT INTO current_primary(target,current_digest,singleton) VALUES (?,?,1)", (target, digest)
+                    )
                 else:
                     self._require_primary(connection, target, digest)
             self._active_primary = target
@@ -190,12 +195,16 @@ class _SQLiteAllocationIssuer:
 
     @staticmethod
     def _require_primary(connection: sqlite3.Connection, target: str, digest: bytes) -> None:
-        row = connection.execute("SELECT target,current_digest,prepared_digest FROM current_primary").fetchone()
-        if row == (target, digest, None):
+        row = connection.execute("SELECT target,current_digest,prepared_digest,commit_dispatched FROM current_primary").fetchone()
+        if row == (target, digest, None, 0):
             return
-        if row is not None and row[0] == target and row[2] == digest:
-            connection.execute("UPDATE current_primary SET current_digest=?,prepared_digest=NULL", (digest,))
-            return
+        if row is not None and row[0] == target:
+            _, current, prepared, dispatched = row
+            if (not dispatched and current == digest) or (dispatched and prepared == digest):
+                connection.execute(
+                    "UPDATE current_primary SET current_digest=?,prepared_digest=NULL,commit_dispatched=0", (digest,)
+                )
+                return
         raise ContentUnavailable("external content current primary checkpoint does not match")
 
     def verify_primary(self, path: Path, digest: bytes) -> None:
@@ -217,6 +226,42 @@ class _SQLiteAllocationIssuer:
                 != 1
             ):
                 raise ContentUnavailable("external content current primary could not prepare its checkpoint")
+
+    def mark_primary_commit(self, previous: bytes, candidate: bytes) -> None:
+        with self._transaction() as connection:
+            if (
+                connection.execute(
+                    "UPDATE current_primary SET commit_dispatched=1 WHERE target=? "
+                    "AND current_digest=? AND prepared_digest=? AND commit_dispatched=0",
+                    (self._active_primary, previous, candidate),
+                ).rowcount
+                != 1
+            ):
+                raise ContentUnavailable("external content current primary could not record commit dispatch")
+
+    def settle_primary(self, previous: bytes, candidate: bytes) -> None:
+        with self._transaction() as connection:
+            if (
+                connection.execute(
+                    "UPDATE current_primary SET current_digest=?,prepared_digest=NULL,commit_dispatched=0 WHERE target=? "
+                    "AND current_digest=? AND prepared_digest=? AND commit_dispatched=1",
+                    (candidate, self._active_primary, previous, candidate),
+                ).rowcount
+                != 1
+            ):
+                raise ContentUnavailable("external content current primary could not settle its commit")
+
+    def discard_primary(self, previous: bytes, candidate: bytes) -> None:
+        with self._transaction() as connection:
+            if (
+                connection.execute(
+                    "UPDATE current_primary SET prepared_digest=NULL,commit_dispatched=0 WHERE target=? "
+                    "AND current_digest=? AND (prepared_digest=? OR prepared_digest IS NULL)",
+                    (self._active_primary, previous, candidate),
+                ).rowcount
+                != 1
+            ):
+                raise ContentUnavailable("external content current primary could not settle its rollback")
 
     def _allocation_id(self, address: int) -> bytes:
         return self._identity + address.to_bytes(8, "big")
@@ -428,6 +473,27 @@ class _SQLiteAllocationIssuer:
                 raise ContentUnavailable("external allocation confirmation changed")
             connection.execute("UPDATE policy SET state='closing'")
         self._settle_policy(address, "closing", "closed", None, deadline_ns)
+
+    def recover_open_confirmation(self, journal: SQLiteAllocationJournal, *, deadline_ns: int) -> None:
+        """Consume the same journal acknowledgment before changing the current grant."""
+        with self._transaction() as connection:
+            if self._stable_policy_state(connection) != "open":
+                return
+            address, stage = connection.execute("SELECT high_water,send_stage FROM issuer").fetchone()
+            if stage != 2:
+                return
+            allocation_id = self._allocation_id(address)
+            allocation = journal.get(allocation_id)
+            if allocation is None or not allocation.put_confirmed:
+                return
+            owner = allocation.owner
+            recorded = connection.execute(
+                "SELECT session_scope,admission_scope,owner_digest,put_confirmed FROM allocation_owner WHERE allocation_id=?",
+                (allocation_id,),
+            ).fetchone()
+            if allocation.state != "bound" or owner is None or recorded != (*_owner_digests(owner), 0):
+                raise ContentUnavailable("external allocation recovery owner evidence changed")
+        self.close_confirmed_grant(allocation_id, deadline_ns=deadline_ns)
 
     def _scope_erasure(self, connection: sqlite3.Connection, scope: bytes, operation: bytes) -> tuple[str, str] | None:
         row = connection.execute("SELECT operation,key_id,evidence_id FROM scoped_erasure WHERE scope=?", (scope,)).fetchone()

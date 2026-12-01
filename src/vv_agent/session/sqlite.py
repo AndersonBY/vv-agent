@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 
@@ -26,6 +27,11 @@ from .sql import SQLStore
 from .timing import Clock, SystemClock
 
 
+@dataclass(slots=True)
+class _PrimaryImageCache:
+    snapshot: tuple[tuple[int, int], bytes] | None = None
+
+
 class SQLiteStore(CoreSQLiteStore, SQLStore):
     def __init__(
         self,
@@ -36,6 +42,7 @@ class SQLiteStore(CoreSQLiteStore, SQLStore):
         heartbeat_busy_timeout_ms: int = DEFAULT_HEARTBEAT_BUSY_TIMEOUT_MS,
     ):
         self._current_issuer: _SQLiteAllocationIssuer | None = None
+        self._primary_image = _PrimaryImageCache()
         super().__init__(
             path,
             fold_factory=Fold,
@@ -47,6 +54,24 @@ class SQLiteStore(CoreSQLiteStore, SQLStore):
     def _primary_digest(self) -> bytes:
         return sha256(self.connection.serialize()).digest()
 
+    def _primary_image_stamp(self) -> tuple[int, int]:
+        (version,) = self.connection.execute("PRAGMA data_version").fetchone()
+        return version, self.connection.total_changes
+
+    def _current_primary_digest(self, stamp: tuple[int, int]) -> bytes:
+        cached = self._primary_image.snapshot
+        if cached is not None and cached[0] == stamp:
+            return cached[1]
+        digest = self._primary_digest()
+        self._primary_image.snapshot = (stamp, digest)
+        return digest
+
+    def _finalize_transaction(self, tx: SQLSessionTx) -> None:
+        if self._current_issuer is not None and tx._owns_commit:
+            self._transaction_state.commit_fence = tx._finalize_lease_fence
+        else:
+            super()._finalize_transaction(tx)
+
     @contextmanager
     def _transaction(self) -> Iterator[bool]:
         issuer = self._current_issuer
@@ -55,21 +80,38 @@ class SQLiteStore(CoreSQLiteStore, SQLStore):
                 yield outer
             return
         path = Path(self.path)
-        prepared = False
+        previous = prepared = None
         with self._connection_lock, issuer._primary_transactions:
-            with super()._transaction() as outer:
+            if self._transaction_state.depth == 0 and self.connection.in_transaction:
+                raise ContentUnavailable("enrolled SQLite writes require a store-owned primary transaction")
+
+            def record_commit_dispatch() -> None:
+                if previous is not None and prepared is not None:
+                    issuer.mark_primary_commit(previous, prepared)
+
+            def settle_rollback() -> None:
+                if previous is not None and prepared is not None:
+                    if self._primary_digest() != previous:
+                        raise ContentUnavailable("rolled-back SQLite image did not match its prior checkpoint")
+                    issuer.discard_primary(previous, prepared)
+                    self._primary_image.snapshot = ((stamp[0], self.connection.total_changes), previous)
+
+            with super()._transaction(before_commit=record_commit_dispatch, after_rollback=settle_rollback) as outer:
                 if outer:
-                    previous = self._primary_digest()
+                    stamp = self._primary_image_stamp()
+                    previous = self._current_primary_digest(stamp)
                     issuer.verify_primary(path, previous)
-                    changes = self.connection.total_changes
                 yield outer
-                if outer and self.connection.total_changes != changes:
+                if outer and self.connection.total_changes != stamp[1]:
+                    assert previous is not None
                     candidate = self._primary_digest()
                     if candidate != previous:
+                        prepared = candidate
                         issuer.prepare_primary(previous, candidate)
-                        prepared = True
-            if prepared:
-                issuer.verify_primary(path, self._primary_digest())
+            if previous is not None:
+                if prepared is not None:
+                    issuer.settle_primary(previous, prepared)
+                self._primary_image.snapshot = ((stamp[0], self.connection.total_changes), prepared or previous)
 
     @classmethod
     @contextmanager
@@ -185,7 +227,8 @@ class SQLiteStore(CoreSQLiteStore, SQLStore):
             if provision:
                 store._provision_object_content(lambda database_id: objects.verify_installation(database_id, key_provider))
             if issuer is not None and issuer.policy_managed:
-                with issuer.activate_primary(Path(path), store._primary_digest(), provision=provision):
+                initial = store._current_primary_digest(store._primary_image_stamp())
+                with issuer.activate_primary(Path(path), initial, provision=provision):
                     store._current_issuer = issuer
                     bind_content_runtime(store, key_provider=key_provider, cipher=AESGCMCipher(), _object_content=objects)
                     yield store

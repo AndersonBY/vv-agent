@@ -113,6 +113,7 @@ class S3CiphertextStore:
         issuer, journal = self._issuer, self._journal
         if issuer is None or not issuer.policy_managed or not isinstance(journal, SQLiteAllocationJournal):
             raise ContentUnavailable("external allocation inventory requires its SQLite journal")
+        issuer.recover_open_confirmation(journal, deadline_ns=self._transport_deadline(deadline_ns, clock_ns))
         allocations = journal.scoped_allocations(tenant_id, (session_id,))
         if any(
             entry.owner is None
@@ -256,6 +257,8 @@ class S3CiphertextStore:
         check_fence()
         issuer = self._issuer
         try:
+            if issuer is not None and issuer.policy_managed and isinstance(self._journal, SQLiteAllocationJournal):
+                issuer.recover_open_confirmation(self._journal, deadline_ns=transport_deadline_ns)
             allocation_id = secrets.token_bytes(32) if issuer is None else issuer.issue(deadline_ns=transport_deadline_ns)
         except ContentUnavailable:
             raise CiphertextTemporarilyUnavailable("external ciphertext address issuer is unavailable") from None

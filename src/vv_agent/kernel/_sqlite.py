@@ -359,7 +359,9 @@ class SQLiteStore(SQLStore):
             return self.connection.execute(query.replace("%s", "?"), params).fetchall()
 
     @contextmanager
-    def _transaction(self) -> Iterator[bool]:
+    def _transaction(
+        self, *, before_commit: Callable[[], None] | None = None, after_rollback: Callable[[], None] | None = None
+    ) -> Iterator[bool]:
         with self._connection_lock:
             state = self._transaction_state
             self._read_snapshot_prefix = None
@@ -373,15 +375,27 @@ class SQLiteStore(SQLStore):
             state.depth += 1
             try:
                 yield outer
+                if outer:
+                    if before_commit is not None:
+                        before_commit()
+                    if state.commit_fence is not None:
+                        state.commit_fence()
                 self.connection.execute("COMMIT" if outer else f"RELEASE {savepoint}")
-            except BaseException:
+            except BaseException as exc:
                 self._fold_cache = None
                 self._previous_prefix = None
                 self.connection.execute("ROLLBACK" if outer else f"ROLLBACK TO {savepoint}")
-                if not outer:
+                if outer and after_rollback is not None:
+                    try:
+                        after_rollback()
+                    except Exception:
+                        exc.add_note("The independent primary checkpoint still requires reconciliation.")
+                elif not outer:
                     self.connection.execute(f"RELEASE {savepoint}")
                 raise
             finally:
+                if outer:
+                    state.commit_fence = None
                 state.depth -= 1
 
     def _require_content_write_fence(self, tx: SQLSessionTx) -> None:

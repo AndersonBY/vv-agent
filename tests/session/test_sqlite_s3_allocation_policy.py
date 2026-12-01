@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
 import os
 import sqlite3
 from collections import Counter
@@ -13,7 +14,7 @@ from uuid import uuid4
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from vv_agent.kernel._content import ContentCleanupUnavailable, ContentRef, ContentUnavailable, Principal
+from vv_agent.kernel._content import ContentCleanupUnavailable, ContentRef, ContentUnavailable, KeyUnavailable, Principal
 from vv_agent.kernel._content_runtime import SessionContentWriter, content_runtime_binding_for
 from vv_agent.kernel._sql import SessionNotLive
 from vv_agent.session._s3_transport import _S3Request, _S3TransportTimeout
@@ -239,17 +240,12 @@ def test_current_primary_reopens_after_lost_checkpoint_settlement(enrolled_bucke
         earlier_primary = store._primary_digest()
         with pytest.raises(ContentUnavailable, match="activation is unavailable"), open_store():
             pytest.fail("the live primary acquired a second activation")
-        verify = _SQLiteAllocationIssuer.verify_primary
 
-        def lose_settlement(issuer, path, digest):
-            with closing(sqlite3.connect(issuer_path)) as authority:
-                (prepared,) = authority.execute("SELECT prepared_digest FROM current_primary").fetchone()
-            if prepared == digest:
-                raise ContentUnavailable("cut after primary commit")
-            verify(issuer, path, digest)
+        def lose_settlement(issuer, previous, prepared):
+            raise ContentUnavailable("cut after primary commit")
 
         with monkeypatch.context() as patch:
-            patch.setattr(_SQLiteAllocationIssuer, "verify_primary", lose_settlement)
+            patch.setattr(_SQLiteAllocationIssuer, "settle_primary", lose_settlement)
             with pytest.raises(ContentUnavailable, match="cut after primary commit"):
                 driver.push("root", InboxItem("stored", "user", {"content": "confirmed SQL commit"}))
         assert tuple(entry.item.input_id for entry in store.peek_inbox("root")) == ("stored",)
@@ -261,6 +257,131 @@ def test_current_primary_reopens_after_lost_checkpoint_settlement(enrolled_bucke
         restarted.push("root", InboxItem("later", "user", {"content": "continued after restart"}))
         with closing(sqlite3.connect(issuer_path)) as authority:
             assert authority.execute("SELECT prepared_digest FROM current_primary").fetchone() == (None,)
+
+
+@pytest.mark.parametrize("cut", ["grant", "prepare", "dispatch"])
+def test_enrolled_process_exit_preserves_the_exact_unfinished_boundary(enrolled_bucket, cut):
+    open_store, issuer_path, journal_path, _ = enrolled_bucket
+    with open_store(provision=True) as (_, driver, _, _):
+        driver.create("root", "/outside")
+        driver.create("neighbor", "/available")
+    journal = SQLiteAllocationJournal.open(journal_path)
+    before = set(journal.scoped_allocations("default", ("root",)))
+    method = {
+        "grant": "close_confirmed_grant",
+        "prepare": "prepare_primary",
+        "dispatch": "mark_primary_commit",
+    }[cut]
+
+    def interrupted_write():
+        with open_store() as (store, driver, _, _):
+            issuer = store._current_issuer
+            original = getattr(issuer, method)
+
+            def exit_process(*args, **kwargs):
+                if cut != "grant":
+                    original(*args, **kwargs)
+                os._exit(73)
+
+            setattr(issuer, method, exit_process)
+            driver.push("root", InboxItem("cut", "user", {"content": "candidate SQL publication"}))
+
+    process = multiprocessing.get_context("fork").Process(target=interrupted_write)
+    process.start()
+    try:
+        process.join(30)
+        assert process.exitcode == 73
+    finally:
+        if process.is_alive():
+            process.kill()
+            process.join()
+        process.close()
+
+    (orphan,) = set(journal.scoped_allocations("default", ("root",))) - before
+    assert orphan.put_confirmed
+    with closing(sqlite3.connect(issuer_path)) as authority:
+        confirmed = authority.execute(
+            "SELECT put_confirmed FROM allocation_owner WHERE allocation_id=?", (orphan.allocation_id,)
+        ).fetchone()
+        checkpoint = authority.execute("SELECT prepared_digest IS NOT NULL,commit_dispatched FROM current_primary").fetchone()
+    assert confirmed == (int(cut != "grant"),)
+    assert checkpoint == (int(cut != "grant"), int(cut == "dispatch"))
+    if cut == "dispatch":
+        with pytest.raises(ContentUnavailable, match="checkpoint does not match"), open_store():
+            pytest.fail("an ambiguous primary dispatch unexpectedly reopened")
+        return
+
+    with open_store() as (store, driver, _, _):
+        assert not store.peek_inbox("root")
+        driver.push("neighbor", InboxItem("new", "user", {"content": "fresh ciphertext"}))
+        with closing(sqlite3.connect(issuer_path)) as authority:
+            assert authority.execute(
+                "SELECT put_confirmed FROM allocation_owner WHERE allocation_id=?", (orphan.allocation_id,)
+            ).fetchone() == (1,)
+            assert authority.execute("SELECT prepared_digest,commit_dispatched FROM current_primary").fetchone() == (None, 0)
+        root = store.read("root", limit=1).records[0].record
+        actor = Principal.from_dict(root.payload["principal"])
+        binding = content_runtime_binding_for(store)
+        assert binding is not None
+        deletion = SessionDeletionStore(store, SQLiteContentStore(store, binding.key_provider))
+        assert deletion.forget_session("default", "root", actor=actor).operation == "forget"
+
+
+def test_enrolled_commit_rejection_and_expired_fence_settle_observed_rollbacks(enrolled_bucket, monkeypatch):
+    open_store, issuer_path, _, _ = enrolled_bucket
+    with open_store(provision=True) as (store, driver, _, _):
+        driver.create("root", "/outside")
+        driver.create("neighbor", "/available")
+
+        def reject_commit(action, operation, *_):
+            if action == sqlite3.SQLITE_TRANSACTION and operation == "COMMIT":
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        store.connection.set_authorizer(reject_commit)
+        try:
+            with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
+                driver.push("root", InboxItem("cut", "user", {"content": "rejected SQL commit"}))
+        finally:
+            store.connection.set_authorizer(None)
+        assert not store.peek_inbox("root")
+
+        before = store._one("SELECT drive_retry_at_ms FROM sk_session WHERE session_id='root'")
+        now = 0
+        mark = _SQLiteAllocationIssuer.mark_primary_commit
+
+        def slow_dispatch(issuer, current, prepared):
+            nonlocal now
+            mark(issuer, current, prepared)
+            now = 5
+
+        with monkeypatch.context() as patch:
+            patch.setattr(_SQLiteAllocationIssuer, "mark_primary_commit", slow_dispatch)
+            with pytest.raises(KeyUnavailable, match="deadline expired"), store.atomic() as tx:
+                tx._bind_persistence_deadline(5, lambda: now)
+                with tx._external_call_budget(reserve_ns=1):
+                    store._rows("UPDATE sk_session SET drive_retry_at_ms=37 WHERE session_id='root'")
+        assert store._one("SELECT drive_retry_at_ms FROM sk_session WHERE session_id='root'") == before
+        with closing(sqlite3.connect(issuer_path)) as authority:
+            assert authority.execute("SELECT prepared_digest,commit_dispatched FROM current_primary").fetchone() == (None, 0)
+
+    with open_store() as (store, driver, _, _):
+        assert not store.peek_inbox("root")
+        driver.push("neighbor", InboxItem("ok", "user", {"content": "after observed rollbacks"}))
+        assert tuple(entry.item.input_id for entry in store.peek_inbox("neighbor")) == ("ok",)
+        hashes = 0
+        primary_digest = store._primary_digest
+
+        def count_image():
+            nonlocal hashes
+            hashes += 1
+            return primary_digest()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "_primary_digest", count_image)
+            with store.atomic():
+                store._rows("UPDATE sk_session SET drive_retry_at_ms=41 WHERE session_id='root'")
+        assert hashes == 1
 
 
 @pytest.mark.parametrize("operation", ["forget", "purge"])
