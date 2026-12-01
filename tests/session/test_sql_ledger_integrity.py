@@ -446,14 +446,16 @@ def test_signed_input_duplicate_reuses_and_verifies_the_original_proof(tmp_path)
 
 
 @pytest.mark.parametrize(
-    ("proof_column", "value", "reason"),
+    ("proof_index", "value", "reason"),
     [
-        ("admission_key_id", "", "invalid session schema"),
-        ("admission_signature", b"", "invalid session schema"),
-        ("admission_signed_ms", MAX_WIRE_INTEGER + 1, "I-JSON safe range"),
+        (5, "", "invalid session schema"),
+        (5, b"blob-key", "invalid session schema"),
+        (6, b"", "invalid session schema"),
+        (7, float("inf"), "invalid session schema"),
+        (7, MAX_WIRE_INTEGER + 1, "I-JSON safe range"),
     ],
 )
-def test_cached_clear_input_still_validates_sql_proof_fields(tmp_path, monkeypatch, proof_column, value, reason):
+def test_cached_clear_input_still_validates_sql_proof_fields(tmp_path, monkeypatch, proof_index, value, reason):
     signer = Signer()
     with SQLiteStore.standalone(str(tmp_path / "malformed-proof.sqlite")) as store:
         store.install_schema()
@@ -462,11 +464,20 @@ def test_cached_clear_input_still_validates_sql_proof_fields(tmp_path, monkeypat
         with store.atomic() as tx:
             tx.push("s", item("input"))
         assert store.read_input("s", "input") is not None
-        store._rows(f"UPDATE sk_inbox SET {proof_column}=%s WHERE input_id='input'", (value,))
+
+        rows = store._rows
+
+        def malformed_proof(query, params=()):
+            selected = rows(query, params)
+            # Inject at read time because the STRICT table rejects some types on write.
+            if query.startswith("SELECT body,input_seq,received_ms,consumed_seq,digest,admission_key_id,"):
+                return [(*row[:proof_index], value, *row[proof_index + 1 :]) for row in selected]
+            return selected
 
         def unexpected_verify(*_args):
             raise AssertionError("malformed proof reached signature verification")
 
+        monkeypatch.setattr(store, "_rows", malformed_proof)
         monkeypatch.setattr(signer, "verify", unexpected_verify)
         with pytest.raises(RecordError, match=reason):
             store.read_input("s", "input")

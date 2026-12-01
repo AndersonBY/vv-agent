@@ -12,7 +12,7 @@ from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from typing import Any, Protocol, cast
 
-from vv_agent.kernel._canonical_json import canonical_json_bytes, validate_sha256
+from vv_agent.kernel._canonical_json import _stdlib_compatible, canonical_json_bytes, validate_sha256
 from vv_agent.kernel._content import (
     ContentBindingMismatch,
     ForgetTombstone,
@@ -1457,8 +1457,13 @@ class SQLStore:
         # The clear body was already validated. Keep its cached nested values private.
         item = _copy_input_item(base)
         if proof is not None:
-            validate(proof, ADMISSION_PROOF)
+            validate(proof, ADMISSION_PROOF, canonical=False)
             _validate_admission_proof(proof)
+            if not _stdlib_compatible(proof):
+                try:
+                    canonical_json_bytes(proof)
+                except (TypeError, ValueError) as exc:
+                    raise RecordError(str(exc)) from exc
             item = replace(item, admission_proof=proof)
         if item.actor is None or item.actor["tenant_id"] != self.tenant_id:
             raise InputAdmissionProofError(f"input actor belongs to another tenant at input_seq {seq}")
