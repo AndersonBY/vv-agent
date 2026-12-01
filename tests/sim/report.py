@@ -819,7 +819,10 @@ def _seed_results(
     if start_method is not None and start_method != selected_method:
         raise ValueError("declared and actual worker start methods differ")
     work = batches() if backend == "postgres" else ((job,) for job in jobs)
-    with ProcessPoolExecutor(max_workers=workers, mp_context=mp_context) as pool:
+    # Exclude the inherited warm heap from recurring collections inside each
+    # SQLite campaign worker. The calling process retains its GC state.
+    initializer = getattr(gc, "freeze", None) if ready_first and selected_method == "fork" and gc.isenabled() else None
+    with ProcessPoolExecutor(max_workers=workers, mp_context=mp_context, initializer=initializer) as pool:
 
         def submit(item):
             return pool.submit(_run_postgres_batch, item) if backend == "postgres" else pool.submit(_run_seed, item[0])

@@ -525,6 +525,57 @@ def test_spawned_or_forked_warmup_has_no_connection_or_thread_side_effect():
     )
 
 
+def test_forked_campaign_freezes_only_worker_heaps():
+    _run_process_probe(
+        """
+        import gc
+        import os
+        from unittest.mock import patch
+
+        if hasattr(gc, "freeze") and "fork" in report.multiprocessing.get_all_start_methods():
+            sys.path.insert(0, str(report.ROOT))
+            original = report._run_seed
+            original_freeze = gc.freeze
+            parent_pid = os.getpid()
+
+            def freeze_worker_heap():
+                assert os.getpid() != parent_pid
+                original_freeze()
+
+            def check_worker(job):
+                assert gc.get_freeze_count() > parent_frozen_count
+                return original(job)
+
+            report._run_seed = check_worker
+
+            def fail_submission(*args):
+                raise RuntimeError("submission failed")
+
+            with (
+                patch.object(gc, "freeze", freeze_worker_heap),
+                patch.object(gc, "unfreeze", side_effect=AssertionError("campaign unfroze the parent heap")),
+            ):
+                for already_frozen in (False, True):
+                    if already_frozen:
+                        original_freeze()
+                    parent_frozen_count = gc.get_freeze_count()
+                    result = report.run_campaign(seeds=2, scenario="tools", workers=2)
+                    assert "error" not in result, result
+                    assert result["environment"]["worker_start_method"] == "fork"
+                    assert gc.isenabled()
+
+                with patch.object(report.ProcessPoolExecutor, "submit", fail_submission):
+                    try:
+                        report.run_campaign(seeds=2, scenario="tools", workers=2)
+                    except RuntimeError as error:
+                        assert str(error) == "submission failed"
+                    else:
+                        raise AssertionError("the submission failure was swallowed")
+                assert gc.isenabled()
+        """
+    )
+
+
 def test_spawned_or_forked_parallel_seeds_match_serial_real_driver_traces():
     kwargs = {"seed": 17, "seeds": 5, "scenario": "model_result_precommit"}
     serial = list(seed_results(**kwargs, workers=1))
@@ -759,7 +810,7 @@ def controlled_seed_pool(monkeypatch, request):
         return ready
 
     class Pool(Executor):
-        def __init__(self, *, max_workers, mp_context):
+        def __init__(self, *, max_workers, mp_context, initializer=None):
             assert max_workers == 2
             contexts.append(mp_context)
 
