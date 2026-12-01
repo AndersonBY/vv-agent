@@ -162,6 +162,14 @@ def _verified_routing_cache(
     return sql_store._require_routing_cache(sid, row), ceiling
 
 
+def _require_inline_counting_content(store: SessionStore, level: int) -> None:
+    if level != 4:
+        return
+    binding = content_runtime_binding_for(store)
+    if binding is not None and binding._object_content is not None:
+        raise ContentRuntimeUnavailable("level-4 compaction counting requires inline SQL content")
+
+
 def _without_retained_counting(requirements: SessionRequirements, *, route_level: int) -> SessionRequirements:
     if requirements.level != 4:
         return requirements
@@ -691,6 +699,8 @@ class SessionDriver:
             raise UnsupportedFeatureLevel(
                 f"worker feature level {worker_level} exceeds supported level {MAX_WORKER_FEATURE_LEVEL}"
             )
+        if store is not None:
+            _require_inline_counting_content(store, worker_level)
         normalized_handlers = tuple(sorted(set(handler_versions)))
         if not normalized_handlers or any(not isinstance(value, str) or not value for value in normalized_handlers):
             raise ValueError("handler_versions must contain non-empty strings")
@@ -3029,6 +3039,8 @@ class SessionDriver:
         if writer is None:
             writer = self._input_admission_writer(tx, sid)
         item = self._route_inbox_item(sid, item, registration=registration, ceiling=ceiling)
+        if item.requirements is not None:
+            _require_inline_counting_content(self.store, item._requirements().level)
         item = self._prepare_item(sid, item, writer)
         persisted = False
         actor = actor if actor is not None else item.actor

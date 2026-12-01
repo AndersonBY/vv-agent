@@ -16,6 +16,7 @@ from vv_agent import Agent, RunConfig
 from vv_agent.kernel._content import ContentCleanupUnavailable, ContentRef, ContentUnavailable, KeyUnavailable, Principal
 from vv_agent.kernel._content_runtime import SessionContentWriter, durable_content_reader
 from vv_agent.kernel._hydration import HydrationError
+from vv_agent.kernel._requirements import SessionRequirements
 from vv_agent.kernel._sql import SQLSessionTx
 from vv_agent.model import ScriptedModelProvider
 from vv_agent.session import _sqlite_allocation_journal, kernel
@@ -76,6 +77,31 @@ def object_store_with_clock(tmp_path: Path):
     ):
         store.configure_input_admission(Ed25519LedgerSigner("fixture", Ed25519PrivateKey.generate()))
         yield store, transport, clock
+
+
+def test_sqlite_s3_managed_host_rejects_level_four_before_admission(object_store_with_clock):
+    store, transport, _clock = object_store_with_clock
+    store._rows("UPDATE sk_settings SET write_level=4 WHERE singleton=1")
+    with closing(SessionDriver(store=store)) as driver:
+        driver.create("s", "/fixture")
+        before = store.lease_status("s")
+        writes = tuple(transport.calls)
+        with pytest.raises(ContentRuntimeUnavailable, match="requires inline SQL"):
+            SessionDriver(store=store, worker_level=4)
+        with pytest.raises(ContentRuntimeUnavailable, match="requires inline SQL"):
+            driver.push(
+                "s",
+                InboxItem("bound", "user", {"content": "go"}, feature_level=2, requirements=SessionRequirements(4, "1", ())),
+            )
+        assert store.lease_status("s") == before and before[1:] == (0, 0)
+        assert store.peek_inbox("s") == ()
+        assert tuple(transport.calls) == writes
+
+        agent = Agent("host", "Be precise.", model="deepseek-chat")
+        config = RunConfig(model_provider=ScriptedModelProvider.new("deepseek", "deepseek-chat", [LLMResponse("legacy")]))
+        assert driver.start("s", agent, config, "go", input_id="normal").result(timeout=15).final_output == "legacy"
+        item = store.read_input("s", "normal")
+        assert item is not None and item.item.requirements is None
 
 
 @pytest.mark.parametrize("failure", ["missing", "permission", "corrupt", "unconfirmed"])

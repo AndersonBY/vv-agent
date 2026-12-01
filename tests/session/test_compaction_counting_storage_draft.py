@@ -22,14 +22,14 @@ from vv_agent.kernel._content import (
     SessionHead,
 )
 from vv_agent.kernel._content_publication import COUNTING_EVIDENCE
-from vv_agent.kernel._content_runtime import SessionContentWriter, durable_content_store
+from vv_agent.kernel._content_runtime import SessionContentWriter, content_key_provider_for
 from vv_agent.kernel._content_sql import CoreSQLContentStore
 from vv_agent.kernel._hydration import IntegrityFailure, MissingContentLink
 from vv_agent.kernel._records import InboxItem, SessionSpec, digest, make_record
 from vv_agent.kernel._reducer import TransitionError
 from vv_agent.kernel._requirements import SessionRequirements
 from vv_agent.kernel._sql import UnsupportedFeatureLevel
-from vv_agent.kernel._store import Conflict, Lease
+from vv_agent.kernel._store import Conflict, Lease, SessionStore
 from vv_agent.llm.scripted import ScriptStep
 from vv_agent.microcompaction import MicrocompactionPolicy
 from vv_agent.session import _compaction_counting as draft
@@ -38,10 +38,12 @@ from vv_agent.session.deletion import SessionDeletionStore
 from vv_agent.session.export import export_session
 from vv_agent.session.kernel import _Driver, drive
 from vv_agent.session.ledger import Ed25519LedgerSigner
+from vv_agent.session.postgres import PostgresContentStore, PostgresStore
 from vv_agent.session.projection import hydration_for_session_store
 from vv_agent.session.reducer import Fold
 from vv_agent.session.result import project_result
 from vv_agent.session.runtime import static_session_requirements
+from vv_agent.session.sqlite import SQLiteContentStore, SQLiteStore
 from vv_agent.types import LLMResponse, Message
 from vv_agent.workspace import MemoryWorkspaceBackend
 from vv_agent.workspace.local import LocalWorkspaceBackend
@@ -196,6 +198,13 @@ def test_fenced_receipt_cold_reopen(store, database, signed_workspace, monkeypat
             hydrate_and_fold_records(thin.read("s").records, Fold, cold_hydration)
 
 
+def _inline_fixture_deletion_store(store: PostgresStore | SQLiteStore, wrapped: SessionStore) -> SessionDeletionStore:
+    provider = content_key_provider_for(wrapped)
+    assert provider is not None
+    adapter = SQLiteContentStore(store, provider) if isinstance(store, SQLiteStore) else PostgresContentStore(store, provider)
+    return SessionDeletionStore(store, adapter)
+
+
 def test_draft_offline_export_verifies_reader_and_counting_content(database, signed_workspace, monkeypatch):
     wrapped, signer, activate = signed_workspace
     runtime, _ = activate("summary")
@@ -210,7 +219,7 @@ def test_draft_offline_export_verifies_reader_and_counting_content(database, sig
     with open_store(database, allow_unsigned=False) as cold:
         cold.configure_input_admission(signer)
         thin = wrap_fixture_store(cold)
-        deletion = SessionDeletionStore(cold, durable_content_store(thin))
+        deletion = _inline_fixture_deletion_store(cold, thin)
         for mode in ExportContentMode:
             with pytest.raises(UnsupportedFeatureLevel, match="exceeds reader feature level"):
                 export_session(thin, "s", content_mode=mode)
@@ -288,7 +297,7 @@ def test_draft_offline_cli_verifies_live_and_forgotten_counting_ledgers(store, d
         assert result["observed_heads"] == [{"session_id": "s", "seq": seq, "digest": head}]
 
     verify()
-    SessionDeletionStore(store, durable_content_store(wrapped)).forget_session(store.tenant_id, "s", actor=actor)
+    _inline_fixture_deletion_store(store, wrapped).forget_session(store.tenant_id, "s", actor=actor)
     verify()
 
 
