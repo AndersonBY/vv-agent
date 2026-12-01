@@ -1,0 +1,213 @@
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+from collections import Counter
+from contextlib import closing, contextmanager
+from functools import partial
+from uuid import uuid4
+
+import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from vv_agent.kernel._content import ContentRef, ContentUnavailable
+from vv_agent.session._s3_transport import _S3TransportTimeout
+from vv_agent.session._sqlite_allocation_journal import SQLiteAllocationJournal
+from vv_agent.session.content_runtime import SESSION_WORKSPACE
+from vv_agent.session.content_store import LocalKeyProvider
+from vv_agent.session.ledger import Ed25519LedgerSigner
+from vv_agent.session.records import InboxItem
+from vv_agent.session.s3_content import CiphertextTemporarilyUnavailable, S3ProcessTransport
+from vv_agent.session.sqlite import SQLiteStore
+from vv_agent.session.surfaces import SessionDriver
+
+from .test_postgres_s3_content import _client
+
+
+class _ObservePolicy:
+    def __init__(self, transport):
+        self.transport = transport
+        self.endpoint_url = transport.endpoint_url
+        self.replacements = []
+        self.lose = None
+
+    def execute(self, request, *, deadline_ns, authorize=None):
+        reply = self.transport.execute(request, deadline_ns=deadline_ns, authorize=authorize)
+        if request.operation == "put_bucket_policy":
+            assert reply.status == 204
+            (rule,) = json.loads(request.body)["Statement"]
+            self.replacements.append(rule)
+            state = "opening" if "NotResource" in rule else "closing"
+            if state == self.lose:
+                raise _S3TransportTimeout(may_have_dispatched=True)
+        return reply
+
+
+@pytest.fixture
+def enrolled_bucket(tmp_path, monkeypatch):
+    port = os.environ.get("VV_AGENT_TEST_LOOPBACK_RUSTFS_PORT")
+    if port is None:
+        pytest.skip("a disposable loopback RustFS server is required")
+    monkeypatch.setattr("vv_agent.session._s3_transport._STARTUP_NS", 20_000_000_000)
+    endpoint = f"http://127.0.0.1:{int(port)}"
+    access, secret = os.environ["VV_AGENT_TEST_RUSTFS_ACCESS"], os.environ["VV_AGENT_TEST_RUSTFS_SECRET"]
+    factory = partial(_client, endpoint, access, secret)
+    bucket = f"w2d-issued-policy-{uuid4().hex}"
+    bucket_arn = f"arn:aws:s3:::{bucket}"
+    issuer_path = tmp_path / "authority" / "issuer.sqlite"
+    issuer_path.parent.mkdir(mode=0o700)
+    journal_path = tmp_path / "allocation.sqlite"
+    signer = Ed25519LedgerSigner("issued-policy-fixture", Ed25519PrivateKey.generate())
+    boto3 = pytest.importorskip("boto3")
+
+    with closing(factory()) as admin:
+        admin.create_bucket(Bucket=bucket)
+        sts = boto3.client(
+            "sts",
+            endpoint_url=endpoint,
+            region_name=admin.meta.region_name,
+            config=admin.meta.config,
+            aws_access_key_id=access,
+            aws_secret_access_key=secret,
+        )
+
+        def rule():
+            (current,) = json.loads(admin.get_bucket_policy(Bucket=bucket)["Policy"])["Statement"]
+            assert current["Effect"] == "Deny" and current["Action"] == "s3:PutObject"
+            return current
+
+        @contextmanager
+        def open_store(*, provision=False, lose=None):
+            permissions = [
+                {"Effect": "Allow", "Action": ["s3:PutObject", "s3:GetObject"], "Resource": f"{bucket_arn}/*"},
+                {"Effect": "Allow", "Action": ["s3:GetBucketVersioning", "s3:ListBucket"], "Resource": bucket_arn},
+            ]
+            credentials = sts.assume_role(
+                RoleArn="arn:aws:iam::123456789012:role/publisher",
+                RoleSessionName=f"publisher-{uuid4().hex[:8]}",
+                DurationSeconds=900,
+                Policy=json.dumps({"Version": "2012-10-17", "Statement": permissions}),
+            )["Credentials"]
+            tenant_factory = partial(
+                _client, endpoint, credentials["AccessKeyId"], credentials["SecretAccessKey"], credentials["SessionToken"]
+            )
+            with (
+                S3ProcessTransport(tenant_factory, endpoint_url=endpoint) as publisher,
+                S3ProcessTransport(factory, endpoint_url=endpoint) as policy_transport,
+                closing(LocalKeyProvider(b"s" * 32, state_path=tmp_path / "provider.sqlite")) as provider,
+            ):
+                policy = _ObservePolicy(policy_transport)
+                policy.lose = lose
+                requests = []
+                execute = publisher.execute
+
+                def observe_grant(request, *, deadline_ns, authorize=None):
+                    if request.operation == "put_object":
+                        assert rule()["NotResource"] == f"{bucket_arn}/{request.key}"
+                        requests.append(request.key)
+                    reply = execute(request, deadline_ns=deadline_ns, authorize=authorize)
+                    if lose == "ciphertext" and request.operation == "put_object" and request.if_match is not None:
+                        assert reply.status == 200
+                        raise _S3TransportTimeout(may_have_dispatched=True)
+                    return reply
+
+                publisher.execute = observe_grant
+                with SQLiteStore.s3_standalone(
+                    str(tmp_path / "primary.sqlite"),
+                    journal_path=journal_path,
+                    namespace="issued-policy",
+                    bucket=bucket,
+                    transport=publisher,
+                    key_provider=provider,
+                    provision=provision,
+                    allocation_issuer_path=issuer_path,
+                    allocation_policy_transport=policy,
+                ) as store:
+                    store.configure_input_admission(signer)
+                    with closing(SessionDriver(store=store)) as driver:
+                        yield store, driver, requests, policy.replacements
+
+        try:
+            with closing(sts):
+                yield open_store, issuer_path, journal_path, rule
+        finally:
+            for entry in admin.list_objects_v2(Bucket=bucket).get("Contents", ()):
+                admin.delete_object(Bucket=bucket, Key=entry["Key"])
+            admin.delete_bucket(Bucket=bucket)
+
+
+def test_rustfs_issued_policy_grants_one_address_then_closes_and_restarts(enrolled_bucket):
+    open_store, _, _, rule = enrolled_bucket
+    with open_store(provision=True) as (store, driver, requests, replacements):
+        closed = rule()
+        assert closed["Resource"].endswith("/*")
+        driver.create("root", "/outside")
+        root = store.read("root", limit=1).records[0].record
+        workspace = ContentRef.from_dict(root.payload["workspace"])
+        assert rule() == closed
+        previous = set(requests)
+        assert previous and set(Counter(requests).values()) == {2}
+        assert len(replacements) == 1 + 2 * len(previous)
+        assert replacements[::2] == [closed] * (1 + len(previous))
+
+    with open_store() as (_, driver, requests, replacements):
+        assert rule() == closed
+        assert driver.read_record_content("root", 1, workspace, slot=SESSION_WORKSPACE) == "/outside"
+        driver.push("root", InboxItem("new", "user", {"content": "fresh ciphertext"}))
+        assert len(set(requests)) == 1 and len(requests) == len(replacements) == 2
+        assert previous.isdisjoint(requests)
+        assert "NotResource" in replacements[0] and replacements[1] == rule() == closed
+
+
+@pytest.mark.parametrize("lost", ["opening", "closing"])
+def test_rustfs_policy_reply_loss_keeps_exact_durable_update_pending(enrolled_bucket, lost):
+    open_store, issuer_path, journal_path, rule = enrolled_bucket
+    with open_store(provision=True) as (_, driver, _, _):
+        driver.create("root", "/outside")
+    with open_store(lose=lost) as (store, driver, requests, replacements):
+        assert not store.peek_inbox("root")
+        with pytest.raises(CiphertextTemporarilyUnavailable):
+            driver.push("root", InboxItem("cut", "user", {"content": "candidate ciphertext"}))
+        assert not store.peek_inbox("root")
+        assert len(requests) == (0 if lost == "opening" else 2)
+        assert rule() == replacements[-1]
+        with pytest.raises(CiphertextTemporarilyUnavailable):
+            driver.push("root", InboxItem("retry", "user", {"content": "later ciphertext"}))
+
+    def issuer_state():
+        with closing(sqlite3.connect(issuer_path)) as connection:
+            return connection.execute("SELECT high_water,state,send_stage FROM issuer,policy").fetchone()
+
+    pending = issuer_state()
+    assert pending[1:] == (lost, 0 if lost == "opening" else 2)
+    with pytest.raises(ContentUnavailable, match="pending authoritative settlement"), open_store():
+        pytest.fail("the issuer reopened with an unsettled policy update")
+    assert issuer_state() == pending and len(replacements) == (1 if lost == "opening" else 2)
+    journal = SQLiteAllocationJournal.open(journal_path)
+    latest = max(journal.scoped_allocations("default", ("root",)), key=lambda item: item.allocation_id)
+    assert latest.put_confirmed
+    assert (int.from_bytes(latest.allocation_id[-8:], "big") == pending[0]) == (lost == "closing")
+
+
+def test_rustfs_rotation_preserves_the_exact_unconfirmed_ciphertext(enrolled_bucket):
+    open_store, _, journal_path, rule = enrolled_bucket
+    with open_store(provision=True) as (_, driver, _, _):
+        driver.create("root", "/outside")
+    journal = SQLiteAllocationJournal.open(journal_path)
+    before = set(journal.scoped_allocations("default", ("root",)))
+    with open_store(lose="ciphertext") as (store, driver, requests, replacements):
+        with pytest.raises(CiphertextTemporarilyUnavailable):
+            driver.push("root", InboxItem("lost", "user", {"content": "unconfirmed ciphertext"}))
+        assert not store.peek_inbox("root")
+        assert len(requests) == 2 and len(replacements) == 1
+        assert rule() == replacements[0]
+    (unconfirmed,) = set(journal.scoped_allocations("default", ("root",))) - before
+    assert unconfirmed.owner is not None and not unconfirmed.put_confirmed
+
+    with open_store() as (_, driver, requests, replacements):
+        driver.push("root", InboxItem("next", "user", {"content": "fresh ciphertext"}))
+        assert len(set(requests)) == 1 and len(replacements) == 2
+        assert requests[0].rsplit("/", 1)[1] != unconfirmed.allocation_id.hex()
+        assert rule() == replacements[-1]
+        assert journal.get(unconfirmed.allocation_id) == unconfirmed

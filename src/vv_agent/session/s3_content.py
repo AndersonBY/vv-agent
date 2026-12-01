@@ -81,10 +81,7 @@ class S3CiphertextStore:
             raise ValueError("S3 ciphertext bucket is required")
         self._transport = transport
         self._bucket = bucket
-        self._prefix = _allocation_root(journal.identity.namespace)
-        if _issuer is not None:
-            self._prefix += f"{_issuer.identity}/"
-        self._prefix += "alloc/"
+        self._prefix = _allocation_root(journal.identity.namespace) + "alloc/" if _issuer is None else _issuer.storage_prefix
         self._journal = journal
         self._issuer = _issuer
         self._monotonic_ns = monotonic_ns
@@ -189,7 +186,7 @@ class S3CiphertextStore:
         check_fence()
         issuer = self._issuer
         try:
-            allocation_id = secrets.token_bytes(32) if issuer is None else issuer.issue()
+            allocation_id = secrets.token_bytes(32) if issuer is None else issuer.issue(deadline_ns=transport_deadline_ns)
         except ContentUnavailable:
             raise CiphertextTemporarilyUnavailable("external ciphertext address issuer is unavailable") from None
         marker = secrets.token_bytes(_MARKER_BYTES)
@@ -250,6 +247,14 @@ class S3CiphertextStore:
         if reply.status != 200 or reply.version_id is not None:
             raise CiphertextTemporarilyUnavailable("external ciphertext upload did not confirm success", may_have_dispatched=True)
         self._confirm_live_pin(expected, check_fence, pin_deadline_ns, put_acknowledged=True)
+        if issuer is not None:
+            try:
+                issuer.close_confirmed_grant(allocation_id, deadline_ns=transport_deadline_ns)
+            except ContentUnavailable:
+                raise CiphertextTemporarilyUnavailable(
+                    "external ciphertext policy grant did not confirm closure", may_have_dispatched=True
+                ) from None
+            check_fence()
         transport_deadline_ns = min(transport_deadline_ns, self._transport_deadline(deadline_ns, clock_ns))
         self._require_before_transport_deadline(transport_deadline_ns)
         return _LOCATOR_VERSION + allocation_id

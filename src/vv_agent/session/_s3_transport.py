@@ -23,7 +23,9 @@ _HEADER = struct.Struct("!IQQ")
 
 @dataclass(frozen=True, slots=True)
 class _S3Request:
-    operation: Literal["get_bucket_versioning", "put_object", "get_object", "delete_object"]
+    operation: Literal[
+        "get_bucket_versioning", "get_bucket_policy", "put_bucket_policy", "put_object", "get_object", "delete_object"
+    ]
     bucket: str
     key: str | None = None
     body: bytes | None = None
@@ -41,6 +43,7 @@ class _S3Reply:
     versioning: str | None = None
     body: bytes | None = None
     error: Literal["unavailable", "missing", "integrity"] | None = None
+    policy: str | None = None
 
 
 class _S3TransportError(RuntimeError):
@@ -124,6 +127,9 @@ def _sdk_request(client: Any, request: _S3Request) -> _S3Reply:
                 args["IfMatch"] = request.if_match
             if request.if_none_match is not None:
                 args["IfNoneMatch"] = request.if_none_match
+        if request.operation == "put_bucket_policy":
+            assert request.body is not None
+            args["Policy"] = request.body.decode()
         reply = getattr(client, request.operation)(**args)
         status = reply.get("ResponseMetadata", {}).get("HTTPStatusCode")
         version = reply.get("VersionId")
@@ -143,10 +149,16 @@ def _sdk_request(client: Any, request: _S3Request) -> _S3Reply:
                     return _S3Reply(error="integrity")
             finally:
                 stream.close()
+        if request.operation == "get_bucket_policy":
+            policy = reply.get("Policy")
+            if not isinstance(policy, str) or len(policy.encode()) > 8_192:
+                return _S3Reply(error="integrity")
+            return _S3Reply(status=status, policy=policy)
         return _S3Reply(status, version, reply.get("ETag"), bool(reply.get("DeleteMarker")), reply.get("Status"), body)
     except Exception as exc:
         response = getattr(exc, "response", None)
-        missing = isinstance(response, dict) and response.get("Error", {}).get("Code") in {"NoSuchKey", "NotFound", "404"}
+        missing_codes = {"NoSuchBucketPolicy"} if request.operation == "get_bucket_policy" else {"NoSuchKey", "NotFound", "404"}
+        missing = isinstance(response, dict) and response.get("Error", {}).get("Code") in missing_codes
         return _S3Reply(error="missing" if missing else "unavailable")
 
 

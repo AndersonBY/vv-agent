@@ -14,6 +14,7 @@ from vv_agent.kernel._sqlite import DDL as DDL
 from vv_agent.kernel._sqlite import DEFAULT_BUSY_TIMEOUT_MS, DEFAULT_HEARTBEAT_BUSY_TIMEOUT_MS, CoreSQLiteContentStore
 from vv_agent.kernel._sqlite import SQLiteStore as CoreSQLiteStore
 
+from ._s3_allocation_policy import _S3AllocationPolicy
 from ._s3_transport import _S3Transport
 from ._sqlite_allocation_issuer import _SQLiteAllocationIssuer
 from ._sqlite_allocation_journal import SQLiteAllocationJournal
@@ -85,10 +86,17 @@ class SQLiteStore(CoreSQLiteStore, SQLStore):
         provision: bool = False,
         clock: Clock | None = None,
         allocation_issuer_path: Path | None = None,
+        allocation_policy_transport: _S3Transport | None = None,
     ) -> Iterator[SQLiteStore]:
         """Open a local development S1 store with an explicit ciphertext backend."""
         from vv_agent.kernel._content_runtime import bind_content_runtime
 
+        if allocation_policy_transport is not None and (
+            allocation_issuer_path is None
+            or transport is allocation_policy_transport
+            or transport.endpoint_url != allocation_policy_transport.endpoint_url
+        ):
+            raise ContentUnavailable("allocation policy requires its own transport to the issuer's storage endpoint")
         if allocation_issuer_path is not None:
             issuer_directory = allocation_issuer_path.resolve().parent
             data_paths = (Path(path), journal_path, key_provider._state_path)
@@ -116,6 +124,9 @@ class SQLiteStore(CoreSQLiteStore, SQLStore):
                     journal.identity,
                     (transport.endpoint_url, bucket, _allocation_root(namespace)),
                     provision=provision,
+                    policy=(
+                        None if allocation_policy_transport is None else _S3AllocationPolicy(allocation_policy_transport, bucket)
+                    ),
                 )
             objects = _SQLiteObjectContent(
                 journal,

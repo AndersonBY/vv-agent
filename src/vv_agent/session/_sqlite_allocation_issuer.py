@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import secrets
 import sqlite3
+import time
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -13,6 +14,7 @@ from vv_agent.kernel._allocation_journal import JournalIdentity
 from vv_agent.kernel._canonical_json import canonical_json_bytes
 from vv_agent.kernel._content import ContentUnavailable
 
+from ._s3_allocation_policy import _S3AllocationPolicy
 from ._sqlite_allocation_journal import _check_owner_only
 
 _MAX_ADDRESS = (1 << 63) - 1
@@ -23,16 +25,33 @@ _SCHEMA = """CREATE TABLE issuer (
     high_water INTEGER NOT NULL CHECK (high_water>=0),
     send_stage INTEGER NOT NULL CHECK (send_stage IN (0,1,2))
 ) STRICT"""
+_POLICY_SCHEMA = """CREATE TABLE policy (
+    singleton INTEGER PRIMARY KEY CHECK (singleton=1),
+    state TEXT NOT NULL CHECK (state IN ('opening','open','closing','closed'))
+) STRICT"""
 
 
 class _SQLiteAllocationIssuer:
-    """Store only the address high-water mark and its consumed send stages."""
+    """Persist the address high-water mark and the current grant's state."""
 
-    def __init__(self, path: Path, journal: JournalIdentity, storage: tuple[str, str, str], *, provision: bool = False) -> None:
+    def __init__(
+        self,
+        path: Path,
+        journal: JournalIdentity,
+        storage: tuple[str, str, str],
+        *,
+        provision: bool = False,
+        policy: _S3AllocationPolicy | None = None,
+    ) -> None:
         self._path = path.absolute()
         self._binding = canonical_json_bytes([journal.journal_id, journal.database_id, journal.namespace, *storage])
         self._identity = secrets.token_bytes(24) if provision else b""
+        self._storage_root = storage[2]
+        self._policy = policy
+        self._schema = {_SCHEMA} if policy is None else {_SCHEMA, _POLICY_SCHEMA}
         if provision:
+            if policy is not None:
+                policy.require_fresh_bucket()
             try:
                 _check_owner_only(self._path.parent, directory=True)
                 os.close(os.open(self._path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
@@ -41,13 +60,32 @@ class _SQLiteAllocationIssuer:
             with self._transaction(provision=True) as connection:
                 connection.execute(_SCHEMA)
                 connection.execute("INSERT INTO issuer VALUES (1,?, ?,0,2)", (self._identity, self._binding))
+                if policy is not None:
+                    connection.execute(_POLICY_SCHEMA)
+                    connection.execute("INSERT INTO policy VALUES (1,'closing')")
+            if policy is not None:
+                self._settle_policy(0, "closing", "closed", None, time.monotonic_ns() + 5_000_000_000)
         else:
             with self._transaction() as connection:
-                (self._identity,) = connection.execute("SELECT identity FROM issuer").fetchone()
+                self._identity, address = connection.execute("SELECT identity,high_water FROM issuer").fetchone()
+                if policy is not None:
+                    state = self._stable_policy_state(connection)
+            if policy is not None:
+                policy.require(self._object_key(address) if state == "open" else None)
 
     @property
     def identity(self) -> str:
         return self._identity.hex()
+
+    @property
+    def storage_prefix(self) -> str:
+        return f"{self._storage_root}{self.identity}/alloc/"
+
+    def _allocation_id(self, address: int) -> bytes:
+        return self._identity + address.to_bytes(8, "big")
+
+    def _object_key(self, address: int) -> str:
+        return self.storage_prefix + self._allocation_id(address).hex()
 
     @contextmanager
     def _transaction(self, *, provision: bool = False) -> Iterator[sqlite3.Connection]:
@@ -62,7 +100,7 @@ class _SQLiteAllocationIssuer:
                     connection.execute("BEGIN IMMEDIATE")
                     if not provision:
                         schema = connection.execute("SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL").fetchall()
-                        if schema != [(_SCHEMA,)]:
+                        if {row[0] for row in schema} != self._schema:
                             raise ContentUnavailable("allocation issuer schema does not match")
                         rows = connection.execute("SELECT identity,binding FROM issuer").fetchall()
                         if len(rows) != 1 or rows[0][1] != self._binding or (self._identity and rows[0][0] != self._identity):
@@ -71,18 +109,63 @@ class _SQLiteAllocationIssuer:
         except (OSError, sqlite3.Error) as exc:
             raise ContentUnavailable("allocation issuer is unavailable") from exc
 
-    def issue(self) -> bytes:
+    @staticmethod
+    def _stable_policy_state(connection: sqlite3.Connection) -> str:
+        row = connection.execute("SELECT state FROM policy").fetchone()
+        if row is None or row[0] not in {"open", "closed"}:
+            raise ContentUnavailable("external allocation policy update is pending authoritative settlement")
+        return row[0]
+
+    def _settle_policy(self, address: int, pending: str, settled: str, key: str | None, deadline_ns: int) -> None:
+        policy = self._policy
+        assert policy is not None
+        policy.replace(key, deadline_ns=deadline_ns)
         with self._transaction() as connection:
+            changed = connection.execute(
+                "UPDATE policy SET state=? WHERE state=? AND ?=(SELECT high_water FROM issuer)",
+                (settled, pending, address),
+            )
+            if changed.rowcount != 1:
+                raise ContentUnavailable("external allocation policy update lost its issuance state")
+
+    def issue(self, *, deadline_ns: int | None = None) -> bytes:
+        policy = self._policy
+        if policy is not None and deadline_ns is None:
+            raise ValueError("external allocation policy requires a request deadline")
+        with self._transaction() as connection:
+            if policy is not None:
+                self._stable_policy_state(connection)
             row = connection.execute(
                 "UPDATE issuer SET high_water=high_water+1,send_stage=0 WHERE high_water<? RETURNING high_water", (_MAX_ADDRESS,)
             ).fetchone()
             if row is None:
                 raise ContentUnavailable("allocation issuer address space is exhausted")
-        return self._identity + row[0].to_bytes(8, "big")
+            address = row[0]
+            if policy is not None:
+                connection.execute("UPDATE policy SET state='opening'")
+        if policy is not None:
+            assert deadline_ns is not None
+            self._settle_policy(address, "opening", "open", self._object_key(address), deadline_ns)
+        return self._allocation_id(address)
 
     def consume_send(self, allocation_id: bytes, *, ciphertext: bool) -> None:
         with self._transaction() as connection:
             (address, stage) = connection.execute("SELECT high_water,send_stage FROM issuer").fetchone()
-            if not address or allocation_id != self._identity + address.to_bytes(8, "big") or stage != int(ciphertext):
+            if (
+                not address
+                or allocation_id != self._allocation_id(address)
+                or stage != int(ciphertext)
+                or (self._policy is not None and self._stable_policy_state(connection) != "open")
+            ):
                 raise ContentUnavailable("allocation issuer has no send grant for this request")
             connection.execute("UPDATE issuer SET send_stage=send_stage+1")
+
+    def close_confirmed_grant(self, allocation_id: bytes, *, deadline_ns: int) -> None:
+        if self._policy is None:
+            return
+        with self._transaction() as connection:
+            address, stage = connection.execute("SELECT high_water,send_stage FROM issuer").fetchone()
+            if self._stable_policy_state(connection) != "open" or stage != 2 or allocation_id != self._allocation_id(address):
+                raise ContentUnavailable("external allocation policy grant changed")
+            connection.execute("UPDATE policy SET state='closing'")
+        self._settle_policy(address, "closing", "closed", None, deadline_ns)

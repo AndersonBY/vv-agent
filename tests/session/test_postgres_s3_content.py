@@ -45,7 +45,7 @@ pytestmark = pytest.mark.postgres
 TENANT = "s3-fixture"
 
 
-def _client(endpoint, access, secret):
+def _client(endpoint, access, secret, session_token=None):
     boto3 = pytest.importorskip("boto3")
     config = pytest.importorskip("botocore.config")
     return boto3.client(
@@ -53,6 +53,7 @@ def _client(endpoint, access, secret):
         endpoint_url=endpoint,
         aws_access_key_id=access,
         aws_secret_access_key=secret,
+        aws_session_token=session_token,
         region_name="us-east-1",
         config=config.Config(
             retries={"total_max_attempts": 1},

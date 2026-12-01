@@ -858,12 +858,33 @@ An exhausted counter rejects issuance. The issuer stores no session owner data.
 
 Use a direct `S3ProcessTransport` with one SDK attempt, dedicated publisher
 credentials and an endpoint that excludes intermediary retries. Keep the
-credentials and transport private to the trusted publisher. Provider-side
-exclusion of alternate writers and independently current inventory are
-still required before completing deletion. Advancing the issuer cannot settle
-an in-flight PUT. A lost ciphertext acknowledgment retains its exact journal
-allocation, and SQLite forget and purge remain pending. See the
-[issuer integration case](../tests/session/test_sqlite_s3_deletion.py).
+credentials and transport private to the trusted publisher. For a dedicated
+single-node unversioned RustFS bucket, also pass `allocation_policy_transport` using a
+separate `S3ProcessTransport` on the same endpoint. Give that authority
+exclusive access to bucket policy updates and access to bucket policy and
+versioning reads. Use a fresh dedicated bucket with no existing policy.
+Ordinary publisher credentials need only object PUT/read and bucket inspection
+for the dedicated target. Keep all publication inside the issuer and keep
+versioning disabled.
+
+The issuer replaces one bucket policy rule. It denies object PUTs across the
+bucket while closed and excludes one exact issued address from that denial
+while open. It persists the pending policy update before the single request,
+and persists the resulting state after an HTTP 204 response. A confirmed
+ciphertext write closes the grant before the SQLite transaction can publish
+its locator. Reopening a settled issuer checks the live policy against the
+recorded state. The bucket policy API supplies no conditional revision for
+updates. If an update has no reliable acknowledgment, issuance stays fenced
+across restart. A read of the expected rule cannot settle an earlier request.
+
+Rotating an acknowledged grant prevents fresh authorization at its former
+address. An already dispatched, unconfirmed PUT still needs storage-commit
+evidence. A lost ciphertext acknowledgment retains its exact journal allocation
+even after a later grant closes the older address. SQLite forget and purge remain
+pending until terminal storage evidence and independently current inventory are
+available. See the
+[issuer integration cases](../tests/session/test_sqlite_s3_deletion.py) and
+[RustFS policy integration cases](../tests/session/test_sqlite_s3_allocation_policy.py).
 
 Managed local workers can drive root sessions. After a process exits, a
 replacement host worker can open the same current installation with the
