@@ -111,7 +111,9 @@ def test_cold_receipt_recovery_verifies_external_history(object_store_with_clock
                 surface.store, sid, runtime=selected(surface.store, [LLMResponse("second answer")], hook=cut_after_receipt)
             )
         head = store.verify_ledger(sid)
-        reopen = surface.store.drive_store_factory()
+        factory = getattr(surface.store, "drive_store_factory", None)
+        assert callable(factory)
+        reopen = factory()
 
     execute = transport.execute
     get_owned = SQLiteAllocationJournal.get_owned

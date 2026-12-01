@@ -984,14 +984,16 @@ def test_private_postgres_erasure_resumes_after_two_budget_exhaustions(object_pr
         for completed in (1, 2):
             with pytest.raises(KeyUnavailable, match="external persistence deadline expired"):
                 deletion.purge_session(TENANT, "root", actor=actor)
-            assert store._tombstone("root").state is TombstoneState.PENDING
+            tombstone = store._tombstone("root")
+            assert tombstone is not None and tombstone.state is TombstoneState.PENDING
             assert _pending_publication(path).startswith('["session/retire-key","root",')
             assert sum(entry.delete_confirmed for entry in journal.scoped_allocations(TENANT, ("root",))) == completed
             assert len(outcomes) == completed
 
         receipt = deletion.purge_session(TENANT, "root", actor=actor)
         assert receipt.authenticity == "signed"
-        assert store._tombstone("root").state is TombstoneState.COMPLETE
+        tombstone = store._tombstone("root")
+        assert tombstone is not None and tombstone.state is TombstoneState.COMPLETE
         assert _pending_publication(path) is None
         assert outcomes == [entry.allocation_id for entry in inventory]
         assert probes == [objects.objects._key(entry.allocation_id) for entry in inventory for _ in range(2)]
@@ -1037,7 +1039,7 @@ def test_private_postgres_requires_current_provider_and_issuer_evidence(object_p
         if cut == "lost_put":
             assert tombstone is None
         else:
-            assert tombstone.state is TombstoneState.PENDING
+            assert tombstone is not None and tombstone.state is TombstoneState.PENDING
         assert len(provider.unwrap(TENANT, "root", key)) == 32
         assert inspector.list_objects_v2(Bucket=bucket)["Contents"] == before
 
