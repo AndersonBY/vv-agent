@@ -39,6 +39,10 @@ if TYPE_CHECKING:
     from ._postgres import PostgresStore
 
 
+def _child_admission_id(parent_plan_record_id: str) -> str:
+    return f"session/child-admission/{parent_plan_record_id}"
+
+
 @contextmanager
 def _journal_key_access() -> Iterator[None]:
     try:
