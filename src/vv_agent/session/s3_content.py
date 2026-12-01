@@ -23,6 +23,7 @@ from vv_agent.kernel._external_content import _ObjectCallBudget
 from ._s3_transport import _disable_region_redirect as _disable_region_redirect
 from ._s3_transport import _S3ProcessTransport, _S3Reply, _S3Request, _S3Transport, _S3TransportError, _S3TransportTimeout
 from ._sqlite_allocation_issuer import _SQLiteAllocationIssuer
+from ._sqlite_allocation_journal import SQLiteAllocationJournal
 
 _OPERATION_NS = 5_000_000_000
 _LOCATOR_VERSION = b"\x01"
@@ -93,6 +94,48 @@ class S3CiphertextStore:
 
     def _uses_journal(self, journal: object) -> bool:
         return self._journal is journal
+
+    @property
+    def _has_retirement_inventory(self) -> bool:
+        return self._issuer is not None and self._issuer.policy_managed
+
+    def _verify_retired_inventory(
+        self,
+        tenant_id: str,
+        session_id: str,
+        key_id: str,
+        provider_instance_id: str,
+        sql_locators: list[tuple[str, bytes]],
+        *,
+        deadline_ns: int,
+        clock_ns: Callable[[], int],
+    ) -> None:
+        issuer, journal = self._issuer, self._journal
+        if issuer is None or not issuer.policy_managed or not isinstance(journal, SQLiteAllocationJournal):
+            raise ContentUnavailable("external allocation inventory requires its SQLite journal")
+        allocations = journal.scoped_allocations(tenant_id, (session_id,))
+        if any(
+            entry.owner is None
+            or (
+                entry.owner.tenant_id,
+                entry.owner.session_id,
+                entry.owner.admission_session_id,
+                entry.owner.admission_id,
+                entry.owner.provider_instance_id,
+                entry.owner.key_id,
+            )
+            != (tenant_id, session_id, session_id, "session/create", provider_instance_id, key_id)
+            for entry in allocations
+        ):
+            raise ContentUnavailable("external allocation inventory has an inconsistent key owner")
+        journal_locators = {
+            (entry.owner.content_id, _LOCATOR_VERSION + entry.allocation_id) for entry in allocations if entry.owner is not None
+        }
+        if not set(sql_locators).issubset(journal_locators):
+            raise ContentUnavailable("external allocation inventory is missing a primary locator")
+        issuer.require_retired_inventory(
+            tenant_id, session_id, allocations, deadline_ns=self._transport_deadline(deadline_ns, clock_ns)
+        )
 
     @staticmethod
     def _transport_deadline(deadline_ns: int | None, clock_ns: Callable[[], int]) -> int:
@@ -206,7 +249,7 @@ class S3CiphertextStore:
             pin_deadline_ns = self._confirm_live_pin(expected, check_fence, pin_deadline_ns)
             if issuer is not None:
                 try:
-                    issuer.consume_send(allocation_id, ciphertext=expected.owner is not None)
+                    issuer.consume_send(allocation_id, ciphertext=expected.owner is not None, owner=expected.owner)
                 except ContentUnavailable:
                     raise CiphertextTemporarilyUnavailable(
                         "external ciphertext send grant is unavailable", may_have_dispatched=False
@@ -231,6 +274,14 @@ class S3CiphertextStore:
         assert pin_deadline_ns is not None
         self._require_live_pin(pin_deadline_ns)
         self._require_before_transport_deadline(transport_deadline_ns)
+        if issuer is not None:
+            try:
+                issuer.bind_owner(allocation_id, owner)
+            except ContentUnavailable:
+                raise CiphertextTemporarilyUnavailable(
+                    "external ciphertext owner evidence is unavailable", may_have_dispatched=False
+                ) from None
+            check_fence()
         try:
             if not self._journal.bind(allocation_id, owner, reservation_etag=etag):
                 raise CiphertextTemporarilyUnavailable("external ciphertext binding is unavailable")

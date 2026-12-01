@@ -877,6 +877,15 @@ recorded state. The bucket policy API supplies no conditional revision for
 updates. If an update has no reliable acknowledgment, issuance stays fenced
 across restart. A read of the expected rule cannot settle an earlier request.
 
+For this policy profile the issuer records a digest of the exact owner before
+binding the allocation in the journal and before authorizing its ciphertext
+PUT. Under the primary deletion fence, the runtime compares the independent
+receipt scope with the scoped journal, including allocations from primary
+rollbacks, and checks that every primary locator is accounted for. It also
+checks that each scoped PUT was confirmed and its address was retired under
+the acknowledged policy state. Initialize the policy profile with a fresh
+issuer file so its inventory covers the entire publication history.
+
 Rotating an acknowledged grant prevents fresh authorization at its former
 address. An already dispatched, unconfirmed PUT still needs storage-commit
 evidence. A lost ciphertext acknowledgment retains its exact journal allocation

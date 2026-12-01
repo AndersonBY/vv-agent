@@ -13,7 +13,14 @@ from enum import StrEnum
 from typing import Any, Literal
 
 from vv_agent.kernel._canonical_json import canonical_json_bytes
-from vv_agent.kernel._content import _EXACT_KEY_ID_PREFIX, ContentCleanupUnavailable, ForgetTombstone, Principal, TombstoneState
+from vv_agent.kernel._content import (
+    _EXACT_KEY_ID_PREFIX,
+    ContentCleanupUnavailable,
+    ContentUnavailable,
+    ForgetTombstone,
+    Principal,
+    TombstoneState,
+)
 from vv_agent.kernel._content_runtime import _root_store, _verify_content_binding, content_runtime_binding_for
 from vv_agent.kernel._content_sql import CoreSQLContentStore
 from vv_agent.kernel._external_content import _journal_key_access, _PostgresObjectContent
@@ -28,6 +35,7 @@ from vv_agent.kernel._store import (
 )
 from vv_agent.session._authorization import SessionResourceAuthorization, authorize_session_resource_access
 from vv_agent.session.content_store import LocalKeyProvider
+from vv_agent.session.s3_content import S3CiphertextStore
 
 SESSION_DELETION_TABLES = SESSION_DELETION_INVENTORY
 
@@ -336,6 +344,7 @@ class SessionDeletionStore:
             raise ContentCleanupUnavailable("external erasure requires its bound SQLite primary")
         clock = root.clock.monotonic_ns
         args = (tenant_id, session_id)
+        inventory_error = None
         with scoped.atomic() as tx:
             row = scoped._one(
                 "SELECT k.key_id,s.parent_session_id,s.deletion_state FROM sk_session_key k "
@@ -363,7 +372,29 @@ class SessionDeletionStore:
                     "UPDATE sk_session_key SET state='destroying' WHERE tenant_id=%s AND session_id=%s AND key_id=%s",
                     (*args, key_id),
                 )
+                if isinstance(objects.objects, S3CiphertextStore) and objects.objects._has_retirement_inventory:
+                    try:
+                        locators = scoped._rows(
+                            "SELECT content_id,object_locator FROM sk_content "
+                            "WHERE tenant_id=%s AND session_id=%s AND object_locator IS NOT NULL",
+                            args,
+                        )
+                        objects.objects._verify_retired_inventory(
+                            tenant_id,
+                            session_id,
+                            key_id,
+                            objects.provider_instance_id,
+                            locators,
+                            deadline_ns=deadline,
+                            clock_ns=deadline_clock,
+                        )
+                    except ContentUnavailable as exc:
+                        inventory_error = exc
                 check_fence()
+        if inventory_error is not None:
+            raise ContentCleanupUnavailable(
+                "external ciphertext erasure is pending terminal storage evidence"
+            ) from inventory_error
         return True
 
     def _retire_registered_postgres_key(

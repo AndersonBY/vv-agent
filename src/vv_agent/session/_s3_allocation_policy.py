@@ -36,8 +36,8 @@ class _S3AllocationPolicy:
         if reply.error != "missing":
             raise ContentUnavailable("external allocation policy requires a bucket with no existing policy")
 
-    def require(self, key: str | None) -> None:
-        deadline = time.monotonic_ns() + 5_000_000_000
+    def require(self, key: str | None, *, deadline_ns: int | None = None) -> None:
+        deadline = time.monotonic_ns() + 5_000_000_000 if deadline_ns is None else deadline_ns
         reply = self._call(_S3Request("get_bucket_policy", self._bucket), deadline)
         if reply.status == 200 and reply.policy is not None:
             try:

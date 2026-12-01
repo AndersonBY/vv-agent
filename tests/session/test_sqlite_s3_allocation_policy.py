@@ -6,20 +6,23 @@ import sqlite3
 from collections import Counter
 from contextlib import closing, contextmanager
 from functools import partial
+from time import monotonic_ns
 from uuid import uuid4
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from vv_agent.kernel._content import ContentRef, ContentUnavailable
+from vv_agent.kernel._content import ContentCleanupUnavailable, ContentRef, ContentUnavailable, Principal
+from vv_agent.kernel._content_runtime import SessionContentWriter, content_runtime_binding_for
 from vv_agent.session._s3_transport import _S3TransportTimeout
 from vv_agent.session._sqlite_allocation_journal import SQLiteAllocationJournal
 from vv_agent.session.content_runtime import SESSION_WORKSPACE
 from vv_agent.session.content_store import LocalKeyProvider
+from vv_agent.session.deletion import SessionDeletionStore
 from vv_agent.session.ledger import Ed25519LedgerSigner
 from vv_agent.session.records import InboxItem
-from vv_agent.session.s3_content import CiphertextTemporarilyUnavailable, S3ProcessTransport
-from vv_agent.session.sqlite import SQLiteStore
+from vv_agent.session.s3_content import CiphertextTemporarilyUnavailable, S3CiphertextStore, S3ProcessTransport
+from vv_agent.session.sqlite import SQLiteContentStore, SQLiteStore
 from vv_agent.session.surfaces import SessionDriver
 
 from .test_postgres_s3_content import _client
@@ -205,9 +208,60 @@ def test_rustfs_rotation_preserves_the_exact_unconfirmed_ciphertext(enrolled_buc
     (unconfirmed,) = set(journal.scoped_allocations("default", ("root",))) - before
     assert unconfirmed.owner is not None and not unconfirmed.put_confirmed
 
-    with open_store() as (_, driver, requests, replacements):
+    with open_store() as (store, driver, requests, replacements):
         driver.push("root", InboxItem("next", "user", {"content": "fresh ciphertext"}))
         assert len(set(requests)) == 1 and len(replacements) == 2
         assert requests[0].rsplit("/", 1)[1] != unconfirmed.allocation_id.hex()
         assert rule() == replacements[-1]
         assert journal.get(unconfirmed.allocation_id) == unconfirmed
+        root = store.read("root", limit=1).records[0].record
+        actor = Principal.from_dict(root.payload["principal"])
+        binding = content_runtime_binding_for(store)
+        assert binding is not None
+        deletion = SessionDeletionStore(store, SQLiteContentStore(store, binding.key_provider))
+        with pytest.raises(ContentCleanupUnavailable, match="pending terminal storage evidence") as pending:
+            deletion.forget_session("default", "root", actor=actor)
+        assert "unconfirmed write retirement" in str(pending.value.__cause__)
+        assert journal.get(unconfirmed.allocation_id) == unconfirmed
+
+
+def test_rustfs_current_inventory_includes_acknowledged_primary_rollback(enrolled_bucket, tmp_path, monkeypatch):
+    open_store, _, journal_path, _ = enrolled_bucket
+    journal_snapshot = tmp_path / "earlier-journal.sqlite"
+    journal_snapshot.touch(mode=0o600)
+    with open_store(provision=True) as (store, driver, _, _):
+        driver.create("root", "/outside")
+        with closing(sqlite3.connect(journal_path)) as source, closing(sqlite3.connect(journal_snapshot)) as target:
+            source.backup(target)
+        link = SessionContentWriter.link_input
+
+        def fail_after_link(*args, **kwargs):
+            link(*args, **kwargs)
+            raise ValueError("cut after the acknowledgement")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(SessionContentWriter, "link_input", fail_after_link)
+            with pytest.raises(ValueError, match="after the acknowledgement"):
+                driver.push("root", InboxItem("rollback", "user", {"content": "acknowledged ciphertext"}))
+        assert not store.peek_inbox("root")
+
+    earlier = SQLiteAllocationJournal.open(journal_snapshot).scoped_allocations("default", ("root",))
+    current = SQLiteAllocationJournal.open(journal_path).scoped_allocations("default", ("root",))
+    (rolled_back,) = set(current) - set(earlier)
+    assert rolled_back.owner is not None and rolled_back.put_confirmed
+    with open_store() as (store, _, _, _):
+        assert not store._rows("SELECT 1 FROM sk_content WHERE content_id=%s", (rolled_back.owner.content_id,))
+        binding = content_runtime_binding_for(store)
+        assert binding is not None and binding._object_content is not None
+        objects = binding._object_content.objects
+        assert isinstance(objects, S3CiphertextStore) and objects._issuer is not None
+        deadline_ns = monotonic_ns() + 5_000_000_000
+        with pytest.raises(ContentUnavailable, match="independent owner evidence"):
+            objects._issuer.require_retired_inventory("default", "root", earlier, deadline_ns=deadline_ns)
+        objects._issuer.require_retired_inventory("default", "root", current, deadline_ns=deadline_ns)
+        root = store.read("root", limit=1).records[0].record
+        actor = Principal.from_dict(root.payload["principal"])
+        deletion = SessionDeletionStore(store, SQLiteContentStore(store, binding.key_provider))
+        with pytest.raises(ContentCleanupUnavailable, match="pending terminal storage evidence") as pending:
+            deletion.forget_session("default", "root", actor=actor)
+        assert pending.value.__cause__ is None
