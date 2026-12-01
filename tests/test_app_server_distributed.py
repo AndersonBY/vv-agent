@@ -24,6 +24,7 @@ from vv_agent.session.replay import InvalidCursor, list_events
 from vv_agent.session.runtime import static_model_selection_requirements
 from vv_agent.session.sqlite import SQLiteStore
 from vv_agent.session.store import Conflict
+from vv_agent.session.timing import SystemClock
 from vv_agent.types import LLMResponse, ToolCall
 
 
@@ -108,8 +109,9 @@ def node(
     write_level=2,
     host=None,
     store_class=SQLiteStore,
+    clock=None,
 ):
-    store = stack.enter_context(store_class.standalone(str(path)))
+    store = stack.enter_context(store_class.standalone(str(path), clock=clock))
     store.configure_input_admission(allow_unsigned=True)
     store.install_schema()
     if content_key_provider is None:
@@ -294,6 +296,10 @@ def test_steer_and_followup_receipts_survive_turn_completion(tmp_path):
 
 def test_control_resume_and_approval_from_second_processor_after_disconnect(tmp_path, monkeypatch):
     effects = []
+    clock = SystemClock()
+    now_ms = clock.now_ms()
+    # Both processors and their SQLite connections share the durable approval clock.
+    monkeypatch.setattr(clock, "now_ms", lambda: now_ms)
 
     @function_tool(needs_approval=True)
     def protected() -> str:
@@ -304,8 +310,8 @@ def test_control_resume_and_approval_from_second_processor_after_disconnect(tmp_
         "test", "m", [LLMResponse("", [ToolCall("protected", "protected", {})]), LLMResponse("done")]
     )
     with ExitStack() as stack:
-        a = node(stack, tmp_path / "store", "A", provider, agent=Agent("test", "Use protected.", tools=[protected]))
-        b = node(stack, tmp_path / "store", "B", provider, agent=a.host._agent)
+        a = node(stack, tmp_path / "store", "A", provider, agent=Agent("test", "Use protected.", tools=[protected]), clock=clock)
+        b = node(stack, tmp_path / "store", "B", provider, agent=a.host._agent, clock=clock)
         request(a, 1, "thread/start", {"inputId": "thread"})
         tid = request(a, 2, "turn/start", submission())["result"]["turnId"]
         while (notice := a.transport.receive_outbound(timeout=15)).get("method") != "approval/request":
@@ -318,6 +324,11 @@ def test_control_resume_and_approval_from_second_processor_after_disconnect(tmp_
         status = request(b, 3, "thread/status", {"threadId": "thread"})["result"]
         assert status["status"] == "approval_wait" and status["waitKind"] == "approval"
         assert status["pendingInteraction"]["requestId"] == approval["requestId"]
+        store = b.kernel.store
+        waiting, _, _ = store.read_state("thread")
+        (((operation_id, _), wait),) = waiting.waits.items()
+        deadline_ms = wait["deadline_ms"]
+        assert deadline_ms is not None and deadline_ms > now_ms
         assert "result" in request(b, "attach", "thread/resume", {"threadId": "thread"})
         for kind in ("suspend", "resume"):
             assert request(
@@ -397,24 +408,24 @@ def test_control_resume_and_approval_from_second_processor_after_disconnect(tmp_
         try:
             assert handoff_claimed.wait(15), "approval answer was not claimed"
             assert not joined.wait(0.2), "join returned while the local claim was still handing off"
+            now_ms = deadline_ms - 1
         finally:
             handoff_release.set()
             join_thread.join(5)
         assert not join_thread.is_alive(), "join did not finish after claim handoff"
         assert not join_errors
-        assert effects == ["executed"], [
-            (r.record.kind, r.record.payload)
-            for r in b.kernel.store.read_state("thread")[1]
-            if r.record.kind in {"turn_ended", "input_applied", "op_completed"}
-        ]
-        assert request(b, 6, "thread/status", {"threadId": "thread"})["result"]["status"] == "terminal"
+        state, records, _ = store.read_state("thread")
         answers = [
-            r.record.payload["input"]["payload"]
-            for r in b.kernel.store.read_state("thread")[1]
-            if r.record.kind == "input_applied" and r.record.payload["input"]["kind"] == "approval_answer"
+            record._payload for record in state.applied_inputs.values() if record._payload["input"]["kind"] == "approval_answer"
         ]
-        assert answers[0]["request_id"] == approval["requestId"]
-        assert answers[0]["operation_id"] and len(answers[0]["request_digest"]) == 64
+        assert [(p["input"]["payload"]["decision"], p["disposition"]) for p in answers] == [("approve", "applied")]
+        answer_payload = answers[0]["input"]["payload"]
+        assert answer_payload["request_id"] == approval["requestId"]
+        assert answer_payload["operation_id"] == operation_id and len(answer_payload["request_digest"]) == 64
+        assert sum(r.record.kind == "op_started" and r.record.operation_id == operation_id for r in records) == 1
+        assert effects == ["executed"]
+        assert state.turns[tid].ended
+        assert request(b, 6, "thread/status", {"threadId": "thread"})["result"]["status"] == "terminal"
 
 
 def test_interrupt_without_local_handle_is_durable(tmp_path):
