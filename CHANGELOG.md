@@ -5,6 +5,10 @@
 The S1 store uses tenant-bound sessions, authenticated ledger checkpoints and
 input admission proofs, and encrypted session content. Drain sessions on the
 old runtime and verify their product copies before switching stores.
+Contract 42 changes ordinary tracing. Tool and agent spans expose structural
+identifiers and lifecycle status. Applications that previously read final
+output from span metadata should read the run result. S1 stores can explicitly
+enable level-4 compaction receipts for cold replay.
 See the [upgrade instructions](docs/upgrading.md#0400--unreleased).
 
 ## 0.36.0
