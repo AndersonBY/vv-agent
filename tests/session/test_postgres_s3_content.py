@@ -15,6 +15,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from vv_agent.kernel._content import (
     ContentCleanupUnavailable,
+    ContentIntegrityError,
     ContentRef,
     ContentUnavailable,
     KeyDestroyOutcome,
@@ -33,6 +34,7 @@ from vv_agent.session._postgres_allocation_journal import (
     PostgresAllocationJournal,
     PostgresObjectJournal,
     _restore_journal_digest,
+    _restore_journal_snapshot,
 )
 from vv_agent.session._restore_generation import _RestoreEvidence, _RestoreGenerationRegister, _RestoreManifest
 from vv_agent.session._s3_transport import _S3TransportTimeout
@@ -514,14 +516,14 @@ def _pending_publication(path):
 
 
 @pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
-def test_sealed_postgres_backup_requires_current_primary_journal_and_provider(
-    object_primary, publication_authority, postgres_admin_dsn
+def test_sealed_postgres_backup_requires_current_storage_evidence(
+    object_primary, publication_authority, postgres_admin_dsn, monkeypatch
 ):
     import psycopg
     from psycopg import sql
     from psycopg.conninfo import make_conninfo
 
-    owner, dsn, foreign_dsn, provider, objects, _, _, _ = object_primary
+    owner, dsn, foreign_dsn, provider, objects, transport, _, _ = object_primary
     register, active = publication_authority["generation"]
     signing_key = publication_authority["signing_key"]
     ledger_key = Ed25519PrivateKey.generate()
@@ -532,17 +534,35 @@ def test_sealed_postgres_backup_requires_current_primary_journal_and_provider(
     deletion_public = {"deletion-ledger": deletion_key.public_key()}
     verifier = Ed25519LedgerVerifier({**ledger_public, **input_public, **deletion_public})
     open_store = partial(PostgresStore.s3_tenant_standalone, objects=objects, key_provider=provider)
+    ticket = None
+
+    def check_fence():
+        if ticket is None:
+            register._require_active(active, scope=(objects.journal.identity.database_id, TENANT), target_id=active.target_id)
+        else:
+            assert register.seal_ticket() == ticket
+
+    def observe_objects(primary, allocations):
+        return PostgresStore._restore_object_digest(
+            primary,
+            objects=objects,
+            provider=provider,
+            allocations=allocations,
+            deadline_ns=monotonic_ns() + 20_000_000_000,
+            check_fence=check_fence,
+        )
 
     def observe(candidate_dsn):
         with (
             psycopg.connect(candidate_dsn, autocommit=True) as primary,
             psycopg.connect(publication_authority["journal_dsn"], autocommit=True) as journal,
         ):
+            journal_digest, allocations = _restore_journal_snapshot(journal, identity=objects.journal.identity, tenant_id=TENANT)
             return _RestoreEvidence(
                 primary=PostgresStore._restore_primary_digest(primary, objects=objects, verifier=verifier),
-                journal=_restore_journal_digest(journal, identity=objects.journal.identity, tenant_id=TENANT),
+                journal=journal_digest,
                 provider=_restore_provider_digest(provider._state_path, provider_instance_id=objects.provider_instance_id),
-                objects=sha256(b"fixture-object-evidence").hexdigest(),
+                objects=observe_objects(primary, allocations),
             )
 
     with open_store(dsn) as store, closing(SessionDriver(store=store)) as driver:
@@ -551,6 +571,9 @@ def test_sealed_postgres_backup_requires_current_primary_journal_and_provider(
         stale = observe(dsn)
         store.configure_input_admission(Ed25519LedgerSigner("input-ledger", input_key, retired_keys=ledger_public))
         assert not driver.push("retained", InboxItem("durable", "user", {"content": "retained after backup"})).replayed
+        (retained_input,) = store.peek_inbox("retained")
+        ref = ContentRef.from_dict(retained_input.item.payload["content"])
+        assert driver.read_input_content("retained", "durable", ref) == "retained after backup"
         driver.create("purged", "/purged")
         actor = Principal.from_dict(store.read("purged").records[0].record.payload["principal"])
         store.configure_input_admission(
@@ -562,12 +585,37 @@ def test_sealed_postgres_backup_requires_current_primary_journal_and_provider(
 
     ticket = register.drain(active)
     current = observe(dsn)
-    with psycopg.connect(dsn, autocommit=True) as primary:
+    with (
+        psycopg.connect(dsn, autocommit=True) as primary,
+        psycopg.connect(publication_authority["journal_dsn"], autocommit=True) as journal,
+    ):
         for incomplete_keys in ({**ledger_public, **deletion_public}, {**ledger_public, **input_public}):
             with pytest.raises(ContentUnavailable, match="primary evidence could not be verified"):
                 PostgresStore._restore_primary_digest(primary, objects=objects, verifier=Ed25519LedgerVerifier(incomplete_keys))
         with primary.transaction(), pytest.raises(ContentUnavailable, match="idle tenant connection"):
             PostgresStore._restore_primary_digest(primary, objects=objects, verifier=verifier)
+        _, allocations = _restore_journal_snapshot(journal, identity=objects.journal.identity, tenant_id=TENANT)
+        with pytest.raises(ContentUnavailable, match="independent owner evidence"):
+            observe_objects(primary, allocations[1:])
+        with pytest.raises(ContentUnavailable, match="unconfirmed object"):
+            observe_objects(primary, (replace(allocations[0], put_confirmed=False), *allocations[1:]))
+
+        execute = transport.execute
+
+        def fault_read(request, *, lost, **kwargs):
+            reply = execute(request, **kwargs)
+            if request.operation == "get_object":
+                if lost:
+                    raise _S3TransportTimeout(may_have_dispatched=True)
+                assert reply.body
+                reply = replace(reply, body=bytes([reply.body[0] ^ 1]) + reply.body[1:])
+            return reply
+
+        with monkeypatch.context() as patch:
+            for lost, error in ((True, CiphertextTemporarilyUnavailable), (False, ContentIntegrityError)):
+                patch.setattr(transport, "execute", partial(fault_read, lost=lost))
+                with pytest.raises(error):
+                    observe_objects(primary, allocations)
     with (
         psycopg.connect(foreign_dsn, autocommit=True) as foreign,
         pytest.raises(ContentUnavailable, match="primary evidence could not be verified"),
@@ -590,7 +638,7 @@ def test_sealed_postgres_backup_requires_current_primary_journal_and_provider(
                 manifest = _RestoreManifest(objects.journal.identity.database_id, TENANT, ticket, target_id, current, b"")
                 manifest = replace(manifest, signature=signing_key.sign(manifest.signing_bytes()))
                 register.seal(manifest)
-                for component in ("primary", "journal", "provider"):
+                for component in ("primary", "journal", "provider", "objects"):
                     with pytest.raises(ContentUnavailable, match="component evidence"):
                         register.activate(
                             manifest, target_id=target_id, observed=replace(observed, **{component: getattr(stale, component)})

@@ -150,6 +150,18 @@ locators and links. The digest excludes the physical identity of the live
 target. The sealed generation still needs independent host target identity and
 verified object evidence under exclusion for external writers.
 
+For a dedicated unversioned bucket with the independent allocation issuer,
+the private S3 collector compares the journal's complete confirmed allocations,
+the issuer's closed grants and owner receipts, and the primary's live content
+locators. It authenticates ciphertext returned by bounded GET requests against
+the primary's wrapped keys, content references and labels, then hashes the actual
+ciphertext. Object evidence binds the endpoint, bucket, namespace and prefix
+along with the issuer's high-water mark and retained erasure receipts. Open or
+unknown grants, incomplete inventories and unauthenticated bytes reject.
+The caller holds exclusion across all stores and writer identities. This
+collector verifies the recorded allocations and does not establish bucket-wide
+physical absence outside that inventory.
+
 ## Acceptance
 
 - Independently advance only the journal after a lost object acknowledgement
