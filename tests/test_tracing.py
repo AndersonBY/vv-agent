@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 from support import FixedModelProvider
+from support.contract import fixture_root
 
 from vv_agent import (
     Agent,
@@ -26,11 +27,9 @@ from vv_agent.llm import ScriptedLLM
 from vv_agent.model import ModelRef
 from vv_agent.types import LLMResponse, ToolCall
 
-TRACE_CONTRACT_PATH = Path(__file__).parent / "fixtures" / "parity" / "runner_trace_spans.json"
-
 
 def _trace_contract() -> dict[str, Any]:
-    return json.loads(TRACE_CONTRACT_PATH.read_bytes())
+    return json.loads((fixture_root() / "runner_trace_spans.json").read_bytes())
 
 
 class CapturingTraceProcessor(TraceProcessor):
@@ -76,6 +75,12 @@ def _resolved() -> ResolvedModelConfig:
 def test_runner_emits_run_and_tool_trace_spans(tmp_path: Path) -> None:
     processor = CapturingTraceProcessor()
 
+    class TaggingProcessor:
+        def on_span_start(self, span: Span) -> None:
+            span.metadata["host_tag"] = "private marker"
+
+        on_span_end = on_span_start
+
     result = Runner.run_sync(
         Agent(name="assistant", instructions="Answer.", model="m"),
         "go",
@@ -93,7 +98,7 @@ def test_runner_emits_run_and_tool_trace_spans(tmp_path: Path) -> None:
                 ),
                 _resolved(),
             ),
-            tracing={"workflow_name": "trace-test", "processors": [processor]},
+            tracing={"workflow_name": "trace-test", "processors": [TaggingProcessor(), processor]},
         ),
     )
 
@@ -104,11 +109,11 @@ def test_runner_emits_run_and_tool_trace_spans(tmp_path: Path) -> None:
     agent_span = processor.ended[-2]
     tool_span = processor.ended[0]
     assert run_span.trace_id == result.trace_id
-    assert run_span.metadata["workflow_name"] is None
-    assert run_span.metadata["agent_name"] == "assistant"
+    assert run_span.metadata == agent_span.metadata == {"status": "completed"}
     assert agent_span.parent_id == run_span.span_id
     assert tool_span.parent_id == agent_span.span_id
-    assert tool_span.metadata["tool_name"] == "todo_write"
+    assert tool_span.metadata == {"status": "completed"}
+    assert all(span.metadata == {} for span in processor.started)
     assert tool_span.ended_at is not None
 
 

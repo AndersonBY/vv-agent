@@ -27,6 +27,11 @@ a temporary SQLite file in WAL mode and removes it when the driver closes.
 `SQLiteStore` rejects `:memory:`. Hosts that need a persistent session store
 supply one to `SessionDriver` or to a direct claimed `drive`.
 
+Runtime tracing reads the structural S1 prefix and dispatches the same safe
+span fields to custom processors and the JSONL exporter. Tool span status
+describes operation closure. Authorized result and content export APIs own
+the logical result. A trace-only configuration avoids projecting product events.
+
 `RunHandle` is a client cursor over one durable turn. It submits input through
 the inbox, wakes the `SessionDriver`, and reads fresh client-store snapshots. It
 does not own a drive thread, a drive store or worker-visible execution state.

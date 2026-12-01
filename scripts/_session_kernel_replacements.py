@@ -1785,10 +1785,9 @@ class Author:
         self.outputs["event_store_replay.jsonl"] = replay
         self.outputs["runner_events.jsonl"] = [e.to_dict() for e in self.f.result("tools").events]
         rows = self.f.kernel.store.read_state("tools")[1]
-        tools_hydration = hydration_for_session_store(self.f.kernel.store, "tools")
+        tool_spans = project_spans(rows)
         self.outputs["runner_trace.jsonl"] = [
-            {"seq": seq, "method": method, "span": span.to_dict()}
-            for seq, method, span in project_spans(rows, hydration=tools_hydration)
+            {"seq": seq, "method": method, "span": span.to_dict()} for seq, method, span in tool_spans
         ]
         for row in self.outputs["runner_trace.jsonl"]:
             span = row["span"]
@@ -1819,14 +1818,10 @@ class Author:
                 "end_order": [k for m, k in delivered if m == "end"],
                 "parents": {
                     span.name: next(
-                        (
-                            parent.name
-                            for _, _, parent in project_spans(rows, hydration=tools_hydration)
-                            if parent.span_id == span.parent_id
-                        ),
+                        (parent.name for _, _, parent in tool_spans if parent.span_id == span.parent_id),
                         None,
                     )
-                    for _, method, span in project_spans(rows, hydration=tools_hydration)
+                    for _, method, span in tool_spans
                     if method == "on_span_start"
                 },
             },
@@ -1834,8 +1829,7 @@ class Author:
         }
         failure = self.f.result("blocked")
         blocked_rows = self.f.kernel.store.read_state("blocked")[1]
-        blocked_hydration = hydration_for_session_store(self.f.kernel.store, "blocked")
-        failed_spans = project_spans(blocked_rows, hydration=blocked_hydration)
+        failed_spans = project_spans(blocked_rows)
         self.outputs["runner_trace_spans.json"]["failure_cleanup"] = {
             "started": [s.name for _, method, s in failed_spans if method == "on_span_start"],
             "ended": [s.name for _, method, s in failed_spans if method == "on_span_end"],
@@ -1856,8 +1850,7 @@ class Author:
         while deliver_spans(self.f.kernel.store, "repair", [BrokenProcessor(), processor]):
             pass
         repair_rows = self.f.kernel.store.read_state("repair")[1]
-        repair_hydration = hydration_for_session_store(self.f.kernel.store, "repair")
-        repair_spans = project_spans(repair_rows, hydration=repair_hydration)
+        repair_spans = project_spans(repair_rows)
         assert delivered == [("start" if m == "on_span_start" else "end", s.name) for _, m, s in repair_spans]
         self.outputs["runner_trace_spans.json"]["sink_failure"] = {
             "isolated": bool(delivered),

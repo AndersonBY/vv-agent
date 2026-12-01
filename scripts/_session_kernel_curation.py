@@ -372,7 +372,7 @@ def coverage_keys(name, value):
 def projection_sources(rows, events, spans, through, logical_by_key):
     """Remove redundant planning context only when the real projections stay identical."""
     from vv_agent.session.projection import _project_hydrated_records
-    from vv_agent.session.tracing import _project_hydrated_spans
+    from vv_agent.session.tracing import project_spans
 
     def logical_row(row):
         logical = logical_by_key[(row.record.session_id, row.record.record_id)]
@@ -382,10 +382,13 @@ def projection_sources(rows, events, spans, through, logical_by_key):
 
     def reproduces(candidate):
         try:
-            projected = [logical_row(row) for row in candidate]
-            actual_events = {event.event_id: event.to_dict() for event in _project_hydrated_records(projected)} if events else {}
+            actual_events = (
+                {event.event_id: event.to_dict() for event in _project_hydrated_records([logical_row(row) for row in candidate])}
+                if events
+                else {}
+            )
             actual_spans = (
-                {(seq, method, span.span_id): span.to_dict() for seq, method, span in _project_hydrated_spans(tuple(projected))}
+                {(seq, method, span.span_id): span.to_dict() for seq, method, span in project_spans(tuple(candidate))}
                 if spans
                 else {}
             )

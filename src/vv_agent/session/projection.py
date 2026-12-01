@@ -121,37 +121,27 @@ def _hydrate_projection_stored_record(
 def projection_records_frame(
     records: Iterable[StoredRecord],
     hydration: SessionHydration | None,
-    *,
-    hydrate_kinds: frozenset[str] | None = None,
 ) -> Iterator[tuple[StoredRecord, ...]]:
-    """Hydrate one projection batch inside one disposable frame.
-
-    ``hydrate_kinds`` narrows the owners read by specialized projections while
-    preserving the input order and every record needed by event projection.
-    """
+    """Hydrate one event batch inside one disposable frame."""
 
     sources = tuple(records)
     if not sources:
         yield ()
         return
-    selected = tuple(stored for stored in sources if hydrate_kinds is None or stored.record.kind in hydrate_kinds)
-    if not selected:
-        yield sources
-        return
     opener = getattr(getattr(hydration, "reader", None), "_read_frame", None)
     if not callable(opener):
-        hydrated = {stored.seq: _hydrate_projection_stored_record(stored, hydration) for stored in selected}
-        yield tuple(hydrated.get(stored.seq, stored) for stored in sources)
+        hydrated = {stored.seq: _hydrate_projection_stored_record(stored, hydration) for stored in sources}
+        yield tuple(hydrated[stored.seq] for stored in sources)
         return
     with opener(
-        record_seqs=(stored.seq for stored in selected),
-        input_ids=(input_id for stored in selected if (input_id := _lookup_input_owner(stored.record)) is not None),
+        record_seqs=(stored.seq for stored in sources),
+        input_ids=(input_id for stored in sources if (input_id := _lookup_input_owner(stored.record)) is not None),
         validate_each_read=False,
     ) as reader:
         assert hydration is not None
         framed = replace(hydration, reader=reader, _validated_json_refs=set())
-        hydrated = {stored.seq: _hydrate_projection_stored_record(stored, framed) for stored in selected}
-        yield tuple(hydrated.get(stored.seq, stored) for stored in sources)
+        hydrated = {stored.seq: _hydrate_projection_stored_record(stored, framed) for stored in sources}
+        yield tuple(hydrated[stored.seq] for stored in sources)
 
 
 def project_records(
