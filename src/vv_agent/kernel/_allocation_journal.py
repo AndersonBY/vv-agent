@@ -41,6 +41,7 @@ class Allocation:
     owner: AllocationOwner | None = None
     reservation_etag: str | None = None
     delete_confirmed: bool = False
+    put_confirmed: bool = False
 
 
 @dataclass(frozen=True, slots=True)

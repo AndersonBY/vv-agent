@@ -91,6 +91,50 @@ def test_scoped_claim_and_finish_use_exact_binding(tmp_path: Path) -> None:
     assert reopened.get(_id(2)) is not None
 
 
+def test_put_confirmation_is_bound_to_exact_allocation_and_cannot_republish_a_claim(tmp_path: Path) -> None:
+    path = tmp_path / "allocation.sqlite"
+    identity = SQLiteAllocationJournal.provision(path, database_id="primary", namespace="bucket")
+    journal = SQLiteAllocationJournal(path, identity)
+    _bound(journal, 1)
+    pending = journal.get(_id(1))
+    assert pending is not None and not pending.put_confirmed
+    assert journal.get_owned(_id(1), _OWNER, published=True) is None
+    assert journal._complete_put(replace(pending, owner=replace(_OWNER, key_id="other"))) is None
+    assert journal._complete_put(replace(pending, reservation_etag='"different-marker"')) is None
+    assert journal._complete_put(pending)
+    confirmed = replace(pending, put_confirmed=True)
+    assert journal.get_owned(_id(1), _OWNER, published=True) == confirmed
+    assert journal._complete_put(pending) is None
+    with closing(sqlite3.connect(path)) as connection, pytest.raises(sqlite3.IntegrityError, match="confirmed PUT binding"):
+        connection.execute("UPDATE allocation SET content_id='other' WHERE allocation_id=?", (_id(1),))
+
+    claim = journal.claim_bound(confirmed)
+    assert claim is not None and claim.put_confirmed
+    assert journal.get_owned(_id(1), _OWNER, published=True) is None
+    assert not journal.bind(_id(1), _OWNER, reservation_etag=_ETAG)
+    assert journal._complete_put(confirmed) is None
+    assert journal.finish_reap(claim, remote_terminal=True)
+    other = replace(_OWNER, key_id="replacement")
+    _bound(journal, 1, owner=other)
+    assert journal._complete_put(pending) is None
+    assert journal.get_owned(_id(1), other, published=True) is None
+
+
+def test_journal_v4_bound_row_is_not_promoted_to_confirmed_put(tmp_path: Path) -> None:
+    path = tmp_path / "allocation.sqlite"
+    identity = SQLiteAllocationJournal.provision(path, database_id="primary", namespace="bucket")
+    _bound(SQLiteAllocationJournal(path, identity), 1)
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("DROP TRIGGER freeze_confirmed_put")
+        connection.execute("ALTER TABLE allocation DROP COLUMN put_confirmed")
+        connection.execute("PRAGMA user_version=4")
+    with pytest.raises(ContentUnavailable, match="schema does not match"):
+        SQLiteAllocationJournal.open(path)
+    with closing(sqlite3.connect(path)) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone() == (4,)
+        assert connection.execute("SELECT state FROM allocation").fetchall() == [("bound",)]
+
+
 def test_anonymous_claim_after_pin_expiry_excludes_bind_and_retains_unknown_marker(tmp_path: Path) -> None:
     path = tmp_path / "allocation.sqlite"
     identity = SQLiteAllocationJournal.provision(path, database_id="primary", namespace="bucket")

@@ -995,7 +995,8 @@ class PostgresObjectJournal:
         row = self._anonymous.get(allocation_id)
         return row if row is not None and row.owner is None else None
 
-    def get_owned(self, allocation_id: bytes, owner: AllocationOwner) -> Allocation | None:
+    def get_owned(self, allocation_id: bytes, owner: AllocationOwner, *, published: bool = False) -> Allocation | None:
+        """Look up the exact owner using PostgreSQL's existing publication rules."""
         if owner.tenant_id != self._tenant_id:
             return None
         return self._scope._get_owned(allocation_id, owner)
@@ -1006,3 +1007,7 @@ class PostgresObjectJournal:
         if expected.owner.tenant_id != self._tenant_id:
             return None
         return self._scope._live_allocation_ms(expected)
+
+    def _complete_put(self, expected: Allocation) -> int | None:
+        """Recheck the existing publication fence. PostgreSQL has no durable PUT receipt."""
+        return self._live_allocation_ms(expected)

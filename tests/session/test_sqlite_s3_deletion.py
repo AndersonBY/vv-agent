@@ -13,6 +13,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from vv_agent.kernel._content import ContentCleanupUnavailable, ContentRef, ContentUnavailable, KeyUnavailable, Principal
+from vv_agent.kernel._content_runtime import SessionContentWriter
 from vv_agent.session import _sqlite_allocation_journal
 from vv_agent.session._s3_transport import _S3Request, _S3TransportTimeout
 from vv_agent.session._sqlite_allocation_journal import SQLiteAllocationJournal
@@ -35,27 +36,32 @@ class _ObjectRequestCut:
         self.endpoint_url = transport.endpoint_url
         self.delay_ciphertext = False
         self.lose_delete_ack = False
+        self.lose_ciphertext_ack = False
         self.lose_retirement_ack = False
         self.lose_retirement_read = False
         self.retirement_puts = 0
         self.ciphertext = None
         self.after_marker = None
+        self.after_ciphertext = None
 
     def execute(self, request, *, deadline_ns, authorize=None):
         if self.lose_retirement_read and self.retirement_puts and request.operation == "get_object":
             self.lose_retirement_read = False
             raise _S3TransportTimeout(may_have_dispatched=False)
-        if (
-            self.delay_ciphertext
-            and request.operation == "put_object"
-            and request.if_match is not None
-            and request.body != b"\x00"
-        ):
+        publishes_ciphertext = request.operation == "put_object" and request.if_match is not None and request.body != b"\x00"
+        if self.delay_ciphertext and publishes_ciphertext:
             assert authorize is not None
             authorize()
             self.ciphertext = request
             raise _S3TransportTimeout(may_have_dispatched=True)
         reply = self.transport.execute(request, deadline_ns=deadline_ns, authorize=authorize)
+        if publishes_ciphertext:
+            self.ciphertext = request
+            if self.after_ciphertext is not None:
+                self.after_ciphertext()
+            if self.lose_ciphertext_ack:
+                assert reply.status == 200
+                raise _S3TransportTimeout(may_have_dispatched=True)
         if self.after_marker is not None and request.operation == "put_object" and request.if_none_match == "*":
             self.after_marker()
         if self.lose_delete_ack and request.operation == "delete_object":
@@ -70,10 +76,12 @@ class _ObjectRequestCut:
 
 
 @pytest.fixture
-def object_sqlite(tmp_path):
+def object_sqlite(tmp_path, monkeypatch):
     port = os.environ.get("VV_AGENT_TEST_LOOPBACK_RUSTFS_PORT")
     if port is None:
         pytest.skip("a disposable loopback RustFS server is required")
+    # Allow Python worker imports under test load before exercising storage deadlines.
+    monkeypatch.setattr("vv_agent.session._s3_transport._STARTUP_NS", 20_000_000_000)
     endpoint = f"http://127.0.0.1:{int(port)}"
     factory = partial(_client, endpoint, os.environ["VV_AGENT_TEST_RUSTFS_ACCESS"], os.environ["VV_AGENT_TEST_RUSTFS_SECRET"])
     bucket = f"w2d-sqlite-erase-{uuid4().hex}"
@@ -109,6 +117,70 @@ def object_sqlite(tmp_path):
 
 def _deadline() -> int:
     return monotonic_ns() + 5_000_000_000
+
+
+@pytest.mark.parametrize("cut_point", ["sql_rollback", "lost_put_reply", "journal_busy"])
+def test_rustfs_put_confirmation_is_durable_and_precedes_sql_publication(object_sqlite, tmp_path, monkeypatch, cut_point):
+    store, driver, provider, journal, objects, cut = object_sqlite
+    driver.create("root", "/outside")
+    record = store.read("root", limit=1).records[0].record
+    workspace = ContentRef.from_dict(record.payload["workspace"])
+    committed = journal.scoped_allocations("default", ("root",))
+    assert committed and all(item.put_confirmed for item in committed)
+    assert set(store._rows("SELECT object_locator FROM sk_content")) == {(b"\x01" + item.allocation_id,) for item in committed}
+
+    journal_path = tmp_path / "allocation.sqlite"
+    original_link = SessionContentWriter.link_input
+
+    def fail_after_link(*args, **kwargs):
+        original_link(*args, **kwargs)
+        (allocation,) = set(journal.scoped_allocations("default", ("root",))) - set(committed)
+        assert allocation.put_confirmed
+        assert store._rows("SELECT 1 FROM sk_inbox WHERE session_id='root'")
+        raise ValueError("cut after content link")
+
+    with closing(sqlite3.connect(journal_path)) as blocker, monkeypatch.context() as patch:
+        if cut_point == "sql_rollback":
+            patch.setattr(SessionContentWriter, "link_input", fail_after_link)
+        elif cut_point == "lost_put_reply":
+            cut.lose_ciphertext_ack = True
+        else:
+            cut.after_ciphertext = lambda: blocker.execute("BEGIN IMMEDIATE")
+        error = ValueError if cut_point == "sql_rollback" else CiphertextTemporarilyUnavailable
+        with pytest.raises(error):
+            driver.push("root", InboxItem("cut", "user", {"content": "candidate ciphertext"}))
+        blocker.rollback()
+    cut.after_ciphertext = None
+    cut.lose_ciphertext_ack = False
+
+    request = cut.ciphertext
+    assert request is not None and request.key is not None and request.body is not None
+    (orphan,) = set(journal.scoped_allocations("default", ("root",))) - set(committed)
+    assert orphan.owner is not None and orphan.put_confirmed == (cut_point == "sql_rollback")
+    assert orphan.allocation_id == bytes.fromhex(request.key.rsplit("/", 1)[1])
+    assert not store._rows("SELECT 1 FROM sk_content WHERE content_id=%s", (orphan.owner.content_id,))
+    assert not store._rows("SELECT 1 FROM sk_inbox WHERE session_id='root'")
+    if not orphan.put_confirmed:
+        with pytest.raises(ContentUnavailable):
+            objects._bound_allocation(orphan.owner, b"\x01" + orphan.allocation_id)
+
+    cut.transport.close()
+    cut.transport.start()
+    probe = _S3Request("get_object", request.bucket, request.key, ciphertext_size=len(request.body))
+    assert cut.transport.execute(probe, deadline_ns=_deadline()).body == request.body
+    assert SQLiteAllocationJournal.open(journal_path).get(orphan.allocation_id) == orphan
+    with SQLiteStore.s3_standalone(
+        store.path,
+        journal_path=journal_path,
+        namespace="deletion",
+        bucket=request.bucket,
+        transport=cut,
+        key_provider=provider,
+    ) as reopened:
+        reopened.configure_input_admission(store._input_admission_policy()[2])
+        with closing(SessionDriver(store=reopened)) as restarted:
+            assert restarted.read_record_content("root", 1, workspace, slot=SESSION_WORKSPACE) == "/outside"
+            assert reopened.peek_inbox("root") == ()
 
 
 def test_rustfs_historical_unbound_reservation_preserves_current_bound_marker(object_sqlite, tmp_path, monkeypatch):

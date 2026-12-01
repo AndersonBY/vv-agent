@@ -32,11 +32,11 @@ from vv_agent.kernel._content import (
     _ExactKeyIntent,
 )
 
-_VERSION = 4
+_VERSION = 5
 _OWNER_COLUMNS = """
     tenant_id, session_id, content_id, admission_session_id, admission_id, provider_instance_id, key_id
 """
-_ALLOCATION_COLUMNS = f"allocation_id,state,pin_until_ms,reservation_etag,delete_confirmed,{_OWNER_COLUMNS}"
+_ALLOCATION_COLUMNS = f"allocation_id,state,pin_until_ms,reservation_etag,delete_confirmed,put_confirmed,{_OWNER_COLUMNS}"
 _KEY_OWNER_COLUMNS = "key_id,provider_instance_id,tenant_id,session_id,admission_root_id,admission_id"
 _KEY_INTENT_COLUMNS = f"{_KEY_OWNER_COLUMNS},state,pin_until_ms,evidence_id"
 _NOW_MS = "(CAST(strftime('%s','now') AS INTEGER)*1000 + CAST(substr(strftime('%f','now'),4) AS INTEGER))"
@@ -72,6 +72,9 @@ _SCHEMA = (
         reservation_etag TEXT CHECK (length(reservation_etag) > 0),
         delete_confirmed INTEGER NOT NULL DEFAULT 0 CHECK (
             delete_confirmed IN (0,1) AND (delete_confirmed=0 OR (state='reaping' AND tenant_id IS NOT NULL))
+        ),
+        put_confirmed INTEGER NOT NULL DEFAULT 0 CHECK (
+            put_confirmed IN (0,1) AND (put_confirmed=0 OR tenant_id IS NOT NULL)
         ),
         CHECK (
             (state IN ('unbound','reaping') AND tenant_id IS NULL AND session_id IS NULL
@@ -109,6 +112,12 @@ _SCHEMA = (
     "CREATE INDEX key_intent_admission_root ON key_intent(tenant_id, admission_root_id)",
     f"CREATE TRIGGER validate_exact_binding_insert BEFORE INSERT ON allocation {_CHECK_EXACT_BINDING}",
     f"CREATE TRIGGER validate_exact_binding_update BEFORE UPDATE OF {_OWNER_COLUMNS} ON allocation {_CHECK_EXACT_BINDING}",
+    f"""CREATE TRIGGER freeze_confirmed_put
+        BEFORE UPDATE OF allocation_id, pin_until_ms, reservation_etag, put_confirmed, {_OWNER_COLUMNS} ON allocation
+        WHEN OLD.put_confirmed=1
+        BEGIN
+            SELECT RAISE(ABORT, 'confirmed PUT binding is immutable');
+        END""",
 )
 _EXPECTED_SCHEMA = frozenset(_SCHEMA)
 
@@ -205,7 +214,7 @@ class SQLiteAllocationJournal:
             raise ContentUnavailable("allocation journal is unavailable") from exc
 
     def _allocation(self, row: tuple) -> Allocation:
-        allocation_id, state, pin_until_ms, etag, delete_confirmed, *owner = row
+        allocation_id, state, pin_until_ms, etag, delete_confirmed, put_confirmed, *owner = row
         return Allocation(
             self._identity.journal_id,
             allocation_id,
@@ -214,6 +223,7 @@ class SQLiteAllocationJournal:
             AllocationOwner(*owner) if owner[0] is not None else None,
             etag,
             bool(delete_confirmed),
+            bool(put_confirmed),
         )
 
     def _get(self, connection: sqlite3.Connection, allocation_id: bytes) -> Allocation | None:
@@ -246,24 +256,54 @@ class SQLiteAllocationJournal:
         row = self.get(allocation_id)
         return row if row is not None and row.owner is None else None
 
-    def get_owned(self, allocation_id: bytes, owner: AllocationOwner) -> Allocation | None:
-        row = self.get(allocation_id)
-        if row is None or row.owner is None:
+    def get_owned(self, allocation_id: bytes, owner: AllocationOwner, *, published: bool = False) -> Allocation | None:
+        _require_id(allocation_id)
+        with self._transaction() as connection:
+            row = self._get(connection, allocation_id)
+            if row is None or row.owner is None:
+                return None
+            if row.owner != owner:
+                raise ContentBindingMismatch("external ciphertext locator does not match its exact owner")
+            if published and (row.state != "bound" or not row.put_confirmed or not self._owner_key_live(connection, owner)):
+                return None
+            return row
+
+    def _remaining_pin_ms(self, connection: sqlite3.Connection, expected: Allocation) -> int | None:
+        row = connection.execute(
+            f"SELECT {_ALLOCATION_COLUMNS},pin_until_ms-({_NOW_MS}) FROM allocation WHERE allocation_id=?",
+            (expected.allocation_id,),
+        ).fetchone()
+        if row is None or row[-1] <= 0 or self._allocation(row[:-1]) != expected:
             return None
-        if row.owner != owner:
-            raise ContentBindingMismatch("external ciphertext locator does not match its exact owner")
-        return row
+        return row[-1]
 
     def _live_allocation_ms(self, expected: Allocation) -> int | None:
         _require_id(expected.allocation_id)
         with self._transaction() as connection:
-            row = connection.execute(
-                f"SELECT {_ALLOCATION_COLUMNS},pin_until_ms-({_NOW_MS}) FROM allocation WHERE allocation_id=?",
-                (expected.allocation_id,),
-            ).fetchone()
-            if row is None or row[-1] <= 0 or self._allocation(row[:-1]) != expected:
+            return self._remaining_pin_ms(connection, expected)
+
+    def _complete_put(self, expected: Allocation) -> int | None:
+        """Persist the provider's one-shot PUT acknowledgment for this exact live binding."""
+        _require_id(expected.allocation_id)
+        if expected.state != "bound" or expected.owner is None or expected.put_confirmed:
+            return None
+        with self._transaction(write=True) as connection:
+            remaining_ms = self._remaining_pin_ms(connection, expected)
+            if remaining_ms is None or not self._owner_key_live(connection, expected.owner):
                 return None
-            return row[-1]
+            connection.execute("UPDATE allocation SET put_confirmed=1 WHERE allocation_id=?", (expected.allocation_id,))
+            return remaining_ms
+
+    def _owner_key_live(self, connection: sqlite3.Connection, owner: AllocationOwner) -> bool:
+        if not owner.key_id.startswith(_EXACT_KEY_ID_PREFIX):
+            return True
+        key = self._get_key_intent(connection, owner.provider_instance_id, owner.key_id)
+        return (
+            key is not None
+            and key.state == "allocating"
+            and (key.intent.tenant_id, key.intent.session_id, key.intent.admission_root_id, key.intent.admission_id)
+            == (owner.tenant_id, owner.session_id, owner.admission_session_id, owner.admission_id)
+        )
 
     def reserve(self, allocation_id: bytes, *, pin_until_ms: int) -> bool:
         """Commit a newly generated random ID before dispatching its first PUT."""
@@ -284,15 +324,8 @@ class SQLiteAllocationJournal:
         _require_id(allocation_id)
         _require_text(reservation_etag)
         with self._transaction(write=True) as connection:
-            if owner.key_id.startswith(_EXACT_KEY_ID_PREFIX):
-                key = self._get_key_intent(connection, owner.provider_instance_id, owner.key_id)
-                if (
-                    key is None
-                    or key.state != "allocating"
-                    or (key.intent.tenant_id, key.intent.session_id, key.intent.admission_root_id, key.intent.admission_id)
-                    != (owner.tenant_id, owner.session_id, owner.admission_session_id, owner.admission_id)
-                ):
-                    return False
+            if not self._owner_key_live(connection, owner):
+                return False
             return (
                 connection.execute(
                     f"UPDATE allocation SET state='bound', ({_OWNER_COLUMNS},reservation_etag)=(?,?,?,?,?,?,?,?) "

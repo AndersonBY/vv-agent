@@ -126,9 +126,10 @@ def test_key_reaping_fences_existing_object_reservations_and_preserves_replaceme
         assert reserved is not None and replacement_reserved is not None
 
         owner = AllocationOwner("tenant", "child", "content", "parent", "child-admission", provider_id, intent.key_id)
-        existing_id, late_id = bytes(32), b"\x01" * 32
+        existing_id, late_id, pending_id = bytes(32), b"\x01" * 32, b"\x02" * 32
         assert journal.reserve(existing_id, pin_until_ms=_PIN)
         assert journal.reserve(late_id, pin_until_ms=_PIN)
+        assert journal.reserve(pending_id, pin_until_ms=_PIN)
         assert not journal.bind(existing_id, owner, reservation_etag='"marker"')
 
         allocated = journal.claim_key_allocation(reserved)
@@ -139,6 +140,12 @@ def test_key_reaping_fences_existing_object_reservations_and_preserves_replaceme
         current_key = provider._allocate_exact_key(replacement)
         assert not journal.bind(existing_id, replace(owner, tenant_id="foreign"), reservation_etag='"marker"')
         assert journal.bind(existing_id, owner, reservation_etag='"marker"')
+        assert journal.bind(pending_id, owner, reservation_etag='"pending"')
+        unconfirmed = journal.get(existing_id)
+        assert unconfirmed is not None and journal._complete_put(unconfirmed)
+        assert journal.get_owned(existing_id, owner, published=True) is not None
+        pending = journal.get(pending_id)
+        assert pending is not None
 
         (old_parent_key,) = journal.scoped_key_intents("tenant", ("parent",))
         assert old_parent_key == allocated
@@ -150,10 +157,13 @@ def test_key_reaping_fences_existing_object_reservations_and_preserves_replaceme
         assert not journal.bind(late_id, owner, reservation_etag='"marker"')
         retired = journal.record_key_retirement(claim, provider._retire_exact_key(claim.intent))
         assert retired is not None and not journal.finish_key_intent(retired)
-        (bound,) = journal.scoped_allocations("tenant", ("parent",))
-        reaping = journal.claim_bound(bound)
-        assert reaping is not None and not journal.finish_key_intent(retired)
-        assert journal.finish_reap(reaping, remote_terminal=True)
+        assert journal._complete_put(pending) is None
+        assert journal.get_owned(existing_id, owner, published=True) is None
+        assert journal.get(existing_id).put_confirmed
+        for bound in journal.scoped_allocations("tenant", ("parent",)):
+            reaping = journal.claim_bound(bound)
+            assert reaping is not None and not journal.finish_key_intent(retired)
+            assert journal.finish_reap(reaping, remote_terminal=True)
         assert journal.finish_key_intent(retired)
         assert not journal.bind(late_id, owner, reservation_etag='"marker"')
         replacement_owner = replace(

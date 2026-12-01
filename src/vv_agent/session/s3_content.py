@@ -53,9 +53,11 @@ class _ObjectJournal(Protocol):
 
     def get_anonymous(self, allocation_id: bytes) -> Allocation | None: ...
 
-    def get_owned(self, allocation_id: bytes, owner: AllocationOwner) -> Allocation | None: ...
+    def get_owned(self, allocation_id: bytes, owner: AllocationOwner, *, published: bool = False) -> Allocation | None: ...
 
     def _live_allocation_ms(self, expected: Allocation) -> int | None: ...
+
+    def _complete_put(self, expected: Allocation) -> int | None: ...
 
 
 class S3CiphertextStore:
@@ -115,11 +117,13 @@ class S3CiphertextStore:
     def _key(self, allocation_id: bytes) -> str:
         return self._prefix + allocation_id.hex()
 
-    def _lookup(self, allocation_id: bytes, *, owner: AllocationOwner | None = None) -> Allocation | None:
+    def _lookup(
+        self, allocation_id: bytes, *, owner: AllocationOwner | None = None, published: bool = False
+    ) -> Allocation | None:
         try:
             if owner is None:
                 return self._journal.get_anonymous(allocation_id)
-            return self._journal.get_owned(allocation_id, owner)
+            return self._journal.get_owned(allocation_id, owner, published=published)
         except ContentUnavailable:
             raise CiphertextTemporarilyUnavailable("external ciphertext journal is unavailable") from None
 
@@ -127,17 +131,30 @@ class S3CiphertextStore:
         if self._monotonic_ns() >= deadline_ns:
             raise CiphertextTemporarilyUnavailable("external ciphertext allocation pin expired")
 
-    def _confirm_live_pin(self, expected: Allocation, check_fence: Callable[[], None], deadline_ns: int | None = None) -> int:
+    def _confirm_live_pin(
+        self,
+        expected: Allocation,
+        check_fence: Callable[[], None],
+        deadline_ns: int | None = None,
+        *,
+        put_acknowledged: bool = False,
+    ) -> int:
         check_fence()
         if deadline_ns is not None:
             self._require_live_pin(deadline_ns)
         started_ns = self._monotonic_ns()
         try:
-            remaining_ms = self._journal._live_allocation_ms(expected)
+            observe = self._journal._complete_put if put_acknowledged else self._journal._live_allocation_ms
+            remaining_ms = observe(expected)
         except ContentUnavailable:
-            raise CiphertextTemporarilyUnavailable("external ciphertext journal is unavailable") from None
+            raise CiphertextTemporarilyUnavailable(
+                "external ciphertext journal is unavailable", may_have_dispatched=True if put_acknowledged else None
+            ) from None
         if remaining_ms is None:
-            raise CiphertextTemporarilyUnavailable("external ciphertext allocation could not be confirmed with a live pin")
+            raise CiphertextTemporarilyUnavailable(
+                "external ciphertext allocation could not be confirmed with a live pin",
+                may_have_dispatched=True if put_acknowledged else None,
+            )
         # Account for the whole journal round trip and the clock's millisecond resolution.
         observed_deadline_ns = started_ns + (remaining_ms - 1) * 1_000_000
         deadline_ns = min(observed_deadline_ns, deadline_ns) if deadline_ns is not None else observed_deadline_ns
@@ -211,7 +228,7 @@ class S3CiphertextStore:
         )
         if reply.status != 200 or reply.version_id is not None:
             raise CiphertextTemporarilyUnavailable("external ciphertext upload did not confirm success", may_have_dispatched=True)
-        self._confirm_live_pin(expected, check_fence, pin_deadline_ns)
+        self._confirm_live_pin(expected, check_fence, pin_deadline_ns, put_acknowledged=True)
         transport_deadline_ns = min(transport_deadline_ns, self._transport_deadline(deadline_ns, clock_ns))
         self._require_before_transport_deadline(transport_deadline_ns)
         return _LOCATOR_VERSION + allocation_id
@@ -225,7 +242,7 @@ class S3CiphertextStore:
         if not isinstance(locator, bytes) or len(locator) != 33 or not locator.startswith(_LOCATOR_VERSION):
             raise ContentBindingMismatch("external ciphertext locator is invalid")
         allocation_id = locator[1:]
-        current = self._lookup(allocation_id, owner=owner)
+        current = self._lookup(allocation_id, owner=owner, published=True)
         if current is None or current.state != "bound":
             raise ContentUnavailable("external ciphertext allocation is unavailable")
         if current.owner != owner:

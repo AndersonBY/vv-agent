@@ -803,7 +803,15 @@ after closing the store and its `SessionDriver`.
 
 New root sessions put authenticated ciphertext in the object store. The
 SQLite transaction commits the ledger, reference links and opaque locators
-together. Managed local workers can drive root sessions. Child admission in
+together. The separate allocation journal records confirmation of the exact
+owned ciphertext PUT after its successful storage reply and before the primary
+can publish a locator. A confirmed allocation can outlive a primary rollback.
+When the upload reply or journal confirmation is unavailable, the primary
+publishes no locator. The journal retains the original allocation for reconciliation.
+The private SQLite allocation journal uses version 5. Version 4 sidecars require
+a fresh development installation. An old bound row carries no PUT confirmation.
+
+Managed local workers can drive root sessions. Child admission in
 this configuration rejects before reserving a child key or uploading child
 ciphertext. Existing inline sessions still read their SQL ciphertext. An
 uncertain upload can leave a journal entry after a primary rollback.
