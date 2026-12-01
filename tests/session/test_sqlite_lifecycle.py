@@ -55,7 +55,7 @@ def test_drive_store_factory_preserves_sqlite_timeouts_worker_and_admission(tmp_
     with SQLiteStore.standalone(str(database), busy_timeout_ms=8000, heartbeat_busy_timeout_ms=125) as store:
         store.install_schema()
         store.configure_worker(
-            level=3,
+            level=2,
             handler_versions=("1", "2", "3"),
             capabilities=("child-admission",),
             all_tenants=True,
@@ -67,7 +67,7 @@ def test_drive_store_factory_preserves_sqlite_timeouts_worker_and_admission(tmp_
             assert drive.heartbeat_busy_timeout_ms == 125
             with drive.heartbeat_store() as heartbeat:
                 assert heartbeat.connection.execute("PRAGMA busy_timeout").fetchone() == (125,)
-            assert drive.worker_supports.max_level == 3
+            assert drive.worker_supports.max_level == 2
             assert drive.worker_supports.handler_versions == ("1", "2", "3")
             assert drive.worker_supports.capabilities == ("child-admission",)
             assert drive._ledger_integrity_mode() == "hash-only"
