@@ -43,6 +43,7 @@ from ._content_publication import (
     PROVIDER_RESULT,
     PROVIDER_USAGE,
     ContentSlot,
+    has_record_content_payload,
     input_record_slots,
     publish_session_created_content,
 )
@@ -50,7 +51,7 @@ from ._content_reader import _LinkValidatedContentStore, _OwnerBoundContentStore
 from ._content_sql import CoreSQLContentStore, _ContentWriteMemo
 from ._content_store import ContentCipher, DurableContentStore
 from ._postgres import CorePostgresContentStore, PostgresStore
-from ._records import SessionSpec
+from ._records import Record, SessionSpec
 from ._sql import SQLSessionTx, _TenantSQLStore
 from ._sqlite import CoreSQLiteContentStore, SQLiteStore
 from ._store import (
@@ -612,14 +613,15 @@ class SessionContentWriter:
     def create_session_key(self):
         return self._durable.create_session_key(self.tenant_id, self.session_id)
 
-    def _lock_existing_session_key(self) -> None:
+    def _lock_existing_session_key(self, *, session_id: str | None = None) -> None:
         """Take the content publication lock without reading or unwrapping the key."""
         self.tx._active()
+        session_id = self.session_id if session_id is None else session_id
         backend = self._durable._backend
-        if backend.lock_clause:
+        if backend.lock_clause and (self.tenant_id, session_id) not in self._write_memo.session_keys:
             backend.fetchone(
                 f"SELECT 1 FROM sk_session_key WHERE tenant_id={{p}} AND session_id={{p}}{backend.lock_clause}",
-                (self.tenant_id, self.session_id),
+                (self.tenant_id, session_id),
             )
 
     def command_digest(
@@ -758,6 +760,9 @@ class SessionContentWriter:
         principal = Principal.from_dict(spec.principal)
         if principal.tenant_id != self.tenant_id:
             raise ValueError("session principal must use the content writer tenant")
+        if spec.parent_session_id is not None:
+            # Child creation locks the parent row before the parent ledger can publish.
+            self._lock_existing_session_key(session_id=spec.parent_session_id)
         if spec.attributes is None:
             if deferred_backend is not None:
                 raise ValueError("new session attributes require content publication")
@@ -846,11 +851,19 @@ class _ContentSessionTxAdapter:
         lease: Lease,
         expected_seq: int,
         commit_id: str,
-        records,
+        records: tuple[Record, ...],
         consume_input_ids: tuple[str, ...] = (),
         expected_inbox_seq: int | None = None,
         expected_head: SessionHead | tuple[int, str] | None = None,
     ) -> CommitReceipt:
+        tenant_id = self._tx.store.tenant_id
+        if (
+            self._tx.store.lock_clause
+            and (tenant_id, session_id) not in self._write_memo.session_keys
+            and any(has_record_content_payload(record.kind, record._payload) for record in records)
+        ):
+            # Retained refs also need the key when linked after append assigns sequences.
+            self.content_writer(tenant_id=tenant_id, session_id=session_id)._lock_existing_session_key()
         return self._tx.append(
             session_id,
             lease=lease,

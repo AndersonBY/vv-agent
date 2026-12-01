@@ -147,6 +147,52 @@ def test_turn_start_leaves_session_unlocked_while_waiting_for_content_key(store,
         server.kernel.close()
 
 
+@pytest.mark.postgres
+def test_ledger_relink_leaves_session_unlocked_while_waiting_for_content_key(store, database, tmp_path, monkeypatch):
+    provider = ScriptedModelProvider.new("test", "base", [LLMResponse("done")])
+    host = DefaultAppServerHost(agent=Agent("test", "Be precise."), run_config=RunConfig(model_provider=provider))
+    set_write_level(store, 2)
+    server = server_for(store, host, tmp_path / "ledger-relink-keys.sqlite3")
+    try:
+        send(server, "create", "thread/start", {"inputId": "source"})
+        run_turn(server, "source", "initial")
+        worker = server.kernel._worker
+        scan = worker._periodic_scan
+        allow_scan = Event()
+        monkeypatch.setattr(worker, "_periodic_scan", lambda db: scan(db) if allow_scan.is_set() else None)
+        send(
+            server,
+            "clear",
+            "thread/model/select",
+            {"threadId": "source", "inputId": "clear", "selection": None},
+        )
+        with open_store(database) as ingress, open_store(database) as observer, ingress.atomic():
+            scope = (ingress.tenant_id, "source")
+            ingress._one("SELECT 1 FROM sk_session_key WHERE tenant_id=%s AND session_id=%s FOR UPDATE", scope)
+            (ingress_pid,) = ingress._one("SELECT pg_backend_pid()")
+            allow_scan.set()
+            worker.wake("source")
+            deadline = monotonic() + 5
+            while not observer._one(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname=current_database() "
+                "AND query LIKE '%%sk_session_key%%' AND %s=ANY(pg_blocking_pids(pid)))",
+                (ingress_pid,),
+            )[0]:
+                assert monotonic() < deadline, "ledger did not wait for the ingress key lock"
+                sleep(0.01)
+            # Ingress must be able to lock the session while the ledger waits for its key.
+            ingress._one("SELECT 1 FROM sk_session WHERE tenant_id=%s AND session_id=%s FOR NO KEY UPDATE NOWAIT", scope)
+        server.run_adapter.join()
+        state, records, _ = store.read_state("source")
+        assert state.applied_inputs["clear"]._payload["disposition"] == "applied"
+        (clear,) = (row for row in records if row.record.record_id == state.applied_inputs["clear"].record_id)
+        assert hydrate_record_payload(clear, hydration_for_session_store(store, "source"))["input"]["payload"] == {
+            "selection": None
+        }
+    finally:
+        server.kernel.close()
+
+
 def test_selected_model_settings_limits_and_clear_are_frozen_default(store, tmp_path, monkeypatch):
     calls = []
     base = ScriptedModelProvider.from_callback("test", "base", lambda r: calls.append(r) or LLMResponse("base"))

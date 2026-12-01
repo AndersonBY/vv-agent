@@ -297,7 +297,10 @@ thread while entering, holding or releasing either latch raises RuntimeError.
 Owner, epoch, both lease expiry checks, head and inbox checks remain in force.
 PostgreSQL uses `FOR NO KEY UPDATE` because session keys never change; it
 serializes writers while allowing child foreign-key checks to retain their
-parent references. For callback requirements and transaction timing logs, see
+parent references. Transactions that publish or link content lock the session's
+content key before the session row, including when a ledger record links an
+already retained reference or a child creation locks its parent row. For
+callback requirements and transaction timing logs, see
 [transaction callbacks](host-integration.md#transaction-callbacks).
 
 External calls run on daemon threads, so the driver can close a cancellation
