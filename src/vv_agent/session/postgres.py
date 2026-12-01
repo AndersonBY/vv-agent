@@ -293,6 +293,8 @@ class PostgresStore(CorePostgresStore, SQLStore):
         check_fence: Callable[[], None],
     ) -> tuple[str, str]:
         """Authenticate the object and provider evidence under the caller's exclusive restore fence."""
+        if not callable(getattr(verifier, "verify", None)):
+            raise ContentUnavailable("restore objects require a ledger verifier")
         storage = objects.objects
         if not isinstance(storage, S3CiphertextStore) or storage._issuer is None:
             raise ContentUnavailable("restore objects require a policy-managed S3 allocation issuer")
@@ -313,6 +315,7 @@ class PostgresStore(CorePostgresStore, SQLStore):
         expected = {_LOCATOR_VERSION + entry.allocation_id: entry.owner for entry in allocations}
         with cls._restore_snapshot(connection, objects) as store:
             erasures = {}
+            scope_roots = {}
             for (session_id,) in store._rows("SELECT session_id FROM sk_tombstone WHERE tenant_id=%s", (tenant_id,)):
                 tombstone = store._tombstone(session_id)
                 if tombstone is None:
@@ -320,9 +323,10 @@ class PostgresStore(CorePostgresStore, SQLStore):
                 tombstone.verify(
                     SessionHead(tenant_id, session_id, tombstone.final_seq, tombstone.chain_digest, tombstone.key_id),
                     verifier,
-                    scope_root_session_id=session_id,
                 )
                 erasures[session_id] = _erasure_id(session_id, tombstone.signature)
+                scope_roots[session_id] = tombstone.scope_root_session_id
+            retained = dict(store._rows("SELECT session_id,parent_session_id FROM sk_session WHERE tenant_id=%s", (tenant_id,)))
             sql_keys = store._rows(
                 "SELECT session_id,key_id,provider_id,state FROM sk_session_key WHERE tenant_id=%s",
                 (tenant_id,),
@@ -343,11 +347,18 @@ class PostgresStore(CorePostgresStore, SQLStore):
             allocations, tenant_id=tenant_id, erasures=erasures, deadline_ns=call_deadline
         )
         provider_receipts: dict[str, tuple[_ExactKeyIntent, str | None]] = {}
-        for session_id, (key_id, receipt) in receipts.items():
+        parents = {}
+        for session_id, (key_id, receipt, child_admission) in receipts.items():
             if not key_id.startswith(objects._key_prefix()) or key_id in provider_receipts:
                 raise ContentUnavailable("restore erasure receipt has an inconsistent exact key")
-            intent = _ExactKeyIntent(key_id, objects.provider_instance_id, tenant_id, session_id, session_id, "session/create")
+            parent_id, admission_id = child_admission or (session_id, "session/create")
+            parent = parent_id if child_admission is not None else None
+            if session_id in retained and retained[session_id] != parent:
+                raise ContentUnavailable("restore child erasure receipt does not match the retained parent")
+            parents[session_id] = parent
+            intent = _ExactKeyIntent(key_id, objects.provider_instance_id, tenant_id, session_id, parent_id, admission_id)
             provider_receipts[key_id] = (intent, receipt)
+        cls._verify_restore_erasure_scopes(scope_roots, parents, retained)
 
         live_keys = set()
         for entry in snapshot.key_intents:
@@ -425,6 +436,23 @@ class PostgresStore(CorePostgresStore, SQLStore):
             ]
         )
         return objects_digest, provider_digest
+
+    @staticmethod
+    def _verify_restore_erasure_scopes(
+        scope_roots: dict[str, str], parents: dict[str, str | None], retained: dict[str, str | None]
+    ) -> None:
+        for session_id, root in scope_roots.items():
+            if scope_roots.get(root) != root:
+                raise ContentUnavailable("restore erasure scope is missing its signed root tombstone")
+            current: str | None = session_id
+            seen: set[str] = set()
+            while current is not None and current in parents:
+                if current in seen:
+                    raise ContentUnavailable("restore child erasure ancestry contains a cycle")
+                seen.add(current)
+                current = parents[current]
+            if root not in seen or (current is not None and current not in retained):
+                raise ContentUnavailable("restore erasure scope is missing its exact child ancestry")
 
     def _restore_key_admissions(self, sessions: set[str]) -> dict[str, tuple[str, str]]:
         """Derive each live exact-key owner from authenticated creation and parent membership."""

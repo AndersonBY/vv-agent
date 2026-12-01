@@ -1,4 +1,5 @@
 import secrets
+import sqlite3
 from contextlib import closing
 from dataclasses import replace
 from time import monotonic_ns
@@ -8,7 +9,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from vv_agent import Agent, RunConfig
 from vv_agent.kernel._budget_values import RunBudgetLimits
-from vv_agent.kernel._content import ContentRef, ContentUnavailable, _ExactKeyIntent
+from vv_agent.kernel._content import ContentRef, ContentUnavailable, Principal, _ExactKeyIntent
 from vv_agent.kernel._content_publication import (
     link_declared_record_content,
     publish_record_content,
@@ -18,6 +19,7 @@ from vv_agent.kernel._content_runtime import SessionContentWriter, _ContentSessi
 from vv_agent.kernel._external_content import _child_admission_id, _PostgresObjectContent
 from vv_agent.model import ScriptedModelProvider
 from vv_agent.session._postgres_allocation_journal import _restore_journal_snapshot
+from vv_agent.session._sqlite_allocation_issuer import _erasure_id
 from vv_agent.session.content_runtime import SESSION_WORKSPACE
 from vv_agent.session.content_store import LocalKeyProvider
 from vv_agent.session.ledger import Ed25519LedgerSigner, Ed25519LedgerVerifier
@@ -246,3 +248,114 @@ def test_registered_postgres_restore_verifies_the_signed_child_object_owner(obje
                 reopened.configure_input_admission(verifier)
                 assert reopened.verify_ledger("child", expected_head=child_head) == child_head
                 assert driver.read_record_content("child", 1, workspace, slot=SESSION_WORKSPACE) == "/child"
+
+
+@pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
+def test_registered_postgres_restore_proves_child_ownership_after_subtree_purge(
+    object_primary, publication_authority, monkeypatch
+):
+    import psycopg
+
+    owner, dsn, _, provider, objects, _, inspector, bucket = object_primary
+    journal = objects.journal._key_retirement_journal
+    issuer = objects.objects._issuer
+    assert journal is not None and issuer is not None
+    signing_key = Ed25519PrivateKey.generate()
+    signer = Ed25519LedgerSigner("child-fixture", signing_key)
+    verifier = Ed25519LedgerVerifier({"child-fixture": signing_key.public_key()})
+    child_owner = None
+
+    def isolated_host():
+        # This fixture holds all backing services and keeps the purge and restore sequential.
+        pass
+
+    with (
+        PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store,
+        closing(SessionDriver(store=store)) as driver,
+    ):
+        store.configure_input_admission(signer)
+        admission_id = _seed_signed_child(driver, monkeypatch)
+        parent_creation = store.read("parent", limit=1).records[0].record
+        actor = Principal.from_dict(parent_creation.payload["principal"])
+        assert store.begin_purge("parent", actor, bound_signer=signer.bind_key(), verifier=verifier, allow_unsigned=False) == (
+            "child",
+            "parent",
+        )
+        # Build the terminal backing state using the real provider, journal and issuer.
+        # Registered production subtree purge remains gated.
+        for session_id in ("child", "parent"):
+            (key,) = journal.scoped_key_intents(TENANT, (session_id,))
+            if session_id == "child":
+                child_owner = ("parent", admission_id)
+                assert (key.intent.admission_root_id, key.intent.admission_id) == child_owner
+            with provider._try_exact_key_state():
+                retired = objects._retire(provider, key, journal=journal, check_fence=isolated_host)
+                assert retired.evidence_id is not None
+                assert provider._verify_exact_retirement(key.intent) == retired.evidence_id
+            allocations = journal.scoped_allocations(TENANT, (session_id,))
+            assert allocations
+            deadline_ns = monotonic_ns() + 20_000_000_000
+            assert not issuer.require_retired_inventory(TENANT, session_id, allocations, deadline_ns=deadline_ns)
+            for allocation in allocations:
+                claim = journal.claim_bound(allocation)
+                assert claim is not None
+                issuer.erase_retired_object(allocation.allocation_id, deadline_ns=deadline_ns)
+                journal.confirm_bound_delete(claim)
+            tombstone = store._tombstone(session_id)
+            assert tombstone is not None
+            operation = _erasure_id(session_id, tombstone.signature)
+            issuer.record_erasure(
+                TENANT,
+                session_id,
+                operation,
+                key_id=key.intent.key_id,
+                evidence_id=retired.evidence_id,
+                child_admission=child_owner if session_id == "child" else None,
+            )
+            journal.release_confirmed_scope(key.intent, retired.evidence_id, journal.scoped_allocations(TENANT, (session_id,)))
+            issuer.release_erased_owners(TENANT, session_id, operation)
+        assert store.complete_purge("parent") == ("child", "parent")
+        assert not store._rows("SELECT session_id FROM sk_session")
+        assert not store._rows("SELECT session_id FROM sk_session_key")
+        assert not journal.scoped_key_intents(TENANT, ("child", "parent"))
+        assert not inspector.list_objects_v2(Bucket=bucket).get("Contents")
+
+    with (
+        psycopg.connect(dsn, autocommit=True) as tenant,
+        psycopg.connect(publication_authority["journal_dsn"], autocommit=True) as journal_admin,
+        closing(sqlite3.connect(publication_authority["issuer_path"])) as receipts,
+    ):
+
+        def collect():
+            return owner._s3_reopen_evidence(
+                tenant,
+                journal_admin,
+                objects=objects,
+                key_provider=provider,
+                verifier=verifier,
+                deadline_ns=monotonic_ns() + 20_000_000_000,
+                check_fence=isolated_host,
+            )
+
+        original = collect()
+        (receipt,) = receipts.execute("SELECT * FROM scoped_child_erasure").fetchall()
+        assert receipt[1:] == child_owner
+        with receipts:
+            receipts.execute("DELETE FROM scoped_child_erasure")
+        with pytest.raises(ContentUnavailable, match="missing its exact child ancestry"):
+            collect()
+        with receipts:
+            receipts.execute("INSERT INTO scoped_child_erasure VALUES (?,?,?)", (*receipt[:2], _child_admission_id("unrelated")))
+        with pytest.raises(ContentUnavailable, match="exact key owner or retirement receipt does not match"):
+            collect()
+        with receipts:
+            receipts.execute("UPDATE scoped_child_erasure SET admission_id=?", (admission_id,))
+        assert collect() == original
+
+
+def test_restore_erasure_scope_validates_a_directly_purged_child_and_rejects_cycles():
+    PostgresStore._verify_restore_erasure_scopes({"child": "child"}, {"child": "parent"}, {"parent": None})
+    with pytest.raises(ContentUnavailable, match="ancestry contains a cycle"):
+        PostgresStore._verify_restore_erasure_scopes(
+            {"child": "child", "parent": "parent"}, {"child": "parent", "parent": "child"}, {}
+        )

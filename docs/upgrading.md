@@ -159,6 +159,11 @@ session live. Busy sessions and keys are retried in later sweeps. After a
 signed fence commits, retry with the same Principal to complete its tombstone
 and any pending PostgreSQL generation settlement.
 
+The PostgreSQL S3 restore verifier expects the independent allocation issuer
+to retain the exact parent and signed admission plan of an erased child after
+its primary and journal rows are removed. It verifies that ownership against
+the key provider's retirement evidence and the signed deletion scope.
+
 On PostgreSQL with registered S3 content, App Server can create level-one
 root threads, submit an ordinary `turn/start` and fork an ended context using
 the generation-fenced root publication path. An accepted input is tied to its
