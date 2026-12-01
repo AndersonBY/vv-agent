@@ -4,17 +4,23 @@ import multiprocessing
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
+from threading import Event
 
 import pytest
+from support.interactions import target_of
 
+from vv_agent.interaction import InteractionAnswer
 from vv_agent.kernel._child_store import completion_input
 from vv_agent.kernel._content_publication import link_declared_input_content
-from vv_agent.session import children
+from vv_agent.kernel._sql import SQLSessionTx
+from vv_agent.session import children, tool_result_read
 from vv_agent.session.content_runtime import SessionContentWriter
+from vv_agent.session.interactions import InteractionError
 from vv_agent.session.kernel import drive, read_state
 from vv_agent.session.projection import SessionHydration, hydrate_records
 from vv_agent.session.records import InboxItem
 from vv_agent.session.store import Conflict
+from vv_agent.session.surfaces import SessionDriver
 from vv_agent.tools.function import function_tool
 from vv_agent.types import LLMResponse, ToolCall
 
@@ -131,6 +137,81 @@ def test_blocking_child_success(store, database):
     assert hydrated_applied.record.payload["input"]["payload"]["result"] == "child done"
     assert hydrated_result.record.payload["result"]["content"] == "child done"
     assert not rt.llm.steps
+
+
+@pytest.mark.postgres
+def test_stale_child_answer_and_delivery_lock_child_before_parent(store, database, monkeypatch):
+    rt, _, handle = parked(store, database)
+    child_id = handle["session_id"]
+    wait_rt = fixture_runtime(
+        store,
+        database,
+        child_id,
+        [LLMResponse("", [ToolCall("ask", "ask_user", {"question": "Child question"})])],
+    )
+    assert drive(store, child_id, runtime=wait_rt)
+
+    owner = SessionDriver(store=store)
+    target = target_of(next(wait["interaction"] for sid, _, wait in owner.waits("s") if sid == child_id))
+    captured = Event()
+    release_answer = Event()
+    delivery_waiting = Event()
+    release_delivery = Event()
+    answer_locking_child = Event()
+    original_validate = tool_result_read.validate_child_graph
+    original_lock_session = SQLSessionTx.lock_session
+
+    def gated_validate(*args, **kwargs):
+        result = original_validate(*args, **kwargs)
+        if kwargs.get("active"):
+            captured.set()
+            assert release_answer.wait(10)
+        return result
+
+    def tracked_lock_session(tx, session_id):
+        if release_answer.is_set() and session_id == child_id:
+            answer_locking_child.set()
+        original_lock_session(tx, session_id)
+
+    def pause_delivery(point):
+        if point == "before_parent_inbox":
+            delivery_waiting.set()
+            assert release_delivery.wait(10)
+
+    def deliver():
+        with open_store(database) as raw_delivery:
+            delivery = wrap_fixture_store(raw_delivery)
+            with delivery.atomic() as tx:
+                return children.child_delivery(delivery, tx, child_id, hook=pause_delivery)
+
+    monkeypatch.setattr(tool_result_read, "validate_child_graph", gated_validate)
+    monkeypatch.setattr(SQLSessionTx, "lock_session", tracked_lock_session)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            answer_future = pool.submit(owner.answer, "s", rt, target, InteractionAnswer("text", text="late"), "late-answer")
+            try:
+                assert captured.wait(10)
+                push_fixture_input(
+                    store,
+                    child_id,
+                    item("cancel", "control", action="cancel", target_turn_id=target.turn_id, generation=target.generation),
+                )
+                assert drive(store, child_id, runtime=fixture_runtime(store, database, child_id, []))
+                delivery_future = pool.submit(deliver)
+                assert delivery_waiting.wait(10)
+                release_answer.set()
+                assert answer_locking_child.wait(10)
+            finally:
+                release_answer.set()
+                release_delivery.set()
+            assert delivery_future.result(timeout=10) > 0
+            with pytest.raises(InteractionError, match="stale_interaction"):
+                answer_future.result(timeout=10)
+    finally:
+        owner.close()
+
+    assert store.read_input(child_id, "late-answer") is None
+    assert delivered(store) == 0
 
 
 def delivery_worker(database, pipe, point):

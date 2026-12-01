@@ -3191,7 +3191,9 @@ class SessionDriver:
         with self.store.atomic() as tx:
             self._input_admission_writer(tx, target.session_id)
             # Prepare outside row locks; recheck the captured heads before mutation.
-            for identity in [sid, *chain]:
+            # Child delivery locks from the child toward its parent. Keep this
+            # freshness check on the same order while retaining every row lock.
+            for identity in reversed([sid, *chain]):
                 tx.lock_session(identity)
                 if self.store.lease_status(identity)[0] != captured[identity][1][-1].seq:
                     raise InteractionError("stale_interaction")
