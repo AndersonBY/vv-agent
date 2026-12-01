@@ -8,7 +8,7 @@ import os
 import secrets
 import sqlite3
 import stat
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import astuple
 from pathlib import Path
@@ -282,11 +282,13 @@ class SQLiteAllocationJournal:
         with self._transaction() as connection:
             return self._remaining_pin_ms(connection, expected)
 
-    def _complete_put(self, expected: Allocation) -> int | None:
+    def _complete_put(self, expected: Allocation, *, check_deadline: Callable[[], None] | None = None) -> int | None:
         """Persist the provider's one-shot PUT acknowledgment for this exact live binding."""
         _require_id(expected.allocation_id)
         if expected.state != "bound" or expected.owner is None or expected.put_confirmed:
             return None
+        if check_deadline is not None:
+            check_deadline()
         with self._transaction(write=True) as connection:
             remaining_ms = self._remaining_pin_ms(connection, expected)
             if remaining_ms is None or not self._owner_key_live(connection, expected.owner):
