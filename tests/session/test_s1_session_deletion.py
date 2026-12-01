@@ -8,6 +8,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
+from hashlib import sha256
+from multiprocessing import get_context
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -18,6 +20,9 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from support.s1_fixture_values import create_fixture_session, push_fixture_input, wrap_fixture_store
 
+from vv_agent import Agent, RunConfig, ScriptedModelProvider
+from vv_agent.app_server import AppServer, ChannelTransport, DefaultAppServerHost
+from vv_agent.app_server.protocol.errors import AppServerErrorCode
 from vv_agent.kernel._content import (
     Classification,
     ContentLabels,
@@ -36,6 +41,8 @@ from vv_agent.kernel._records import InboxItem, SessionSpec
 from vv_agent.kernel._sql import LedgerIntegrityError, SessionNotLive, SQLStore
 from vv_agent.kernel._sqlite import SCHEMA_TABLES as SQLITE_SCHEMA_TABLES
 from vv_agent.kernel._store import Conflict, SessionStore
+from vv_agent.memory import MemoryManager
+from vv_agent.session._fork_retention import fork_source_fence
 from vv_agent.session.content_runtime import SessionContentWriter, durable_content_store
 from vv_agent.session.content_store import LocalKeyProvider
 from vv_agent.session.deletion import (
@@ -46,12 +53,15 @@ from vv_agent.session.deletion import (
     SessionDeletionStore,
 )
 from vv_agent.session.memory import save_projection, session_memory
+from vv_agent.session.records import digest
 from vv_agent.session.sqlite import SQLiteContentStore, SQLiteStore
+from vv_agent.workspace.local import LocalWorkspaceBackend
 
 from .conftest import open_store
 from .helpers import acquire_fixture_lease
 from .helpers import append_fixture_records as _append_fixture_records
 from .helpers import record as _record
+from .test_app_server_fork import request, send
 
 TENANT = "tenant-a"
 MASTER_KEY = b"d" * 32
@@ -235,7 +245,7 @@ def test_retention_pages_keep_activity_references_and_tenant_boundary(retention_
             store,
             sid,
             attributes={"app_server": {}} if sid == "05-fork" else None,
-            consumers=("events",) if sid in {"01-expired", "02-unacked"} else (),
+            consumers=("events",) if sid in {"01-expired", "02-unacked", "05-fork"} else (),
             subject_id="retention-service",
         )
     create_fixture_session(
@@ -294,6 +304,169 @@ def test_retention_pages_keep_activity_references_and_tenant_boundary(retention_
         ("01-expired",)
     ]
     assert other_store.read("01-expired").records
+
+
+class _ForkInterrupted(BaseException):
+    pass
+
+
+@pytest.mark.persistent_store
+@pytest.mark.parametrize("outcome", ["published", "cancelled", "pinned-connection-lost"])
+def test_retention_coordinates_with_an_app_server_fork(retention_store, database, key_provider, tmp_path, monkeypatch, outcome):
+    if outcome == "pinned-connection-lost" and not isinstance(database, str):
+        pytest.skip("only a PostgreSQL fence has a separately terminable server connection")
+    store = retention_store
+    source_backend = LocalWorkspaceBackend(tmp_path / "source")
+    target_backend = LocalWorkspaceBackend(tmp_path / "target")
+    artifact_path = ".vv-agent/artifacts/expired-source/retained.txt"
+    artifact_bytes = b"retained fork evidence"
+    source_backend.write_text_exclusive(artifact_path, artifact_bytes.decode())
+    host = DefaultAppServerHost(
+        agent=Agent("fixture", "Be precise."),
+        run_config=RunConfig(
+            model_provider=ScriptedModelProvider.from_steps("test", "m", []),
+            workspace_backend=source_backend,
+        ),
+    )
+    source = "expired-source"
+    params = {"threadId": source, "forkId": "copy"}
+    destination = "fork/" + digest([source, "copy"])
+    server = AppServer(
+        store=store,
+        host=host,
+        content_key_provider=key_provider,
+        transport=ChannelTransport(connection_id="test", outbound_capacity=1000),
+    )
+    read_started = Event()
+    release_read = Event()
+    preparation_started = Event()
+    release_preparation = Event()
+    try:
+        send(server, "init", "initialize", {"clientInfo": {"name": "test"}})
+        assert send(server, "create", "thread/start", {"inputId": source})["threadId"] == source
+        actor = Principal.from_dict(store.read(source, limit=1).records[0].record.payload["principal"])
+        _age_retention_sessions(store)
+        with open_store(database, allow_unsigned=False) as independent:
+            independent.configure_input_admission(store._input_admission_policy()[2])
+            sweeper = wrap_fixture_store(independent.for_tenant(TENANT), key_provider)
+            deletion = SessionDeletionStore(sweeper, durable_content_store(sweeper))
+            sweep = partial(deletion.forget_expired_sessions, TENANT, retention_days=1, actor=actor, authorize=lambda *_: True)
+            assert sweep() == ((), None)  # A normal App Server root with unacknowledged consumers is retained.
+            with sweeper.atomic() as tx:
+                for consumer in ("events", "app_server", "traces"):
+                    batch = tx.consumer_batch(source, consumer)
+                    assert batch is not None
+                    tx.ack(batch)
+
+            original = server.kernel.store.read
+
+            def pause_before_first_source_read(session_id, *args, **kwargs):
+                if session_id == source and not read_started.is_set():
+                    read_started.set()
+                    assert release_read.wait(10)
+                return original(session_id, *args, **kwargs)
+
+            build_run_config = host.build_run_config
+
+            def pause_artifact_setup(req):
+                config = build_run_config(req)
+                if req.thread_id != destination:
+                    return config
+                preparation_started.set()
+                assert release_preparation.wait(10)
+                if outcome == "cancelled":
+                    raise _ForkInterrupted()
+                return replace(config, workspace_backend=target_backend)
+
+            evidence = {"path": artifact_path, "size_bytes": len(artifact_bytes), "sha256": sha256(artifact_bytes).hexdigest()}
+            monkeypatch.setattr(server.kernel.store, "read", pause_before_first_source_read)
+            monkeypatch.setattr(host, "build_run_config", pause_artifact_setup)
+            monkeypatch.setattr(MemoryManager, "compaction_evidence", lambda *_: {"artifacts": [{"artifact_ref": evidence}]})
+            with ThreadPoolExecutor(max_workers=1) as workers:
+                fork = workers.submit(server.run_adapter.fork_thread, params)
+                try:
+                    assert read_started.wait(10)
+                    assert sweep() == ((), None)
+                    release_read.set()
+                    assert preparation_started.wait(10)
+                    with sweeper.atomic():
+                        lock = " FOR NO KEY UPDATE NOWAIT" if isinstance(database, str) else ""
+                        assert sweeper._one(
+                            "SELECT lease_owner FROM sk_session WHERE tenant_id=%s AND session_id=%s" + lock,
+                            (TENANT, source),
+                        ) == (None,)
+                    assert sweep() == ((), None)
+                    assert sweeper.read(source, limit=1).records
+                    if outcome == "pinned-connection-lost":
+                        assert sweeper._rows(
+                            "SELECT pg_terminate_backend(pid, 5000) FROM pg_catalog.pg_locks "
+                            "WHERE locktype='advisory' AND mode='ShareLock' AND granted "
+                            "AND database=(SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database())"
+                        ) == [(True,)]
+                finally:
+                    release_read.set()
+                    release_preparation.set()
+                if outcome == "cancelled":
+                    with pytest.raises(_ForkInterrupted):
+                        fork.result(10)
+                elif outcome == "pinned-connection-lost":
+                    with pytest.raises(Conflict, match="fork source fence is no longer held"):
+                        fork.result(10)
+                else:
+                    assert fork.result(10)["threadId"] == destination
+
+            receipts, after = sweep()
+            assert after is None and [receipt.session_ids for receipt in receipts] == [(source,)]
+            assert (
+                request(server, "new-fork", "thread/fork", params | {"forkId": "new"})["error"]["code"]
+                == AppServerErrorCode.THREAD_NOT_FOUND
+            )
+            if outcome == "published":
+                assert send(server, "replay", "thread/fork", params)["replayed"] is True
+                assert server.run_adapter.read_context(destination)["lineage"]["sourceThreadId"] == source
+                assert target_backend.read_bytes(artifact_path) == artifact_bytes
+            else:
+                assert (
+                    sweeper._rows("SELECT session_id FROM sk_session WHERE tenant_id=%s AND session_id=%s", (TENANT, destination))
+                    == []
+                )
+    finally:
+        release_read.set()
+        release_preparation.set()
+        server.kernel.close()
+
+
+def _hold_sqlite_fork_source(path: str, acquired, stopped) -> None:
+    with SQLiteStore.standalone(path) as store, fork_source_fence(store.for_tenant(TENANT), "process-source"):
+        acquired.set()
+        stopped.wait(20)
+
+
+@pytest.mark.sqlite_file
+def test_sqlite_retention_recovers_when_the_preparing_process_exits(retention_store, database):
+    store = retention_store
+    create_fixture_session(store, "process-source", consumers=())
+    actor = Principal.from_dict(store.read("process-source", limit=1).records[0].record.payload["principal"])
+    _age_retention_sessions(store)
+    deletion = SessionDeletionStore(store, durable_content_store(store))
+    sweep = partial(deletion.forget_expired_sessions, TENANT, retention_days=1, actor=actor, authorize=lambda *_: True)
+    spawn = get_context("spawn")
+    acquired = spawn.Event()
+    stopped = spawn.Event()
+    child = spawn.Process(target=_hold_sqlite_fork_source, args=(str(database), acquired, stopped))
+    child.start()
+    try:
+        assert acquired.wait(10)
+        assert sweep() == ((), None)
+    finally:
+        child.terminate()
+        child.join(10)
+        if child.is_alive():
+            child.kill()
+            child.join(10)
+    assert not child.is_alive()
+    receipts, after = sweep()
+    assert after is None and [receipt.session_ids for receipt in receipts] == [("process-source",)]
 
 
 @pytest.mark.persistent_store

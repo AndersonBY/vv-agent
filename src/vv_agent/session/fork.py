@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import replace
 from hashlib import sha256
@@ -11,9 +12,11 @@ from vv_agent.app_server.host import AgentResolutionRequest, RunConfigResolution
 from vv_agent.app_server.protocol.identity import client_id
 from vv_agent.kernel._content import ContentRef, ContentUnavailable
 from vv_agent.kernel._requirements import SessionRequirements, model_capability_tags
+from vv_agent.kernel._sql import SessionNotLive
 from vv_agent.memory.manager import MemoryManager
 from vv_agent.workspace.streaming import scan_text
 
+from ._fork_retention import fork_source_fence
 from .compaction import memory_settings
 from .content_runtime import SESSION_ATTRIBUTES, SESSION_PRINCIPAL_ATTRIBUTES, SESSION_WORKSPACE
 from .context_view import context_messages, project_view
@@ -100,16 +103,23 @@ def _destination_principal(
     return dict(payload) | {"attributes": attributes_ref.to_dict()}
 
 
-def fork_thread(kernel, host, params, principal: PrincipalInput | None = None):
+def fork_thread(kernel, host, params, principal: PrincipalInput | None = None, *, source_fence: Callable[[], None] | None = None):
     source = params["threadId"]
     sid = "fork/" + digest([source, params["forkId"]])
     previous = _replay(kernel, sid, params)
     if previous is not None:
         return previous
+    if source_fence is not None:
+        return _fork_from_source(kernel, host, params, principal, sid, source, source_fence)
+    with fork_source_fence(kernel.store, source) as fence:
+        return _fork_from_source(kernel, host, params, principal, sid, source, fence)
+
+
+def _fork_from_source(kernel, host, params, principal, sid, source, source_fence):
     try:
         page = kernel.store.read(source)
     except Conflict as exc:
-        if str(exc) == "session or cursor not found":
+        if isinstance(exc, SessionNotLive) or str(exc) == "session or cursor not found":
             raise KeyError(source) from exc
         raise
     records = page.records
@@ -278,6 +288,8 @@ def fork_thread(kernel, host, params, principal: PrincipalInput | None = None):
                 destination_spec,
                 consumers=("events", "app_server", "traces"),
             )
+            if source_fence is not None:
+                source_fence()
     except Conflict:
         previous = _replay(kernel, sid, params)
         if previous is None:
