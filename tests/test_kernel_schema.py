@@ -144,7 +144,7 @@ def test_record_schemas_and_checks_have_one_owner():
     assert _record_schema.INPUT_PAYLOADS["provider_evidence"]["properties"]["handle"] is _record_schema.PROVIDER_HANDLE
 
 
-def test_contract_41_logical_schema_has_closed_s1_shapes():
+def test_logical_schema_has_closed_s1_shapes():
     assert set(_record_schema.RECORD_SCHEMA["properties"]) == {
         "schema_version",
         "feature_level",
@@ -198,7 +198,9 @@ def test_contract_41_logical_schema_has_closed_s1_shapes():
         _record_schema.RECORD_SCHEMA,
         _record_schema.RECORD_SCHEMA_LEVEL_2,
         _record_schema.RECORD_SCHEMA_LEVEL_3,
+        _record_schema.RECORD_SCHEMA_LEVEL_4,
     ]
+    assert _record_schema.RECORD_SCHEMA_LEVEL_4["properties"]["kind"] == {"type": "string", "enum": ["context_compacted"]}
     assert _record_schema.RECORD_SCHEMA_LEVEL_2["properties"]["kind"] == {"type": "string", "enum": ["session_created"]}
     assert _record_schema.RECORD_SCHEMA_LEVEL_3["properties"]["kind"] == {
         "type": "string",
