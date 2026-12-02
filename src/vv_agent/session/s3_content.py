@@ -258,7 +258,9 @@ class S3CiphertextStore:
         try:
             if issuer is not None and issuer.policy_managed and isinstance(self._journal, SQLiteAllocationJournal):
                 issuer.recover_open_confirmation(self._journal, deadline_ns=transport_deadline_ns)
-            allocation_id = secrets.token_bytes(32) if issuer is None else issuer.issue(deadline_ns=transport_deadline_ns)
+            allocation_id = (
+                secrets.token_bytes(32) if issuer is None else issuer.issue(deadline_ns=transport_deadline_ns, owner=owner)
+            )
         except ContentUnavailable:
             raise CiphertextTemporarilyUnavailable("external ciphertext address issuer is unavailable") from None
         marker = secrets.token_bytes(_MARKER_BYTES)

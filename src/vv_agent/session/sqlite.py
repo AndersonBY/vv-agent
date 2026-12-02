@@ -10,7 +10,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from vv_agent.kernel._allocation_journal import _require_id
-from vv_agent.kernel._content import ContentCleanupUnavailable, ContentUnavailable, KeyProvider
+from vv_agent.kernel._content import ContentBindingMismatch, ContentCleanupUnavailable, ContentUnavailable, KeyProvider
 from vv_agent.kernel._external_content import _SQLiteObjectContent
 from vv_agent.kernel._sql import SQLSessionTx, _TenantSQLStore
 from vv_agent.kernel._sqlite import DDL as DDL
@@ -308,7 +308,7 @@ class SQLiteStore(CoreSQLiteStore, SQLStore):
                 yield store
 
     def collect_unbound_s3_reservations(self, *, limit: int = 8, after: tuple[int, bytes] = (0, b"")) -> tuple[int, bytes] | None:
-        """Visit one bounded page of independently witnessed rollback reservations."""
+        """Visit one bounded page of independently witnessed admission reservations."""
         if type(limit) is not int or not 1 <= limit <= 64:
             raise ValueError("S3 reservation cleanup limit must be between 1 and 64")
         issuer = self._current_issuer
@@ -329,7 +329,7 @@ class SQLiteStore(CoreSQLiteStore, SQLStore):
         return (candidates[-1][0], candidates[-1][1]) if len(candidates) == limit else None
 
     def _collect_rolled_back_s3_admission(self, tenant_id: str, session_id: str) -> bool:
-        """Reclaim one witnessed rolled-back root or child on this registered local primary."""
+        """Reclaim one witnessed unpublished admission on this registered local primary."""
         from vv_agent.kernel._content_runtime import _verify_content_binding, content_runtime_binding_for
 
         issuer = self._current_issuer
@@ -360,6 +360,11 @@ class SQLiteStore(CoreSQLiteStore, SQLStore):
                 or not intent.key_id.startswith(objects._key_prefix())
             ):
                 raise ContentCleanupUnavailable("rolled-back admission conflicts with the current key owner")
+            if proof.before_put and self._rows(
+                "SELECT 1 FROM sk_session_key WHERE key_id=%s UNION ALL SELECT 1 FROM sk_content WHERE key_id=%s LIMIT 1",
+                (intent.key_id, intent.key_id),
+            ):
+                raise ContentCleanupUnavailable("root allocation key is referenced by the current primary")
             keys = journal.scoped_key_intents(tenant_id, (session_id,), owned_only=True)
             allocations = journal.scoped_allocations(tenant_id, (session_id,), owned_only=True)
             if (not keys and (allocations or proof.retirement is None)) or (
@@ -367,6 +372,7 @@ class SQLiteStore(CoreSQLiteStore, SQLStore):
                 and (
                     len(keys) != 1
                     or keys[0].intent != intent
+                    or (proof.before_put and keys[0].pin_until_ms != proof.pin_until_ms)
                     or tuple(item.allocation_id for item in allocations) != proof.allocations
                     or any(
                         item.owner is None or item.owner != objects._owner(intent, item.owner.content_id) for item in allocations
@@ -378,7 +384,11 @@ class SQLiteStore(CoreSQLiteStore, SQLStore):
                 return False
             if keys:
                 pin_cutoff = journal._pin_until_ms(0)
-                if keys[0].pin_until_ms > pin_cutoff or any(item.pin_until_ms > pin_cutoff for item in allocations):
+                if (
+                    keys[0].pin_until_ms > pin_cutoff
+                    or any(item.pin_until_ms > pin_cutoff for item in allocations)
+                    or (proof.before_put and keys[0].state == "reserved")
+                ):
                     return False
 
             clock = self.clock.monotonic_ns
@@ -391,6 +401,12 @@ class SQLiteStore(CoreSQLiteStore, SQLStore):
 
                 try:
                     if keys:
+                        if proof.before_put:
+                            check_fence()
+                            try:
+                                provider._verify_exact_retirement(intent, require_owned=True)
+                            except ContentBindingMismatch:
+                                return False
                         adapter._require_unversioned(adapter._transport_deadline(deadline, clock))
                         adapter._verify_retired_inventory(intent, [], deadline_ns=deadline, clock_ns=clock)
                         retired = objects._retire(provider, keys[0], journal=journal, check_fence=check_fence)

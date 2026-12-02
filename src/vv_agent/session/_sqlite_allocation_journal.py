@@ -200,6 +200,17 @@ class SQLiteAllocationJournal:
         self._bound_file = self._file_identity()
         self._rollback_issuer = issuer
 
+    def has_root_before_put(self, key: KeyIntent) -> bool:
+        issuer, intent = self._rollback_issuer, key.intent
+        if issuer is None:
+            return False
+        proof = issuer.rolled_back_admission(intent.tenant_id, intent.session_id, self._file_identity())
+        if proof is None or not proof.before_put:
+            return False
+        if (proof.intent, proof.pin_until_ms) != (intent, key.pin_until_ms):
+            raise ContentUnavailable("root allocation does not match its exact key evidence")
+        return True
+
     @contextmanager
     def _transaction(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
         body_completed = False

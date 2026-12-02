@@ -119,6 +119,7 @@ class _KeyRetirementJournal(Protocol):
 
 class _SQLiteContentJournal(_ContentJournal, _KeyRetirementJournal, Protocol):
     def finish_key_intent(self, retired: KeyIntent) -> bool: ...
+    def has_root_before_put(self, key: KeyIntent) -> bool: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -397,6 +398,8 @@ class _SQLiteObjectContent(_ObjectContent[_SQLiteContentJournal]):
         key = self._key(tenant_id, session_id, key_id)
         if (key.intent.admission_root_id, key.intent.admission_id) != (session_id, "session/create"):
             raise ContentCleanupUnavailable("external key does not belong to the rolled-back root creation")
+        if self.journal.has_root_before_put(key):
+            return
         retired = self._retire(provider, key, journal=self.journal, check_fence=check_fence)
         self._verify_retired_key(provider, retired)
         check_fence()
