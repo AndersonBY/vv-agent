@@ -554,6 +554,54 @@ def _pending_publication(path):
 
 
 @pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
+@pytest.mark.parametrize("cut", ["before-put", "confirmed-put"])
+def test_registered_postgres_input_recovers_witnessed_rollback(object_primary, publication_authority, cut, monkeypatch):
+    _, dsn, _, provider, objects, _, inspector, bucket = object_primary
+    journal = objects.journal._key_retirement_journal
+    assert journal is not None
+    path = publication_authority["path"]
+    signer = Ed25519LedgerSigner("input-rollback-fixture", Ed25519PrivateKey.generate())
+    item = InboxItem("stable-input", "user", {"content": "retry the original input"})
+    xids, uploaded = [], []
+    with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
+        store.configure_input_admission(signer)
+        with closing(SessionDriver(store=store)) as driver:
+            driver.create("root", "/fixture")
+            retained = set(journal.scoped_allocations(TENANT, ("root",)))
+            append = SQLSessionTx.push
+
+            def interrupt():
+                xids.append(store._transaction_id())
+                assert json.loads(_pending_publication(path)) == ["session/input", "root", item.input_id]
+                raise KeyUnavailable(f"fixture rollback {cut}")
+
+            def cut_after_push(tx, session_id, value):
+                append(tx, session_id, value)
+                uploaded.extend(set(journal.scoped_allocations(TENANT, (session_id,))) - retained)
+                assert uploaded and all(entry.put_confirmed for entry in uploaded)
+                interrupt()
+
+            with monkeypatch.context() as patch:
+                if cut == "before-put":
+                    patch.setattr(provider, "restore_data_key", lambda _: interrupt())
+                else:
+                    patch.setattr(SQLSessionTx, "push", cut_after_push)
+                with pytest.raises(KeyUnavailable, match=f"fixture rollback {cut}"):
+                    driver.push("root", item)
+
+            (xid,) = xids
+            assert store._one("SELECT pg_catalog.pg_xact_status(%s::xid8)", (xid,)) == ("aborted",)
+            assert store.read_input("root", item.input_id) is None
+            assert _pending_publication(path) is None
+            assert set(journal.scoped_allocations(TENANT, ("root",))) == retained
+            assert {row["Key"] for row in inspector.list_objects_v2(Bucket=bucket)["Contents"]} == {
+                objects.objects._key(row.allocation_id) for row in retained
+            }
+            assert not driver.push("root", item).replayed
+            assert driver.push("root", item).replayed
+
+
+@pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
 @pytest.mark.parametrize("cut", ["confirmed-put", "unknown-put", "pin-outlasts-budget"])
 def test_registered_postgres_live_root_append_rollback(object_primary, publication_authority, cut, monkeypatch):
     _, dsn, _, provider, objects, upload, inspector, bucket = object_primary
@@ -1187,6 +1235,83 @@ def test_registered_postgres_live_child_append_rollback(object_primary, publicat
                 assert json.loads(_pending_publication(path)) == ["session/append", sid, str(lease.epoch), str(prefix[-1].seq)]
 
 
+@pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
+def test_registered_postgres_child_delivery_recovers_witnessed_rollback(
+    object_primary, publication_authority, tmp_path, monkeypatch
+):
+    owner, dsn, _, provider, objects, _, inspector, bucket = object_primary
+    owner._rows("UPDATE sk_settings SET write_level=2 WHERE singleton=1")
+    journal = objects.journal._key_retirement_journal
+    assert journal is not None
+    path = publication_authority["path"]
+    observed, rolled_back, pending = Event(), [], []
+    ack, deliver = SQLSessionTx.ack, SessionDriver._deliver_child_session
+
+    def cut_after_ack(tx, batch):
+        ack(tx, batch)
+        if batch.consumer != "child_delivery" or rolled_back:
+            return
+        terminal = next(row for row in batch.records if row.record.kind == "turn_ended")
+        input_id = f"child/{batch.session_id}/{terminal.record.record_id}"
+        ((locator,),) = tx.store._rows(
+            "SELECT c.object_locator FROM sk_content c JOIN sk_content_link l USING(tenant_id,session_id,content_id) "
+            "WHERE c.tenant_id=%s AND c.session_id='root' AND l.input_id=%s AND l.slot=%s",
+            (TENANT, input_id, CHILD_RESULT),
+        )
+        allocation = journal.get(locator[1:])
+        assert allocation is not None and allocation.put_confirmed
+        assert allocation.owner is not None and allocation.owner.session_id == "root"
+        assert json.loads(_pending_publication(path)) == ["session/child-delivery", batch.session_id, str(batch.from_seq - 1)]
+        rolled_back.append((tx.transaction_id, batch, input_id, allocation))
+        raise KeyUnavailable("fixture cut after confirmed child delivery")
+
+    def observe_delivery(driver, store, sid):
+        try:
+            return deliver(driver, store, sid)
+        except KeyUnavailable as exc:
+            if str(exc) == "fixture cut after confirmed child delivery":
+                pending.append(_pending_publication(path))
+                observed.set()
+            raise
+
+    monkeypatch.setattr(SQLSessionTx, "ack", cut_after_ack)
+    monkeypatch.setattr(SessionDriver, "_deliver_child_session", observe_delivery)
+    child = Agent("worker", "Return the child result.", model="m")
+    parent = Agent("parent", "Delegate once and answer.", model="m", tools=[child.as_tool()])
+    model = ScriptedModelProvider.from_steps(
+        "fixture",
+        "m",
+        [
+            LLMResponse("", [ToolCall("delegate", "worker", {"task_description": "Work"})]),
+            LLMResponse("unique child delivery result"),
+            LLMResponse("parent received the result"),
+        ],
+    )
+    signer = Ed25519LedgerSigner("child-delivery-rollback-fixture", Ed25519PrivateKey.generate())
+    with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
+        store.configure_input_admission(signer)
+        with closing(SessionDriver(store=store, worker_level=2)) as driver:
+            driver.create("root", str(tmp_path))
+            handle = driver.start("root", parent, RunConfig(model_provider=model, workspace=tmp_path), "Delegate once.")
+            assert observed.wait(100)
+            ((xid, batch, input_id, allocation),) = rolled_back
+            assert store._one("SELECT pg_catalog.pg_xact_status(%s::xid8)", (xid,)) == ("aborted",)
+            assert pending == [None]
+            assert handle.result(timeout=100).final_output == "parent received the result"
+            assert journal.get(allocation.allocation_id) is None
+            assert objects.objects._key(allocation.allocation_id) not in {
+                row["Key"] for row in inspector.list_objects_v2(Bucket=bucket)["Contents"]
+            }
+            delivered = store.read_input("root", input_id)
+            assert delivered is not None and delivered.consumed_seq is not None
+            assert driver.read_input_content("root", input_id, delivered.item.payload["result"], slot=CHILD_RESULT) == (
+                "unique child delivery result"
+            )
+            assert store._one(
+                "SELECT last_seq FROM sk_consumer WHERE session_id=%s AND consumer='child_delivery'", (batch.session_id,)
+            ) == (batch.through_seq,)
+
+
 def _age_postgres_retention_tree(driver, store, monkeypatch):
     with _root_content_publication(driver.store, ("retention-fixture", "root-consumers")) as tx:
         for consumer in ("events", "app_server", "traces"):
@@ -1311,6 +1436,7 @@ def test_postgres_s3_child_batch_preserves_atomicity_on_publication_failure(
     journal = objects.journal._key_retirement_journal
     staged_keys, staged_allocations, xids, lost_deletes = [], [], [], []
     lost_puts, rolled_back_claims = [], []
+    retained_parent, staged_parent, parent_claims = set(), set(), set()
     prefix = objects.objects._key(b"\0" * 32).removesuffix("0" * 64)
     owner._rows("CREATE TABLE host_child (session_id text PRIMARY KEY)")
 
@@ -1335,6 +1461,12 @@ def test_postgres_s3_child_batch_preserves_atomicity_on_publication_failure(
             assert set(tx.store.list_sessions()) == {"root", *child_ids}
             staged_keys.extend(key for key in journal.scoped_key_intents(TENANT, child_ids))
             staged_allocations.extend(journal.scoped_allocations(TENANT, child_ids))
+            if cut == "after_parent_append":
+                staged_parent.update(
+                    row.allocation_id
+                    for row in journal.scoped_allocations(TENANT, ("root",))
+                    if row.owner is not None and row.owner.session_id == "root" and row.allocation_id not in retained_parent
+                )
             xids.append(tx.transaction_id)
             assert {key.intent.session_id for key in staged_keys} == set(child_ids)
             assert {row.owner.session_id for row in staged_allocations} == set(child_ids)
@@ -1364,6 +1496,15 @@ def test_postgres_s3_child_batch_preserves_atomicity_on_publication_failure(
             raise Rollback()
 
         monkeypatch.setattr(journal, "claim_bound", rollback_cleanup)
+    if cut == "after_parent_append":
+        claim_bound = journal.claim_bound
+
+        def observe_parent_pin(allocation, *, require_expired_pin):
+            if allocation.allocation_id in staged_parent:
+                parent_claims.add((allocation.allocation_id, require_expired_pin, journal._live_allocation_ms(allocation)))
+            return claim_bound(allocation, require_expired_pin=require_expired_pin)
+
+        monkeypatch.setattr(journal, "claim_bound", observe_parent_pin)
     if cut == "cleanup_connect_budget":
         now = objects.clock_ns
         recover = objects.recover_rollback
@@ -1442,6 +1583,8 @@ def test_postgres_s3_child_batch_preserves_atomicity_on_publication_failure(
                 link_declared_record_content(writer, resolve_record_content_links(publication.links, receipt.record_sequences))
             expected_head, expected_digest = store.verify_ledger("root")
             assert _pending_publication(publication_authority["path"]) is None
+            if cut == "after_parent_append":
+                retained_parent.update(row.allocation_id for row in journal.scoped_allocations(TENANT, ("root",)))
             scope = _Scope(lease, runtime, now_ms=_lease_anchor_now_ms(producer, "root", lease, runtime.clock))
             kernel = _Driver(producer, "root", runtime, scope)
             stored_plan = kernel.state.operations["tool/batch"].attempts[1].plan
@@ -1489,6 +1632,7 @@ def test_postgres_s3_child_batch_preserves_atomicity_on_publication_failure(
                 assert store._one("SELECT pg_catalog.pg_xact_status(%s::xid8)", (xid,)) == ("aborted",)
             if cut == "after_parent_append":
                 assert pending is None
+                assert staged_parent and parent_claims == {(allocation_id, True, None) for allocation_id in staged_parent}
                 assert not journal.scoped_key_intents(TENANT, child_ids)
                 assert all(provider._verify_exact_retirement(key.intent, require_owned=True) for key in staged_keys)
                 stored = {entry["Key"] for entry in inspector.list_objects_v2(Bucket=bucket)["Contents"]}
