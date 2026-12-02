@@ -1047,6 +1047,40 @@ def test_purge_cascades_child_first_and_retains_only_verifiable_tombstones(
             deletion.verify_tombstones(TENANT, "root")
 
 
+@pytest.mark.persistent_store
+def test_purge_returns_the_same_receipt_after_a_competing_completion(
+    database: Database, key_provider: LocalKeyProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    signer = Signer()
+    with open_store(database, allow_unsigned=False) as store:
+        store.install_schema()
+        store.configure_input_admission(signer)
+        _create_session(store, key_provider, "root")
+        _create_session(store, key_provider, "child", parent="root")
+        _create_session(store, key_provider, "grandchild", parent="child")
+        actor = _principal(store, "root")
+        deletion = SessionDeletionStore(store, durable_content_store(store))
+        complete_purge = SQLStore.complete_purge
+        competing_receipts = []
+
+        def complete_after_competing_purge(scoped, session_id):
+            with (
+                monkeypatch.context() as patch,
+                open_store(database, allow_unsigned=False) as other,
+                closing(LocalKeyProvider(MASTER_KEY, state_path=key_provider._state_path)) as other_provider,
+            ):
+                patch.setattr(SQLStore, "complete_purge", complete_purge)
+                other.configure_input_admission(signer)
+                competing_deletion = SessionDeletionStore(other, durable_content_store(other, key_provider=other_provider))
+                competing_receipts.append(competing_deletion.purge_session(TENANT, session_id, actor=actor))
+            return complete_purge(scoped, session_id)
+
+        monkeypatch.setattr(SQLStore, "complete_purge", complete_after_competing_purge)
+        receipt = deletion.purge_session(TENANT, "root", actor=actor)
+        assert competing_receipts == [receipt]
+        assert receipt.session_ids == ("child", "grandchild", "root")
+
+
 def test_missing_signer_fails_before_fence_and_unsigned_mode_is_explicitly_weak(
     tmp_path,
     key_provider: LocalKeyProvider,

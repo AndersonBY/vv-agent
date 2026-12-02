@@ -228,7 +228,9 @@ def test_registered_rustfs_purge_covers_three_generations(enrolled_bucket):
         intents = {key.intent.session_id: key.intent.admission_root_id for key in journal.scoped_key_intents(TENANT, ids)}
         assert intents == {ROOT: ROOT, child: ROOT, grandchild: child}
         provider, storage, deletion = _erase_fixture(store)
-        assert _resume_erasure(deletion.purge_session, ROOT, actor, storage).session_ids == (grandchild, child, ROOT)
+        receipt = _resume_erasure(deletion.purge_session, ROOT, actor, storage)
+        assert receipt.session_ids == ids
+        assert deletion.purge_session(TENANT, ROOT, actor=actor) == receipt
         for sid in ids:
             tombstone = store._tombstone(sid)
             assert tombstone is not None and tombstone.state is TombstoneState.COMPLETE

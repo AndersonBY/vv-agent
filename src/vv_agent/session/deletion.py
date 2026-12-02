@@ -1812,14 +1812,14 @@ class SessionDeletionStore:
             authority=authority,
         )
         self._erase_pending_content(scoped, tenant_id, tombstones, authority=authority)
-        completed = scoped.complete_purge(session_id)
-        if completed != session_ids:
+        completed = tuple(sorted(scoped.complete_purge(session_id)))
+        if completed != tuple(sorted(session_ids)):
             raise LedgerIntegrityError("purge completion returned a different session scope")
         self._verify_purge_outcome(scoped, tenant_id, session_id, completed, authority)
         return DeletionReceipt(
             "purge",
             session_id,
-            tuple(sorted(completed)),
+            completed,
             authority.authenticity,
         )
 
