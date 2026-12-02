@@ -129,12 +129,15 @@ savepoints do not settle the outer reservation.
 The active generation is checked again before the SQL commit, and draining cannot
 advance it while work is pending.
 
-For an ordinary leased append on a live root, the original active host can
-recover after PostgreSQL confirms that exact outer transaction aborted. The
-host uses the existing key and reclaims only objects whose PUT the attempt
-confirmed. It checks the original live root key, absent SQL references, expired
-allocation pins and independent write retirement and object absence. If a pin
-outlasts the cleanup budget, the reservation remains pending.
+For an ordinary leased append on a live root or a registered live child, the
+original active host can recover after PostgreSQL confirms that exact outer
+transaction aborted. The host uses the existing key and reclaims only objects
+whose PUT the attempt confirmed. For a child it checks the signed creation and
+parent admission, and matches the existing key against the signed reference,
+the primary, the journal and the provider. Cleanup also requires absent SQL
+references, expired allocation pins and independent write retirement and
+object absence. An unconfirmed PUT or a pin that outlasts the cleanup budget
+leaves the reservation pending.
 
 Managed root publishers on the owning host share a slot through generation
 settlement. An append, deferral or release can wait up to 250 ms for a short

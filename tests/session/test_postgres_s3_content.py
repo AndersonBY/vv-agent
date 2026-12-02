@@ -1063,6 +1063,127 @@ def test_signed_postgres_s3_native_child_delivery_reencrypts_the_result(
                 reopened_driver.content_key_provider.unwrap(TENANT, child_id, child_key)
 
 
+@pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
+@pytest.mark.parametrize("cut", ["confirmed-put", "unknown-put"])
+def test_registered_postgres_live_child_append_rollback(object_primary, publication_authority, cut, tmp_path, monkeypatch):
+    from vv_agent.kernel._driver import CoreDriver
+
+    owner, dsn, _, provider, objects, upload, inspector, bucket = object_primary
+    owner._rows("UPDATE sk_settings SET write_level=2 WHERE singleton=1")
+    journal = objects.journal._key_retirement_journal
+    assert journal is not None
+    path = publication_authority["path"]
+    observed = Event()
+    terminal_attempts, xids, failures = [], [], []
+    before, uploaded = [], []
+    commit, append = CoreDriver.commit, SQLSessionTx.append
+    leased_publication = _ContentSessionStoreAdapter._leased_object_publication
+
+    def commit_with_cut(kernel, records, *args, **kwargs):
+        if kernel.sid == "root" or not any(record.kind == "turn_ended" for record in records):
+            return commit(kernel, records, *args, **kwargs)
+        terminal_attempts.append((kernel.sid, kernel.state.active_turn_id))
+        if len(terminal_attempts) != 1:
+            return commit(kernel, records, *args, **kwargs)
+
+        sid = kernel.sid
+        allocation_scope = (sid,)
+        retained = set(journal.scoped_allocations(TENANT, allocation_scope))
+        (key,) = journal.scoped_key_intents(TENANT, allocation_scope)
+        prefix = kernel.store.read(sid).records
+        assert prefix[-1].record.kind == "op_completed"
+        before.append((kernel.scope.lease, prefix, retained, key))
+
+        @contextmanager
+        def capture_xid(producer, lease, *args, **kwargs):
+            with leased_publication(producer, lease, *args, **kwargs) as tx:
+                if lease.session_id == sid:
+                    xids.append(producer._root._transaction_id())
+                yield tx
+
+        def after_append(tx, session_id, *, records, **kwargs):
+            receipt = append(tx, session_id, records=records, **kwargs)
+            if session_id == sid and any(record.kind == "turn_ended" for record in records):
+                uploaded.extend(set(journal.scoped_allocations(TENANT, allocation_scope)) - retained)
+                assert uploaded and all(row.put_confirmed for row in uploaded)
+                assert all(row.owner is not None and row.owner.key_id == key.intent.key_id for row in uploaded)
+                raise KeyUnavailable("fixture cut after confirmed child terminal PUT")
+            return receipt
+
+        with monkeypatch.context() as fault:
+            fault.setattr(_ContentSessionStoreAdapter, "_leased_object_publication", capture_xid)
+            if cut == "confirmed-put":
+                fault.setattr(SQLSessionTx, "append", after_append)
+            else:
+                fault.setattr(upload, "fail", True)
+            try:
+                return commit(kernel, records, *args, **kwargs)
+            except KeyUnavailable as exc:
+                failures.append(exc)
+                raise
+            finally:
+                observed.set()
+
+    calls = []
+    responses = iter(
+        [
+            LLMResponse("", [ToolCall("delegate", "worker", {"task_description": "Work"})]),
+            LLMResponse("retained child result"),
+            LLMResponse("parent received the child result"),
+        ]
+    )
+
+    def respond(request):
+        calls.append(request)
+        return next(responses)
+
+    monkeypatch.setattr(CoreDriver, "commit", commit_with_cut)
+    signer = Ed25519LedgerSigner("object-child-append-rollback", Ed25519PrivateKey.generate())
+    child = Agent("worker", "Return the result.", model="m")
+    parent = Agent("parent", "Delegate once and answer.", model="m", tools=[child.as_tool()])
+    config = RunConfig(model_provider=ScriptedModelProvider.from_callback("fixture", "m", respond), workspace=tmp_path)
+    with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
+        store.configure_input_admission(signer)
+        with closing(SessionDriver(store=store, worker_level=2)) as driver:
+            driver.create("root", str(tmp_path))
+            handle = driver.start("root", parent, config, "Delegate once.")
+            assert observed.wait(100)
+            if cut == "confirmed-put":
+                assert handle.result(timeout=100).final_output == "parent received the child result"
+            driver._worker.wait_idle(timeout=15)
+
+            (lease, prefix, retained, key), (xid,), (failure,) = before, xids, failures
+            sid = lease.session_id
+            assert store._one("SELECT pg_catalog.pg_xact_status(%s::xid8)", (xid,)) == ("aborted",)
+            child_records = store.read(sid).records
+            assert child_records[: len(prefix)] == prefix
+            assert journal.scoped_key_intents(TENANT, (sid,)) == (key,)
+            assert provider._verify_exact_retirement(key.intent, require_owned=True) is None
+            current = set(journal.scoped_allocations(TENANT, (sid,)))
+            assert retained <= current
+            stored = {entry["Key"] for entry in inspector.list_objects_v2(Bucket=bucket)["Contents"]}
+            assert {objects.objects._key(row.allocation_id) for row in retained} <= stored
+            if cut == "confirmed-put":
+                assert str(failure) == "fixture cut after confirmed child terminal PUT"
+                assert len(terminal_attempts) == 2 and terminal_attempts[0] == terminal_attempts[1]
+                assert len(calls) == 3
+                (terminal,) = [row for row in child_records if row.record.kind == "turn_ended"]
+                result_ref = ContentRef.from_dict(terminal.record.payload["result"])
+                assert result_ref.key_id == key.intent.key_id
+                child_result = driver.read_record_content(sid, terminal.seq, result_ref, slot="turn_ended_result")
+                assert child_result == "retained child result"
+                assert _pending_publication(path) is None
+                assert not set(uploaded).intersection(current)
+                assert not {objects.objects._key(row.allocation_id) for row in uploaded}.intersection(stored)
+            else:
+                assert isinstance(failure, CiphertextTemporarilyUnavailable) and failure.may_have_dispatched
+                assert len(terminal_attempts) == 1 and len(calls) == 2
+                assert child_records == prefix
+                (uncertain,) = current - retained
+                assert not uncertain.put_confirmed and objects.objects._key(uncertain.allocation_id) in stored
+                assert json.loads(_pending_publication(path)) == ["session/append", sid, str(lease.epoch), str(prefix[-1].seq)]
+
+
 def _age_postgres_retention_tree(driver, store, monkeypatch):
     with _root_content_publication(driver.store, ("retention-fixture", "root-consumers")) as tx:
         for consumer in ("events", "app_server", "traces"):
