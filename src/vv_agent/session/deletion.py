@@ -8,19 +8,25 @@ closed execution boundary.
 from __future__ import annotations
 
 from base64 import b64decode
-from collections.abc import Callable
-from contextlib import contextmanager
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any, Literal
 
 from vv_agent.kernel._allocation_journal import Allocation, AllocationOwner, KeyIntent
 from vv_agent.kernel._canonical_json import canonical_json_bytes, canonical_json_sha256
+from vv_agent.kernel._child_store import _matched_completion_handle, completion_input
 from vv_agent.kernel._content import (
     _EXACT_KEY_ID_PREFIX,
+    CHILD_RESULT,
+    INPUT_ACTOR_ATTRIBUTES,
+    ContentBindingMismatch,
     ContentCleanupUnavailable,
+    ContentRef,
     ContentUnavailable,
     ForgetTombstone,
+    KeyUnavailable,
     Principal,
     TombstoneState,
     _ExactKeyIntent,
@@ -34,7 +40,14 @@ from vv_agent.kernel._external_content import (
     _SQLiteObjectContent,
 )
 from vv_agent.kernel._postgres import PostgresStore, _ObjectPublicationBusy
-from vv_agent.kernel._sql import LedgerIntegrityError, LedgerSigner, SessionNotLive, SQLStore
+from vv_agent.kernel._sql import (
+    DeletionScopeEntry,
+    LedgerIntegrityError,
+    LedgerSigner,
+    SessionNotLive,
+    SQLStore,
+    UnsupportedFeatureLevel,
+)
 from vv_agent.kernel._sqlite import SQLiteStore
 from vv_agent.kernel._state import _child_admission_plan_id
 from vv_agent.kernel._store import (
@@ -44,7 +57,7 @@ from vv_agent.kernel._store import (
     StoredRecord,
 )
 from vv_agent.session._authorization import SessionResourceAuthorization, authorize_session_resource_access
-from vv_agent.session._fork_retention import retention_fence_transaction, try_postgres_retention_fence
+from vv_agent.session._fork_retention import try_retention_fork_fences
 from vv_agent.session._postgres_allocation_journal import PostgresAllocationJournal
 from vv_agent.session._restore_generation import _RestorePublicationBusy
 from vv_agent.session._sqlite_allocation_issuer import _erasure_id, _SQLiteAllocationIssuer, _subtree_erasure_digest
@@ -66,6 +79,13 @@ class DeletionSignerUnavailable(RuntimeError):
 
 class _RetentionSkipped(Exception):
     """Roll back eligibility checks without reserving a deletion generation."""
+
+
+@dataclass(frozen=True, slots=True)
+class _Retention:
+    cutoff: int
+    session_ids: tuple[str, ...]
+    database_id: str
 
 
 class DeletionAuthenticity(StrEnum):
@@ -260,7 +280,9 @@ class SessionDeletionStore:
         return members
 
     @staticmethod
-    def _scope_root_is_ancestor(member_id: str, scope_root: str, members_by_id: dict[str, _ScopeMember]) -> bool:
+    def _scope_root_is_ancestor(
+        member_id: str, scope_root: str, members_by_id: Mapping[str, _ScopeMember | DeletionScopeEntry]
+    ) -> bool:
         current = member_id
         seen: set[str] = set()
         while current != scope_root:
@@ -722,7 +744,7 @@ class SessionDeletionStore:
         authority: _Authority,
         operation: Literal["forget", "purge"],
         *,
-        retention: int | None = None,
+        retention: _Retention | None = None,
     ) -> DeletionReceipt | None:
         binding = content_runtime_binding_for(scoped)
         objects = binding._object_content if binding is not None else None
@@ -747,7 +769,7 @@ class SessionDeletionStore:
         ):
             raise ContentCleanupUnavailable("PostgreSQL exact key retirement requires a signed tenant root")
 
-        if retention is None and objects.supports_child_turns:
+        if objects.supports_child_turns:
             if not isinstance(root, SDKPostgresStore) or issuer is None or not isinstance(journal, PostgresAllocationJournal):
                 raise ContentCleanupUnavailable("PostgreSQL subtree erasure requires its registered object primary")
             if issuer.has_subtree_erasure(tenant_id, session_id) or scoped._rows(
@@ -757,7 +779,7 @@ class SessionDeletionStore:
                 (tenant_id, session_id, session_id, tenant_id, session_id, session_id),
             ):
                 return self._delete_registered_postgres_subtree(
-                    scoped, root, session_id, actor, authority, operation, objects, provider, journal, issuer
+                    scoped, root, session_id, actor, authority, operation, objects, provider, journal, issuer, retention=retention
                 )
 
         def check_activation() -> None:
@@ -788,23 +810,12 @@ class SessionDeletionStore:
                 check_activation=check_activation,
                 reserve_publication=lambda: reserve_deletion_fence(fence_id),
             ) as (tx, _):
-                if retention is not None and (
-                    not try_postgres_retention_fence(scoped, session_id, objects.journal.identity.database_id)
-                    or scoped._rows(
-                        "SELECT deletion_state FROM sk_session WHERE tenant_id=%s AND session_id=%s "
-                        "FOR NO KEY UPDATE SKIP LOCKED",
-                        args,
-                    )
-                    != [("live",)]
-                    or not self._retention_eligible(
-                        scoped,
-                        session_id,
-                        retention,
-                        objects=objects,
-                        deadline_ns=min(fence_deadline, clock() + 1_000_000_000),
-                    )
-                ):
-                    raise _RetentionSkipped
+                if retention is not None:
+                    with ExitStack() as fences:
+                        scope = self._lock_retention_scope(scoped, session_id, retention)
+                        self._check_retention_scope(
+                            scoped, scope, retention, authority, fences, objects=objects, deadline_ns=fence_deadline
+                        )
                 require_root()
                 if issuer is not None:
                     existing = scoped._tombstone(session_id)
@@ -838,6 +849,10 @@ class SessionDeletionStore:
             check_activation=check_activation,
             reserve_publication=reserve_exact_retirement,
         ) as (tx, check_publication):
+            if retention is not None:
+                scope = self._lock_retention_scope(scoped, session_id, retention)
+                self._require_retention_resume(scoped, scope[-1], actor)
+                terminal = scope[-1].deletion_state == "forgotten"
             if not terminal or operation == "forget":
                 require_root()
             (tombstone,) = self._verify_scope_evidence(
@@ -997,6 +1012,8 @@ class SessionDeletionStore:
         provider: LocalKeyProvider,
         journal: PostgresAllocationJournal,
         issuer: _SQLiteAllocationIssuer,
+        *,
+        retention: _Retention | None = None,
     ) -> DeletionReceipt:
         storage = objects.objects
         reserve_fence, reserve_retirement = objects.reserve_deletion_fence, objects.reserve_subtree_retirement
@@ -1031,7 +1048,16 @@ class SessionDeletionStore:
         terminal_state = [("forgotten",)] if operation == "forget" else []
         if state not in ([(expected,)], terminal_state):
             with publication(lambda: reserve_fence(fence_id)) as (tx, _):
-                scope = scoped._deletion_scope(session_id)
+                scope = (
+                    scoped._deletion_scope(session_id)
+                    if retention is None
+                    else self._lock_retention_scope(scoped, session_id, retention)
+                )
+                if retention is not None:
+                    with ExitStack() as fences:
+                        self._check_retention_scope(
+                            scoped, scope, retention, authority, fences, objects=objects, deadline_ns=clock() + 1_000_000_000
+                        )
                 preservable_states = {"forgotten"} if operation == "forget" else {"forgotten", "purging"}
                 preserved = {}
                 for row in scope:
@@ -1085,7 +1111,13 @@ class SessionDeletionStore:
             return settle_subtree
 
         with publication(reserve) as (tx, check_publication), _journal_key_access():
-            scope = scoped._deletion_scope(session_id)
+            scope = (
+                scoped._deletion_scope(session_id)
+                if retention is None
+                else self._lock_retention_scope(scoped, session_id, retention)
+            )
+            if retention is not None:
+                self._require_retention_resume(scoped, scope[-1], actor)
             state = next((row.deletion_state for row in scope if row.session_id == session_id), None)
             terminal = state == ("forgotten" if operation == "forget" else None)
             ids = tuple(row.session_id for row in scope)
@@ -1556,31 +1588,49 @@ class SessionDeletionStore:
             else None
         )
         pending_session, pending_signature = (pending[0], b64decode(pending[1], validate=True)) if pending else (None, None)
+        pending_subtree = (
+            objects.pending_subtree_retirement()
+            if isinstance(objects, _PostgresObjectContent) and objects.pending_subtree_retirement is not None
+            else None
+        )
         candidates = scoped._rows(
             """
             SELECT s.session_id FROM sk_session s
-            WHERE s.tenant_id=%s AND (%s OR s.session_id>%s) AND s.parent_session_id IS NULL
-              AND NOT EXISTS (SELECT 1 FROM sk_session c WHERE c.tenant_id=s.tenant_id AND c.parent_session_id=s.session_id)
+            WHERE s.tenant_id=%s AND (%s OR s.session_id>%s)
               AND ((s.deletion_state='live' AND s.created_ms<=%s AND s.phase IN ('idle','closed'))
                 OR EXISTS (
                     SELECT 1 FROM sk_tombstone t WHERE t.tenant_id=s.tenant_id AND t.session_id=s.session_id
                         AND t.scope_root_session_id=s.session_id AND t.actor=%s
                         AND ((s.deletion_state='forgetting' AND t.state='pending')
-                            OR (s.deletion_state='forgotten' AND t.state='complete' AND s.session_id=%s AND t.signature=%s))
+                            OR (s.deletion_state='forgotten' AND t.state='complete'
+                                AND ((s.session_id=%s AND t.signature=%s) OR s.session_id=%s)))
                 ))
             ORDER BY s.session_id LIMIT %s
             """,
-            (tenant_id, after is None, after or "", cutoff, actor_bytes, pending_session, pending_signature, limit),
+            (
+                tenant_id,
+                after is None,
+                after or "",
+                cutoff,
+                actor_bytes,
+                pending_session,
+                pending_signature,
+                pending_subtree,
+                limit,
+            ),
         )
         receipts = []
-        lock = f"{scoped.lock_clause} SKIP LOCKED" if scoped.lock_clause else ""
         for (session_id,) in candidates:
             if authorize(actor, session_id, "forget") is not True:
                 continue
+            member_ids = tuple(row.session_id for row in scoped._deletion_scope(session_id, lock=False))
+            if not member_ids or any(sid != session_id and authorize(actor, sid, "forget") is not True for sid in member_ids):
+                continue
+            retention = _Retention(cutoff, member_ids, installation[0])
             if isinstance(objects, _PostgresObjectContent):
                 try:
                     receipt = self._delete_registered_postgres_root(
-                        scoped, tenant_id, session_id, actor, authority, "forget", retention=cutoff
+                        scoped, tenant_id, session_id, actor, authority, "forget", retention=retention
                     )
                 except (_RetentionSkipped, _ObjectPublicationBusy, _RestorePublicationBusy):
                     continue
@@ -1588,53 +1638,109 @@ class SessionDeletionStore:
                     raise ContentCleanupUnavailable("retention lost its registered PostgreSQL erasure capability")
                 receipts.append(receipt)
                 continue
-            with retention_fence_transaction(scoped, session_id, installation[0]) as secured:
-                if not secured:
-                    continue
-                rows = scoped._rows(
-                    f"SELECT deletion_state FROM sk_session WHERE tenant_id=%s AND session_id=%s{lock}",
-                    (tenant_id, session_id),
-                )
-                if rows == [("live",)]:
-                    eligible = (
-                        self._retention_eligible(scoped, session_id, cutoff)
-                        if objects is None
-                        else (
-                            isinstance(root, SQLiteStore)
-                            and self._retention_eligible(
-                                scoped,
-                                session_id,
-                                cutoff,
-                                objects=objects,
-                                deadline_ns=root.clock.monotonic_ns() + 1_000_000_000,
-                            )
+            try:
+                with ExitStack() as fences, scoped._transaction() as owns_commit:
+                    if not owns_commit:
+                        raise RuntimeError("retention requires a store-owned deletion fence transaction")
+                    scope = self._lock_retention_scope(scoped, session_id, retention)
+                    if scope[-1].deletion_state == "live":
+                        deadline = root.clock.monotonic_ns() + 1_000_000_000 if isinstance(root, SQLiteStore) else 0
+                        preserved = self._check_retention_scope(
+                            scoped, scope, retention, authority, fences, objects=objects, deadline_ns=deadline
                         )
-                    )
-                    if not eligible:
+                        if (
+                            scoped.begin_forget(
+                                session_id,
+                                actor,
+                                bound_signer=authority.bound,
+                                verifier=authority.verifier,
+                                allow_unsigned=False,
+                                _preserved_tombstones=preserved,
+                            )
+                            != member_ids
+                        ):
+                            raise Conflict("retention scope changed while writing the deletion fence")
+                        if objects is None:
+                            for sid in member_ids:
+                                if sid in preserved:
+                                    continue
+                                if scoped._rows(
+                                    "UPDATE sk_session_key SET state='destroying' WHERE tenant_id=%s AND session_id=%s "
+                                    "AND state='active' RETURNING session_id",
+                                    (tenant_id, sid),
+                                ) != [(sid,)]:
+                                    raise Conflict("retention lost an active session key")
+                    elif scope[-1].deletion_state == "forgetting":
+                        self._require_retention_resume(scoped, scope[-1], actor)
+                    else:
                         continue
-                    session_ids = scoped.begin_forget(
-                        session_id, actor, bound_signer=authority.bound, verifier=authority.verifier, allow_unsigned=False
-                    )
-                    if objects is None and scoped._rows(
-                        "UPDATE sk_session_key SET state='destroying' WHERE tenant_id=%s AND session_id=%s "
-                        "AND state='active' RETURNING session_id",
-                        (tenant_id, session_id),
-                    ) != [(session_id,)]:
-                        raise Conflict("retention lost its active session key")
-                elif rows == [("forgetting",)]:
-                    tombstone = scoped._tombstone(session_id, for_update=True)
-                    if tombstone is None or tombstone.actor != actor or tombstone.scope_root_session_id != session_id:
-                        continue
-                    if scoped._rows(
-                        "SELECT 1 FROM sk_session WHERE tenant_id=%s AND parent_session_id=%s LIMIT 1",
-                        (tenant_id, session_id),
-                    ):
-                        continue
-                    session_ids = (session_id,)
-                else:
-                    continue
-            receipts.append(self._finish_forget(scoped, tenant_id, session_id, session_ids, authority))
+            except _RetentionSkipped:
+                continue
+            receipts.append(self._finish_forget(scoped, tenant_id, session_id, member_ids, authority))
         return tuple(receipts), candidates[-1][0] if len(candidates) == limit else None
+
+    @staticmethod
+    def _lock_retention_scope(scoped: SQLStore, session_id: str, retention: _Retention) -> tuple[DeletionScopeEntry, ...]:
+        if isinstance(scoped, PostgresStore) and scoped._one("SHOW transaction_isolation") != ("read committed",):
+            raise ContentCleanupUnavailable("PostgreSQL retention requires READ COMMITTED")
+        scope = scoped._deletion_scope(session_id, skip_locked=True)
+        if tuple(row.session_id for row in scope) != retention.session_ids:
+            raise _RetentionSkipped
+        # A concurrent admission can commit between the recursive read and the row locks.
+        if scope != scoped._deletion_scope(session_id, lock=False):
+            raise _RetentionSkipped
+        return scope
+
+    @staticmethod
+    def _require_retention_resume(scoped: SQLStore, root: DeletionScopeEntry, actor: Principal) -> None:
+        if root.deletion_state not in {"forgetting", "forgotten"}:
+            raise _RetentionSkipped
+        tombstone = scoped._tombstone(root.session_id, for_update=True)
+        if tombstone is None or (tombstone.scope_root_session_id, tombstone.actor) != (root.session_id, actor):
+            # An earlier ancestor candidate can already have completed this descendant.
+            raise _RetentionSkipped
+
+    def _check_retention_scope(
+        self,
+        scoped: SQLStore,
+        scope: tuple[DeletionScopeEntry, ...],
+        retention: _Retention,
+        authority: _Authority,
+        fences: ExitStack,
+        *,
+        objects: _PostgresObjectContent | _SQLiteObjectContent | None,
+        deadline_ns: int,
+    ) -> dict[str, ForgetTombstone]:
+        if scope[-1].deletion_state != "live" or not try_retention_fork_fences(
+            scoped, retention.session_ids, retention.database_id, fences
+        ):
+            raise _RetentionSkipped
+        preserved = {}
+        members_by_id = {entry.session_id: entry for entry in scope}
+        for entry in scope:
+            sid = entry.session_id
+            if entry.deletion_state == "forgotten":
+                tombstone = scoped._tombstone(sid, for_update=True)
+                if (
+                    tombstone is None
+                    or tombstone.state is not TombstoneState.COMPLETE
+                    or (tombstone.final_seq, tombstone.chain_digest)
+                    != (entry.head_seq, scoped._chain_anchor(sid, entry.head_seq))
+                    or not self._scope_root_is_ancestor(sid, tombstone.scope_root_session_id, members_by_id)
+                ):
+                    raise _RetentionSkipped
+                scoped._verify_tombstone_object(tombstone, authority.verifier, allow_unsigned=False)
+                self._verify_content_erased(scoped, scoped.tenant_id, (sid,))
+                preserved[sid] = tombstone
+            elif entry.deletion_state != "live" or not (
+                self._retention_eligible(scoped, sid, retention.cutoff)
+                if objects is None
+                else self._retention_eligible(scoped, sid, retention.cutoff, objects=objects)
+            ):
+                raise _RetentionSkipped
+        if objects is not None and not self._retention_objects_ready(scoped, scope, objects, deadline_ns):
+            raise _RetentionSkipped
+        return preserved
 
     @staticmethod
     def _retention_eligible(
@@ -1643,7 +1749,6 @@ class SessionDeletionStore:
         cutoff: int,
         *,
         objects: _PostgresObjectContent | _SQLiteObjectContent | None = None,
-        deadline_ns: int = 0,
     ) -> bool:
         # Inbox admission, child creation, consumer acknowledgement and lease acquisition all lock this session.
         args = (scoped.tenant_id, session_id)
@@ -1651,12 +1756,11 @@ class SessionDeletionStore:
         rows = scoped._rows(
             """
             SELECT s.session_id FROM sk_session s
-            WHERE s.tenant_id=%s AND s.session_id=%s AND s.parent_session_id IS NULL
+            WHERE s.tenant_id=%s AND s.session_id=%s AND s.deletion_state='live'
               AND s.level<=%s
               AND (s.lease_owner IS NULL OR s.lease_until_ms<=%s)
               AND s.active_turn_id IS NULL AND s.next_drive_ms IS NULL
               AND s.phase IN ('idle','closed') AND s.created_ms<=%s
-              AND NOT EXISTS (SELECT 1 FROM sk_session c WHERE c.tenant_id=s.tenant_id AND c.parent_session_id=s.session_id)
               AND NOT EXISTS (SELECT 1 FROM sk_consumer c WHERE c.tenant_id=s.tenant_id AND c.session_id=s.session_id
                   AND c.last_seq<>s.head_seq)
               AND NOT EXISTS (SELECT 1 FROM sk_commit c WHERE c.tenant_id=s.tenant_id AND c.session_id=s.session_id
@@ -1680,51 +1784,137 @@ class SessionDeletionStore:
             (*args, objects is None, now),
         ):
             return False
-        state, _, _ = scoped.read_state(session_id)
+        state, records, _ = scoped.read_state(session_id)
         if (
             state.phase not in {"idle", "closed"}
             or state.next_drive_ms is not None
             or any(attempt.state != "completed" for op in state.operations.values() for attempt in op.attempts.values())
         ):
             return False
-        key_id = key[0][0]
-        if objects is not None:
-            return SessionDeletionStore._retention_objects_ready(scoped, session_id, key_id, objects, deadline_ns)
-        return not key_id.startswith(_EXACT_KEY_ID_PREFIX)
+        parent = records[0].record._payload["parent_session_id"]
+        if parent is not None and not SessionDeletionStore._retention_child_delivered(scoped, session_id, parent, records):
+            return False
+        return key[0][0].startswith(_EXACT_KEY_ID_PREFIX) == (objects is not None)
 
     @staticmethod
+    def _retention_child_delivered(scoped: SQLStore, session_id: str, parent: str, records: tuple[StoredRecord, ...]) -> bool:
+        if not scoped._rows(
+            "SELECT 1 FROM sk_consumer WHERE tenant_id=%s AND session_id=%s AND consumer='child_delivery' AND last_seq=%s",
+            (scoped.tenant_id, session_id, records[-1].seq),
+        ):
+            return False
+        operation = records[0].record._payload["parent_operation_id"]
+        try:
+            parent_state, _, _ = scoped.read_state(parent)
+            op = parent_state.operations.get(operation)
+            if op is None:
+                return False
+            for terminal in reversed(records):
+                if terminal.record.kind != "turn_ended":
+                    continue
+                stored = scoped.read_input(parent, f"child/{session_id}/{terminal.record.record_id}")
+                if stored is None or stored.item.kind != "child_result":
+                    continue
+                item = stored.item
+                attempt = op.attempts.get(item.payload["attempt"])
+                if attempt is None or attempt.child_handle is None or item.actor is None:
+                    continue
+                handle = _matched_completion_handle(parent, attempt.child_handle, item)
+                if handle is None or (terminal.record._payload["result"] is None) != (item.payload["result"] is None):
+                    continue
+                expected = completion_input(handle, terminal, actor=item.actor, result_ref=item.payload["result"])
+                if replace(expected, available_ms=item.available_ms).encode() != replace(item, admission_proof=None).encode():
+                    continue
+                refs = [(INPUT_ACTOR_ATTRIBUTES, ContentRef.from_dict(item.actor["attributes"]))]
+                if item.payload["result"] is not None:
+                    refs.append((CHILD_RESULT, ContentRef.from_dict(item.payload["result"])))
+                if all(
+                    SessionDeletionStore._retention_parent_link(scoped, parent, item.input_id, slot, ref) for slot, ref in refs
+                ):
+                    return True
+        except (ContentUnavailable, SessionNotLive, UnsupportedFeatureLevel):
+            return False
+        return False
+
+    @staticmethod
+    def _retention_parent_link(scoped: SQLStore, parent: str, input_id: str, slot: str, ref: ContentRef) -> bool:
+        # Verify the admitted copy's owner metadata in the publication transaction without opening an object read.
+        return scoped._rows(
+            """
+            SELECT c.key_id,c.mac,c.size,c.labels FROM sk_content_link l
+            JOIN sk_content c USING (tenant_id,session_id,content_id)
+            JOIN sk_session_key k USING (tenant_id,session_id,key_id)
+            WHERE l.tenant_id=%s AND l.session_id=%s AND l.input_id=%s AND l.slot=%s AND l.content_id=%s
+                AND c.state='live' AND k.state='active'
+            """,
+            (scoped.tenant_id, parent, input_id, slot, ref.content_id),
+        ) == [(ref.key_id, ref.mac, ref.size, canonical_json_bytes(ref.labels.to_dict()))]
+
     def _retention_objects_ready(
+        self,
         scoped: SQLStore,
-        session_id: str,
-        key_id: str,
+        scope: tuple[DeletionScopeEntry, ...],
         objects: _PostgresObjectContent | _SQLiteObjectContent,
         deadline_ns: int,
     ) -> bool:
         root = _root_store(scoped)
         storage = objects.objects
+        binding = content_runtime_binding_for(scoped)
+        if binding is None or not isinstance(binding.key_provider, LocalKeyProvider):
+            return False
+        provider = binding.key_provider
         assert isinstance(storage, S3CiphertextStore) and storage._issuer is not None
+        tenant_id = scoped.tenant_id
+        ids = tuple(entry.session_id for entry in scope)
+        live = {entry.session_id for entry in scope if entry.deletion_state == "live"}
         if isinstance(objects, _PostgresObjectContent):
             journal, clock = objects.journal._key_retirement_journal, objects.clock_ns
+            assert isinstance(root, SDKPostgresStore)
+            admissions = root._restore_key_admissions(live)
         else:
             assert isinstance(root, SQLiteStore)
             journal, clock = objects.journal, root.clock.monotonic_ns
+            admissions = {sid: self._sqlite_signed_admission(scoped, sid) for sid in live}
         assert isinstance(journal, (PostgresAllocationJournal, SQLiteAllocationJournal))
-        if not key_id.startswith(objects._key_prefix()):
-            return False
-        tenant_id = scoped.tenant_id
-        intent = _ExactKeyIntent(key_id, objects.provider_instance_id, tenant_id, session_id, session_id, "session/create")
         with _journal_key_access():
-            keys = journal.scoped_key_intents(tenant_id, (session_id,))
-            allocations = journal.scoped_allocations(tenant_id, (session_id,))
+            keys = journal.scoped_key_intents(tenant_id, ids)
+            allocations = journal.scoped_allocations(tenant_id, ids)
         now = objects.journal._pin_until_ms(0)
-        if len(keys) != 1 or keys[0].intent != intent or keys[0].state != "allocating" or keys[0].pin_until_ms > now:
+        keys_by_session: dict[str, KeyIntent] = {}
+        for key in keys:
+            sid = key.intent.session_id
+            if sid not in live or sid in keys_by_session or key.state != "allocating" or key.pin_until_ms > now:
+                return False
+            keys_by_session[sid] = key
+        if keys_by_session.keys() != live:
+            return False
+        intents = {}
+        try:
+            with provider._try_exact_key_state():
+                for sid in live:
+                    key_id, provider_id = scoped._one(
+                        "SELECT key_id,provider_id FROM sk_session_key WHERE tenant_id=%s AND session_id=%s AND state='active'",
+                        (tenant_id, sid),
+                    )
+                    intent = _ExactKeyIntent(key_id, objects.provider_instance_id, tenant_id, sid, *admissions[sid])
+                    if (
+                        not key_id.startswith(objects._key_prefix())
+                        or keys_by_session[sid].intent != intent
+                        or provider_id != provider.provider_id
+                        or provider._verify_exact_retirement(intent, require_owned=True) is not None
+                    ):
+                        return False
+                    intents[sid] = intent
+        except (KeyUnavailable, ContentBindingMismatch):
             return False
         locators = set()
         terminal_orphans = set()
         for allocation in allocations:
             owner = allocation.owner
+            intent = intents.get(owner.session_id) if owner is not None else None
             if (
                 owner is None
+                or intent is None
                 or owner != objects._owner(intent, owner.content_id)
                 or not allocation.put_confirmed
                 or allocation.pin_until_ms > now
@@ -1735,18 +1925,18 @@ class SessionDeletionStore:
                 continue
             if allocation.state != "bound" or allocation.delete_confirmed:
                 return False
-            locators.add((owner.content_id, key_id, _LOCATOR_VERSION + allocation.allocation_id))
-        if not set(
-            scoped._rows(
-                "SELECT content_id,key_id,object_locator FROM sk_content WHERE tenant_id=%s AND session_id=%s",
-                (tenant_id, session_id),
+            locators.add((owner.session_id, owner.content_id, intent.key_id, _LOCATOR_VERSION + allocation.allocation_id))
+        for sid in live:
+            sql_locators = scoped._rows(
+                "SELECT session_id,content_id,key_id,object_locator FROM sk_content WHERE tenant_id=%s AND session_id=%s",
+                (tenant_id, sid),
             )
-        ).issubset(locators):
-            return False
+            if not set(sql_locators).issubset(locators):
+                return False
         try:
             deadline = storage._transport_deadline(deadline_ns, clock)
             storage._require_unversioned(deadline)
-            proven_absent = storage._issuer.require_retired_inventory(tenant_id, session_id, allocations, deadline_ns=deadline)
+            proven_absent = storage._issuer.require_retired_inventory(tenant_id, ids, allocations, deadline_ns=deadline)
         except ContentUnavailable:
             return False
         return terminal_orphans == proven_absent
@@ -1770,7 +1960,15 @@ class SessionDeletionStore:
             authority=authority,
         )
         self._erase_pending_content(scoped, tenant_id, tombstones, authority=authority)
-        scoped.complete_forget(session_id)
+        preserved = {
+            item.session_id: item
+            for item in tombstones
+            if item.state is TombstoneState.COMPLETE and item.scope_root_session_id != session_id
+        }
+        if preserved:
+            scoped.complete_forget(session_id, _preserved_tombstones=preserved)
+        else:
+            scoped.complete_forget(session_id)
         self._verify_forget_outcome(scoped, tenant_id, session_id, session_ids, authority)
         return DeletionReceipt(
             "forget",

@@ -250,6 +250,18 @@ class _RestoreGenerationRegister:
 
     def _pending_key_retirement(self, active: _RestoreActivation) -> tuple[str, str] | None:
         """Find an exact session and tombstone whose acknowledged SQL commit may still need settlement."""
+        operation = self._pending_retirement(active)
+        if operation is not None and len(operation) == 4 and operation[0] == "session/retire-key":
+            return operation[1], operation[3]
+        return None
+
+    def _pending_subtree_retirement(self, active: _RestoreActivation) -> str | None:
+        operation = self._pending_retirement(active)
+        if operation is not None and len(operation) == 3 and operation[0] == "session/retire-subtree":
+            return operation[1]
+        return None
+
+    def _pending_retirement(self, active: _RestoreActivation) -> list[str] | None:
         with self._transaction() as db:
             row = db.execute(
                 "SELECT pending FROM restore_generation WHERE phase='active' AND generation=? AND target_id=? AND nonce=?",
@@ -261,11 +273,7 @@ class _RestoreGenerationRegister:
             operation = json.loads(row[0])
         except json.JSONDecodeError:
             return None
-        if isinstance(operation, list) and len(operation) == 4 and operation[0] == "session/retire-key":
-            session_id, _, signature = operation[1:]
-            if isinstance(session_id, str) and isinstance(signature, str):
-                return session_id, signature
-        return None
+        return operation if isinstance(operation, list) and all(isinstance(value, str) for value in operation) else None
 
     def _reserve_orphan_cleanup(
         self, active: _RestoreActivation, allocation_id: bytes, *, resume_only: bool
