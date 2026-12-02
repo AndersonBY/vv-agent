@@ -1273,13 +1273,13 @@ class _ContentSessionStoreAdapter:
                 and operation is not None
                 and (
                     (read_session_id is not None and operation[:1] == ("session/append",))
-                    or operation[:1]
-                    in {("session/create",), ("session/fork",), ("session/input",), ("session/child-delivery",)}
+                    or operation[:1] in {("session/create",), ("session/fork",), ("session/input",), ("session/child-delivery",)}
                 )
             ):
                 attempt = _PostgresRollbackAttempt(operation)
                 token = objects._rollback_attempt.set(attempt)
                 publication.callback(objects._rollback_attempt.reset, token)
+
                 def recover_rollback(xid: str, settle: Callable[[], None]) -> None:
                     # The registered producer records every key allocation and PUT before dispatch.
                     if not attempt.incomplete:
