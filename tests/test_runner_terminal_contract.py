@@ -15,7 +15,7 @@ from vv_agent.guardrails import GuardrailResult
 from vv_agent.llm import ScriptedLLM
 from vv_agent.model import ScriptedModelProvider
 from vv_agent.runtime import CancellationToken
-from vv_agent.session import surfaces
+from vv_agent.session import kernel, surfaces
 from vv_agent.tools import build_default_registry
 from vv_agent.types import AgentStatus, CompletionReason, LLMResponse, ToolCall, ToolDirective, ToolExecutionResult
 
@@ -281,7 +281,7 @@ def test_event_store_failure_survives_successful_drive_completion(monkeypatch: p
 
     sink = FailOnceAtTerminal()
     deliver = surfaces.SessionDriver._deliver_projected_events
-    drive = surfaces.kernel_module.drive
+    drive = kernel.drive
     drive_session = surfaces.SessionDriver._drive_worker_session
 
     def observe(driver, store, sid, registration):
@@ -301,7 +301,7 @@ def test_event_store_failure_survives_successful_drive_completion(monkeypatch: p
         retained_at_drive_end.append(None if failure is None else failure.error)
 
     monkeypatch.setattr(surfaces.SessionDriver, "_deliver_projected_events", observe)
-    monkeypatch.setattr(surfaces.kernel_module, "drive", finish_after_observation)
+    monkeypatch.setattr(kernel, "drive", finish_after_observation)
     monkeypatch.setattr(surfaces.SessionDriver, "_drive_worker_session", capture_drive_end)
     agent, provider = _agent()
     with pytest.raises(RuntimeError, match="store down") as raised:
