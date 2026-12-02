@@ -61,6 +61,7 @@ from vv_agent.session.memory import save_projection, session_memory
 from vv_agent.session.postgres import PostgresContentStore, PostgresStore
 from vv_agent.session.records import digest
 from vv_agent.session.sqlite import SQLiteContentStore, SQLiteStore
+from vv_agent.types import LLMResponse
 from vv_agent.workspace.local import LocalWorkspaceBackend
 
 from .conftest import Database, open_store
@@ -68,7 +69,7 @@ from .helpers import acquire_fixture_lease
 from .helpers import append_fixture_records as _append_fixture_records
 from .helpers import record as _record
 from .test_app_server_fork import request, send
-from .test_children import complete_child, delivered, parent_runtime, start
+from .test_children import delivered, fixture_runtime, parent_runtime, start
 
 TENANT = "tenant-a"
 MASTER_KEY = b"d" * 32
@@ -322,9 +323,12 @@ def test_retention_forgets_a_delivered_subtree_without_destroying_protected_memb
     store = retention_store
     parent, child = "00-parent", "child"
     start(store, parent)
-    runtime = parent_runtime(store, database, sid=parent)
+    runtime = replace(parent_runtime(store, database, sid=parent), heartbeat_store=store.heartbeat_store)
     drive(store, parent, runtime=runtime)
-    complete_child(store, database)
+    child_runtime = replace(
+        fixture_runtime(store, database, child, [LLMResponse("child done")]), heartbeat_store=store.heartbeat_store
+    )
+    drive(store, child, runtime=child_runtime)
     actor = Principal.from_dict(store.read(parent, limit=1).records[0].record._payload["principal"])
     deletion = SessionDeletionStore(store, durable_content_store(store))
     now = SQLStore._now
@@ -351,6 +355,10 @@ def test_retention_forgets_a_delivered_subtree_without_destroying_protected_memb
         parent_lease = store.acquire(parent, owner="applying-child-result", ttl_ms=60_000)
         assert parent_lease is not None
         try:
+            assert store._one(
+                f"SELECT lease_until_ms>({store.clock_sql}) FROM sk_session WHERE tenant_id=%s AND session_id=%s",
+                (TENANT, parent),
+            ) == (True,)
             assert sweep() == ((), None)
             assert store._tombstone(child) is None
         finally:
