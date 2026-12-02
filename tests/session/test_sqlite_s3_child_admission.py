@@ -1,23 +1,28 @@
 """Signed child admission on a registered SQLite/RustFS primary."""
 
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import closing
+from threading import Event
 from time import monotonic_ns
 
 import pytest
 
 from vv_agent import Agent, RunConfig, ScriptedModelProvider
 from vv_agent.kernel._child_store import ChildSession, create_child
-from vv_agent.kernel._content import ContentRef, KeyUnavailable
+from vv_agent.kernel._content import ContentCleanupUnavailable, ContentRef, ContentUnavailable, KeyUnavailable, Principal
 from vv_agent.kernel._content_runtime import ContentRuntimeUnavailable, content_runtime_binding_for
 from vv_agent.kernel._external_content import _child_admission_id
 from vv_agent.kernel._sql import SQLSessionTx
+from vv_agent.session import _sqlite_allocation_journal
 from vv_agent.session._s3_transport import _S3Request, _S3TransportTimeout
 from vv_agent.session._sqlite_allocation_journal import SQLiteAllocationJournal
-from vv_agent.session.deletion import SESSION_DELETION_TABLES
+from vv_agent.session.deletion import SESSION_DELETION_TABLES, SessionDeletionStore
 from vv_agent.session.kernel import drive
 from vv_agent.session.records import InboxItem
 from vv_agent.session.s3_content import S3CiphertextStore
+from vv_agent.session.sqlite import SQLiteContentStore
 from vv_agent.tools.function import function_tool
 from vv_agent.types import AgentStatus, LLMResponse, ToolCall
 
@@ -78,6 +83,7 @@ def test_registered_rustfs_public_child_uses_the_signed_parent_admission(enrolle
         owner = _child_admission_id(plan.record_id)
         assert store.verify_ledger(parent_id)[0] >= len(head)
         assert store.verify_ledger(child_id)[0] > 1
+        assert store.collect_unbound_s3_reservations() is None
         assert store.read(child_id, limit=1).records[0].record._payload["parent_operation_id"] == operation_id
         key_ids = dict(store._rows("SELECT session_id,key_id FROM sk_session_key"))
         assert key_ids[parent_id] != key_ids[child_id]
@@ -99,8 +105,10 @@ def test_registered_rustfs_public_child_uses_the_signed_parent_admission(enrolle
         assert ContentRef.from_dict(delivery["payload"]["result"]).key_id == key_ids[parent_id]
 
 
-@pytest.mark.parametrize("fault", ["after_parent_append", "lost_second_put"])
-def test_registered_rustfs_child_batch_rolls_back_sql_and_keeps_exact_allocations(enrolled_bucket, monkeypatch, fault):
+@pytest.mark.parametrize(
+    "fault", ["after_parent_append", "lost_second_put", "without_witness", "key_only", "before_journal_bind"]
+)
+def test_registered_rustfs_child_batch_rolls_back_sql_and_keeps_exact_allocations(enrolled_bucket, monkeypatch, tmp_path, fault):
     open_store, _, journal_path, _ = enrolled_bucket
     parent_id = "parent"
     child_ids = ("child-first", "child-second")
@@ -108,6 +116,7 @@ def test_registered_rustfs_child_batch_rolls_back_sql_and_keeps_exact_allocation
     children = []
     cuts = []
     lost_requests = []
+    unbound = []
 
     @function_tool
     def batch() -> str:
@@ -120,6 +129,7 @@ def test_registered_rustfs_child_batch_rolls_back_sql_and_keeps_exact_allocation
         journal = SQLiteAllocationJournal.open(journal_path)
         binding = content_runtime_binding_for(store)
         assert binding is not None and binding._object_content is not None
+        provider = binding.key_provider
         adapter = binding._object_content.objects
         assert isinstance(adapter, S3CiphertextStore)
         transport = adapter._transport
@@ -143,7 +153,7 @@ def test_registered_rustfs_child_batch_rolls_back_sql_and_keeps_exact_allocation
                     parent_id,
                     *child_ids,
                 }
-                cuts.append("after_parent_append")
+                cuts.append(fault)
                 raise RuntimeError("cut after the parent append")
             return receipt
 
@@ -161,8 +171,33 @@ def test_registered_rustfs_child_batch_rolls_back_sql_and_keeps_exact_allocation
                     raise _S3TransportTimeout(may_have_dispatched=True)
             return reply
 
-        if fault == "after_parent_append":
+        def cut_after_key(intent):
+            wrapped = allocate_key(intent)
+            if intent.session_id == child_ids[1]:
+                cuts.append("key_only")
+                raise RuntimeError("cut after the child key allocation")
+            return wrapped
+
+        def cut_journal_binding(journal, allocation_id, owner, *, reservation_etag):
+            if owner.session_id == child_ids[1]:
+                cuts.append("before_journal_bind")
+                marker = journal.get(allocation_id)
+                assert marker is not None and marker.state == "unbound"
+                unbound.append(marker)
+                raise RuntimeError("cut before the child journal binding")
+            return bind(journal, allocation_id, owner, reservation_etag=reservation_etag)
+
+        if fault == "key_only":
+            allocate_key = provider._allocate_exact_key
+            monkeypatch.setattr(provider, "_allocate_exact_key", cut_after_key)
+        elif fault == "before_journal_bind":
+            bind = SQLiteAllocationJournal.bind
+            monkeypatch.setattr(SQLiteAllocationJournal, "bind", cut_journal_binding)
+        elif fault != "lost_second_put":
             monkeypatch.setattr(SQLSessionTx, "append", cut_after_append)
+            if fault == "without_witness":
+                assert store._current_issuer is not None
+                monkeypatch.setattr(store._current_issuer, "record_rolled_back_admissions", lambda *_args: None)
         else:
             monkeypatch.setattr(transport, "execute", lose_second_put)
 
@@ -172,8 +207,8 @@ def test_registered_rustfs_child_batch_rolls_back_sql_and_keeps_exact_allocation
         runtime.children["batch"] = admit
         runtime.ttl_ms = 60_000
         driver.push(parent_id, InboxItem("go", "user", {"content": "go"}))
-        if fault == "after_parent_append":
-            with pytest.raises(RuntimeError, match="cut after the parent append"):
+        if fault != "lost_second_put":
+            with pytest.raises(RuntimeError, match=r"cut (after|before) the"):
                 drive(driver.store, parent_id, runtime=runtime)
         else:
             assert drive(driver.store, parent_id, runtime=runtime, failure_backoff_ms=300_000)
@@ -196,7 +231,8 @@ def test_registered_rustfs_child_batch_rolls_back_sql_and_keeps_exact_allocation
         attempts = [
             row for row in journal.scoped_allocations("default", (parent_id,)) if row.owner and row.owner.session_id in child_ids
         ]
-        assert {row.owner.session_id for row in attempts if row.owner} == set(child_ids)
+        allocated_children = child_ids[:1] if fault in {"key_only", "before_journal_bind"} else child_ids
+        assert {row.owner.session_id for row in attempts if row.owner} == set(allocated_children)
         assert all(
             row.owner and (row.owner.admission_session_id, row.owner.admission_id) == (parent_id, owner) for row in attempts
         )
@@ -224,3 +260,129 @@ def test_registered_rustfs_child_batch_rolls_back_sql_and_keeps_exact_allocation
             driver.create(child_ids[1], "/reuse")
         assert journal.scoped_key_intents("default", (parent_id,)) == intents
         assert all(journal.get(row.allocation_id) == row for row in attempts)
+        binding = content_runtime_binding_for(store)
+        assert binding is not None
+        blocked = child_ids[1]
+        key = next(row for row in child_intents if row.intent.session_id == blocked)
+        if fault in {"without_witness", "lost_second_put", "before_journal_bind"}:
+            if fault == "without_witness":
+                assert store.collect_unbound_s3_reservations() is None
+            else:
+                pin_cutoff = max(row.pin_until_ms for row in [*child_intents, *attempts, *unbound])
+                monkeypatch.setattr(_sqlite_allocation_journal, "_NOW_MS", str(pin_cutoff))
+                cursor = store.collect_unbound_s3_reservations(limit=1)
+                assert cursor is not None
+                assert store.collect_unbound_s3_reservations(after=cursor) is None
+                assert not journal.scoped_key_intents("default", (child_ids[0],), owned_only=True)
+                assert all(journal.get(marker.allocation_id) == marker for marker in unbound)
+            assert binding.key_provider._verify_exact_retirement(key.intent) is None
+            assert journal.scoped_key_intents("default", (blocked,), owned_only=True) == (key,)
+            assert all(journal.get(row.allocation_id) == row for row in attempts if row.owner.session_id == blocked)
+            if lost_requests:
+                assert binding._object_content is not None
+                adapter = binding._object_content.objects
+                assert isinstance(adapter, S3CiphertextStore)
+                request = _S3Request("get_object", bucket, lost_requests[0][0], ciphertext_size=1)
+                assert adapter._transport.execute(request, deadline_ns=monotonic_ns() + 5_000_000_000).status == 200
+            return
+        with monkeypatch.context() as patch:
+            patch.setattr(_sqlite_allocation_journal, "_NOW_MS", str(min(row.pin_until_ms for row in child_intents) - 1))
+            assert binding._object_content is not None
+            patch.setattr(
+                binding._object_content.objects,
+                "_require_unversioned",
+                lambda *_args: pytest.fail("a live pin should prevent storage calls"),
+            )
+            assert store.collect_unbound_s3_reservations() is None
+        assert binding.key_provider._verify_exact_retirement(key.intent) is None
+
+    pin_cutoff = max(row.pin_until_ms for row in [*child_intents, *attempts])
+    monkeypatch.setattr(_sqlite_allocation_journal, "_NOW_MS", str(pin_cutoff))
+
+    if fault == "after_parent_append":
+        replacement = tmp_path / "replacement.sqlite"
+        replacement.touch(mode=0o600)
+        with closing(sqlite3.connect(journal_path)) as source, closing(sqlite3.connect(replacement)) as target:
+            source.backup(target)
+        original_journal = tmp_path / "original-journal.sqlite"
+        journal_path.rename(original_journal)
+        replacement.rename(journal_path)
+        try:
+            with open_store() as (store, _, _, _), pytest.raises(ContentUnavailable, match="original allocation journal file"):
+                store.collect_unbound_s3_reservations()
+        finally:
+            journal_path.unlink()
+            original_journal.rename(journal_path)
+
+    if fault == "after_parent_append":
+        with open_store() as (store, driver, _, _):
+            _interrupt_cleanup_after_journal_release(store, driver, blocked, parent_id, journal, monkeypatch)
+
+    with open_store() as (store, driver, _, _):
+        cursor = (0, b"")
+        pages = 0
+        while cursor is not None:
+            cursor = store.collect_unbound_s3_reservations(limit=1, after=cursor)
+            pages += 1
+            assert pages <= 3
+        assert pages > 1
+        assert store.collect_unbound_s3_reservations() is None
+        for child_id in child_ids:
+            assert not journal.scoped_key_intents("default", (child_id,), owned_only=True)
+        assert store.read(parent_id).records == parent_prefix
+        binding = content_runtime_binding_for(store)
+        assert binding is not None and binding._object_content is not None
+        assert all(binding.key_provider._verify_exact_retirement(key.intent) for key in child_intents)
+        adapter = binding._object_content.objects
+        assert isinstance(adapter, S3CiphertextStore)
+        for attempt in attempts:
+            request = _S3Request("get_object", bucket, prefix + attempt.allocation_id.hex(), ciphertext_size=1)
+            assert adapter._transport.execute(request, deadline_ns=monotonic_ns() + 5_000_000_000).error == "missing"
+        actor = Principal.from_dict(parent_prefix[0].record.payload["principal"])
+        deletion = SessionDeletionStore(store, SQLiteContentStore(store, binding.key_provider))
+        assert deletion.forget_session("default", parent_id, actor=actor).session_ids == (parent_id,)
+        driver.create(blocked, "/reuse")
+        assert store.list_sessions() == (blocked,)
+        assert store._one("SELECT deletion_state FROM sk_session WHERE session_id=%s", (parent_id,)) == ("forgotten",)
+
+
+def _interrupt_cleanup_after_journal_release(store, driver, blocked, parent_id, journal, monkeypatch):
+    issuer = store._current_issuer
+    assert issuer is not None
+    settle = issuer.settle_rolled_back_admission
+    released = Event()
+    proceed = Event()
+    contender_started = Event()
+
+    def stop_after_journal_release(proof, *args, **kwargs):
+        if kwargs.get("released") and proof.intent.session_id == blocked:
+            assert not journal.scoped_key_intents("default", (blocked,), owned_only=True)
+            released.set()
+            assert proceed.wait(10)
+            raise ContentUnavailable("cut after releasing the original journal")
+        return settle(proof, *args, **kwargs)
+
+    def try_reuse():
+        contender_started.set()
+        with pytest.raises(KeyUnavailable, match="could not confirm key allocation authority"):
+            driver.create(blocked, "/competing")
+
+    with (
+        monkeypatch.context() as patch,
+        ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+        patch.setattr(issuer, "settle_rolled_back_admission", stop_after_journal_release)
+        cleanup = pool.submit(store.collect_unbound_s3_reservations)
+        try:
+            assert released.wait(20)
+            contender = pool.submit(try_reuse)
+            assert contender_started.wait(10)
+            with pytest.raises(FutureTimeoutError):
+                contender.result(timeout=0.25)
+        finally:
+            proceed.set()
+        with pytest.raises(ContentCleanupUnavailable) as pending:
+            cleanup.result(timeout=20)
+        assert "cut after releasing the original journal" in str(pending.value.__cause__)
+        contender.result(timeout=20)
+    assert store.list_sessions() == (parent_id,)

@@ -8,14 +8,14 @@ import sqlite3
 import time
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
-from dataclasses import astuple
+from dataclasses import astuple, dataclass, field
 from hashlib import sha256
 from pathlib import Path
-from threading import RLock
+from threading import RLock, local
 
-from vv_agent.kernel._allocation_journal import Allocation, AllocationOwner, JournalIdentity
+from vv_agent.kernel._allocation_journal import Allocation, AllocationOwner, JournalIdentity, KeyIntent
 from vv_agent.kernel._canonical_json import canonical_json_bytes, canonical_json_sha256
-from vv_agent.kernel._content import ContentUnavailable
+from vv_agent.kernel._content import ContentUnavailable, _ExactKeyIntent
 
 from ._s3_allocation_policy import _S3AllocationPolicy
 from ._sqlite_allocation_journal import SQLiteAllocationJournal, _check_owner_only
@@ -52,6 +52,20 @@ _PRIMARY_SCHEMA = """CREATE TABLE current_primary (
     commit_dispatched INTEGER NOT NULL DEFAULT 0 CHECK (
         commit_dispatched IN (0,1) AND (commit_dispatched=0 OR prepared_digest IS NOT NULL)
     )
+) STRICT"""
+_ROLLBACK_SCHEMA = """CREATE TABLE rolled_back_admission (
+    scope BLOB UNIQUE NOT NULL CHECK (length(scope)=32),
+    pin INTEGER NOT NULL CHECK (pin>0),
+    tenant_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    journal_file TEXT NOT NULL,
+    key_id TEXT NOT NULL,
+    provider_instance_id TEXT NOT NULL,
+    admission_root_id TEXT NOT NULL,
+    admission_id TEXT NOT NULL,
+    allocations BLOB NOT NULL CHECK (length(allocations)%32=0),
+    retirement TEXT,
+    PRIMARY KEY(pin,scope)
 ) STRICT"""
 _ERASURE_SCHEMA = """CREATE TABLE scoped_erasure (
     scope BLOB PRIMARY KEY NOT NULL CHECK (length(scope)=32),
@@ -96,6 +110,21 @@ def _owner_digests(owner: AllocationOwner) -> tuple[bytes, bytes, bytes]:
     )
 
 
+@dataclass(slots=True)
+class _RollbackAttempt:
+    keys: list[KeyIntent] = field(default_factory=list)
+    owners: dict[bytes, AllocationOwner | None] = field(default_factory=dict)
+    bound: set[bytes] = field(default_factory=set)
+    journal_file: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _RolledBackAdmission:
+    intent: _ExactKeyIntent
+    allocations: tuple[bytes, ...]
+    retirement: str | None
+
+
 class _SQLiteAllocationIssuer:
     """Persist the address high-water mark and the current grant's state."""
 
@@ -121,6 +150,7 @@ class _SQLiteAllocationIssuer:
         self._active_primary: str | None = None
         self._active_file: tuple[int, int] | None = None
         self._primary_transactions = RLock()
+        self._rollback_attempt = local()
         if provision:
             if policy is not None:
                 policy.require_fresh_bucket()
@@ -169,7 +199,10 @@ class _SQLiteAllocationIssuer:
             info = self._path.lstat()
         except OSError as exc:
             raise ContentUnavailable("allocation issuer is unavailable") from exc
-        self._live_file = (info.st_dev, info.st_ino)
+        identity = (info.st_dev, info.st_ino)
+        if self._active_file is not None and self._active_file != identity:
+            raise ContentUnavailable("allocation issuer file changed during the live activation")
+        self._live_file = identity
 
     @staticmethod
     def _primary_target(path: Path) -> str:
@@ -285,6 +318,125 @@ class _SQLiteAllocationIssuer:
             ):
                 raise ContentUnavailable("external content current primary could not settle its rollback")
 
+    def observe_key_reservation(self, key: KeyIntent, journal_file: str) -> None:
+        attempt: _RollbackAttempt | None = getattr(self._rollback_attempt, "current", None)
+        intent = key.intent
+        if attempt is not None and intent.admission_root_id != intent.session_id:
+            if attempt.journal_file not in (None, journal_file):
+                raise ContentUnavailable("rolled-back admission allocation journal changed")
+            attempt.journal_file = journal_file
+            attempt.keys.append(key)
+
+    def observe_journal_binding(self, address: bytes, owner: AllocationOwner) -> None:
+        attempt: _RollbackAttempt | None = getattr(self._rollback_attempt, "current", None)
+        if attempt is not None and attempt.owners.get(address) == owner:
+            attempt.bound.add(address)
+
+    def record_rolled_back_admissions(self, attempt: _RollbackAttempt, current: bytes) -> None:
+        if not attempt.keys or any(owner is None for owner in attempt.owners.values()):
+            # A marker without an exact owner cannot be associated with a child.
+            return
+        target = self._active_primary
+        if target is None or attempt.journal_file is None:
+            raise ContentUnavailable("rolled-back admission requires the current SQLite primary and allocation journal")
+        with self._transaction() as connection:
+            self._require_primary(connection, target, current)
+            connection.execute(_ROLLBACK_SCHEMA.replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS", 1))
+            for key in attempt.keys:
+                intent = key.intent
+                owned = sorted(
+                    address for address, owner in attempt.owners.items() if owner is not None and owner.key_id == intent.key_id
+                )
+                if any(address not in attempt.bound for address in owned):
+                    continue
+                connection.execute(
+                    "INSERT INTO rolled_back_admission VALUES (?,?,?,?,?,?,?,?,?,?,NULL)",
+                    (
+                        _scope_digest(intent.tenant_id, intent.session_id),
+                        key.pin_until_ms,
+                        intent.tenant_id,
+                        intent.session_id,
+                        attempt.journal_file,
+                        intent.key_id,
+                        intent.provider_instance_id,
+                        intent.admission_root_id,
+                        intent.admission_id,
+                        b"".join(owned),
+                    ),
+                )
+
+    @staticmethod
+    def _has_rollback_table(connection: sqlite3.Connection) -> bool:
+        return connection.execute("SELECT 1 FROM sqlite_schema WHERE name='rolled_back_admission'").fetchone() is not None
+
+    def rolled_back_candidates(self, limit: int, after: tuple[int, bytes]) -> list[tuple[int, bytes, str, str]]:
+        with self._transaction() as connection:
+            if not self._has_rollback_table(connection):
+                return []
+            return connection.execute(
+                "SELECT pin,scope,tenant_id,session_id FROM rolled_back_admission WHERE (pin,scope)>(?,?) "
+                "ORDER BY pin,scope LIMIT ?",
+                (*after, limit),
+            ).fetchall()
+
+    @classmethod
+    def _rolled_back_row(cls, connection: sqlite3.Connection, scope: bytes) -> tuple | None:
+        if not cls._has_rollback_table(connection):
+            return None
+        return connection.execute(
+            "SELECT tenant_id,session_id,journal_file,key_id,provider_instance_id,admission_root_id,admission_id,"
+            "allocations,retirement "
+            "FROM rolled_back_admission WHERE scope=?",
+            (scope,),
+        ).fetchone()
+
+    def rolled_back_admission(self, tenant_id: str, session_id: str, journal_file: str) -> _RolledBackAdmission | None:
+        with self._transaction() as connection:
+            row = self._rolled_back_row(connection, _scope_digest(tenant_id, session_id))
+        if row is None:
+            return None
+        tenant, session, saved_file, key, provider, parent, admission, packed, retirement = row
+        if (tenant, session, saved_file) != (tenant_id, session_id, journal_file):
+            raise ContentUnavailable("rolled-back admission requires its original allocation journal file")
+        return _RolledBackAdmission(
+            _ExactKeyIntent(key, provider, tenant_id, session_id, parent, admission),
+            tuple(packed[offset : offset + 32] for offset in range(0, len(packed), 32)),
+            retirement,
+        )
+
+    def settle_rolled_back_admission(
+        self, proof: _RolledBackAdmission, journal_file: str, retirement: str, *, released: bool = False
+    ) -> None:
+        intent = proof.intent
+        scope = _scope_digest(intent.tenant_id, intent.session_id)
+        with self._transaction() as connection:
+            if self._rolled_back_row(connection, scope) != (
+                intent.tenant_id,
+                intent.session_id,
+                journal_file,
+                intent.key_id,
+                intent.provider_instance_id,
+                intent.admission_root_id,
+                intent.admission_id,
+                b"".join(proof.allocations),
+                proof.retirement,
+            ):
+                raise ContentUnavailable("rolled-back admission evidence changed")
+            terminal = connection.execute(
+                "SELECT allocation_id,put_confirmed,absence_confirmed FROM allocation_owner "
+                "WHERE session_scope=? ORDER BY allocation_id",
+                (scope,),
+            ).fetchall()
+            if terminal != [(address, 1, 1) for address in proof.allocations]:
+                raise ContentUnavailable("rolled-back admission lacks terminal allocation evidence")
+            if released:
+                if proof.retirement != retirement:
+                    raise ContentUnavailable("rolled-back admission lacks terminal key evidence")
+                connection.execute("DELETE FROM allocation_owner WHERE session_scope=?", (scope,))
+                connection.execute("DELETE FROM rolled_back_admission WHERE scope=?", (scope,))
+            else:
+                connection.execute("UPDATE rolled_back_admission SET retirement=? WHERE scope=?", (retirement, scope))
+
     def _allocation_id(self, address: int) -> bytes:
         return self._identity + address.to_bytes(8, "big")
 
@@ -310,6 +462,8 @@ class _SQLiteAllocationIssuer:
                         schema = {row[0] for row in connection.execute("SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL")}
                         if self._policy is not None:
                             schema.difference_update((_CHILD_ERASURE_SCHEMA, _SUBTREE_ERASURE_SCHEMA, _INHERITED_ERASURE_SCHEMA))
+                        if _PRIMARY_SCHEMA in self._schema:
+                            schema.discard(_ROLLBACK_SCHEMA)
                         if schema != self._schema:
                             raise ContentUnavailable("allocation issuer schema does not match")
                         rows = connection.execute("SELECT identity,binding FROM issuer").fetchall()
@@ -351,6 +505,9 @@ class _SQLiteAllocationIssuer:
             if row is None:
                 raise ContentUnavailable("allocation issuer address space is exhausted")
             address = row[0]
+            attempt: _RollbackAttempt | None = getattr(self._rollback_attempt, "current", None)
+            if attempt is not None:
+                attempt.owners[self._allocation_id(address)] = None
             if policy is not None:
                 connection.execute("UPDATE policy SET state='opening'")
         if policy is not None:
@@ -369,6 +526,9 @@ class _SQLiteAllocationIssuer:
                 "INSERT INTO allocation_owner(allocation_id,session_scope,admission_scope,owner_digest) VALUES (?,?,?,?)",
                 (allocation_id, *_owner_digests(owner)),
             )
+        attempt: _RollbackAttempt | None = getattr(self._rollback_attempt, "current", None)
+        if attempt is not None:
+            attempt.owners[allocation_id] = owner
 
     def consume_send(self, allocation_id: bytes, *, ciphertext: bool, owner: AllocationOwner | None = None) -> None:
         with self._transaction() as connection:

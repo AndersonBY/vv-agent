@@ -19,7 +19,7 @@ from vv_agent.kernel._sqlite import SQLiteStore as CoreSQLiteStore
 
 from ._s3_allocation_policy import _S3AllocationPolicy
 from ._s3_transport import _S3Transport
-from ._sqlite_allocation_issuer import _SQLiteAllocationIssuer
+from ._sqlite_allocation_issuer import _RollbackAttempt, _SQLiteAllocationIssuer
 from ._sqlite_allocation_journal import SQLiteAllocationJournal
 from .content_store import AESGCMCipher, LocalKeyProvider
 from .reducer import Fold
@@ -107,6 +107,7 @@ class SQLiteStore(CoreSQLiteStore, SQLStore):
             return
         path = Path(self.path)
         previous = prepared = None
+        attempt = None
         with self._connection_lock, issuer._primary_transactions:
             if self._transaction_state.depth == 0 and self.connection.in_transaction:
                 raise ContentUnavailable("enrolled SQLite writes require a store-owned primary transaction")
@@ -116,24 +117,32 @@ class SQLiteStore(CoreSQLiteStore, SQLStore):
                     issuer.mark_primary_commit(previous, prepared)
 
             def settle_rollback() -> None:
-                if previous is not None and prepared is not None:
+                if previous is not None and (prepared is not None or (attempt is not None and attempt.keys)):
                     if self._primary_digest() != previous:
                         raise ContentUnavailable("rolled-back SQLite image did not match its prior checkpoint")
-                    issuer.discard_primary(previous, prepared)
+                    if prepared is not None:
+                        issuer.discard_primary(previous, prepared)
+                    if attempt is not None:
+                        issuer.record_rolled_back_admissions(attempt, previous)
                     self._primary_image.snapshot = ((stamp[0], self.connection.total_changes), previous)
 
-            with super()._transaction(before_commit=record_commit_dispatch, after_rollback=settle_rollback) as outer:
-                if outer:
-                    stamp = self._primary_image_stamp()
-                    previous = self._current_primary_digest(stamp)
-                    issuer.verify_primary(path, previous)
-                yield outer
-                if outer and self.connection.total_changes != stamp[1]:
-                    assert previous is not None
-                    candidate = self._primary_digest()
-                    if candidate != previous:
-                        prepared = candidate
-                        issuer.prepare_primary(previous, candidate)
+            try:
+                with super()._transaction(before_commit=record_commit_dispatch, after_rollback=settle_rollback) as outer:
+                    if outer:
+                        stamp = self._primary_image_stamp()
+                        previous = self._current_primary_digest(stamp)
+                        issuer.verify_primary(path, previous)
+                        attempt = issuer._rollback_attempt.current = _RollbackAttempt()
+                    yield outer
+                    if outer and self.connection.total_changes != stamp[1]:
+                        assert previous is not None
+                        candidate = self._primary_digest()
+                        if candidate != previous:
+                            prepared = candidate
+                            issuer.prepare_primary(previous, candidate)
+            finally:
+                if attempt is not None:
+                    del issuer._rollback_attempt.current
             if previous is not None:
                 if prepared is not None:
                     issuer.settle_primary(previous, prepared)
@@ -261,7 +270,9 @@ class SQLiteStore(CoreSQLiteStore, SQLStore):
                 del image
                 store._primary_image.snapshot = (stamp, initial)
                 with issuer.activate_primary(Path(path), initial, provision=provision, historical_digest=historical):
+                    issuer.pin_live_file()
                     store._current_issuer = issuer
+                    journal.bind_rollback_issuer(issuer)
                     bind_content_runtime(store, key_provider=key_provider, cipher=AESGCMCipher(), _object_content=objects)
                     yield store
             else:
@@ -269,10 +280,112 @@ class SQLiteStore(CoreSQLiteStore, SQLStore):
                 yield store
 
     def collect_unbound_s3_reservations(self, *, limit: int = 8, after: tuple[int, bytes] = (0, b"")) -> tuple[int, bytes] | None:
-        """Reject cleanup until current ownership can be verified independently."""
+        """Visit one bounded page of independently witnessed rollback reservations."""
         if type(limit) is not int or not 1 <= limit <= 64:
             raise ValueError("S3 reservation cleanup limit must be between 1 and 64")
-        raise ContentCleanupUnavailable("S3 reservation cleanup requires independent current ownership evidence")
+        issuer = self._current_issuer
+        if issuer is None:
+            raise ContentCleanupUnavailable("S3 reservation cleanup requires independent current ownership evidence")
+        if (
+            not isinstance(after, tuple)
+            or len(after) != 2
+            or type(after[0]) is not int
+            or not 0 <= after[0] < 2**63
+            or not isinstance(after[1], bytes)
+            or (after != (0, b"") and len(after[1]) != 32)
+        ):
+            raise ValueError("invalid S3 reservation cleanup cursor")
+        candidates = issuer.rolled_back_candidates(limit, after)
+        for _, _, tenant_id, session_id in candidates:
+            self._collect_rolled_back_s3_admission(tenant_id, session_id)
+        return (candidates[-1][0], candidates[-1][1]) if len(candidates) == limit else None
+
+    def _collect_rolled_back_s3_admission(self, tenant_id: str, session_id: str) -> bool:
+        """Reclaim one witnessed rolled-back child on this registered local primary."""
+        from vv_agent.kernel._content_runtime import _verify_content_binding, content_runtime_binding_for
+
+        issuer = self._current_issuer
+        binding = content_runtime_binding_for(self)
+        objects = binding._object_content if binding is not None else None
+        if issuer is None or binding is None or not isinstance(objects, _SQLiteObjectContent):
+            raise ContentCleanupUnavailable("rolled-back admission cleanup requires the enrolled SQLite primary")
+        journal, adapter, provider = objects.journal, objects.objects, objects.rollback_key_provider
+        if (
+            not isinstance(journal, SQLiteAllocationJournal)
+            or not isinstance(adapter, S3CiphertextStore)
+            or adapter._issuer is not issuer
+            or not isinstance(provider, LocalKeyProvider)
+            or provider is not binding.key_provider
+        ):
+            raise ContentCleanupUnavailable("rolled-back admission cleanup requires its original object binding")
+        with self.atomic() as tx:
+            self._require_content_write_fence(tx)
+            _verify_content_binding(self, binding)
+            journal_file = journal._file_identity()
+            proof = issuer.rolled_back_admission(tenant_id, session_id, journal_file)
+            if proof is None:
+                return False
+            intent = proof.intent
+            if (
+                self._has_object_session_rows(tenant_id, session_id)
+                or intent.provider_instance_id != objects.provider_instance_id
+                or not intent.key_id.startswith(objects._key_prefix())
+            ):
+                raise ContentCleanupUnavailable("rolled-back admission conflicts with the current key owner")
+            keys = journal.scoped_key_intents(tenant_id, (session_id,), owned_only=True)
+            allocations = journal.scoped_allocations(tenant_id, (session_id,), owned_only=True)
+            if (not keys and (allocations or proof.retirement is None)) or (
+                keys
+                and (
+                    len(keys) != 1
+                    or keys[0].intent != intent
+                    or tuple(item.allocation_id for item in allocations) != proof.allocations
+                    or any(
+                        item.owner is None or item.owner != objects._owner(intent, item.owner.content_id) for item in allocations
+                    )
+                )
+            ):
+                raise ContentCleanupUnavailable("rolled-back admission does not match the exact journal inventory")
+            if any(not item.put_confirmed for item in allocations):
+                return False
+            if keys:
+                pin_cutoff = journal._pin_until_ms(0)
+                if keys[0].pin_until_ms > pin_cutoff or any(item.pin_until_ms > pin_cutoff for item in allocations):
+                    return False
+
+            clock = self.clock.monotonic_ns
+            tx._bind_persistence_deadline(clock() + 5_000_000_000, clock)
+            with tx._external_call_budget(reserve_ns=250_000_000) as (deadline, clock), provider._try_exact_key_state():
+
+                def check_fence() -> None:
+                    self._require_content_write_fence(tx)
+                    tx._check_external_budget(deadline, clock)
+
+                try:
+                    if keys:
+                        adapter._require_unversioned(adapter._transport_deadline(deadline, clock))
+                        adapter._verify_retired_inventory(intent, [], deadline_ns=deadline, clock_ns=clock)
+                        retired = objects._retire(provider, keys[0], journal=journal, check_fence=check_fence)
+                        assert retired.evidence_id is not None
+                        if proof.retirement is not None and proof.retirement != retired.evidence_id:
+                            raise ContentCleanupUnavailable("rolled-back admission retirement evidence changed")
+                        adapter._erase_retired_inventory(
+                            allocations, check_fence=check_fence, deadline_ns=deadline, clock_ns=clock
+                        )
+                        check_fence()
+                        if proof.retirement is None:
+                            issuer.settle_rolled_back_admission(proof, journal_file, retired.evidence_id)
+                            proof = issuer.rolled_back_admission(tenant_id, session_id, journal_file)
+                            assert proof is not None
+                        confirmed = journal.scoped_allocations(tenant_id, (session_id,), owned_only=True)
+                        journal.release_confirmed_scope(intent, retired.evidence_id, confirmed)
+                    if not proof.retirement or provider._verify_exact_retirement(intent) != proof.retirement:
+                        raise ContentCleanupUnavailable("rolled-back admission lacks verified key retirement")
+                    check_fence()
+                    issuer.settle_rolled_back_admission(proof, journal_file, proof.retirement, released=True)
+                except ContentUnavailable as exc:
+                    raise ContentCleanupUnavailable("rolled-back admission still needs terminal storage evidence") from exc
+            return True
 
     def collect_s3_orphan(self, tenant_id: str, allocation_id: bytes) -> bool:
         """Reclaim one expired confirmed upload for an active root of this enrolled primary."""

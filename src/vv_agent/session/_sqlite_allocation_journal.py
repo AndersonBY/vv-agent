@@ -12,6 +12,7 @@ from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import astuple
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from vv_agent.kernel._allocation_journal import (
     Allocation,
@@ -31,6 +32,9 @@ from vv_agent.kernel._content import (
     KeyDestroyStatus,
     _ExactKeyIntent,
 )
+
+if TYPE_CHECKING:
+    from ._sqlite_allocation_issuer import _SQLiteAllocationIssuer
 
 _VERSION = 5
 _OWNER_COLUMNS = """
@@ -143,6 +147,8 @@ class SQLiteAllocationJournal:
         self._path = path.absolute()
         self._identity = identity
         self._busy_timeout_ms = busy_timeout_ms
+        self._rollback_issuer: _SQLiteAllocationIssuer | None = None
+        self._bound_file: str | None = None
         with self._transaction() as connection:
             if connection.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
                 raise ContentUnavailable("allocation journal integrity check failed")
@@ -180,12 +186,28 @@ class SQLiteAllocationJournal:
                 connection.execute(f"PRAGMA user_version={_VERSION}")
         return identity
 
+    def _file_identity(self) -> str:
+        try:
+            file = self._path.lstat()
+        except OSError as exc:
+            raise ContentUnavailable("allocation journal file is unavailable") from exc
+        identity = f"{file.st_dev}/{file.st_ino}"
+        if self._bound_file is not None and identity != self._bound_file:
+            raise ContentUnavailable("allocation journal file changed during the live activation")
+        return identity
+
+    def bind_rollback_issuer(self, issuer: _SQLiteAllocationIssuer) -> None:
+        self._bound_file = self._file_identity()
+        self._rollback_issuer = issuer
+
     @contextmanager
     def _transaction(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
         body_completed = False
         try:
             _check_owner_only(self._path.parent, directory=True)
             _check_owner_only(self._path)
+            if self._bound_file is not None:
+                self._file_identity()
             with closing(
                 sqlite3.connect(self._path.as_uri() + "?mode=rw", uri=True, timeout=self._busy_timeout_ms / 1000)
             ) as connection:
@@ -328,7 +350,7 @@ class SQLiteAllocationJournal:
         with self._transaction(write=True) as connection:
             if not self._owner_key_live(connection, owner):
                 return False
-            return (
+            bound = (
                 connection.execute(
                     f"UPDATE allocation SET state='bound', ({_OWNER_COLUMNS},reservation_etag)=(?,?,?,?,?,?,?,?) "
                     f"WHERE allocation_id=? AND state='unbound' AND pin_until_ms>{_NOW_MS}",
@@ -336,6 +358,9 @@ class SQLiteAllocationJournal:
                 ).rowcount
                 == 1
             )
+        if bound and self._rollback_issuer is not None:
+            self._rollback_issuer.observe_journal_binding(allocation_id, owner)
+        return bound
 
     def anonymous_candidates(self, *, limit: int, after: tuple[int, bytes] = (0, b"")) -> tuple[Allocation, ...]:
         """Page through expired reservations and pending claims by (pin, allocation ID)."""
@@ -472,6 +497,11 @@ class SQLiteAllocationJournal:
     def reserve_key_intent(self, intent: _ExactKeyIntent, *, pin_until_ms: int) -> KeyIntent | None:
         """Commit a fresh exact key ID and its scope while holding the primary fence."""
         _require_pin(pin_until_ms)
+        issuer = self._rollback_issuer
+        if issuer is not None:
+            journal_file = self._file_identity()
+            if issuer.rolled_back_admission(intent.tenant_id, intent.session_id, journal_file) is not None:
+                return None
         with self._transaction(write=True) as connection:
             row = connection.execute(
                 f"INSERT INTO key_intent({_KEY_OWNER_COLUMNS},state,pin_until_ms) "
@@ -479,7 +509,12 @@ class SQLiteAllocationJournal:
                 f"ON CONFLICT DO NOTHING RETURNING {_KEY_INTENT_COLUMNS}",
                 (*astuple(intent), pin_until_ms, pin_until_ms),
             ).fetchone()
-            return self._key_intent(row) if row is not None else None
+        if row is None:
+            return None
+        key = self._key_intent(row)
+        if issuer is not None:
+            issuer.observe_key_reservation(key, journal_file)
+        return key
 
     def key_intents_for_admission(
         self, tenant_id: str, session_id: str, admission_root_id: str, admission_id: str

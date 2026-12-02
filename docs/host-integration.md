@@ -1030,9 +1030,22 @@ including when a ciphertext PUT reply is lost. An unenrolled SQLite/S3 host
 rejects child admission before reserving a child key or uploading its content.
 Existing inline sessions still read their SQL ciphertext.
 
-`collect_unbound_s3_reservations(limit=..., after=...)` raises
-`ContentCleanupUnavailable` and preserves the journal and object. A historical
-journal can show an expired unbound reservation while the current journal has
+`collect_unbound_s3_reservations(limit=..., after=...)` visits one page of
+child admissions whose outer SQLite transaction acknowledged rollback on the
+enrolled current primary. The issuer matches each exact key and its allocation
+addresses to the original journal file. Cleanup checks current SQL ownership,
+expired pins, and independent PUT retirement, then retires the key, verifies
+physical absence and releases the allocation records. This includes attempts
+that allocated a key before issuing an object. Retry after interruption and
+follow the returned cursor until it is `None`. Start each later sweep at the
+first page so pending reservations can be revisited.
+
+The issuer creates its private rollback evidence table after its first
+witnessed child rollback. Existing issuers open with their original schema.
+Older reservations and anonymous markers remain pending for reconciliation.
+Unconfirmed PUTs also remain pending. An unenrolled store raises
+`ContentCleanupUnavailable` because it lacks the independent authority. A
+historical journal can show an expired unbound reservation while the current journal has
 bound it and a PUT using the original marker's ETag is still in flight. The
 published marker and its exact ETag can therefore match even for an allocation
 with a current owner. Cleanup needs current ownership evidence outside the
