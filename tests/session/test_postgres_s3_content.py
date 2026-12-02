@@ -1152,7 +1152,10 @@ def test_registered_postgres_live_child_append_rollback(object_primary, publicat
                 assert handle.result(timeout=100).final_output == "parent received the child result"
             driver._worker.wait_idle(timeout=15)
 
-            (lease, prefix, retained, key), (xid,), (failure,) = before, xids, failures
+            (snapshot,) = before
+            lease, prefix, retained, key = snapshot
+            (xid,) = xids
+            (failure,) = failures
             sid = lease.session_id
             assert store._one("SELECT pg_catalog.pg_xact_status(%s::xid8)", (xid,)) == ("aborted",)
             child_records = store.read(sid).records
