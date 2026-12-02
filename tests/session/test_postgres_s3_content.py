@@ -934,11 +934,21 @@ def test_postgres_s3_child_admission_requires_a_registered_retirement_scope(obje
 
 
 @pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
-@pytest.mark.parametrize("cut", ["second_child_put", "after_parent_append", "changed_reservation", "cleanup_ack_lost"])
+@pytest.mark.parametrize(
+    "cut",
+    [
+        "second_child_put",
+        "after_parent_append",
+        "changed_reservation",
+        "cleanup_ack_lost",
+        "cleanup_rollback",
+        "cleanup_connect_budget",
+    ],
+)
 def test_postgres_s3_child_batch_preserves_atomicity_on_publication_failure(
     object_primary, publication_authority, cut, monkeypatch
 ):
-    from psycopg import sql
+    from psycopg import Rollback, sql
 
     owner, dsn, _, provider, objects, upload, inspector, bucket = object_primary
     assert objects.supports_child_turns
@@ -1012,6 +1022,39 @@ def test_postgres_s3_child_batch_preserves_atomicity_on_publication_failure(
             return reply
 
         monkeypatch.setattr(policy, "execute", lose_delete_reply)
+    if cut == "cleanup_rollback":
+
+        def rollback_cleanup(*_args, **_kwargs):
+            raise Rollback()
+
+        monkeypatch.setattr(journal, "claim_bound", rollback_cleanup)
+    if cut == "cleanup_connect_budget":
+        now = objects.clock_ns
+        recover = objects.recover_rollback
+        assert recover is not None
+        get_key = journal.get_key_intent
+        test_clock, journal_errors = [], []
+        started = None
+
+        def recover_with_clock(*args):
+            nonlocal started
+            started = now()
+            return recover(*args)
+
+        def expire_connect_budget(*args):
+            try:
+                key = get_key(*args)
+            except ContentCleanupUnavailable as exc:
+                journal_errors.append(str(exc))
+                raise
+            if not test_clock:
+                assert started is not None
+                test_clock.append(started + 14_000_000_000)
+            return key
+
+        object.__setattr__(objects, "clock_ns", lambda: test_clock[0] if test_clock else now())
+        object.__setattr__(objects, "recover_rollback", recover_with_clock)
+        monkeypatch.setattr(journal, "get_key_intent", expire_connect_budget)
     with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
         owner.connection.execute(
             sql.SQL("GRANT SELECT, INSERT ON host_child TO {}").format(sql.Identifier(store.connection.info.user))
@@ -1041,10 +1084,6 @@ def test_postgres_s3_child_batch_preserves_atomicity_on_publication_failure(
                 assert {entry.owner.session_id for entry in allocations} == {"root"}
                 assert stored == {objects.objects._key(entry.allocation_id) for entry in allocations}
                 assert not stored.intersection(objects.objects._key(entry.allocation_id) for entry in staged_allocations)
-                actor = Principal.from_dict(store.read("root", limit=1).records[0].record.payload["principal"])
-                deletion = SessionDeletionStore(store, PostgresContentStore(store, provider))
-                assert deletion.purge_session(TENANT, "root", actor=actor).session_ids == ("root",)
-                assert _pending_publication(publication_authority["path"]) is None
             else:
                 _, lease_epoch, _ = store.lease_status("root")
                 assert json.loads(pending) == ["session/append", "root", str(lease_epoch), str(expected_head)]
@@ -1056,6 +1095,15 @@ def test_postgres_s3_child_batch_preserves_atomicity_on_publication_failure(
                     entry = journal.get(bytes.fromhex(lost_key.removeprefix(prefix)))
                     assert entry.state == "reaping" and entry.put_confirmed and not entry.delete_confirmed
                     assert lost_key not in {row["Key"] for row in inspector.list_objects_v2(Bucket=bucket)["Contents"]}
+                if cut in {"cleanup_rollback", "cleanup_connect_budget"}:
+                    assert all(journal.get(entry.allocation_id) == entry for entry in staged_allocations)
+                if cut == "cleanup_connect_budget":
+                    assert journal_errors == ["PostgreSQL rollback journal connect budget expired"]
+        if cut == "after_parent_append":
+            actor = Principal.from_dict(store.read("root", limit=1).records[0].record.payload["principal"])
+            deletion = SessionDeletionStore(store, PostgresContentStore(store, provider))
+            assert deletion.purge_session(TENANT, "root", actor=actor).session_ids == ("root",)
+            assert _pending_publication(publication_authority["path"]) is None
 
 
 @pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)

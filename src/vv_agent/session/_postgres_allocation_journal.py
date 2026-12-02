@@ -6,6 +6,7 @@ import json
 import secrets
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import astuple, dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, LiteralString
 
@@ -42,6 +43,9 @@ _KEY_OWNER = "key_id,provider_instance_id,tenant_id,session_id,admission_root_id
 _KEY_COLUMNS = f"{_KEY_OWNER},state,pin_until_ms,evidence_id"
 _VERSION = 8
 _BOUND_PAGE_LIMIT = 8
+_ROLLBACK_BUDGET: ContextVar[tuple[JournalIdentity, int, Callable[[], int]] | None] = ContextVar(
+    "postgres_rollback_journal_budget", default=None
+)
 _OWNER_MATCH = " AND ".join(f"{column} IS NOT DISTINCT FROM %s" for column in _OWNER.split(","))
 _CLAIM_MATCH = (
     f"allocation_id=%s AND state='reaping' AND pin_until_ms=%s AND reservation_etag IS NOT DISTINCT FROM %s "
@@ -515,34 +519,80 @@ class PostgresAllocationJournal:
         self._role = role
         self._lock_timeout_ms = lock_timeout_ms
         self._statement_timeout_ms = statement_timeout_ms
-        with self._transaction():
-            pass
+        with self._transaction() as connection:
+            self._endpoint = (connection.info.host, connection.info.hostaddr, connection.info.port)
+
+    @contextmanager
+    def _rollback_budget(self, deadline_ns: int, clock_ns: Callable[[], int]) -> Iterator[None]:
+        token = _ROLLBACK_BUDGET.set((self._identity, deadline_ns, clock_ns))
+        try:
+            yield
+        finally:
+            _ROLLBACK_BUDGET.reset(token)
 
     @contextmanager
     def _transaction(self, *, check_deadline: Callable[[], None] | None = None) -> Iterator[Connection[Any]]:
         import psycopg
 
+        budget = _ROLLBACK_BUDGET.get()
+        remaining_ms: Callable[[], int] | None = None
+        connection_options: dict[str, str | int] = {}
+        if budget is not None and budget[0] == self._identity:
+            _, deadline_ns, clock_ns = budget
+
+            def remaining_ms() -> int:
+                remaining = (deadline_ns - clock_ns()) // 1_000_000
+                if remaining <= 0:
+                    raise ContentCleanupUnavailable("PostgreSQL rollback journal deadline expired")
+                return remaining
+
+            # psycopg enforces a two-second minimum per address. Reuse one authenticated endpoint.
+            connect_timeout = min(3, remaining_ms() // 1_000)
+            if connect_timeout < 2:
+                raise ContentCleanupUnavailable("PostgreSQL rollback journal connect budget expired")
+            host, hostaddr, port = self._endpoint
+            connection_options = {"host": host, "hostaddr": hostaddr, "port": port}
+        else:
+            connect_timeout = 3
+
+        def check_budget() -> None:
+            if remaining_ms is not None:
+                remaining_ms()
+            if check_deadline is not None:
+                check_deadline()
+
         connection = None
         body_completed = False
         try:
-            if check_deadline is not None:
-                check_deadline()
+            check_budget()
             with ExitStack() as resources:
-                connection = resources.enter_context(psycopg.connect(self._conninfo, autocommit=True, connect_timeout=3))
-                if check_deadline is not None:
-                    check_deadline()
+                connection = resources.enter_context(
+                    psycopg.connect(self._conninfo, autocommit=True, connect_timeout=connect_timeout, **connection_options)
+                )
+                check_budget()
                 resources.enter_context(connection.transaction())
                 connection.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 connection.execute("SET LOCAL search_path = pg_catalog")
+                lock_ms, statement_ms = self._lock_timeout_ms, self._statement_timeout_ms
+                if remaining_ms is not None:
+                    transaction_ms = remaining_ms()
+                    lock_ms = min(lock_ms, transaction_ms)
+                    statement_ms = min(statement_ms, transaction_ms)
+                    if connection.info.server_version >= 170000:
+                        connection.execute("SELECT set_config('transaction_timeout',%s,true)", (f"{transaction_ms}ms",))
                 _query_rows(
                     connection,
                     "SELECT set_config('lock_timeout',%s,true),set_config('statement_timeout',%s,true),"
                     "set_config('synchronous_commit','on',true)",
-                    (f"{self._lock_timeout_ms}ms", f"{self._statement_timeout_ms}ms"),
+                    (f"{lock_ms}ms", f"{statement_ms}ms"),
                 )
+                if remaining_ms is not None:
+                    remaining_ms()
                 login, effective_role = _query_rows(connection, "SELECT session_user,current_user")[0]
                 if login != effective_role or _role_state(connection, login) != [(self._role.marker(self._identity), True)]:
                     raise ContentUnavailable("allocation journal role is unavailable")
+                if remaining_ms is not None:
+                    remaining_ms()
                 flags = _query_rows(
                     connection,
                     """
@@ -555,12 +605,12 @@ class PostgresAllocationJournal:
                 )
                 if flags != [(True, True, False)]:
                     raise ContentUnavailable("allocation journal identity or policy does not match")
+                if remaining_ms is not None:
+                    remaining_ms()
                 _verify_journal_definition(connection, self._identity)
-                if check_deadline is not None:
-                    check_deadline()
+                check_budget()
                 yield connection
-                if check_deadline is not None:
-                    check_deadline()
+                check_budget()
                 body_completed = True
         except psycopg.Error as exc:
             state = exc.sqlstate

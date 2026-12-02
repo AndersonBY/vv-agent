@@ -689,24 +689,43 @@ class PostgresStore(CorePostgresStore, SQLStore):
             objects.check_activation(store, provider)
             settlement.require_pending()
 
-        with store._object_publication_atomic(
-            objects.journal,
-            content_digest=objects._binding_digest(),
-            deadline_ns=deadline_ns,
-            clock_ns=clock,
-            check_activation=check_activation,
-        ) as (tx, check_publication):
+        def settle_after_commit() -> None:
+            check_activation()
+            settlement()
+
+        with (
+            journal._rollback_budget(cutoff_ns, clock),
+            store._object_publication_atomic(
+                objects.journal,
+                content_digest=objects._binding_digest(),
+                deadline_ns=deadline_ns,
+                clock_ns=clock,
+                check_activation=check_activation,
+                reserve_publication=lambda: settle_after_commit,
+            ) as (tx, check_publication),
+        ):
+            remaining_ms = (cutoff_ns - clock()) // 1_000_000
+            if remaining_ms <= 0:
+                raise ContentCleanupUnavailable("PostgreSQL publication rollback budget expired")
+            if store.connection.info.server_version >= 170000:
+                store._rows("SELECT set_config('transaction_timeout',%s,true)", (f"{remaining_ms}ms",))
             if store._one("SELECT pg_catalog.pg_xact_status(%s::xid8)", (xid,)) != ("aborted",):
                 raise ContentCleanupUnavailable("PostgreSQL publication rollback was not confirmed")
 
             def check_fence() -> None:
+                tx._check_external_budget(cutoff_ns, clock)
                 check_publication()
                 check_activation()
                 tx._check_external_budget(cutoff_ns, clock)
 
+            if len({item.key_id for item in attempt.keys}) != len(attempt.keys) or len(
+                {locator for _, locator in attempt.puts}
+            ) != len(attempt.puts):
+                raise ContentCleanupUnavailable("PostgreSQL rollback recorded a duplicate resource")
             keys: list[KeyIntent] = []
             allocations: list[Allocation] = []
             for intent in attempt.keys:
+                check_fence()
                 if (
                     intent.tenant_id != tenant_id
                     or intent.provider_instance_id != objects.provider_instance_id
@@ -740,7 +759,9 @@ class PostgresStore(CorePostgresStore, SQLStore):
                 keys.append(key)
 
             by_key = {key.intent.key_id: key for key in keys}
+            created_allocations: dict[str, set[Allocation]] = {key_id: set() for key_id in by_key}
             for owner, locator in attempt.puts:
+                check_fence()
                 key = by_key.get(owner.key_id)
                 if (
                     owner.tenant_id != tenant_id
@@ -757,10 +778,11 @@ class PostgresStore(CorePostgresStore, SQLStore):
                 if allocation is None or allocation.owner != owner or not allocation.put_confirmed:
                     raise ContentCleanupUnavailable("PostgreSQL rollback lacks a confirmed exact PUT")
                 allocations.append(allocation)
+                if key is not None:
+                    created_allocations[owner.key_id].add(allocation)
             for key in keys:
-                if set(journal.exact_key_allocations(key)) != {
-                    row for row in allocations if row.owner is not None and row.owner.key_id == key.intent.key_id
-                }:
+                check_fence()
+                if set(journal.exact_key_allocations(key)) != created_allocations[key.intent.key_id]:
                     raise ContentCleanupUnavailable("PostgreSQL rollback key has unattributed ciphertext")
 
             def transport_deadline() -> int:
@@ -768,6 +790,7 @@ class PostgresStore(CorePostgresStore, SQLStore):
 
             with provider._try_exact_key_state():
                 for key in keys:
+                    check_fence()
                     if provider._verify_exact_retirement(key.intent, require_owned=True) is not None:
                         raise ContentCleanupUnavailable("PostgreSQL rollback key owner is already retired")
             for allocation in allocations:
@@ -798,8 +821,6 @@ class PostgresStore(CorePostgresStore, SQLStore):
                 check_fence()
                 if not journal.finish_key_intent(retired):
                     raise ContentCleanupUnavailable("PostgreSQL rollback key release was unconfirmed")
-        check_activation()
-        settlement()
 
     def _s3_reopen_source_id(self) -> str:
         from psycopg import Error
