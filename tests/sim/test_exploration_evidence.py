@@ -218,6 +218,10 @@ def _assert_i7_cancel_tree(world, result):
 
 def test_root_cancel_terminates_started_child_and_grandchild(sim_database):
     with SimWorld(sim_database, seed=17) as world:
+        if isinstance(sim_database, str):
+            # Ciphertext writes precede the lease-bound append and need room for SQL I/O on a busy runner.
+            for participant in ("worker-0", "child-worker", "grandchild-worker"):
+                world._set_postgres_runtime_timeouts(world.connection(participant), statement_timeout="1s")
         result = run_scenario(world, "cancel_descendants")
         _assert_i7_cancel_tree(world, result)
         world.check(quiescent=True, every_prefix=True)
