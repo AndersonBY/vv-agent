@@ -9,10 +9,10 @@ from dataclasses import replace
 from datetime import UTC
 from hashlib import sha256
 from os import getpid
-from time import monotonic_ns
+from time import monotonic_ns, sleep
 from typing import TYPE_CHECKING, Any, Literal, LiteralString
 
-from vv_agent.kernel._allocation_journal import Allocation, KeyIntent, _require_id
+from vv_agent.kernel._allocation_journal import Allocation, AllocationOwner, KeyIntent, _require_id
 from vv_agent.kernel._canonical_json import canonical_json_bytes, canonical_json_sha256
 from vv_agent.kernel._content import (
     ContentCleanupUnavailable,
@@ -665,6 +665,14 @@ class PostgresStore(CorePostgresStore, SQLStore):
         return activation
 
     @staticmethod
+    def _s3_live_root_owns_key(store: CorePostgresStore, owner: AllocationOwner, provider: LocalKeyProvider) -> bool:
+        return (owner.admission_session_id, owner.admission_id) == (owner.session_id, "session/create") and store._rows(
+            "SELECT k.key_id,k.provider_id,k.state,s.deletion_state,s.parent_session_id FROM sk_session_key k "
+            "JOIN sk_session s USING(tenant_id,session_id) WHERE k.tenant_id=%s AND k.session_id=%s FOR SHARE OF k,s",
+            (owner.tenant_id, owner.session_id),
+        ) == [(owner.key_id, provider.provider_id, "active", "live", None)]
+
+    @staticmethod
     def _recover_s3_publication_rollback(
         store: CorePostgresStore,
         objects: _PostgresObjectContent,
@@ -688,6 +696,7 @@ class PostgresStore(CorePostgresStore, SQLStore):
         tenant_id = objects.journal.tenant_id
         kind, parent_id, *_ = attempt.operation
         root_create = kind in {"session/create", "session/fork"}
+        live_root_append = kind == "session/append" and not attempt.keys
         clock = objects.clock_ns
         deadline_ns = clock() + 15_000_000_000
         cutoff_ns = deadline_ns - _EXTERNAL_COMMIT_RESERVE_NS
@@ -775,6 +784,7 @@ class PostgresStore(CorePostgresStore, SQLStore):
                     owner.tenant_id != tenant_id
                     or owner.provider_instance_id != objects.provider_instance_id
                     or (owner != objects._owner(key.intent, owner.content_id) if key else owner.session_id != parent_id)
+                    or (live_root_append and not PostgresStore._s3_live_root_owns_key(store, owner, provider))
                     or len(locator) != 33
                     or not locator.startswith(_LOCATOR_VERSION)
                     or store._rows(
@@ -801,16 +811,26 @@ class PostgresStore(CorePostgresStore, SQLStore):
                     check_fence()
                     if provider._verify_exact_retirement(key.intent, require_owned=True) is not None:
                         raise ContentCleanupUnavailable("PostgreSQL rollback key owner is already retired")
+            pin_until_ns = 0
             for allocation in allocations:
                 check_fence()
                 absent = issuer.require_retired_allocation(allocation, deadline_ns=transport_deadline())
                 if allocation.state != "bound" or allocation.delete_confirmed or absent:
                     raise ContentCleanupUnavailable("PostgreSQL rollback ciphertext retirement has changed")
+                if live_root_append:
+                    remaining_ms = journal._live_allocation_ms(allocation, check_deadline=check_fence)
+                    if remaining_ms is not None:
+                        pin_until_ns = max(pin_until_ns, clock() + remaining_ms * 1_000_000)
             if allocations:
                 adapter._require_unversioned(transport_deadline())
+            pin_wait_ns = pin_until_ns - clock()
+            if pin_wait_ns > 0:
+                if pin_until_ns >= cutoff_ns:
+                    raise ContentCleanupUnavailable("PostgreSQL rollback upload pin outlasts its cleanup budget")
+                sleep(pin_wait_ns / 1_000_000_000)
             for allocation in allocations:
                 check_fence()
-                claim = journal.claim_bound(allocation)
+                claim = journal.claim_bound(allocation, require_expired_pin=live_root_append)
                 if claim is None:
                     raise ContentCleanupUnavailable("PostgreSQL rollback lost its exact ciphertext claim")
                 adapter._require_cleanup_claim(claim, check_fence)
@@ -1122,17 +1142,11 @@ class PostgresStore(CorePostgresStore, SQLStore):
             if (
                 owner is None
                 or not candidate.put_confirmed
-                or (owner.tenant_id, owner.admission_session_id, owner.admission_id, owner.provider_instance_id)
-                != (tenant_id, owner.session_id, "session/create", objects.provider_instance_id)
+                or (owner.tenant_id, owner.provider_instance_id) != (tenant_id, objects.provider_instance_id)
                 or journal._live_allocation_ms(candidate, check_deadline=check_fence) is not None
             ):
                 return False
-            scope = (tenant_id, owner.session_id)
-            if self._rows(
-                "SELECT k.key_id,k.provider_id,k.state,s.deletion_state,s.parent_session_id FROM sk_session_key k "
-                "JOIN sk_session s USING(tenant_id,session_id) WHERE k.tenant_id=%s AND k.session_id=%s FOR SHARE OF k,s",
-                scope,
-            ) != [(owner.key_id, provider.provider_id, "active", "live", None)]:
+            if not self._s3_live_root_owns_key(self, owner, provider):
                 return False
             if primary_references_allocation():
                 return False

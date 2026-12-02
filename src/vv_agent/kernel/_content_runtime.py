@@ -1272,14 +1272,18 @@ class _ContentSessionStoreAdapter:
             if (
                 recover is not None
                 and operation is not None
-                and (child_admission or operation[:1] in {("session/create",), ("session/fork",)})
+                and (
+                    (read_session_id is not None and operation[:1] == ("session/append",))
+                    or operation[:1] in {("session/create",), ("session/fork",)}
+                )
             ):
                 attempt = _PostgresRollbackAttempt(operation)
                 token = objects._rollback_attempt.set(attempt)
                 publication.callback(objects._rollback_attempt.reset, token)
+                live_root_append = read_session_id is not None and not child_admission and operation[:1] == ("session/append",)
 
                 def recover_rollback(xid: str, settle: Callable[[], None]) -> None:
-                    if attempt.keys and not attempt.incomplete:
+                    if not attempt.incomplete and (attempt.keys or (live_root_append and attempt.puts)):
                         recover(root, attempt, xid, settle)
 
             tx, fence = publication.enter_context(

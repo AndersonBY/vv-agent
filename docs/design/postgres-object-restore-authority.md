@@ -123,11 +123,18 @@ instance. Root creation and immediate user input take and retain the existing
 tenant advisory transaction lock. The SDK records the pending operation before
 the first bounded external operation, or before the outer COMMIT for SQL-only
 work, and settles it after an acknowledged synchronous outer COMMIT. A local
-rejection before reservation leaves the generation available. After reservation,
-a PostgreSQL rollback or an unresolved external result leaves the operation
-pending. Settlement requires the outer COMMIT, even after successful savepoints.
+rejection before reservation leaves the generation available. An unresolved
+outer transaction or external result leaves the operation pending. Successful
+savepoints do not settle the outer reservation.
 The active generation is checked again before the SQL commit, and draining cannot
 advance it while work is pending.
+
+For an ordinary leased append on a live root, the original active host can
+recover after PostgreSQL confirms that exact outer transaction aborted. The
+host uses the existing key and reclaims only objects whose PUT the attempt
+confirmed. It checks the original live root key, absent SQL references, expired
+allocation pins and independent write retirement and object absence. If a pin
+outlasts the cleanup budget, the reservation remains pending.
 
 Managed root publishers on the owning host share a slot through generation
 settlement. An append, deferral or release can wait up to 250 ms for a short

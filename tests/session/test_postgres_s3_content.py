@@ -554,6 +554,140 @@ def _pending_publication(path):
 
 
 @pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
+@pytest.mark.parametrize("cut", ["confirmed-put", "unknown-put", "pin-outlasts-budget"])
+def test_registered_postgres_live_root_append_rollback(object_primary, publication_authority, cut, monkeypatch):
+    _, dsn, _, provider, objects, upload, inspector, bucket = object_primary
+    journal = objects.journal._key_retirement_journal
+    assert journal is not None
+    path = publication_authority["path"]
+    signer = Ed25519LedgerSigner("root-append-rollback", Ed25519PrivateKey.generate())
+    with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
+        store.configure_input_admission(signer)
+        with closing(SessionDriver(store=store)) as driver:
+            driver.create("root", "/retained")
+            driver.push("root", InboxItem("fixture-input", "user", {"content": "Test ordinary append."}))
+            producer = driver.store
+            assert isinstance(producer, _ContentSessionStoreAdapter)
+            lease = producer._claim_object_root("root", owner="live-root-append-fixture", ttl_ms=60_000)
+            assert lease is not None
+            retained_head = store.verify_ledger("root")
+            retained_allocations = set(journal.scoped_allocations(TENANT, ("root",)))
+            (retained_key,) = journal.scoped_key_intents(TENANT, ("root",))
+            wrapped_key = store._one("SELECT key_id,wrapped_key FROM sk_session_key WHERE session_id='root'")
+            creation = store.read("root", limit=1).records[0].record
+            workspace = ContentRef.from_dict(creation.payload["workspace"])
+            issuer = objects.objects._issuer
+            assert issuer is not None
+            turn_id = "root/turn/fixture"
+            runtime = driver.runtime(
+                Agent("fixture", "Start a turn.", model="m"),
+                RunConfig(model_provider=ScriptedModelProvider.new("fixture", "m", [])),
+            )
+            definition = runtime.definition(runtime.compile("Test ordinary append.", turn_id))
+            record = logical_record(
+                "turn_started",
+                sid="root",
+                tid=turn_id,
+                definition=definition,
+                definition_digest=digest(definition),
+                budget=RunBudgetLimits().to_dict(),
+            )
+
+            def append_turn(tx):
+                writer = SessionContentWriter.bind(tx, tenant_id=TENANT, session_id="root")
+                publication = publish_record_content(writer, (record,))
+                receipt = tx.append(
+                    "root", lease=lease, expected_seq=retained_head[0], commit_id="ordinary", records=publication.records
+                )
+                link_declared_record_content(writer, resolve_record_content_links(publication.links, receipt.record_sequences))
+
+            uploaded = set()
+            expired_claims, extended_pins = set(), set()
+            claim_bound = journal.claim_bound
+            live_ms = journal._live_allocation_ms
+
+            def claim_expired(allocation, *, require_expired_pin):
+                assert require_expired_pin
+                assert live_ms(allocation) is None
+                expired_claims.add(allocation.allocation_id)
+                return claim_bound(allocation, require_expired_pin=require_expired_pin)
+
+            monkeypatch.setattr(journal, "claim_bound", claim_expired)
+            if cut == "pin-outlasts-budget":
+
+                def long_pin(allocation, **_kwargs):
+                    extended_pins.add(allocation.allocation_id)
+                    return 60_000
+
+                monkeypatch.setattr(journal, "_live_allocation_ms", long_pin)
+            upload.fail = cut == "unknown-put"
+            error = (
+                pytest.raises(CiphertextTemporarilyUnavailable)
+                if upload.fail
+                else pytest.raises(RuntimeError, match="rollback cut")
+            )
+            with (
+                error as stopped,
+                producer._leased_object_publication(lease, retained_head[0], monotonic_ns() + 30_000_000_000, monotonic_ns) as tx,
+            ):
+                xid = store._transaction_id()
+                append_turn(tx)
+                uploaded = set(journal.scoped_allocations(TENANT, ("root",))) - retained_allocations
+                assert uploaded and all(row.put_confirmed for row in uploaded)
+                assert all(row.owner.key_id == retained_key.intent.key_id for row in uploaded)
+                for row in uploaded:
+                    assert not issuer.require_retired_allocation(row, deadline_ns=monotonic_ns() + 5_000_000_000)
+                assert store.read("root").head_seq == retained_head[0] + 1
+                raise RuntimeError("rollback cut")
+
+            assert store._one("SELECT pg_catalog.pg_xact_status(%s::xid8)", (xid,)) == ("aborted",)
+            assert store.verify_ledger("root") == retained_head
+            assert journal.scoped_key_intents(TENANT, ("root",)) == (retained_key,)
+            assert store._one("SELECT key_id,wrapped_key FROM sk_session_key WHERE session_id='root'") == wrapped_key
+            assert provider._verify_exact_retirement(retained_key.intent, require_owned=True) is None
+            if cut != "confirmed-put":
+                assert json.loads(_pending_publication(path)) == [
+                    "session/append",
+                    "root",
+                    str(lease.epoch),
+                    str(retained_head[0]),
+                ]
+                assert not expired_claims
+                remaining = set(journal.scoped_allocations(TENANT, ("root",))) - retained_allocations
+                if cut == "unknown-put":
+                    assert stopped.value.may_have_dispatched is True
+                    assert any(not row.put_confirmed for row in remaining)
+                else:
+                    assert remaining == uploaded
+                    assert extended_pins == {row.allocation_id for row in uploaded}
+                    assert all(row.state == "bound" and not row.delete_confirmed for row in remaining)
+                    assert {objects.objects._key(row.allocation_id) for row in remaining} <= {
+                        row["Key"] for row in inspector.list_objects_v2(Bucket=bucket)["Contents"]
+                    }
+                return
+
+            assert _pending_publication(path) is None
+            assert expired_claims == {row.allocation_id for row in uploaded}
+            assert set(journal.scoped_allocations(TENANT, ("root",))) == retained_allocations
+            retained_objects = {objects.objects._key(row.allocation_id) for row in retained_allocations}
+            assert {row["Key"] for row in inspector.list_objects_v2(Bucket=bucket)["Contents"]} == retained_objects
+            assert driver.read_record_content("root", 1, workspace, slot=SESSION_WORKSPACE) == "/retained"
+            with producer._leased_object_publication(
+                lease, retained_head[0], monotonic_ns() + 30_000_000_000, monotonic_ns
+            ) as tx:
+                append_turn(tx)
+            assert _pending_publication(path) is None
+            assert producer.release(lease)
+            committed_head = store.verify_ledger("root")
+            assert committed_head[0] == retained_head[0] + 1
+    with _reopen_fixture_primary(object_primary, publication_authority, signer) as reopened:
+        assert reopened.verify_ledger("root") == committed_head
+        assert reopened._one("SELECT key_id,wrapped_key FROM sk_session_key WHERE session_id='root'") == wrapped_key
+        with closing(SessionDriver(store=reopened)) as observer:
+            assert observer.read_record_content("root", 1, workspace, slot=SESSION_WORKSPACE) == "/retained"
+
+
+@pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
 @pytest.mark.parametrize("cut", [None, "delete", "journal", "issuer"])
 def test_postgres_collects_only_expired_confirmed_orphans(object_primary, publication_authority, monkeypatch, cut):
     import psycopg
