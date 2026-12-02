@@ -83,8 +83,17 @@ def _drain(transport: ChannelTransport, *, timeout: float = 0.0) -> list[dict[st
             deadline = time.monotonic()
 
 
-def _until(transport: ChannelTransport, predicate: Callable[[dict[str, Any]], bool], timeout: float = 5):
-    messages: list[dict[str, Any]] = []
+def _until(
+    transport: ChannelTransport,
+    predicate: Callable[[dict[str, Any]], bool],
+    timeout: float = 5,
+    *,
+    messages: list[dict[str, Any]] | None = None,
+):
+    messages = [] if messages is None else messages
+    for message in messages:
+        if predicate(message):
+            return message, messages
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
@@ -551,9 +560,7 @@ def test_reconnect_replays_same_request_and_standard_response_answers_it(tmp_pat
             {"threadId": "thread"},
         )
         assert "result" in response
-        _, replay_messages = _until(reconnected, lambda message: message.get("method") == "approval/request")
-        messages.extend(replay_messages)
-        replay = next(message for message in messages if message.get("method") == "approval/request")
+        replay, _ = _until(reconnected, lambda message: message.get("method") == "approval/request", messages=messages)
         replay_params = cast(dict[str, Any], replay["params"])
         assert replay_params["requestId"] == first_params["requestId"]
         assert replay_params["turnId"] == tid
@@ -840,6 +847,9 @@ def test_provider_result_invalid_warns_once_and_stays_parked_across_backoff(tmp_
 
 
 def test_first_reconnect_warns_when_future_query_invalidates_without_subscriber(tmp_path):
+    def is_provider_warning(message: dict[str, Any]) -> bool:
+        return message.get("method") == "error/warning" and message.get("params", {}).get("code") == "provider_result_invalid"
+
     business = BusinessDB(tmp_path / "detached-invalid-business.sqlite")
     with SQLiteStore.standalone(str(tmp_path / "detached-invalid-session.sqlite")) as store:
         store.configure_input_admission(allow_unsigned=True)
@@ -864,11 +874,7 @@ def test_first_reconnect_warns_when_future_query_invalidates_without_subscriber(
             failure = provider_server.server.kernel._errors[PROVIDER_THREAD]
             assert isinstance(failure.error, ProviderResultInvalid) and failure.terminal
             assert failure.warning_sent is False
-            assert not [
-                message
-                for message in provider_server.messages
-                if message.get("method") == "error/warning" and message.get("params", {}).get("code") == "provider_result_invalid"
-            ]
+            assert not any(is_provider_warning(message) for message in provider_server.messages)
             assert business.count("submit") == business.count("effect") == business.count("query") == 1
             state, records, _ = store.read_state(PROVIDER_THREAD)
             assert state.active_turn_id == PROVIDER_TURN
@@ -884,16 +890,8 @@ def test_first_reconnect_warns_when_future_query_invalidates_without_subscriber(
                 {"threadId": PROVIDER_THREAD},
             )
             assert "result" in response
-            warning, warning_messages = _until(
-                reconnected,
-                lambda message: (
-                    message.get("method") == "error/warning"
-                    and message.get("params", {}).get("code") == "provider_result_invalid"
-                ),
-            )
-            messages.extend(warning_messages)
-            assert warning["params"]["code"] == "provider_result_invalid"
-            assert failure.warning_sent is True
+            _until(reconnected, is_provider_warning, messages=messages)
+            _eventually(lambda: failure.warning_sent)
 
             query_count = business.count("query")
             provider_server.due()
@@ -912,17 +910,7 @@ def test_first_reconnect_warns_when_future_query_invalidates_without_subscriber(
             messages.extend(reconnect_messages)
             messages.extend(_drain(reconnected_again, timeout=0.2))
             assert business.count("query") == query_count
-            assert (
-                len(
-                    [
-                        message
-                        for message in messages
-                        if message.get("method") == "error/warning"
-                        and message.get("params", {}).get("code") == "provider_result_invalid"
-                    ]
-                )
-                == 1
-            )
+            assert sum(is_provider_warning(message) for message in messages) == 1
 
             business.setting("invalid", "")
             resumed, resume_messages = _request_with_messages(
