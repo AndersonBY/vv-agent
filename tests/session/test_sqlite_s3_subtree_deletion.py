@@ -14,6 +14,7 @@ from vv_agent.kernel._content import (
     WrappedDataKey,
 )
 from vv_agent.kernel._content_runtime import content_runtime_binding_for
+from vv_agent.kernel._sql import SQLStore
 from vv_agent.model import ScriptStep
 from vv_agent.session._s3_transport import _S3Request
 from vv_agent.session._sqlite_allocation_journal import SQLiteAllocationJournal
@@ -24,6 +25,7 @@ from vv_agent.session.s3_content import CiphertextTemporarilyUnavailable, S3Ciph
 from vv_agent.session.sqlite import SQLiteContentStore
 from vv_agent.types import AgentStatus, LLMResponse, ToolCall
 
+from .test_postgres_s3_content import _wait_for_retention_pins
 from .test_sqlite_s3_allocation_policy import _ObservePolicy
 from .test_sqlite_s3_allocation_policy import enrolled_bucket as enrolled_bucket
 
@@ -102,6 +104,58 @@ def _resume_erasure(erase, sid, actor, storage):
         transport.close()
         transport.start()
     pytest.fail("erasure did not converge across its bounded persistence windows")
+
+
+def test_retention_recovers_the_signed_sqlite_object_subtree_after_reopen(enrolled_bucket, monkeypatch):
+    open_store, _, journal_path, _ = enrolled_bucket
+    now = SQLStore._now
+    with open_store(provision=True) as (store, driver, _, _):
+        journal = SQLiteAllocationJournal.open(journal_path)
+        (child,) = _family(store, driver)
+        actor = _actor(store, ROOT)
+        _, _, deletion = _erase_fixture(store)
+        with store.atomic() as tx:
+            for consumer in ("events", "app_server", "traces"):
+                batch = tx.consumer_batch(ROOT, consumer)
+                assert batch is not None
+                tx.ack(batch)
+        _wait_for_retention_pins(journal, journal._pin_until_ms, TENANT, ROOT)
+
+        def cut_after_fence(*_args):
+            raise ContentCleanupUnavailable("test stopped after the signed subtree fence")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(SQLStore, "_now", lambda scoped: now(scoped) + 172_800_000)
+            denied, _ = deletion.forget_expired_sessions(
+                TENANT, retention_days=1, actor=actor, authorize=lambda _, sid, __: sid == ROOT
+            )
+            assert denied == () and store._tombstone(child) is None and store._tombstone(ROOT) is None
+            patch.setattr(deletion, "_finish_forget", cut_after_fence)
+            with pytest.raises(ContentCleanupUnavailable, match="stopped after the signed subtree fence"):
+                deletion.forget_expired_sessions(
+                    TENANT, retention_days=1, actor=actor, authorize=lambda _, sid, __: sid in {ROOT, child}
+                )
+        pending = {sid: store._tombstone(sid) for sid in (ROOT, child)}
+        assert all(item is not None and item.state is TombstoneState.PENDING for item in pending.values())
+
+    with open_store() as (store, _, _, _):
+        _, storage, deletion = _erase_fixture(store)
+
+        def sweep(tenant_id, _sid, *, actor):
+            receipts, _ = deletion.forget_expired_sessions(
+                tenant_id, retention_days=1, actor=actor, authorize=lambda _, sid, __: sid in {ROOT, child}
+            )
+            (receipt,) = receipts
+            return receipt
+
+        assert _resume_erasure(sweep, ROOT, actor, storage).session_ids == (child, ROOT)
+        for sid, original in pending.items():
+            current = deletion.read_skeleton(TENANT, sid).tombstone
+            assert current is not None and original is not None
+            assert current.state is TombstoneState.COMPLETE and current.signature == original.signature
+        assert not journal.scoped_allocations(TENANT, (ROOT, child))
+        assert not journal.scoped_key_intents(TENANT, (ROOT, child))
+        assert store.read("neighbor").records
 
 
 @pytest.mark.parametrize("operation", ["forget", "purge"])

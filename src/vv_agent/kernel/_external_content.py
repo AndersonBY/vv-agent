@@ -363,6 +363,7 @@ class _PostgresObjectContent(_ObjectContent[_PostgresContentJournal]):
     root_model_turns: bool = False
     reserve_orphan_cleanup: Callable[[bytes, bool], Callable[[], None] | None] | None = None
     pending_key_retirement: Callable[[], tuple[str, str] | None] | None = None
+    pending_subtree_retirement: Callable[[], str | None] | None = None
     _publication_lock: LockType = field(default_factory=allocate_lock, repr=False, compare=False)
     reserve_subtree_retirement: Callable[[str, str, str], Callable[[], None]] | None = None
     recover_rollback: Callable[[PostgresStore, _PostgresRollbackAttempt, str, Callable[[], None]], None] | None = None

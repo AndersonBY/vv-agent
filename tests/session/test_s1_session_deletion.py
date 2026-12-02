@@ -28,6 +28,7 @@ from vv_agent.kernel._boundary_hydration import SessionHydration
 from vv_agent.kernel._content import (
     INPUT_CONTENT,
     Classification,
+    ContentCleanupUnavailable,
     ContentLabels,
     ContentRef,
     ContentSessionWriter,
@@ -57,6 +58,7 @@ from vv_agent.session.deletion import (
     DeletionSignerUnavailable,
     SessionDeletionStore,
 )
+from vv_agent.session.kernel import drive
 from vv_agent.session.memory import save_projection, session_memory
 from vv_agent.session.postgres import PostgresContentStore, PostgresStore
 from vv_agent.session.records import digest
@@ -68,6 +70,7 @@ from .helpers import acquire_fixture_lease
 from .helpers import append_fixture_records as _append_fixture_records
 from .helpers import record as _record
 from .test_app_server_fork import request, send
+from .test_children import complete_child, delivered, parent_runtime, start
 
 TENANT = "tenant-a"
 MASTER_KEY = b"d" * 32
@@ -314,6 +317,63 @@ def test_retention_pages_keep_activity_references_and_tenant_boundary(retention_
 
 
 @pytest.mark.persistent_store
+@pytest.mark.parametrize("parent_still_parked", [False, True])
+def test_retention_forgets_a_delivered_subtree_without_destroying_protected_members(
+    retention_store, database, monkeypatch, parent_still_parked
+):
+    store = retention_store
+    parent, child = "00-parent", "child"
+    start(store, parent)
+    runtime = parent_runtime(store, database, sid=parent)
+    drive(store, parent, runtime=runtime)
+    complete_child(store, database)
+    actor = Principal.from_dict(store.read(parent, limit=1).records[0].record._payload["principal"])
+    deletion = SessionDeletionStore(store, durable_content_store(store))
+    now = SQLStore._now
+
+    def sweep(authorize=lambda *_: True):
+        with monkeypatch.context() as patch:
+            patch.setattr(SQLStore, "_now", lambda scoped: now(scoped) + 172_800_000)
+            return deletion.forget_expired_sessions(TENANT, retention_days=1, actor=actor, authorize=authorize)
+
+    def finish_parent():
+        drive(store, parent, runtime=runtime)
+        assert store.read_state(parent)[0].phase == "idle" and not runtime.llm.steps
+        with store.atomic() as tx:
+            batch = tx.consumer_batch(parent, "events")
+            assert batch is not None
+            tx.ack(batch)
+
+    assert sweep() == ((), None)
+    assert store._tombstone(child) is None
+    assert delivered(store)
+    if not parent_still_parked:
+        finish_parent()
+    assert sweep(lambda _, sid, __: sid != child) == ((), None)
+    with fork_source_fence(store, child) as fence:
+        assert fence is not None
+        assert sweep() == ((), None)
+        assert store._tombstone(parent) is None and store._tombstone(child) is None
+
+    receipts, after = sweep()
+    erased = (child,) if parent_still_parked else (child, parent)
+    assert after is None and [receipt.session_ids for receipt in receipts] == [erased]
+    for sid in erased:
+        tombstone = deletion.read_skeleton(TENANT, sid).tombstone
+        assert tombstone is not None and tombstone.state is TombstoneState.COMPLETE
+        assert _count(store, "sk_session_key", sid) == 0
+        assert _count(store, "sk_content", sid) == 0
+    if parent_still_parked:
+        assert store._tombstone(parent) is None
+        finish_parent()
+        child_tombstone = store._tombstone(child)
+        receipts, after = sweep()
+        assert after is None and [receipt.session_ids for receipt in receipts] == [(child, parent)]
+        assert store._tombstone(child) == child_tombstone
+    assert sweep() == ((), None)
+
+
+@pytest.mark.persistent_store
 def test_retention_reclaims_an_expired_lease_left_after_turn_commit(retention_store, monkeypatch):
     store = retention_store
     sid = "finished"
@@ -334,6 +394,22 @@ def test_retention_reclaims_an_expired_lease_left_after_turn_commit(retention_st
     assert after is None and [receipt.session_ids for receipt in receipts] == [(sid,)]
     tombstone = deletion.read_skeleton(TENANT, sid).tombstone
     assert tombstone is not None and tombstone.state is TombstoneState.COMPLETE
+
+
+@pytest.mark.postgres
+def test_retention_refuses_a_postgres_snapshot_that_can_hide_new_descendants(retention_store):
+    store = retention_store
+    create_fixture_session(store, "parent", consumers=())
+    actor = Principal.from_dict(store.read("parent", limit=1).records[0].record._payload["principal"])
+    _age_retention_sessions(store)
+    deletion = SessionDeletionStore(store, durable_content_store(store))
+    store._rows("SET default_transaction_isolation = 'repeatable read'")
+    try:
+        with pytest.raises(ContentCleanupUnavailable, match="requires READ COMMITTED"):
+            deletion.forget_expired_sessions(TENANT, retention_days=1, actor=actor, authorize=lambda *_: True)
+    finally:
+        store._rows("RESET default_transaction_isolation")
+    assert store._tombstone("parent") is None
 
 
 @pytest.mark.persistent_store

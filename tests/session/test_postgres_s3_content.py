@@ -928,8 +928,9 @@ def test_signed_postgres_s3_root_model_turn_reopens_with_authenticated_content(o
 
 
 @pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
+@pytest.mark.parametrize("cleanup", ["manual", "retention", "retention_replay"])
 def test_signed_postgres_s3_native_child_delivery_reencrypts_the_result(
-    object_primary, publication_authority, tmp_path, monkeypatch
+    object_primary, publication_authority, tmp_path, monkeypatch, cleanup
 ):
     from vv_agent.kernel._driver import CoreDriver
 
@@ -1012,6 +1013,22 @@ def test_signed_postgres_s3_native_child_delivery_reencrypts_the_result(
                 *store._one("SELECT key_id,wrapped_key FROM sk_session_key WHERE session_id=%s", (child_id,)),
             )
             deletion = SessionDeletionStore(store, PostgresContentStore(store, provider))
+            if cleanup != "manual":
+                assert journal is not None and objects.objects._issuer is not None
+                _age_postgres_retention_tree(driver, store, monkeypatch)
+                _wait_for_retention_pins(journal, objects.journal._pin_until_ms, TENANT, "root")
+                if cleanup == "retention_replay":
+                    _exercise_postgres_retention_resume(
+                        store, dsn, provider, objects, deletion, signer, actor, child_id, publication_authority, monkeypatch
+                    )
+                else:
+                    receipts, after = deletion.forget_expired_sessions(
+                        TENANT, retention_days=1, actor=actor, authorize=lambda *_: True
+                    )
+                    assert after is None and [receipt.session_ids for receipt in receipts] == [(child_id, "root")]
+                    assert not store._rows("SELECT 1 FROM sk_session_key")
+                    assert _pending_publication(publication_authority["path"]) is None
+                return
             for attempt in range(8):
                 try:
                     forgotten = deletion.forget_session(TENANT, child_id, actor=actor)
@@ -1041,6 +1058,57 @@ def test_signed_postgres_s3_native_child_delivery_reencrypts_the_result(
             assert reopened_driver.read_input_content("root", delivered_id, parent_ref, slot=CHILD_RESULT) == child_reply
             with pytest.raises(KeyUnavailable):
                 reopened_driver.content_key_provider.unwrap(TENANT, child_id, child_key)
+
+
+def _age_postgres_retention_tree(driver, store, monkeypatch):
+    with _root_content_publication(driver.store, ("retention-fixture", "root-consumers")) as tx:
+        for consumer in ("events", "app_server", "traces"):
+            batch = tx.consumer_batch("root", consumer)
+            assert batch is not None
+            tx.ack(batch)
+    now = SQLStore._now
+    monkeypatch.setattr(SQLStore, "_now", lambda scoped: now(scoped) + 172_800_000)
+
+
+def _exercise_postgres_retention_resume(
+    store, dsn, provider, objects, deletion, signer, actor, child_id, publication_authority, monkeypatch
+):
+    issuer = objects.objects._issuer
+    assert issuer is not None
+    sweep = partial(deletion.forget_expired_sessions, TENANT, retention_days=1, actor=actor)
+    assert sweep(authorize=lambda _, sid, __: sid == "root") == ((), None)
+    assert store._tombstone("root") is None and store._tombstone(child_id) is None
+
+    def lose_settlement(*_args, **_kwargs):
+        raise ContentUnavailable("lost subtree retention settlement")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(issuer, "release_erased_owners", lose_settlement)
+        for attempt in range(8):
+            try:
+                sweep(authorize=lambda *_: True)
+            except (KeyUnavailable, ContentUnavailable) as exc:
+                if str(exc) == "lost subtree retention settlement":
+                    break
+                if attempt == 7 or str(exc) not in {
+                    "external persistence deadline expired",
+                    "external allocation policy request did not confirm success",
+                }:
+                    raise
+            else:
+                pytest.fail("subtree retention did not reach the settlement cut")
+    pending = _pending_publication(publication_authority["path"])
+    assert pending is not None and pending.startswith('["session/retire-subtree","root",')
+    tombstones = tuple(store._tombstone(sid) for sid in (child_id, "root"))
+    assert all(item is not None and item.state is TombstoneState.COMPLETE for item in tombstones)
+    with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as retry:
+        retry.configure_input_admission(signer)
+        resumed = SessionDeletionStore(retry, PostgresContentStore(retry, provider))
+        receipts, after = resumed.forget_expired_sessions(TENANT, retention_days=1, actor=actor, authorize=lambda *_: True)
+        assert after is None and [receipt.session_ids for receipt in receipts] == [(child_id, "root")]
+        assert tuple(retry._tombstone(sid) for sid in (child_id, "root")) == tombstones
+        assert not retry._rows("SELECT 1 FROM sk_session_key")
+    assert _pending_publication(publication_authority["path"]) is None
 
 
 @pytest.mark.parametrize("object_primary", ["plain", "retirement", "terminal"], indirect=True)

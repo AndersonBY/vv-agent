@@ -1957,7 +1957,9 @@ class SQLStore:
         ):
             raise LeaseLost("lease expired or fenced")
 
-    def _deletion_scope(self, root_session_id: str) -> tuple[DeletionScopeEntry, ...]:
+    def _deletion_scope(
+        self, root_session_id: str, *, lock: bool = True, skip_locked: bool = False
+    ) -> tuple[DeletionScopeEntry, ...]:
         """Lock the current root/descendant inventory in deterministic depth order."""
         rows = self._rows(
             """
@@ -1976,7 +1978,7 @@ class SQLStore:
             WHERE s.tenant_id=%s
             ORDER BY deletion_scope.depth DESC,s.session_id
             """
-            + self.lock_clause,
+            + (self.lock_clause + (" SKIP LOCKED" if self.lock_clause and skip_locked else "") if lock else ""),
             (self.tenant_id, root_session_id, self.tenant_id, self.tenant_id),
         )
         return tuple(DeletionScopeEntry(*row) for row in rows)

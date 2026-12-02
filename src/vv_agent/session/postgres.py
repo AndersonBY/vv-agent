@@ -590,6 +590,7 @@ class PostgresStore(CorePostgresStore, SQLStore):
         reserve_subtree_retirement: Callable[[str, str, str], Callable[[], None]] | None = None
         reserve_orphan_cleanup: Callable[[bytes, bool], Callable[[], None] | None] | None = None
         pending_key_retirement: Callable[[], tuple[str, str] | None] | None = None
+        pending_subtree_retirement: Callable[[], str | None] | None = None
         recover_rollback = None
         if restore_generation is not None:
             register, active = restore_generation
@@ -623,6 +624,9 @@ class PostgresStore(CorePostgresStore, SQLStore):
 
                     def pending_key_retirement() -> tuple[str, str] | None:
                         return register._pending_key_retirement(active)
+
+                    def pending_subtree_retirement() -> str | None:
+                        return register._pending_subtree_retirement(active)
 
                     def reserve_orphan_cleanup(allocation_id: bytes, resume_only: bool) -> Callable[[], None] | None:
                         return register._reserve_orphan_cleanup(active, allocation_id, resume_only=resume_only)
@@ -659,6 +663,7 @@ class PostgresStore(CorePostgresStore, SQLStore):
             root_model_turns=restore_generation is not None and storage._has_retirement_inventory,
             reserve_orphan_cleanup=reserve_orphan_cleanup,
             pending_key_retirement=pending_key_retirement,
+            pending_subtree_retirement=pending_subtree_retirement,
             reserve_subtree_retirement=reserve_subtree_retirement,
             recover_rollback=recover_rollback,
         )

@@ -272,7 +272,9 @@ def test_registered_postgres_restore_verifies_the_signed_child_object_owner(obje
 
 
 @pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
-def test_retention_skips_pending_manual_postgres_subtree(object_primary, publication_authority, monkeypatch):
+def test_retention_cannot_resume_a_pending_manual_postgres_subtree_with_a_denied_member(
+    object_primary, publication_authority, monkeypatch
+):
     _, dsn, _, provider, objects, _, _, _ = object_primary
     register, _ = publication_authority["generation"]
     with (
@@ -295,10 +297,10 @@ def test_retention_skips_pending_manual_postgres_subtree(object_primary, publica
         assert all(tombstone is not None and tombstone.state is TombstoneState.PENDING for tombstone in pending)
         reservation = _pending_publication(publication_authority["path"])
         assert reservation is not None and reservation.startswith('["session/deletion-fence","forget","parent",')
-        assert deletion.forget_expired_sessions(TENANT, retention_days=1, actor=actor, authorize=lambda *_: True, limit=1) == (
-            (),
-            None,
+        receipts, _ = deletion.forget_expired_sessions(
+            TENANT, retention_days=1, actor=actor, authorize=lambda _, sid, __: sid == "parent"
         )
+        assert receipts == ()
         assert tuple(store._tombstone(sid) for sid in ("parent", "child")) == pending
         assert _pending_publication(publication_authority["path"]) == reservation
 

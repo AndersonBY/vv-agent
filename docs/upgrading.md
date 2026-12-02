@@ -144,23 +144,26 @@ returned `after` cursor until it is `None`, including pages that return no
 receipts. Each call examines at most `limit` candidates, up to 100. Start each
 new sweep at the first page.
 
-The store rechecks inactivity from creation, committed work and received input
-under the deletion lock. It skips unexpired leases, active or parked work,
-unresolved attempts, pending inputs, unacknowledged consumers and any sessions
-in a parent or child relationship. App Server histories require their durable
-consumers to acknowledge the committed prefix. Subscribing to or reading App
-Server events alone does not advance those acknowledgements. A fork has its
-own retention lifecycle. For an in-progress built-in fork, retention skips the
-source until preparation and destination publication finish.
+The host must authorize each member of a deletion subtree. PostgreSQL
+sweeps require `READ COMMITTED`. Under the deletion locks the store
+verifies the authorized membership and rechecks each live
+member's inactivity from creation, committed work and received input. It
+skips unexpired leases, active or parked work, unresolved attempts, pending
+inputs, unacknowledged consumers and in-progress fork sources. A child can
+become eligible once the parent has an authenticated delivery receipt and its
+own result links and the child's delivery cursor acknowledges the committed
+prefix. That child can be forgotten independently while its parent still has
+work. A later deletion of the parent preserves any completed child tombstone.
+App Server event reads alone do not acknowledge durable consumer cursors.
 
-Automatic retention supports isolated object-backed roots with a registered
+Automatic retention supports object-backed sessions with a registered
 issuer and terminal erasure capability. PostgreSQL additionally requires the
 current restore generation and cleanup journal. Live SQL or journal staging
 pins, unconfirmed object writes and mismatched owner inventories leave the
-session live. Busy sessions and keys are retried in later sweeps. After a
-signed fence commits, retry with the same Principal to complete its tombstone
-and any pending PostgreSQL generation settlement. Pending manual subtree
-deletions are resumed through the manual deletion API. SQLite keeps reclaimed
+scope live. Busy sessions and keys are retried in later sweeps. After a signed
+fence commits, retry with the same Principal and authorization for every
+member to complete the tombstones and any pending PostgreSQL generation
+settlement. SQLite keeps reclaimed
 orphan allocations in its journal until session erasure. Retention requires
 the independent absence receipt and the absence of a live SQL locator for each
 reclaimed orphan.
