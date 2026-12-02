@@ -14,7 +14,7 @@ from pathlib import Path
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-from vv_agent.kernel._canonical_json import canonical_json_bytes, validate_sha256
+from vv_agent.kernel._canonical_json import canonical_json_bytes, canonical_json_sha256, validate_sha256
 from vv_agent.kernel._content import ContentUnavailable
 
 
@@ -79,6 +79,7 @@ class _RestorePublicationSettlement:
     operation_id: str
     require_pending: Callable[[], None]
     settle: Callable[[], None]
+    rollback_attempt_id: Callable[[str], str]
 
     def __call__(self) -> None:
         self.settle()
@@ -324,7 +325,10 @@ class _RestoreGenerationRegister:
                 if settled.rowcount != 1:
                     raise ContentUnavailable("restore publication settlement could not be confirmed")
 
-        return _RestorePublicationSettlement(operation_id, require_pending, settle)
+        def rollback_attempt_id(xid: str) -> str:
+            return canonical_json_sha256(["vv-agent/S1/postgres-rollback-attempt/v1", *self._scope, *binding, xid])
+
+        return _RestorePublicationSettlement(operation_id, require_pending, settle, rollback_attempt_id)
 
     def drain(self, active: _RestoreActivation) -> _SealTicket:
         """Stop new publication before collecting evidence for another manifest."""

@@ -14,8 +14,8 @@ from pathlib import Path
 from threading import RLock, local
 
 from vv_agent.kernel._allocation_journal import Allocation, AllocationOwner, JournalIdentity, KeyIntent
-from vv_agent.kernel._canonical_json import canonical_json_bytes, canonical_json_sha256
-from vv_agent.kernel._content import ContentUnavailable, _ExactKeyIntent
+from vv_agent.kernel._canonical_json import canonical_json_bytes, canonical_json_sha256, validate_sha256
+from vv_agent.kernel._content import ContentBindingMismatch, ContentUnavailable, _ExactKeyIntent
 
 from ._s3_allocation_policy import _S3AllocationPolicy
 from ._sqlite_allocation_journal import SQLiteAllocationJournal, _check_owner_only
@@ -87,6 +87,16 @@ _INHERITED_ERASURE_SCHEMA = """CREATE TABLE subtree_inherited_erasure (
     scope BLOB NOT NULL CHECK (length(scope)=32),
     member_session_id TEXT NOT NULL CHECK (length(member_session_id)>0),
     PRIMARY KEY (scope,member_session_id)
+) STRICT"""
+_POSTGRES_ROLLBACK_ERASURE_SCHEMA = """CREATE TABLE postgres_rollback_erasure (
+    key_id TEXT PRIMARY KEY NOT NULL,
+    provider_instance_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    admission_root_id TEXT NOT NULL,
+    admission_id TEXT NOT NULL,
+    evidence_id TEXT NOT NULL CHECK (length(evidence_id)>0),
+    attempt_id TEXT NOT NULL CHECK (length(attempt_id)=64)
 ) STRICT"""
 
 
@@ -462,6 +472,8 @@ class _SQLiteAllocationIssuer:
                         schema = {row[0] for row in connection.execute("SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL")}
                         if self._policy is not None:
                             schema.difference_update((_CHILD_ERASURE_SCHEMA, _SUBTREE_ERASURE_SCHEMA, _INHERITED_ERASURE_SCHEMA))
+                            if _PRIMARY_SCHEMA not in self._schema:
+                                schema.discard(_POSTGRES_ROLLBACK_ERASURE_SCHEMA)
                         if _PRIMARY_SCHEMA in self._schema:
                             schema.discard(_ROLLBACK_SCHEMA)
                         if schema != self._schema:
@@ -604,7 +616,7 @@ class _SQLiteAllocationIssuer:
         erasures: dict[str, bytes],
         scope_roots: dict[str, str],
         deadline_ns: int,
-    ) -> tuple[str, dict[str, tuple[str, str, tuple[str, str] | None]]]:
+    ) -> tuple[str, dict[str, tuple[str, str, tuple[str, str] | None]], dict[str, tuple[_ExactKeyIntent, str]]]:
         """Compare all live owner receipts under the host's separate restore fence."""
         policy = self._policy
         if policy is None:
@@ -692,11 +704,38 @@ class _SQLiteAllocationIssuer:
                 evidence.append(
                     [[scope.hex(), operation.hex(), digest] for scope, (operation, digest) in sorted(subtrees.items())]
                 )
+            rollback_keys = {}
+            if connection.execute("SELECT 1 FROM sqlite_schema WHERE name='postgres_rollback_erasure'").fetchone():
+                rows = connection.execute("SELECT * FROM postgres_rollback_erasure ORDER BY key_id").fetchall()
+                for *owner, retirement_id, attempt_id in rows:
+                    try:
+                        intent = _ExactKeyIntent(*owner)
+                        validate_sha256(attempt_id, "PostgreSQL rollback attempt")
+                    except (ContentBindingMismatch, ValueError) as exc:
+                        raise ContentUnavailable("restore rollback key retirement is invalid") from exc
+                    if intent.tenant_id != tenant_id:
+                        raise ContentUnavailable("restore rollback key retirement belongs to another tenant")
+                    rollback_keys[intent.key_id] = (intent, retirement_id)
+                if rows:
+                    evidence.append(["postgres_rollback_erasure", rows])
             digest = canonical_json_sha256(evidence)
             policy.require(None, deadline_ns=deadline_ns)
-        return digest, {
-            scopes[scope][0]: (key_id, evidence_id, children.get(scope)) for scope, _, key_id, evidence_id in receipts
-        }
+        return (
+            digest,
+            {scopes[scope][0]: (key_id, evidence_id, children.get(scope)) for scope, _, key_id, evidence_id in receipts},
+            rollback_keys,
+        )
+
+    def record_postgres_rollback_key(self, intent: _ExactKeyIntent, evidence_id: str, attempt_id: str) -> None:
+        """Retain the exact terminal provider evidence independently of the rolled-back primary."""
+        if self._policy is None or _PRIMARY_SCHEMA in self._schema:
+            raise ContentUnavailable("PostgreSQL rollback requires its independent allocation issuer")
+        validate_sha256(attempt_id, "PostgreSQL rollback attempt")
+        with self._transaction() as connection:
+            connection.execute(_POSTGRES_ROLLBACK_ERASURE_SCHEMA.replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS", 1))
+            connection.execute(
+                "INSERT INTO postgres_rollback_erasure VALUES (?,?,?,?,?,?,?,?)", (*astuple(intent), evidence_id, attempt_id)
+            )
 
     def require_retired_allocation(self, allocation: Allocation, *, deadline_ns: int) -> bool:
         """Verify one independently confirmed owner and return its terminal absence receipt."""

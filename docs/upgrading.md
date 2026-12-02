@@ -182,9 +182,10 @@ The child's original tombstone and retirement receipt remain verifiable.
 If PostgreSQL confirms rollback of a registered root creation or child admission,
 the original active host can retire the exact keys and confirmed S3 uploads
 created by that attempt. The generation reservation clears after the primary
-has no references and the issuer confirms object absence. An unconfirmed PUT
-or commit, a changed activation, and a cleanup interrupted before settlement
-keep the generation pending. Recovery uses receipts from the live attempt.
+has no references and the issuer confirms object absence. The issuer retains
+the rollback key retirement receipt for planned reopen. An unconfirmed PUT or
+commit, a changed activation, and a cleanup interrupted before settlement keep
+the generation pending. Recovery uses receipts from the live attempt.
 
 On PostgreSQL with registered S3 content, App Server can create level-one
 root threads, submit an ordinary `turn/start` and fork an ended context using

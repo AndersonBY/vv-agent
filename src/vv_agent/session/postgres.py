@@ -349,10 +349,14 @@ class PostgresStore(CorePostgresStore, SQLStore):
                 (tenant_id,),
             )
 
-        issuer_digest, receipts = storage._issuer._restore_inventory_digest(
+        issuer_digest, receipts, rollback_receipts = storage._issuer._restore_inventory_digest(
             allocations, tenant_id=tenant_id, erasures=erasures, scope_roots=scope_roots, deadline_ns=call_deadline
         )
         provider_receipts: dict[str, tuple[_ExactKeyIntent, str | None]] = {}
+        for intent, receipt in rollback_receipts.values():
+            if not intent.key_id.startswith(objects._key_prefix()) or intent.provider_instance_id != objects.provider_instance_id:
+                raise ContentUnavailable("restore rollback retirement has an inconsistent exact key")
+            provider_receipts[intent.key_id] = (intent, receipt)
         parents = {}
         for session_id, (key_id, receipt, child_admission) in receipts.items():
             if not key_id.startswith(objects._key_prefix()) or key_id in provider_receipts:
@@ -376,6 +380,8 @@ class PostgresStore(CorePostgresStore, SQLStore):
                 or not intent.key_id.startswith(objects._key_prefix())
             ):
                 raise ContentUnavailable("restore journal exact key has an inconsistent owner")
+            if intent.key_id in rollback_receipts:
+                raise ContentUnavailable("restore rollback retirement still has a journal reservation")
             if entry.state == "retired" and provider_receipts.get(intent.key_id) == (intent, entry.evidence_id):
                 continue
             if entry.state != "allocating" or intent.key_id in provider_receipts or intent.session_id in erasures:
@@ -711,6 +717,7 @@ class PostgresStore(CorePostgresStore, SQLStore):
                 store._rows("SELECT set_config('transaction_timeout',%s,true)", (f"{remaining_ms}ms",))
             if store._one("SELECT pg_catalog.pg_xact_status(%s::xid8)", (xid,)) != ("aborted",):
                 raise ContentCleanupUnavailable("PostgreSQL publication rollback was not confirmed")
+            attempt_id = settlement.rollback_attempt_id(xid)
 
             def check_fence() -> None:
                 tx._check_external_budget(cutoff_ns, clock)
@@ -816,8 +823,11 @@ class PostgresStore(CorePostgresStore, SQLStore):
             for key in keys:
                 with provider._try_exact_key_state():
                     retired = objects._retire(provider, key, journal=journal, check_fence=check_fence)
-                    if provider._verify_exact_retirement(key.intent, require_owned=True) != retired.evidence_id:
+                    evidence_id = retired.evidence_id
+                    if evidence_id is None or provider._verify_exact_retirement(key.intent, require_owned=True) != evidence_id:
                         raise ContentCleanupUnavailable("PostgreSQL rollback key retirement was unconfirmed")
+                check_fence()
+                issuer.record_postgres_rollback_key(key.intent, evidence_id, attempt_id)
                 check_fence()
                 if not journal.finish_key_intent(retired):
                     raise ContentCleanupUnavailable("PostgreSQL rollback key release was unconfirmed")

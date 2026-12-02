@@ -2964,8 +2964,11 @@ def test_postgres_s3_witnessed_root_rollback_keeps_intent_for_separate_cleanup(o
 def test_registered_postgres_s3_witnessed_root_rollback_releases_only_failed_creation(
     object_primary, publication_authority, monkeypatch
 ):
-    _, dsn, _, provider, objects, _, inspector, bucket = object_primary
+    import psycopg
+
+    owner, dsn, _, provider, objects, _, inspector, bucket = object_primary
     journal = objects.journal._key_retirement_journal
+    signer = Ed25519LedgerSigner("fixture", Ed25519PrivateKey.generate())
     staged = []
     link = SessionContentWriter.link_record
 
@@ -2976,7 +2979,7 @@ def test_registered_postgres_s3_witnessed_root_rollback_releases_only_failed_cre
         raise ValueError("root creation interrupted")
 
     with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
-        store.configure_input_admission(Ed25519LedgerSigner("fixture", Ed25519PrivateKey.generate()))
+        store.configure_input_admission(signer)
         with closing(SessionDriver(store=store)) as driver:
             driver.create("kept-root", "/kept")
             retained = inspector.list_objects_v2(Bucket=bucket)["Contents"]
@@ -2995,3 +2998,29 @@ def test_registered_postgres_s3_witnessed_root_rollback_releases_only_failed_cre
             driver.create("failed-root", "/retry")
             (replacement,) = journal.scoped_key_intents(TENANT, ("failed-root",))
             assert replacement.intent.key_id != intent.intent.key_id
+            committed_head = store.verify_ledger("failed-root")
+
+    with (
+        closing(sqlite3.connect(publication_authority["issuer_path"])) as issuer_db,
+        psycopg.connect(dsn, autocommit=True) as tenant,
+        psycopg.connect(publication_authority["journal_dsn"], autocommit=True) as journal_admin,
+    ):
+        (saved_receipt,) = issuer_db.execute("SELECT * FROM postgres_rollback_erasure").fetchall()
+        assert saved_receipt[0] == intent.intent.key_id
+        with issuer_db:
+            issuer_db.execute("DELETE FROM postgres_rollback_erasure")
+        with pytest.raises(ContentUnavailable, match="exact key inventory does not match"):
+            owner._s3_reopen_evidence(
+                tenant,
+                journal_admin,
+                objects=objects,
+                key_provider=provider,
+                verifier=signer,
+                deadline_ns=monotonic_ns() + 25_000_000_000,
+                check_fence=lambda: None,
+            )
+        with issuer_db:
+            issuer_db.execute("INSERT INTO postgres_rollback_erasure VALUES (?,?,?,?,?,?,?,?)", saved_receipt)
+    with _reopen_fixture_primary(object_primary, publication_authority, signer) as reopened:
+        assert reopened.list_sessions() == ("failed-root", "kept-root")
+        assert reopened.verify_ledger("failed-root") == committed_head
