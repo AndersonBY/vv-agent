@@ -1499,7 +1499,7 @@ def test_postgres_s3_child_batch_preserves_atomicity_on_publication_failure(
     if cut == "after_parent_append":
         claim_bound = journal.claim_bound
 
-        def observe_parent_pin(allocation, *, require_expired_pin):
+        def observe_parent_pin(allocation, *, require_expired_pin=False):
             if allocation.allocation_id in staged_parent:
                 parent_claims.add((allocation.allocation_id, require_expired_pin, journal._live_allocation_ms(allocation)))
             return claim_bound(allocation, require_expired_pin=require_expired_pin)
