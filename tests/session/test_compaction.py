@@ -1,7 +1,6 @@
 """Compaction receipts and context projections across session stores."""
 
 import json
-import multiprocessing
 from dataclasses import replace
 
 import pytest
@@ -17,7 +16,7 @@ from vv_agent.types import LLMResponse, Message
 
 from .conftest import open_store
 from .helpers import create_fixture_session, push_fixture_input, read_fixture_state, wrap_fixture_store
-from .test_recovery_matrix import kill, receive, records_of, runtime
+from .test_recovery_matrix import kill, receive, records_of, runtime, spawn_worker
 from .test_s1_checkpoint_signer_acceptance import _rewrite_keyless_chain
 
 SUMMARY = json.dumps({"original_user_messages": ["original request"], "current_work_state": "Continue the task"})
@@ -157,8 +156,9 @@ def test_cold_read_of_frozen_tokenizer_history(store, database, compacted):
             assert project_result(thin, "s", "s/turn/next").final_output == "second"
 
 
-def summary_worker(database, pipe):
+def summary_recovery_runtime(database, pipe):
     def summary(request):
+        assert request.metadata["purpose"] == "compaction"
         with open_store(database) as counter:
             counter.connection.execute("INSERT INTO summary_calls VALUES (1)")
         return LLMResponse(SUMMARY)
@@ -166,21 +166,16 @@ def summary_worker(database, pipe):
     def hook(point, record):
         if point == "after_commit" and record.kind == "op_completed":
             pipe.send(("barrier", None))
-            pipe.recv()
+            assert pipe.recv() == "continue"
 
-    with open_store(database) as store:
-        drive(wrap_fixture_store(store), "s", runtime=configured(database, [summary], hook=hook))
+    return configured(database, [summary], hook=hook)
 
 
 @pytest.mark.persistent_store
 def test_kill_after_summary_receipt_reuses_result_once(store, database):
     start(store)
     store.connection.execute("CREATE TABLE summary_calls (n integer)")
-    ctx = multiprocessing.get_context("spawn")
-    pipe, child = ctx.Pipe()
-    proc = ctx.Process(target=summary_worker, args=(database, child))
-    proc.start()
-    child.close()
+    proc, pipe = spawn_worker(database, make_runtime=summary_recovery_runtime)
     try:
         receive(pipe, "barrier")
         kill(proc, pipe, database)
@@ -196,6 +191,9 @@ def test_kill_after_summary_receipt_reuses_result_once(store, database):
     finally:
         if proc.is_alive():
             kill(proc, pipe, database)
+        else:
+            proc.join(5)
+            pipe.close()
 
 
 def test_rejected_summary_preserves_history_and_continues(store, database):
@@ -305,25 +303,20 @@ def micro_runtime(database, root, steps, **kwargs):
     return rt
 
 
-def micro_worker(database, root, pipe):
+def micro_recovery_runtime(database, pipe, *, root):
     def hook(point, record):
         if point == "after_microcompact_artifacts":
             pipe.send(("barrier", record.payload))
-            pipe.recv()
+            assert pipe.recv() == "continue"
 
-    with open_store(database) as store:
-        drive(wrap_fixture_store(store), "s", runtime=micro_runtime(database, root, [], hook=hook))
+    return micro_runtime(database, root, [], hook=hook)
 
 
 @pytest.mark.persistent_store
 def test_micro_artifact_reused_after_kill_before_log_commit(store, database, tmp_path):
     start(store, messages=tool_history())
     store.connection.execute("CREATE TABLE artifact_writes (n integer)")
-    ctx = multiprocessing.get_context("spawn")
-    pipe, child = ctx.Pipe()
-    proc = ctx.Process(target=micro_worker, args=(database, str(tmp_path), child))
-    proc.start()
-    child.close()
+    proc, pipe = spawn_worker(database, make_runtime=micro_recovery_runtime, root=str(tmp_path))
     try:
         proposed = receive(pipe, "barrier")
         kill(proc, pipe, database)
@@ -339,6 +332,9 @@ def test_micro_artifact_reused_after_kill_before_log_commit(store, database, tmp
     finally:
         if proc.is_alive():
             kill(proc, pipe, database)
+        else:
+            proc.join(5)
+            pipe.close()
 
 
 def test_two_successive_summaries_keep_artifact_and_cursor_evidence(store, database, tmp_path):

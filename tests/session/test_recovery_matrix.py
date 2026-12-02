@@ -128,7 +128,7 @@ class _BarrierLeaseKeeper(ThreadLeaseKeeper):
         assert not self.is_alive(self.heartbeat)
 
 
-def worker(
+def _worker_runtime(
     database,
     pipe,
     stop_point=None,
@@ -191,7 +191,7 @@ def worker(
         provider.retain_model_result(plan, {"content": response.content, "tool_calls": [], "raw": response.raw})
         return response
 
-    rt = runtime(
+    return runtime(
         database,
         [model_response if retain_model else LLMResponse("", calls), LLMResponse("done")],
         [tool],
@@ -199,9 +199,13 @@ def worker(
         providers={} if long_tool else {"effect": provider},
         lease_keeper=keeper,
     )
+
+
+def _drive_worker(database, pipe, make_runtime, **kwargs):
     try:
         from vv_agent.memory.token_utils import count_messages_tokens
 
+        rt = make_runtime(database, pipe, **kwargs)
         # Keep cold tokenizer and store setup outside the leased fault window.
         count_messages_tokens([{"role": "user", "content": "recovery worker warmup"}], model=rt.resolved.model_id)
         with open_store(database) as raw_store:
@@ -219,10 +223,10 @@ def worker(
         pipe.close()
 
 
-def spawn_worker(database, **kwargs):
+def spawn_worker(database, *, make_runtime=_worker_runtime, **kwargs):
     ctx = multiprocessing.get_context("spawn")
     parent, child = ctx.Pipe()
-    proc = ctx.Process(target=worker, args=(database, child), kwargs=kwargs)
+    proc = ctx.Process(target=_drive_worker, args=(database, child, make_runtime), kwargs=kwargs)
     proc.start()
     child.close()
     try:
