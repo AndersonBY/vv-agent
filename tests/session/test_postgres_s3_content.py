@@ -56,6 +56,7 @@ from vv_agent.session._postgres_allocation_journal import (
 )
 from vv_agent.session._restore_generation import _RestoreEvidence, _RestoreGenerationRegister, _RestoreManifest
 from vv_agent.session._s3_transport import _S3TransportTimeout
+from vv_agent.session._sqlite_allocation_journal import SQLiteAllocationJournal
 from vv_agent.session.content_runtime import CHILD_RESULT, SESSION_WORKSPACE, ContentRuntimeUnavailable
 from vv_agent.session.content_store import LocalKeyProvider, _restore_provider_digest
 from vv_agent.session.deletion import SessionDeletionStore
@@ -2228,6 +2229,7 @@ def test_retention_erases_only_a_stale_sqlite_object_root(rustfs, rustfs_policy,
             (orphan,) = set(objects.journal.scoped_allocations(driver.tenant_id, ("expired",))) - prior
             _wait_for_retention_pins(objects.journal, objects.journal._pin_until_ms, driver.tenant_id, "expired")
             assert store.collect_s3_orphan(driver.tenant_id, orphan.allocation_id)
+            assert isinstance(objects.journal, SQLiteAllocationJournal)
             terminal = objects.journal.get(orphan.allocation_id)
             assert terminal is not None and terminal.state == "reaping" and terminal.delete_confirmed
             issuer = store._current_issuer
