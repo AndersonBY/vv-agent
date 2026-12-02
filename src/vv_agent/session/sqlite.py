@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
@@ -132,7 +132,7 @@ class SQLiteStore(CoreSQLiteStore, SQLStore):
                         stamp = self._primary_image_stamp()
                         previous = self._current_primary_digest(stamp)
                         issuer.verify_primary(path, previous)
-                        attempt = issuer._rollback_attempt.current = _RollbackAttempt()
+                        attempt = issuer._rollback_attempt.current = _RollbackAttempt(previous)
                     yield outer
                     if outer and self.connection.total_changes != stamp[1]:
                         assert previous is not None
@@ -147,6 +147,34 @@ class SQLiteStore(CoreSQLiteStore, SQLStore):
                 if prepared is not None:
                     issuer.settle_primary(previous, prepared)
                 self._primary_image.snapshot = ((stamp[0], self.connection.total_changes), prepared or previous)
+
+    @contextmanager
+    def _object_create_savepoint(self, tx: SQLSessionTx, on_rollback: Callable[[], None]) -> Iterator[None]:
+        issuer = self._current_issuer
+        attempt: _RollbackAttempt | None = getattr(issuer._rollback_attempt, "current", None) if issuer is not None else None
+        if issuer is None or attempt is None:
+            with super()._object_create_savepoint(tx, on_rollback):
+                yield
+            return
+        first_key = len(attempt.keys)
+
+        def settle_rollback() -> None:
+            try:
+                on_rollback()
+            finally:
+                # This savepoint can roll back even when its caller commits the outer transaction.
+                keys = [
+                    key
+                    for key in attempt.keys[first_key:]
+                    if key.intent.admission_root_id == key.intent.session_id
+                    and not self._has_object_session_rows(key.intent.tenant_id, key.intent.session_id)
+                ]
+                if keys:
+                    issuer.record_rolled_back_admissions(attempt, attempt.checkpoint, keys=keys)
+                    attempt.keys = [key for key in attempt.keys if key not in keys]
+
+        with super()._object_create_savepoint(tx, settle_rollback):
+            yield
 
     @classmethod
     @contextmanager
@@ -301,7 +329,7 @@ class SQLiteStore(CoreSQLiteStore, SQLStore):
         return (candidates[-1][0], candidates[-1][1]) if len(candidates) == limit else None
 
     def _collect_rolled_back_s3_admission(self, tenant_id: str, session_id: str) -> bool:
-        """Reclaim one witnessed rolled-back child on this registered local primary."""
+        """Reclaim one witnessed rolled-back root or child on this registered local primary."""
         from vv_agent.kernel._content_runtime import _verify_content_binding, content_runtime_binding_for
 
         issuer = self._current_issuer

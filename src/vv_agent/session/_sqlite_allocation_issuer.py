@@ -122,6 +122,7 @@ def _owner_digests(owner: AllocationOwner) -> tuple[bytes, bytes, bytes]:
 
 @dataclass(slots=True)
 class _RollbackAttempt:
+    checkpoint: bytes
     keys: list[KeyIntent] = field(default_factory=list)
     owners: dict[bytes, AllocationOwner | None] = field(default_factory=dict)
     bound: set[bytes] = field(default_factory=set)
@@ -331,7 +332,7 @@ class _SQLiteAllocationIssuer:
     def observe_key_reservation(self, key: KeyIntent, journal_file: str) -> None:
         attempt: _RollbackAttempt | None = getattr(self._rollback_attempt, "current", None)
         intent = key.intent
-        if attempt is not None and intent.admission_root_id != intent.session_id:
+        if attempt is not None and (intent.admission_root_id != intent.session_id or intent.admission_id == "session/create"):
             if attempt.journal_file not in (None, journal_file):
                 raise ContentUnavailable("rolled-back admission allocation journal changed")
             attempt.journal_file = journal_file
@@ -342,9 +343,12 @@ class _SQLiteAllocationIssuer:
         if attempt is not None and attempt.owners.get(address) == owner:
             attempt.bound.add(address)
 
-    def record_rolled_back_admissions(self, attempt: _RollbackAttempt, current: bytes) -> None:
-        if not attempt.keys or any(owner is None for owner in attempt.owners.values()):
-            # A marker without an exact owner cannot be associated with a child.
+    def record_rolled_back_admissions(
+        self, attempt: _RollbackAttempt, current: bytes, *, keys: list[KeyIntent] | None = None
+    ) -> None:
+        keys = attempt.keys if keys is None else keys
+        if not keys or any(owner is None for owner in attempt.owners.values()):
+            # A marker without an exact owner cannot be associated with a session.
             return
         target = self._active_primary
         if target is None or attempt.journal_file is None:
@@ -352,17 +356,30 @@ class _SQLiteAllocationIssuer:
         with self._transaction() as connection:
             self._require_primary(connection, target, current)
             connection.execute(_ROLLBACK_SCHEMA.replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS", 1))
-            for key in attempt.keys:
+            for key in keys:
                 intent = key.intent
+                scope = _scope_digest(intent.tenant_id, intent.session_id)
                 owned = sorted(
-                    address for address, owner in attempt.owners.items() if owner is not None and owner.key_id == intent.key_id
+                    (address, owner)
+                    for address, owner in attempt.owners.items()
+                    if owner is not None and owner.key_id == intent.key_id
                 )
-                if any(address not in attempt.bound for address in owned):
+                if any(address not in attempt.bound for address, _ in owned):
+                    continue
+                if intent.admission_root_id == intent.session_id and (
+                    not owned
+                    or connection.execute(
+                        "SELECT allocation_id,session_scope,admission_scope,owner_digest,put_confirmed "
+                        "FROM allocation_owner WHERE session_scope=? ORDER BY allocation_id",
+                        (scope,),
+                    ).fetchall()
+                    != [(address, *_owner_digests(owner), 1) for address, owner in owned]
+                ):
                     continue
                 connection.execute(
                     "INSERT INTO rolled_back_admission VALUES (?,?,?,?,?,?,?,?,?,?,NULL)",
                     (
-                        _scope_digest(intent.tenant_id, intent.session_id),
+                        scope,
                         key.pin_until_ms,
                         intent.tenant_id,
                         intent.session_id,
@@ -371,7 +388,7 @@ class _SQLiteAllocationIssuer:
                         intent.provider_instance_id,
                         intent.admission_root_id,
                         intent.admission_id,
-                        b"".join(owned),
+                        b"".join(address for address, _ in owned),
                     ),
                 )
 
