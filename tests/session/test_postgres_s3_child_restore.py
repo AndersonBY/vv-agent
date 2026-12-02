@@ -50,26 +50,32 @@ from .test_postgres_s3_content import rustfs_policy as rustfs_policy
 pytestmark = pytest.mark.postgres
 
 
-def _seed_signed_child(driver, monkeypatch):
-    """Create a fixture-only child without opening the runtime's unsupported admission path."""
+def _seed_signed_child(driver, monkeypatch, *, parent_id="parent", child_id="child", create_parent=True):
+    """Create a signed admission and child directly in the fixture."""
     from vv_agent.kernel._store import SessionTx
 
     store = driver.store
     assert isinstance(store, _ContentSessionStoreAdapter)
-    driver.create("parent", "/workspace")
-    driver.push("parent", InboxItem("fixture-input", "user", {"content": "start parent"}))
-    lease = store._claim_object_root("parent", owner="child-restore-fixture", ttl_ms=60_000)
+    item = InboxItem("fixture-input", "user", {"content": "start parent"})
+    if create_parent:
+        driver.create(parent_id, "/workspace")
+        driver.push(parent_id, item)
+    else:
+        with store._root_publication(("session/input", parent_id, item.input_id)) as tx:
+            driver._push_in_transaction(tx, parent_id, item)
+    lease = store._claim_object_root(parent_id, owner="child-restore-fixture", ttl_ms=60_000)
     assert lease is not None
     runtime = driver.runtime(
         Agent("fixture", "Launch the child.", model="m"), RunConfig(model_provider=ScriptedModelProvider.new("scripted", "m", []))
     )
-    definition = runtime.definition(runtime.compile("start parent", "parent/turn/test"))
+    turn_id = f"{parent_id}/turn/test"
+    definition = runtime.definition(runtime.compile("start parent", turn_id))
     request = ToolCall("launch", "fixture", {}).to_dict()
 
     def append(tx: SessionTx, head, commit, *records):
-        writer = SessionContentWriter.bind(tx, tenant_id=TENANT, session_id="parent")
+        writer = SessionContentWriter.bind(tx, tenant_id=TENANT, session_id=parent_id)
         publication = publish_record_content(writer, records)
-        receipt = tx.append("parent", lease=lease, expected_seq=head, commit_id=commit, records=publication.records)
+        receipt = tx.append(parent_id, lease=lease, expected_seq=head, commit_id=commit, records=publication.records)
         link_declared_record_content(writer, resolve_record_content_links(publication.links, receipt.record_sequences))
 
     with store._leased_object_publication(lease, 1, monotonic_ns() + 30_000_000_000, monotonic_ns) as tx:
@@ -79,16 +85,16 @@ def _seed_signed_child(driver, monkeypatch):
             "parent-plan",
             logical_record(
                 "turn_started",
-                sid="parent",
-                tid="parent/turn/test",
+                sid=parent_id,
+                tid=turn_id,
                 definition=definition,
                 definition_digest=digest(definition),
                 budget=RunBudgetLimits().to_dict(),
             ),
             logical_record(
                 "op_planned",
-                sid="parent",
-                tid="parent/turn/test",
+                sid=parent_id,
+                tid=turn_id,
                 oid="tool/test",
                 op_kind="tool",
                 purpose=None,
@@ -97,25 +103,25 @@ def _seed_signed_child(driver, monkeypatch):
                 budget_admission={},
             ),
         )
-    page = store.read("parent")
+    page = store.read(parent_id)
     plan = page.records[-1].record
     admission_id = _child_admission_id(plan.record_id)
     original_allocate = _PostgresObjectContent.allocate
     original_guard = SessionContentWriter._require_supported_creation
 
     def fixture_creation(writer, parent_sid):
-        if (writer.session_id, parent_sid) != ("child", "parent"):
+        if (writer.session_id, parent_sid) != (child_id, parent_id):
             original_guard(writer, parent_sid)
 
     def fixture_key(binding, selected_provider, tenant_id, sid, *, check_fence, child_admission):
-        if sid != "child":
+        if sid != child_id:
             return original_allocate(
                 binding, selected_provider, tenant_id, sid, check_fence=check_fence, child_admission=child_admission
             )
         assert child_admission is None
         check_fence()
         intent = _ExactKeyIntent(
-            binding._key_prefix() + secrets.token_hex(16), binding.provider_instance_id, tenant_id, sid, "parent", admission_id
+            binding._key_prefix() + secrets.token_hex(16), binding.provider_instance_id, tenant_id, sid, parent_id, admission_id
         )
         reservation = binding.journal.reserve_key_intent(intent, pin_until_ms=binding.pin())
         assert reservation is not None
@@ -129,16 +135,16 @@ def _seed_signed_child(driver, monkeypatch):
     ):
         patch.setattr(SessionContentWriter, "_require_supported_creation", fixture_creation)
         patch.setattr(_PostgresObjectContent, "allocate", fixture_key)
-        child = SessionContentWriter.bind(tx, tenant_id=TENANT, session_id="child")
+        child = SessionContentWriter.bind(tx, tenant_id=TENANT, session_id=child_id)
         handle = {
             "kind": "child",
-            "session_id": "child",
-            "turn_id": "child/turn/start",
+            "session_id": child_id,
+            "turn_id": f"{child_id}/turn/start",
             "generation": 0,
             "background": False,
             "delivery_target": {
-                "session_id": "parent",
-                "turn_id": "parent/turn/test",
+                "session_id": parent_id,
+                "turn_id": turn_id,
                 "generation": 1,
                 "operation_id": "tool/test",
                 "attempt": 1,
@@ -148,21 +154,21 @@ def _seed_signed_child(driver, monkeypatch):
         def spec(writer):
             actor, _ = writer.service_principal("child-restore-fixture")
             return SessionSpec(
-                "child",
+                child_id,
                 actor,
                 writer.put_json("/child").to_dict(),
-                parent_session_id="parent",
+                parent_session_id=parent_id,
                 parent_operation_id="tool/test",
                 attributes={"child_handle": handle},
             )
 
-        child.create_session(spec, consumers=("child_delivery",), parent_session_id="parent")
+        child.create_session(spec, consumers=("child_delivery",), parent_session_id=parent_id)
         append(
             tx,
             page.head_seq,
             "parent-membership",
-            logical_record("op_started", sid="parent", tid="parent/turn/test", oid="tool/test", epoch=lease.epoch),
-            logical_record("op_parked", sid="parent", tid="parent/turn/test", oid="tool/test", handle=handle),
+            logical_record("op_started", sid=parent_id, tid=turn_id, oid="tool/test", epoch=lease.epoch),
+            logical_record("op_parked", sid=parent_id, tid=turn_id, oid="tool/test", handle=handle),
         )
     assert store.release(lease)
     return admission_id
@@ -387,8 +393,8 @@ def test_registered_postgres_restore_proves_child_ownership_after_subtree_purge(
             deletion.forget_session(TENANT, "parent", actor=replace(actor, subject_id="different-actor"))
         complete_forget = SQLStore.complete_forget
 
-        def roll_back_sql_completion(scoped, sid):
-            complete_forget(scoped, sid)
+        def roll_back_sql_completion(scoped, sid, **kwargs):
+            complete_forget(scoped, sid, **kwargs)
             raise ContentUnavailable("injected rollback before SQL commit")
 
         with monkeypatch.context() as patch:
@@ -483,6 +489,114 @@ def test_restore_erasure_scope_validates_a_directly_purged_child_and_rejects_cyc
         PostgresStore._verify_restore_erasure_scopes(
             {"child": "child", "parent": "parent"}, {"child": "parent", "parent": "child"}, {}
         )
+
+
+@pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
+def test_registered_postgres_forget_parent_preserves_separately_forgotten_child(
+    object_primary, publication_authority, monkeypatch
+):
+    _, dsn, _, provider, objects, _, inspector, bucket = object_primary
+    signer = Ed25519LedgerSigner("cross-scope-forget", Ed25519PrivateKey.generate())
+    register, _ = publication_authority["generation"]
+    issuer = objects.objects._issuer
+    assert issuer is not None
+    with (
+        PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store,
+        closing(SessionDriver(store=store)) as driver,
+        closing(sqlite3.connect(publication_authority["issuer_path"])) as receipts,
+    ):
+        store.configure_input_admission(signer)
+        _seed_signed_child(driver, monkeypatch)
+        actor = Principal.from_dict(store.read("parent", limit=1).records[0].record.payload["principal"])
+        parent_actor = replace(actor, subject_id="parent-deletion-service")
+        parent_key = WrappedDataKey(
+            TENANT, "parent", *store._one("SELECT key_id,wrapped_key FROM sk_session_key WHERE session_id='parent'")
+        )
+        deletion = SessionDeletionStore(store, PostgresContentStore(store, provider))
+        assert deletion.forget_session(TENANT, "child", actor=actor).session_ids == ("child",)
+        child_skeleton = deletion.read_skeleton(TENANT, "child")
+        child_tombstone = child_skeleton.tombstone
+        assert child_tombstone is not None and child_tombstone.state is TombstoneState.COMPLETE
+        assert child_tombstone.actor == actor and child_tombstone.scope_root_session_id == "child"
+        child_scope = _scope_digest(TENANT, "child")
+        (prior_digest,) = receipts.execute("SELECT digest FROM subtree_erasure WHERE scope=?", (child_scope,)).fetchone()
+        with receipts:
+            receipts.execute("UPDATE subtree_erasure SET digest=? WHERE scope=?", ("0" * 64, child_scope))
+        objects_before = inspector.list_objects_v2(Bucket=bucket)["Contents"]
+        with pytest.raises(ContentUnavailable, match="does not match its signed scope receipt"):
+            deletion.forget_session(TENANT, "parent", actor=parent_actor)
+        assert store._tombstone("parent") is None
+        assert store._tombstone("child") == child_tombstone
+        assert _pending_publication(publication_authority["path"]) is None
+        assert len(provider.unwrap(TENANT, "parent", parent_key)) == 32
+        assert inspector.list_objects_v2(Bucket=bucket)["Contents"] == objects_before
+        with receipts:
+            receipts.execute("UPDATE subtree_erasure SET digest=? WHERE scope=?", (prior_digest, child_scope))
+
+        def stop_after_parent_fence(*_args):
+            raise ContentUnavailable("injected stop after parent forget fence")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(register, "_reserve_subtree_retirement", stop_after_parent_fence)
+            with pytest.raises(ContentUnavailable, match="stop after parent forget fence"):
+                deletion.forget_session(TENANT, "parent", actor=parent_actor)
+        pending_parent = store._tombstone("parent")
+        assert pending_parent is not None and pending_parent.state is TombstoneState.PENDING
+        assert pending_parent.actor == parent_actor and pending_parent.scope_root_session_id == "parent"
+        assert store._tombstone("child") == child_tombstone
+        assert _pending_publication(publication_authority["path"]).startswith('["session/deletion-fence","forget","parent",')
+        with pytest.raises(ContentCleanupUnavailable, match="original signed scope and actor"):
+            deletion.forget_session(TENANT, "parent", actor=actor)
+        assert store._tombstone("parent") == pending_parent
+
+        retire = provider._retire_exact_key
+        retired = []
+
+        def retire_parent(intent):
+            assert intent.session_id == "parent"
+            retired.append(intent.session_id)
+            return retire(intent)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(provider, "_retire_exact_key", retire_parent)
+            forgotten = deletion.forget_session(TENANT, "parent", actor=parent_actor)
+            assert forgotten.session_ids == ("child", "parent")
+            assert deletion.forget_session(TENANT, "parent", actor=parent_actor) == forgotten
+        assert retired == ["parent"]
+        assert deletion.read_skeleton(TENANT, "child") == child_skeleton
+        completed_parent = replace(pending_parent, state=TombstoneState.COMPLETE)
+        assert deletion.read_skeleton(TENANT, "parent").tombstone == completed_parent
+        assert deletion.verify_tombstones(TENANT, "parent") == (child_tombstone, completed_parent)
+        assert issuer.inherited_erasure_members(TENANT, "parent") == ("child",)
+        with pytest.raises(KeyUnavailable):
+            provider.unwrap(TENANT, "parent", parent_key)
+        assert not inspector.list_objects_v2(Bucket=bucket).get("Contents")
+        assert _pending_publication(publication_authority["path"]) is None
+        assert deletion.purge_session(TENANT, "parent", actor=parent_actor).session_ids == ("child", "parent")
+        assert deletion.verify_tombstones(TENANT, "parent") == (child_tombstone, completed_parent)
+
+
+@pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
+def test_registered_postgres_forget_parent_preserves_inherited_forget_scopes(object_primary, monkeypatch):
+    _, dsn, _, provider, objects, _, _, _ = object_primary
+    signer = Ed25519LedgerSigner("nested-forget", Ed25519PrivateKey.generate())
+    with (
+        PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store,
+        closing(SessionDriver(store=store)) as driver,
+    ):
+        store.configure_input_admission(signer)
+        _seed_signed_child(driver, monkeypatch)
+        _seed_signed_child(driver, monkeypatch, parent_id="child", child_id="grandchild", create_parent=False)
+        actor = Principal.from_dict(store.read("parent", limit=1).records[0].record.payload["principal"])
+        deletion = SessionDeletionStore(store, PostgresContentStore(store, provider))
+        originals = {}
+        for sid in ("grandchild", "child", "parent"):
+            deletion.forget_session(TENANT, sid, actor=replace(actor, subject_id=sid))
+            tombstone = store._tombstone(sid)
+            assert tombstone is not None and tombstone.scope_root_session_id == sid
+            assert tombstone.state is TombstoneState.COMPLETE
+            originals[sid] = tombstone
+        assert {tombstone.session_id: tombstone for tombstone in deletion.verify_tombstones(TENANT, "parent")} == originals
 
 
 @pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)

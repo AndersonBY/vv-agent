@@ -174,8 +174,9 @@ entire subtree and retains a digest of all signed members. Retries use the
 original signed scope and actor, including after SQL commit. A delivered
 result stays readable under the parent's own key after the child is purged
 and the registered primary is reopened.
-When purging a parent whose child was already forgotten in a separate signed
-scope, the issuer binds the completed child tombstone into the new purge scope.
+When forgetting or purging a parent whose child was already forgotten in a
+separate signed scope, the issuer binds the completed child tombstone into the
+parent's deletion scope.
 The child's original tombstone and retirement receipt remain verifiable.
 
 On PostgreSQL with registered S3 content, App Server can create level-one

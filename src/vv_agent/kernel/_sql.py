@@ -3110,6 +3110,7 @@ class SQLStore:
         verifier: Any | None,
         allow_unsigned: bool,
         _outer_tx: SQLSessionTx | None = None,
+        _preserved_tombstones: dict[str, ForgetTombstone] | None = None,
     ) -> tuple[str, ...]:
         """Fence a forget scope and durably bind its pending tombstone."""
         self._require_configured_ledger("session forget")
@@ -3120,6 +3121,9 @@ class SQLStore:
             scope = self._deletion_scope(session_id)
             if not scope:
                 raise Conflict("session not found in tenant")
+            preserved = _preserved_tombstones or {}
+            if preserved and (allow_unsigned or not preserved.keys() <= ({entry.session_id for entry in scope} - {session_id})):
+                raise LedgerIntegrityError("preserved forget tombstone is outside the signed descendant scope")
             if any(entry.deletion_state == "purging" for entry in scope):
                 raise SessionNotLive("session purge is already in progress")
             if any(entry.deletion_state not in {"live", "forgetting", "forgotten"} for entry in scope):
@@ -3138,12 +3142,18 @@ class SQLStore:
                     raise Conflict("session deletion fence changed concurrently")
             for entry in scope:
                 tombstone = self._tombstone(entry.session_id, for_update=True)
+                original = preserved.get(entry.session_id)
+                if original is not None and (tombstone != original or original.state is not TombstoneState.COMPLETE):
+                    raise LedgerIntegrityError("preserved forget tombstone does not match the completed descendant")
                 if tombstone is not None and tombstone.state is TombstoneState.COMPLETE:
                     chain_digest = self._chain_anchor(entry.session_id, entry.head_seq)
                     if tombstone.final_seq != entry.head_seq or tombstone.chain_digest != chain_digest:
                         raise LedgerIntegrityError("completed tombstone does not match the retained final head")
                     if entry.deletion_state != "forgotten":
                         raise LedgerIntegrityError("completed tombstone belongs to a session that is not forgotten")
+                    if original is not None:
+                        self._verify_tombstone_object(original, verifier, allow_unsigned=False)
+                        continue
                     self._write_pending_tombstone(
                         entry,
                         actor,
@@ -3170,19 +3180,33 @@ class SQLStore:
                 )
             return tuple(entry.session_id for entry in scope)
 
-    def complete_forget(self, session_id: str) -> None:
+    def complete_forget(self, session_id: str, *, _preserved_tombstones: dict[str, ForgetTombstone] | None = None) -> None:
         """Publish the complete tombstone after content/key erasure succeeds."""
         self._require_configured_ledger("session forget completion")
         with self._transaction():
             scope = self._deletion_scope(session_id)
             if not scope:
                 raise Conflict("session not found in tenant")
+            preserved = _preserved_tombstones or {}
+            if not preserved.keys() <= ({entry.session_id for entry in scope} - {session_id}):
+                raise LedgerIntegrityError("preserved forget tombstone is outside the locked descendant scope")
             if any(entry.deletion_state not in {"forgetting", "forgotten"} for entry in scope):
                 raise SessionNotLive("forget scope is not fully fenced")
             for entry in scope:
                 tombstone = self._tombstone(entry.session_id, for_update=True)
                 if tombstone is None:
                     raise LedgerIntegrityError("forget tombstone is missing")
+                original = preserved.get(entry.session_id)
+                if original is not None:
+                    if (
+                        entry.deletion_state != "forgotten"
+                        or tombstone != original
+                        or original.state is not TombstoneState.COMPLETE
+                        or original.final_seq != entry.head_seq
+                        or original.chain_digest != self._chain_anchor(entry.session_id, entry.head_seq)
+                    ):
+                        raise LedgerIntegrityError("preserved forget tombstone does not match the locked descendant")
+                    continue
                 if tombstone.final_seq != entry.head_seq or tombstone.scope_root_session_id != session_id:
                     raise LedgerIntegrityError("forget tombstone does not match the locked scope")
                 if entry.deletion_state == "forgotten":
