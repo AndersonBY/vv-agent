@@ -666,7 +666,7 @@ class PostgresStore(CorePostgresStore, SQLStore):
 
     @staticmethod
     def _s3_live_root_owns_key(store: CorePostgresStore, owner: AllocationOwner, provider: LocalKeyProvider) -> bool:
-        return (owner.admission_session_id, owner.admission_id) == (owner.session_id, "session/create") and store._rows(
+        return store._rows(
             "SELECT k.key_id,k.provider_id,k.state,s.deletion_state,s.parent_session_id FROM sk_session_key k "
             "JOIN sk_session s USING(tenant_id,session_id) WHERE k.tenant_id=%s AND k.session_id=%s FOR SHARE OF k,s",
             (owner.tenant_id, owner.session_id),
@@ -784,7 +784,13 @@ class PostgresStore(CorePostgresStore, SQLStore):
                     owner.tenant_id != tenant_id
                     or owner.provider_instance_id != objects.provider_instance_id
                     or (owner != objects._owner(key.intent, owner.content_id) if key else owner.session_id != parent_id)
-                    or (live_root_append and not PostgresStore._s3_live_root_owns_key(store, owner, provider))
+                    or (
+                        live_root_append
+                        and (
+                            (owner.admission_session_id, owner.admission_id) != (parent_id, "session/create")
+                            or not PostgresStore._s3_live_root_owns_key(store, owner, provider)
+                        )
+                    )
                     or len(locator) != 33
                     or not locator.startswith(_LOCATOR_VERSION)
                     or store._rows(
@@ -818,9 +824,9 @@ class PostgresStore(CorePostgresStore, SQLStore):
                 if allocation.state != "bound" or allocation.delete_confirmed or absent:
                     raise ContentCleanupUnavailable("PostgreSQL rollback ciphertext retirement has changed")
                 if live_root_append:
-                    remaining_ms = journal._live_allocation_ms(allocation, check_deadline=check_fence)
-                    if remaining_ms is not None:
-                        pin_until_ns = max(pin_until_ns, clock() + remaining_ms * 1_000_000)
+                    pin_remaining_ms = journal._live_allocation_ms(allocation, check_deadline=check_fence)
+                    if pin_remaining_ms is not None:
+                        pin_until_ns = max(pin_until_ns, clock() + pin_remaining_ms * 1_000_000)
             if allocations:
                 adapter._require_unversioned(transport_deadline())
             pin_wait_ns = pin_until_ns - clock()
@@ -1142,7 +1148,8 @@ class PostgresStore(CorePostgresStore, SQLStore):
             if (
                 owner is None
                 or not candidate.put_confirmed
-                or (owner.tenant_id, owner.provider_instance_id) != (tenant_id, objects.provider_instance_id)
+                or (owner.tenant_id, owner.admission_session_id, owner.admission_id, owner.provider_instance_id)
+                != (tenant_id, owner.session_id, "session/create", objects.provider_instance_id)
                 or journal._live_allocation_ms(candidate, check_deadline=check_fence) is not None
             ):
                 return False
