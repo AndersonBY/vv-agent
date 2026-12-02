@@ -684,6 +684,7 @@ class PostgresStore(CorePostgresStore, SQLStore):
         ):
             raise ContentCleanupUnavailable("PostgreSQL rollback lacks its exact publication authority")
 
+        reservation = settlement
         tenant_id = objects.journal.tenant_id
         kind, parent_id, *_ = attempt.operation
         root_create = kind == "session/create"
@@ -693,11 +694,11 @@ class PostgresStore(CorePostgresStore, SQLStore):
 
         def check_activation() -> None:
             objects.check_activation(store, provider)
-            settlement.require_pending()
+            reservation.require_pending()
 
         def settle_after_commit() -> None:
             check_activation()
-            settlement()
+            reservation()
 
         with (
             journal._rollback_budget(cutoff_ns, clock),
@@ -717,7 +718,7 @@ class PostgresStore(CorePostgresStore, SQLStore):
                 store._rows("SELECT set_config('transaction_timeout',%s,true)", (f"{remaining_ms}ms",))
             if store._one("SELECT pg_catalog.pg_xact_status(%s::xid8)", (xid,)) != ("aborted",):
                 raise ContentCleanupUnavailable("PostgreSQL publication rollback was not confirmed")
-            attempt_id = settlement.rollback_attempt_id(xid)
+            attempt_id = reservation.rollback_attempt_id(xid)
 
             def check_fence() -> None:
                 tx._check_external_budget(cutoff_ns, clock)

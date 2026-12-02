@@ -688,7 +688,7 @@ class _SQLiteAllocationIssuer:
                     [member_evidence[sid] for sid in all_members]
                 ):
                     raise ContentUnavailable("restore issuer subtree receipt does not match its signed scope")
-            evidence = [
+            evidence: list[object] = [
                 "vv-agent/S1/s3-restore-issuer/v1",
                 self.identity,
                 str(address),

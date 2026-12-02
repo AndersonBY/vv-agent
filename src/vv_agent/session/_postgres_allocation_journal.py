@@ -536,7 +536,7 @@ class PostgresAllocationJournal:
 
         budget = _ROLLBACK_BUDGET.get()
         remaining_ms: Callable[[], int] | None = None
-        connection_options: dict[str, str | int] = {}
+        endpoint = None
         if budget is not None and budget[0] == self._identity:
             _, deadline_ns, clock_ns = budget
 
@@ -550,8 +550,7 @@ class PostgresAllocationJournal:
             connect_timeout = min(3, remaining_ms() // 1_000)
             if connect_timeout < 2:
                 raise ContentCleanupUnavailable("PostgreSQL rollback journal connect budget expired")
-            host, hostaddr, port = self._endpoint
-            connection_options = {"host": host, "hostaddr": hostaddr, "port": port}
+            endpoint = self._endpoint
         else:
             connect_timeout = 3
 
@@ -566,9 +565,14 @@ class PostgresAllocationJournal:
         try:
             check_budget()
             with ExitStack() as resources:
-                connection = resources.enter_context(
-                    psycopg.connect(self._conninfo, autocommit=True, connect_timeout=connect_timeout, **connection_options)
-                )
+                if endpoint is None:
+                    opened = psycopg.connect(self._conninfo, autocommit=True, connect_timeout=connect_timeout)
+                else:
+                    host, hostaddr, port = endpoint
+                    opened = psycopg.connect(
+                        self._conninfo, autocommit=True, connect_timeout=connect_timeout, host=host, hostaddr=hostaddr, port=port
+                    )
+                connection = resources.enter_context(opened)
                 check_budget()
                 resources.enter_context(connection.transaction())
                 connection.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
