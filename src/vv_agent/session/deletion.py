@@ -334,6 +334,7 @@ class SessionDeletionStore:
             tombstones.append(tombstone)
         if not members and (root_tombstone is None or root_tombstone.scope_root_session_id != root_session_id):
             raise LedgerIntegrityError("tombstone-only deletion scope is missing its root anchor")
+        scoped._evict_deletion_caches(session_ids)
         return tuple(tombstones)
 
     @staticmethod
@@ -1838,30 +1839,33 @@ class SessionDeletionStore:
             row = scoped._lock(session_id)
             if row[7] not in {"forgetting", "forgotten"}:
                 raise SessionNotLive("skeleton access requires a fenced forget state")
-            scoped._require_reader_row(row)
-            head_seq, inbox_seq = row[:2]
-            verified, chains = scoped._verified_records(session_id, head_seq)
-            records = tuple(scoped._stored(session_id, item) for item in verified)
-            inputs = scoped._snapshot_inbox(session_id)
-            if len(inputs) != inbox_seq or any(item.input_seq != seq for seq, item in enumerate(inputs, start=1)):
-                raise LedgerIntegrityError("skeleton inbox snapshot does not match the captured head")
-            tombstone = scoped._tombstone(session_id)
-            if tombstone is not None:
-                scoped._verify_tombstone_object(
+            try:
+                scoped._require_reader_row(row)
+                head_seq, inbox_seq = row[:2]
+                verified, chains = scoped._verified_records(session_id, head_seq)
+                records = tuple(scoped._stored(session_id, item) for item in verified)
+                inputs = scoped._snapshot_inbox(session_id)
+                if len(inputs) != inbox_seq or any(item.input_seq != seq for seq, item in enumerate(inputs, start=1)):
+                    raise LedgerIntegrityError("skeleton inbox snapshot does not match the captured head")
+                tombstone = scoped._tombstone(session_id)
+                if tombstone is not None:
+                    scoped._verify_tombstone_object(
+                        tombstone,
+                        authority.verifier,
+                        allow_unsigned=authority.allow_unsigned,
+                    )
+                return SkeletonSnapshot(
+                    tenant_id,
+                    session_id,
+                    head_seq,
+                    inbox_seq,
+                    chains[-1],
+                    records,
+                    inputs,
                     tombstone,
-                    authority.verifier,
-                    allow_unsigned=authority.allow_unsigned,
                 )
-            return SkeletonSnapshot(
-                tenant_id,
-                session_id,
-                head_seq,
-                inbox_seq,
-                chains[-1],
-                records,
-                inputs,
-                tombstone,
-            )
+            finally:
+                scoped._evict_deletion_caches((session_id,))
 
     def verify_tombstones(self, tenant_id: str, root_session_id: str) -> tuple[ForgetTombstone, ...]:
         """Authenticate every complete tombstone retained by a purge scope."""

@@ -8,11 +8,12 @@ import json
 import re
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, suppress
 from copy import copy
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Protocol, cast
+from weakref import WeakSet
 
 from vv_agent.kernel._canonical_json import _stdlib_compatible, canonical_json_bytes, validate_sha256
 from vv_agent.kernel._content import (
@@ -86,7 +87,6 @@ _RECORD_READ_PAGE_SIZE = 256
 _COMMIT_PARSE_CACHE_LIMIT = 1024
 _INPUT_ITEM_PARSE_CACHE_LIMIT = 4096
 _CONFIGURED_VERIFIER = object()
-_INPUT_ITEM_PARSE_CACHE: dict[str, InboxItem] = {}
 
 
 @dataclass(frozen=True)
@@ -471,10 +471,12 @@ class SQLStore:
         self.fold_factory = fold_factory
         self._read_policy_token = object()
         self._transaction_state = _TransactionState()
-        self._commit_parse_cache: dict[tuple[bytes, bytes], _CommitPayload] = {}
+        self._tenant_views: WeakSet[SQLStore] = WeakSet()
+        self._commit_parse_cache: dict[tuple[str, str, bytes, bytes], _CommitPayload] = {}
+        self._input_item_parse_cache: dict[tuple[str, str, str], InboxItem] = {}
         self._stored_input_body_cache: dict[tuple[str, str, int], bytes] = {}
         self._stored_input_digest_cache: dict[tuple[str, str, int], str] = {}
-        self._canonical_json_macs: deque[str] = deque(maxlen=256)
+        self._canonical_json_macs: deque[tuple[str, str, str]] = deque(maxlen=256)
 
     @property
     def tenant_id(self) -> str:
@@ -566,8 +568,9 @@ class SQLStore:
         return cast(SessionStore, _TenantSQLStore(self._root_store or self, tenant_id))
 
     def _scoped(self, tenant_id: str) -> SQLStore:
+        root = self._root_store or self
         scoped = copy(self)
-        scoped._root_store = self._root_store or self
+        scoped._root_store = root
         scoped._tenant_id = tenant_id
         scoped._fold_cache = None
         scoped._previous_prefix = None
@@ -577,6 +580,8 @@ class SQLStore:
         scoped._commit_parse_cache = {}
         scoped._stored_input_body_cache = {}
         scoped._stored_input_digest_cache = {}
+        with root._connection_lock:
+            root._tenant_views.add(scoped)
         return scoped
 
     @property
@@ -609,6 +614,42 @@ class SQLStore:
         elif (self._fold_cache.tenant_id, self._fold_cache.session_id) != (prefix.tenant_id, prefix.session_id):
             self._previous_prefix = self._fold_cache
         self._fold_cache = prefix
+
+    def _evict_deletion_caches(self, session_ids: Iterable[str]) -> None:
+        """Drop reference-form caches for a fenced scope on this connection."""
+        root = self._root_store or self
+        scopes = {(self.tenant_id, session_id) for session_id in session_ids}
+        # An outer rollback can require a cache refill, but it never relies on the evicted entries.
+        with self._connection_lock:
+            for store in (root, *root._tenant_views):
+                previous = store._previous_prefix
+                if previous is not None and (previous.tenant_id, previous.session_id) in scopes:
+                    store._previous_prefix = None
+                current = store._fold_cache
+                if current is not None and (current.tenant_id, current.session_id) in scopes:
+                    store._fold_cache, store._previous_prefix = store._previous_prefix, None
+                snapshot = store._read_snapshot_prefix
+                if snapshot is not None and (snapshot.tenant_id, snapshot.session_id) in scopes:
+                    store._read_snapshot_prefix = None
+                for cache in (store._stored_input_body_cache, store._stored_input_digest_cache):
+                    for key in tuple(cache):
+                        if key[:2] in scopes:
+                            cache.pop(key, None)
+                for key in tuple(store._commit_parse_cache):
+                    if key[:2] in scopes:
+                        store._commit_parse_cache.pop(key, None)
+            for key in tuple(root._input_item_parse_cache):
+                if key[:2] in scopes:
+                    root._input_item_parse_cache.pop(key, None)
+            preimages = root._checkpoint_preimages
+            if preimages is not None:
+                for key in tuple(preimages):
+                    if key[:2] in scopes:
+                        preimages.pop(key, None)
+            for proof in tuple(root._canonical_json_macs):
+                if proof[:2] in scopes:
+                    with suppress(ValueError):
+                        root._canonical_json_macs.remove(proof)
 
     def _rows(self, query: str, params: tuple[Any, ...] = ()) -> list[tuple[Any, ...]]:
         raise NotImplementedError
@@ -1475,12 +1516,12 @@ class SQLStore:
         if len(rows) > len(chains):
             raise LedgerIntegrityError(f"ledger checkpoint outlives the record chain at seq {len(chains) + 1}")
 
-    def _commit_payload(self, body: bytes, sequence_body: bytes) -> _CommitPayload:
+    def _commit_payload(self, session_id: str, body: bytes, sequence_body: bytes) -> _CommitPayload:
         """Validate immutable commit bytes once while SQL metadata is checked on every pass."""
 
         if not isinstance(sequence_body, bytes):
             raise LedgerIntegrityError("commit metadata is not canonical JCS")
-        key = (body, sequence_body)
+        key = (self.tenant_id, session_id, body, sequence_body)
         cache = getattr(self, "_commit_parse_cache", None)
         if cache is None:
             cache = {}
@@ -1587,7 +1628,7 @@ class SQLStore:
             _natural(created_ms, "commit created_ms")
             if not isinstance(body, bytes) or sha256(body).hexdigest() != checksum:
                 raise LedgerIntegrityError("commit body digest mismatch")
-            payload = self._commit_payload(body, sequence_body)
+            payload = self._commit_payload(session_id, body, sequence_body)
             head_seq = payload.head_seq
             if head_seq > len(chains):
                 raise LedgerIntegrityError("commit head_seq is invalid")
@@ -1695,16 +1736,18 @@ class SQLStore:
         body, seq, received, consumed, checksum, key_id, signature, signed_ms = row
         if sha256(body).hexdigest() != checksum:
             raise InputAdmissionProofError(f"stored input digest mismatch at input_seq {seq}")
-        cached = _INPUT_ITEM_PARSE_CACHE.get(checksum)
+        cache = (self._root_store or self)._input_item_parse_cache
+        cache_key = (self.tenant_id, session_id, checksum)
+        cached = cache.get(cache_key)
         base = InboxItem.parse(body) if cached is None else cached
         if enforce_reader:
             self._require_reader_level(base.feature_level)
         if cached is None:
             if base.admission_proof is not None:
                 raise InputAdmissionProofError(f"stored input body duplicates admission proof at input_seq {seq}")
-            if len(_INPUT_ITEM_PARSE_CACHE) >= _INPUT_ITEM_PARSE_CACHE_LIMIT:
-                _INPUT_ITEM_PARSE_CACHE.clear()
-            _INPUT_ITEM_PARSE_CACHE[checksum] = base
+            if len(cache) >= _INPUT_ITEM_PARSE_CACHE_LIMIT:
+                cache.clear()
+            cache[cache_key] = base
         columns = (key_id, signature, signed_ms)
         if any(value is None for value in columns) and not all(value is None for value in columns):
             raise InputAdmissionProofError(f"stored input admission proof is incomplete at input_seq {seq}")
@@ -3178,7 +3221,9 @@ class SQLStore:
                     allow_unsigned=allow_unsigned,
                     now=now,
                 )
-            return tuple(entry.session_id for entry in scope)
+            session_ids = tuple(entry.session_id for entry in scope)
+            self._evict_deletion_caches(session_ids)
+            return session_ids
 
     def complete_forget(self, session_id: str, *, _preserved_tombstones: dict[str, ForgetTombstone] | None = None) -> None:
         """Publish the complete tombstone after content/key erasure succeeds."""
@@ -3224,6 +3269,7 @@ class SQLStore:
                     "next_drive_ms=NULL WHERE tenant_id=%s AND session_id=%s AND deletion_state='forgetting'",
                     (self.tenant_id, entry.session_id),
                 )
+            self._evict_deletion_caches(entry.session_id for entry in scope)
 
     def begin_purge(
         self,
@@ -3260,7 +3306,9 @@ class SQLStore:
                     if tombstone is None or tombstone.state is not TombstoneState.COMPLETE:
                         raise LedgerIntegrityError("incomplete purge tombstone outlives its session")
                     self._verify_tombstone_object(tombstone, verifier, allow_unsigned=allow_unsigned)
-                return tuple(sorted(row[0] for row in tombstones))
+                session_ids = tuple(sorted(row[0] for row in tombstones))
+                self._evict_deletion_caches(session_ids)
+                return session_ids
             for entry in scope:
                 original = preserved.get(entry.session_id)
                 if original is not None:
@@ -3290,7 +3338,9 @@ class SQLStore:
                         allow_unsigned=allow_unsigned,
                         now=now,
                     )
-            return tuple(entry.session_id for entry in scope)
+            session_ids = tuple(entry.session_id for entry in scope)
+            self._evict_deletion_caches(session_ids)
+            return session_ids
 
     def complete_purge(
         self, session_id: str, *, _preserved_tombstones: dict[str, ForgetTombstone] | None = None
@@ -3310,7 +3360,9 @@ class SQLStore:
                 )
                 if not rows:
                     raise Conflict("purge scope has no retained complete tombstones")
-                return tuple(row[0] for row in rows)
+                session_ids = tuple(row[0] for row in rows)
+                self._evict_deletion_caches(session_ids)
+                return session_ids
             if any(entry.deletion_state != "purging" for entry in scope):
                 raise SessionNotLive("purge scope is not fully fenced")
             for entry in scope:
@@ -3337,7 +3389,9 @@ class SQLStore:
                     "UPDATE sk_tombstone SET state='complete' WHERE tenant_id=%s AND session_id=%s AND state='pending'",
                     (self.tenant_id, entry.session_id),
                 )
-            return tuple(entry.session_id for entry in scope)
+            session_ids = tuple(entry.session_id for entry in scope)
+            self._evict_deletion_caches(session_ids)
+            return session_ids
 
 
 class _TenantSQLStore:
