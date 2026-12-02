@@ -21,6 +21,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 from vv_agent import Agent, RunConfig
 from vv_agent.app_server import AppServer, ChannelTransport, DefaultAppServerHost
 from vv_agent.app_server.protocol.errors import AppServerErrorCode
+from vv_agent.kernel._budget_values import RunBudgetLimits
 from vv_agent.kernel._child_store import ChildSession
 from vv_agent.kernel._content import (
     ContentCleanupUnavailable,
@@ -34,18 +35,27 @@ from vv_agent.kernel._content import (
     TombstoneState,
     WrappedDataKey,
 )
+from vv_agent.kernel._content_publication import (
+    link_declared_record_content,
+    publish_record_content,
+    resolve_record_content_links,
+)
 from vv_agent.kernel._content_runtime import (
     SessionContentWriter,
     _ContentSessionStoreAdapter,
     _root_content_publication,
     content_runtime_binding_for,
 )
+from vv_agent.kernel._driver_dispatch import AdmitChildren
 from vv_agent.kernel._external_content import _child_admission_id, _SQLiteObjectContent
 from vv_agent.kernel._hydration import MissingContent
 from vv_agent.kernel._sql import SQLSessionTx, SQLStore
 from vv_agent.kernel._store import Conflict, Lease, LeaseLost
 from vv_agent.model import ScriptedModelProvider
 from vv_agent.session import _postgres_allocation_journal
+from vv_agent.session._drive_phase import _lease_anchor_now_ms
+from vv_agent.session._driver_dispatch import _DispatchHost
+from vv_agent.session._driver_scope import _Scope
 from vv_agent.session._fork_retention import fork_source_fence
 from vv_agent.session._postgres_allocation_journal import (
     JournalRole,
@@ -60,6 +70,7 @@ from vv_agent.session._sqlite_allocation_journal import SQLiteAllocationJournal
 from vv_agent.session.content_runtime import CHILD_RESULT, SESSION_WORKSPACE, ContentRuntimeUnavailable
 from vv_agent.session.content_store import LocalKeyProvider, _restore_provider_digest
 from vv_agent.session.deletion import SessionDeletionStore
+from vv_agent.session.kernel import _Driver
 from vv_agent.session.ledger import Ed25519LedgerSigner, Ed25519LedgerVerifier
 from vv_agent.session.postgres import PostgresContentStore, PostgresStore
 from vv_agent.session.projection import hydrate_record_payload, hydration_for_session_store
@@ -70,6 +81,7 @@ from vv_agent.session.surfaces import SessionDriver
 from vv_agent.tools.function import function_tool
 from vv_agent.types import LLMResponse, ToolCall
 
+from .fold_history import logical_record
 from .helpers import fixture_child_spec
 from .test_app_server_fork import request, send
 
@@ -954,26 +966,10 @@ def test_postgres_s3_child_batch_preserves_atomicity_on_publication_failure(
     assert objects.supports_child_turns
     child_ids = ("batch/one", "batch/two")
     journal = objects.journal._key_retirement_journal
-    called, reached_cut = [], Event()
     staged_keys, staged_allocations, xids, lost_deletes = [], [], [], []
+    lost_puts, rolled_back_claims = [], []
     prefix = objects.objects._key(b"\0" * 32).removesuffix("0" * 64)
     owner._rows("CREATE TABLE host_child (session_id text PRIMARY KEY)")
-
-    @function_tool
-    def batch() -> str:
-        raise AssertionError("native child admission must run inside the parent transaction")
-
-    def runtime_factory(drive_store, agent, config, task, sid):
-        runtime = driver.runtime(agent, config, task, session_id=sid, store=drive_store)
-
-        def admit(_plan):
-            called.append(drive_store.read(sid, limit=1).head_seq)
-            for child_id in child_ids:
-                drive_store._rows("INSERT INTO host_child VALUES (%s)", (child_id,))
-            return tuple(ChildSession(fixture_child_spec(drive_store, sid, child_id), "work") for child_id in child_ids)
-
-        runtime.children["batch"] = admit
-        return runtime
 
     append = SQLSessionTx.append
     execute = upload.execute
@@ -982,9 +978,10 @@ def test_postgres_s3_child_batch_preserves_atomicity_on_publication_failure(
         reply = execute(request, deadline_ns=deadline_ns, authorize=authorize)
         if request.operation == "put_object" and request.if_match is not None:
             alloc = journal.get(bytes.fromhex(request.key.removeprefix(prefix)))
+            assert alloc is not None and alloc.owner is not None
             if alloc.owner.session_id == child_ids[1]:
                 assert reply.status == 200
-                reached_cut.set()
+                lost_puts.append(alloc.allocation_id)
                 raise _S3TransportTimeout(may_have_dispatched=True)
         return reply
 
@@ -1001,14 +998,9 @@ def test_postgres_s3_child_batch_preserves_atomicity_on_publication_failure(
             if cut == "changed_reservation":
                 with closing(sqlite3.connect(publication_authority["path"])) as register, register:
                     register.execute("UPDATE restore_generation SET pending_nonce=lower(hex(randomblob(32)))")
-            reached_cut.set()
             raise RuntimeError("cut after parent child-admission append")
         return result
 
-    if cut == "second_child_put":
-        monkeypatch.setattr(upload, "execute", lose_second_put)
-    else:
-        monkeypatch.setattr(SQLSessionTx, "append", after_parent_append)
     if cut == "cleanup_ack_lost":
         policy = publication_authority["policy"]
         execute_policy = policy.execute
@@ -1024,7 +1016,8 @@ def test_postgres_s3_child_batch_preserves_atomicity_on_publication_failure(
         monkeypatch.setattr(policy, "execute", lose_delete_reply)
     if cut == "cleanup_rollback":
 
-        def rollback_cleanup(*_args, **_kwargs):
+        def rollback_cleanup(allocation, **_kwargs):
+            rolled_back_claims.append(allocation.allocation_id)
             raise Rollback()
 
         monkeypatch.setattr(journal, "claim_bound", rollback_cleanup)
@@ -1034,11 +1027,11 @@ def test_postgres_s3_child_batch_preserves_atomicity_on_publication_failure(
         assert recover is not None
         get_key = journal.get_key_intent
         test_clock, journal_errors = [], []
-        started = None
+        recovery_started_ns = None
 
         def recover_with_clock(*args):
-            nonlocal started
-            started = now()
+            nonlocal recovery_started_ns
+            recovery_started_ns = now()
             return recover(*args)
 
         def expire_connect_budget(*args):
@@ -1048,32 +1041,107 @@ def test_postgres_s3_child_batch_preserves_atomicity_on_publication_failure(
                 journal_errors.append(str(exc))
                 raise
             if not test_clock:
-                assert started is not None
-                test_clock.append(started + 14_000_000_000)
+                assert recovery_started_ns is not None
+                test_clock.append(recovery_started_ns + 14_000_000_000)
             return key
 
         object.__setattr__(objects, "clock_ns", lambda: test_clock[0] if test_clock else now())
         object.__setattr__(objects, "recover_rollback", recover_with_clock)
         monkeypatch.setattr(journal, "get_key_intent", expire_connect_budget)
+    signer = Ed25519LedgerSigner("object-child-cut", Ed25519PrivateKey.generate())
     with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
         owner.connection.execute(
             sql.SQL("GRANT SELECT, INSERT ON host_child TO {}").format(sql.Identifier(store.connection.info.user))
         )
-        store.configure_input_admission(Ed25519LedgerSigner("object-child-cut", Ed25519PrivateKey.generate()))
-        with closing(SessionDriver(store=store, runtime_factory=runtime_factory)) as driver:
+        store.configure_input_admission(signer)
+        with closing(SessionDriver(store=store)) as driver:
             driver.create("root", "/fixture")
-            parent = Agent("parent", "Admit a batch.", model="m", tools=[batch])
-            model = ScriptedModelProvider.from_steps("fixture", "m", [LLMResponse("", [ToolCall("batch-call", "batch", {})])])
-            driver.start("root", parent, RunConfig(model_provider=model), "Batch.")
-            assert reached_cut.wait(80), (driver._worker.last_error, driver._errors)
-            driver._worker.wait_idle(timeout=20)
+            driver.push("root", InboxItem("fixture-input", "user", {"content": "Batch."}))
+            producer = driver.store
+            assert isinstance(producer, _ContentSessionStoreAdapter)
+            lease = producer._claim_object_root("root", owner="child-batch-fixture", ttl_ms=60_000)
+            assert lease is not None
+            runtime = driver.runtime(
+                Agent("parent", "Admit a batch.", model="m"),
+                RunConfig(model_provider=ScriptedModelProvider.new("fixture", "m", [])),
+                session_id="root",
+                store=producer,
+            )
+            turn_id = "root/turn/batch"
+            definition = runtime.definition(runtime.compile("Batch.", turn_id))
+            request = ToolCall("batch-call", "batch", {}).to_dict()
+            seed = (
+                logical_record(
+                    "turn_started",
+                    sid="root",
+                    tid=turn_id,
+                    definition=definition,
+                    definition_digest=digest(definition),
+                    budget=RunBudgetLimits().to_dict(),
+                ),
+                logical_record(
+                    "op_planned",
+                    sid="root",
+                    tid=turn_id,
+                    oid="tool/batch",
+                    op_kind="tool",
+                    purpose=None,
+                    request=request,
+                    request_digest=digest(request),
+                    budget_admission={},
+                ),
+            )
+            # Commit the signed fixture prefix before starting the normal batch publication budget.
+            with producer._root_publication(("session/append", "root", str(lease.epoch), "1"), duration_ns=15_000_000_000) as tx:
+                writer = SessionContentWriter.bind(tx, tenant_id=TENANT, session_id="root")
+                publication = publish_record_content(writer, seed)
+                receipt = tx.append("root", lease=lease, expected_seq=1, commit_id="parent-plan", records=publication.records)
+                link_declared_record_content(writer, resolve_record_content_links(publication.links, receipt.record_sequences))
+            expected_head, expected_digest = store.verify_ledger("root")
+            assert _pending_publication(publication_authority["path"]) is None
+            scope = _Scope(lease, runtime, now_ms=_lease_anchor_now_ms(producer, "root", lease, runtime.clock))
+            kernel = _Driver(producer, "root", runtime, scope)
+            stored_plan = kernel.state.operations["tool/batch"].attempts[1].plan
+            plan = kernel.hydrate_plan(stored_plan)
+
+            def admit(actual_plan):
+                assert actual_plan.record_id == stored_plan.record_id
+                assert producer.read("root", limit=1).head_seq == expected_head
+                for child_id in child_ids:
+                    store._rows("INSERT INTO host_child VALUES (%s)", (child_id,))
+                return tuple(ChildSession(fixture_child_spec(producer, "root", child_id), "work") for child_id in child_ids)
+
+            started = kernel.record(
+                "op_started",
+                {
+                    "dispatch_id": "tool/batch/1",
+                    "authorization_version": runtime.handler_version,
+                    "epoch": lease.epoch,
+                    "mode": "provider",
+                },
+                plan,
+            )
+            host = _DispatchHost(kernel, binding=admit)
+            admission = AdmitChildren([started], plan, None, None, stored_plan)
+            if cut == "second_child_put":
+                monkeypatch.setattr(upload, "execute", lose_second_put)
+                with pytest.raises(CiphertextTemporarilyUnavailable) as error:
+                    host._handle(admission)
+                assert error.value.may_have_dispatched is True
+            else:
+                monkeypatch.setattr(SQLSessionTx, "append", after_parent_append)
+                with pytest.raises(RuntimeError, match="cut after parent child-admission append"):
+                    host._handle(admission)
             assert store.list_sessions() == ("root",)
             assert store._rows("SELECT session_id FROM host_child") == []
             assert not any(record.record.kind == "op_parked" for record in store.read("root").records)
-            (expected_head,) = called
-            assert store.verify_ledger("root")[0] == expected_head
+            assert store.verify_ledger("root") == (expected_head, expected_digest)
             pending = _pending_publication(publication_authority["path"])
             allocations = journal.scoped_allocations(TENANT, ("root",))
+            keys = staged_keys or journal.scoped_key_intents(TENANT, child_ids)
+            assert {(key.intent.session_id, key.intent.admission_root_id, key.intent.admission_id) for key in keys} == {
+                (sid, "root", _child_admission_id(stored_plan.record_id)) for sid in child_ids
+            }
             for xid in xids:
                 assert store._one("SELECT pg_catalog.pg_xact_status(%s::xid8)", (xid,)) == ("aborted",)
             if cut == "after_parent_append":
@@ -1089,7 +1157,10 @@ def test_postgres_s3_child_batch_preserves_atomicity_on_publication_failure(
                 assert json.loads(pending) == ["session/append", "root", str(lease_epoch), str(expected_head)]
                 assert {entry.owner.session_id for entry in allocations if entry.owner is not None} >= set(child_ids)
                 assert any(not entry.put_confirmed for entry in allocations) == (cut == "second_child_put")
-                assert all(provider._verify_exact_retirement(key.intent) is None for key in staged_keys)
+                assert all(provider._verify_exact_retirement(key.intent) is None for key in keys)
+                if cut == "second_child_put":
+                    (lost_id,) = lost_puts
+                    assert {entry.allocation_id for entry in allocations if not entry.put_confirmed} == {lost_id}
                 if cut == "cleanup_ack_lost":
                     (lost_key,) = lost_deletes
                     entry = journal.get(bytes.fromhex(lost_key.removeprefix(prefix)))
@@ -1097,13 +1168,23 @@ def test_postgres_s3_child_batch_preserves_atomicity_on_publication_failure(
                     assert lost_key not in {row["Key"] for row in inspector.list_objects_v2(Bucket=bucket)["Contents"]}
                 if cut in {"cleanup_rollback", "cleanup_connect_budget"}:
                     assert all(journal.get(entry.allocation_id) == entry for entry in staged_allocations)
+                if cut == "cleanup_rollback":
+                    (claim_id,) = rolled_back_claims
+                    assert claim_id in {entry.allocation_id for entry in staged_allocations}
                 if cut == "cleanup_connect_budget":
                     assert journal_errors == ["PostgreSQL rollback journal connect budget expired"]
         if cut == "after_parent_append":
+            assert producer.release(lease)
             actor = Principal.from_dict(store.read("root", limit=1).records[0].record.payload["principal"])
             deletion = SessionDeletionStore(store, PostgresContentStore(store, provider))
             assert deletion.purge_session(TENANT, "root", actor=actor).session_ids == ("root",)
             assert _pending_publication(publication_authority["path"]) is None
+    if cut == "after_parent_append":
+        with _reopen_fixture_primary(object_primary, publication_authority, signer) as reopened:
+            assert reopened.list_sessions() == ()
+            tombstone = reopened._tombstone("root")
+            assert tombstone is not None and tombstone.state is TombstoneState.COMPLETE
+            assert (tombstone.final_seq, tombstone.chain_digest) == (expected_head, expected_digest)
 
 
 @pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
