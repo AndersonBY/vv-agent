@@ -46,6 +46,7 @@ from ._hydration import (
     ReferenceDigestMismatch,
     SessionHydrator,
     TypedSchemaFailure,
+    _parse_budget,
     _parse_definition,
     _parse_principal_attributes,
     reference_digest,
@@ -56,6 +57,7 @@ from ._state import ExecutionState
 from ._store import StoredRecord
 
 if TYPE_CHECKING:
+    from ._budget_values import RunBudgetLimits
     from ._driver import CoreDriver
 
 
@@ -86,6 +88,7 @@ class SessionHydration:
     session_id: str
     _validated_json_refs: set[ContentRef] | None = field(default=None, repr=False, compare=False)
     _decoded_nested_json: dict[ContentRef, tuple[bytes, Any]] | None = field(default=None, repr=False, compare=False)
+    _decoded_budgets: dict[ContentRef, tuple[bytes, RunBudgetLimits]] | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.tenant_id, str) or not self.tenant_id:
@@ -195,6 +198,14 @@ class SessionHydration:
                 expected_reference_digest=expected_reference_digest,
                 decoded=self._decoded_nested_json if nested_leaf else None,
             )
+        elif selected is HydrationSlot.BUDGET and self._decoded_budgets is not None:
+            body = hydrator._read_owned_bytes(slot, ref, expected_reference_digest)
+            cached = self._decoded_budgets.get(ref)
+            if cached is not None and cached[0] is body:
+                value = cached[1]
+            else:
+                value = _parse_budget(hydrator._decode_link(slot, ref, body))
+                self._decoded_budgets[ref] = (body, value)
         else:
             value = hydrator.hydrate(selected, ref, expected_reference_digest=expected_reference_digest)
         return _projection_value(slot, value), value
@@ -818,7 +829,16 @@ def _hydrate_session_records_batch(
         validate_each_read=False,
     ) as reader:
         decoded_nested_json: dict[ContentRef, tuple[bytes, Any]] = {}
-        framed = replace(hydration, reader=reader, _validated_json_refs=set(), _decoded_nested_json=decoded_nested_json)
+        decoded_budgets: dict[ContentRef, tuple[bytes, RunBudgetLimits]] | None = (
+            {} if type(reader) is DurableContentReader and reader._framed else None
+        )
+        framed = replace(
+            hydration,
+            reader=reader,
+            _validated_json_refs=set(),
+            _decoded_nested_json=decoded_nested_json,
+            _decoded_budgets=decoded_budgets,
+        )
         try:
             return tuple(
                 hydrate_session_stored_record(
@@ -832,6 +852,8 @@ def _hydrate_session_records_batch(
             )
         finally:
             decoded_nested_json.clear()
+            if decoded_budgets is not None:
+                decoded_budgets.clear()
 
 
 def _prepare_fold_records(

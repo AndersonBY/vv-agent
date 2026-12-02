@@ -325,6 +325,9 @@ class SessionHydrator:
         return self._read_link(slot.value, ref, expected_reference_digest)
 
     def _read_link(self, slot: str, ref: ContentRef, expected_reference_digest: str | None = None) -> Any:
+        return self._decode_link(slot, ref, self._read_owned_bytes(slot, ref, expected_reference_digest))
+
+    def _read_owned_bytes(self, slot: str, ref: ContentRef, expected_reference_digest: str | None) -> bytes:
         if not isinstance(ref, ContentRef):
             raise TypedSchemaFailure(f"{slot} requires ContentRef")
         if expected_reference_digest is not None:
@@ -352,6 +355,9 @@ class SessionHydrator:
             raise IntegrityFailure(f"{slot} reader returned a non-bytes value")
         if len(body) != ref.size:
             raise IntegrityFailure(f"{slot} size does not match ContentRef")
+        return body
+
+    def _decode_link(self, slot: str, ref: ContentRef, body: bytes) -> Any:
         validated_refs = self._validated_json_refs
         canonical_checked = validated_refs is not None and ref in validated_refs
         value = _decode_json(body, slot, canonical_checked=canonical_checked)

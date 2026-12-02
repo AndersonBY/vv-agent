@@ -517,7 +517,7 @@ def test_small_definition_memo_reuses_only_canonical_proof(content_setup, databa
 
 
 @pytest.mark.sqlite_file
-@pytest.mark.parametrize("failure", [None, "missing-link", "revoked-key"])
+@pytest.mark.parametrize("failure", [None, "missing-link", "missing-budget-link", "revoked-key"])
 def test_record_batch_reuses_only_authorized_nested_json(
     content_setup,
     database: Path,
@@ -547,15 +547,19 @@ def test_record_batch_reuses_only_authorized_nested_json(
     _, records, _ = wrapped.read_state(SESSION)
     owners = [row.seq for row in records if row.record.kind == "turn_started"]
     slot = "definition.task.initial_messages[0]"
-    if failure == "missing-link":
+    if failure in {"missing-link", "missing-budget-link"}:
+        missing_slot = slot if failure == "missing-link" else "budget"
         with store.atomic():
             store._rows(
                 "DELETE FROM sk_content_link WHERE tenant_id=%s AND session_id=%s AND record_seq=%s AND slot=%s",
-                (store.tenant_id, SESSION, owners[1], slot),
+                (store.tenant_id, SESSION, owners[1], missing_slot),
             )
 
     nested_calls = []
     decoded_memos = []
+    budget_memos = []
+    budget_owners = []
+    parse_budget = Mock(wraps=_boundary_hydration._parse_budget)
     parse_count = 0
     original_read = DurableContentReader.read
     original_loads = json.loads
@@ -564,6 +568,8 @@ def test_record_batch_reuses_only_authorized_nested_json(
     def observe_read(frame, tenant_id, session_id, owner, read_slot, ref):
         if read_slot == slot:
             nested_calls.append((tenant_id, session_id, owner, ref))
+        if read_slot == "budget":
+            budget_owners.append(owner)
         body = original_read(frame, tenant_id, session_id, owner, read_slot, ref)
         if read_slot == slot and owner == record_owner(owners[1]) and failure == "revoked-key":
             assert provider.destroy(store.tenant_id, ref.key_id).accepted
@@ -580,14 +586,19 @@ def test_record_batch_reuses_only_authorized_nested_json(
     def capture_memo(stored, binding, **kwargs):
         if stored.record.kind == "turn_started":
             decoded_memos.append(binding._decoded_nested_json)
+            budget_memos.append(binding._decoded_budgets)
         return original_hydrate(stored, binding, **kwargs)
 
     monkeypatch.setattr(DurableContentReader, "read", observe_read)
     monkeypatch.setattr(_boundary_hydration.json, "loads", count_parse)
     monkeypatch.setattr(_boundary_hydration, "hydrate_session_stored_record", capture_memo)
+    monkeypatch.setattr(_boundary_hydration, "_parse_budget", parse_budget)
     hydration = SessionHydration(reader, tenant_id=store.tenant_id, session_id=SESSION)
     if failure == "missing-link":
         with pytest.raises(MissingContentLink, match=rf"{record_owner(owners[1])}/definition\.task"):
+            hydrate_and_fold_records(records, _fold_factory_for(wrapped), hydration)
+    elif failure == "missing-budget-link":
+        with pytest.raises(MissingContentLink, match=rf"{record_owner(owners[1])}/budget"):
             hydrate_and_fold_records(records, _fold_factory_for(wrapped), hydration)
     elif failure == "revoked-key":
         with pytest.raises(BackendKeyUnavailable):
@@ -603,6 +614,11 @@ def test_record_batch_reuses_only_authorized_nested_json(
         assert first == second == message
         first["metadata"]["items"].append(2)
         assert second == message
+        first_budget, second_budget = (
+            row.record._payload["budget"] for row in result.hydrated_records if row.record.kind == "turn_started"
+        )
+        first_budget["max_tool_calls_by_name"]["fixture"] = 1
+        assert second_budget == budget
 
     assert len(nested_calls) == 2
     ref = nested_calls[0][3]
@@ -610,6 +626,10 @@ def test_record_batch_reuses_only_authorized_nested_json(
     assert parse_count == 1
     assert len(decoded_memos) == 2 and decoded_memos[0] is decoded_memos[1]
     assert decoded_memos[0] == {}
+    assert budget_owners == [record_owner(seq) for seq in (owners[:1] if failure == "missing-link" else owners)]
+    assert parse_budget.call_count == 1
+    assert len(budget_memos) == 2 and budget_memos[0] is budget_memos[1]
+    assert budget_memos[0] == {}
 
 
 def test_driver_frame_fingerprints_one_row_and_rechecks_each_link(
