@@ -29,6 +29,7 @@ from vv_agent.types import AgentStatus, LLMResponse, ToolCall
 
 from .helpers import fixture_child_spec
 from .test_sqlite_s3_allocation_policy import enrolled_bucket as enrolled_bucket
+from .test_sqlite_s3_subtree_deletion import _resume_erasure
 
 
 def drive_registered_child(store, driver, parent_id="parent"):
@@ -349,7 +350,7 @@ def test_registered_rustfs_child_batch_rolls_back_sql_and_keeps_exact_allocation
             assert adapter._transport.execute(request, deadline_ns=monotonic_ns() + 5_000_000_000).error == "missing"
         actor = Principal.from_dict(parent_prefix[0].record.payload["principal"])
         deletion = SessionDeletionStore(store, SQLiteContentStore(store, provider))
-        assert deletion.forget_session("default", parent_id, actor=actor).session_ids == (parent_id,)
+        assert _resume_erasure(deletion.forget_session, parent_id, actor, adapter).session_ids == (parent_id,)
         driver.create(blocked, "/reuse")
         assert store.list_sessions() == (blocked,)
         assert store._one("SELECT deletion_state FROM sk_session WHERE session_id=%s", (parent_id,)) == ("forgotten",)
