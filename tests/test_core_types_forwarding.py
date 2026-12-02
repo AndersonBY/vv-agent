@@ -15,7 +15,9 @@ _MODES = ["normal", "no-site", "unfrozen"]
 
 
 def _python(script, flags, *, cwd):
-    env = {k: v for k, v in os.environ.items() if k not in {"PYTHONPATH", "PYTHONHOME", "PYTHONSAFEPATH", "PYTHONSTARTUP"}}
+    # Warning filters with a module pattern can preload types before the import guard runs.
+    startup_env = {"PYTHONPATH", "PYTHONHOME", "PYTHONSAFEPATH", "PYTHONSTARTUP", "PYTHONWARNINGS"}
+    env = {k: v for k, v in os.environ.items() if k not in startup_env}
     env["PYTHONPATH"] = str(_ROOT / "src")
     result = subprocess.run(
         [sys.executable, *flags, "-B", "-c", script],
