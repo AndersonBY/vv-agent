@@ -347,6 +347,14 @@ def test_retention_forgets_a_delivered_subtree_without_destroying_protected_memb
     assert delivered(store)
     if not parent_still_parked:
         finish_parent()
+    else:
+        parent_lease = store.acquire(parent, owner="applying-child-result", ttl_ms=60_000)
+        assert parent_lease is not None
+        try:
+            assert sweep() == ((), None)
+            assert store._tombstone(child) is None
+        finally:
+            assert store.release(parent_lease)
     assert sweep(lambda _, sid, __: sid != child) == ((), None)
     with fork_source_fence(store, child) as fence:
         assert fence is not None
