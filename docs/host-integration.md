@@ -1031,19 +1031,23 @@ rejects child admission before reserving a child key or uploading its content.
 Existing inline sessions still read their SQL ciphertext.
 
 `collect_unbound_s3_reservations(limit=..., after=...)` visits one page of
-child admissions whose outer SQLite transaction acknowledged rollback on the
-enrolled current primary. The issuer matches each exact key and its allocation
-addresses to the original journal file. Cleanup checks current SQL ownership,
-expired pins, and independent PUT retirement, then retires the key, verifies
-physical absence and releases the allocation records. This includes attempts
-that allocated a key before issuing an object. Retry after interruption and
-follow the returned cursor until it is `None`. Start each later sweep at the
-first page so pending reservations can be revisited.
+root creations and child admissions with acknowledged SQLite rollback on the
+enrolled current primary. Child admission requires an outer transaction
+rollback. A root creation can also qualify when its own savepoint rolls back
+and the outer transaction commits unrelated writes. The issuer matches each
+exact key and its allocation addresses to the original journal file. A root
+witness requires at least one bound allocation and independent PUT confirmation
+for its complete scope. Child attempts can qualify before they issue an object.
+Cleanup checks current SQL ownership, expired pins and independent PUT
+retirement, then retires the key, verifies physical absence and releases the
+allocation records. Retry after interruption and follow the returned cursor
+until it is `None`. Start each later sweep at the first page so pending
+reservations can be revisited.
 
-The issuer creates its private rollback evidence table after its first
-witnessed child rollback. Existing issuers open with their original schema.
-Older reservations and anonymous markers remain pending for reconciliation.
-Unconfirmed PUTs also remain pending. An unenrolled store raises
+The issuer creates its private rollback evidence table after the first
+witnessed rollback. Existing issuers open with their original schema. Older
+reservations, anonymous markers and unconfirmed PUTs remain pending for
+reconciliation. An unenrolled store raises
 `ContentCleanupUnavailable` because it lacks the independent authority. A
 historical journal can show an expired unbound reservation while the current journal has
 bound it and a PUT using the original marker's ETag is still in flight. The
@@ -1074,9 +1078,11 @@ rolls back under its original SQLite writer lock can retire that exact key. A
 later create can use a fresh key once the journal confirms the retired key
 owns no objects. Unbound markers stay in the journal pending reconciliation.
 Bound objects and their retired key intents remain pending until terminal
-storage evidence is available. An intent from an interrupted process or an
-allocation whose provider reply was lost requires independent evidence before
-recovery.
+storage evidence is available. On the enrolled current primary, the
+rollback reservation collector can resume that cleanup after reopening if
+the issuer durably witnessed the exact root's rollback. Attempts interrupted
+before the issuer recorded their evidence and allocations with unconfirmed
+PUTs require reconciliation.
 
 An authorized forget or purge fences the session and retires its exact key.
 Without the dedicated terminal policy profile, the tombstone and object inventory stay pending until terminal storage evidence
