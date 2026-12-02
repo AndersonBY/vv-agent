@@ -14,12 +14,12 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from vv_agent import Agent, RunConfig
 from vv_agent.kernel._content import ContentCleanupUnavailable, ContentRef, ContentUnavailable, KeyUnavailable, Principal
-from vv_agent.kernel._content_runtime import SessionContentWriter, durable_content_reader
+from vv_agent.kernel._content_runtime import SessionContentWriter, content_runtime_binding_for, durable_content_reader
 from vv_agent.kernel._hydration import HydrationError
 from vv_agent.kernel._requirements import SessionRequirements
 from vv_agent.kernel._sql import SQLSessionTx
 from vv_agent.model import ScriptedModelProvider
-from vv_agent.session import _sqlite_allocation_journal, kernel
+from vv_agent.session import _sqlite_allocation_journal, kernel, s3_content
 from vv_agent.session._s3_transport import _S3Reply, _S3TransportTimeout
 from vv_agent.session._sqlite_allocation_journal import SQLiteAllocationJournal
 from vv_agent.session.app_server import _KernelThreadStore
@@ -35,12 +35,12 @@ from vv_agent.session.surfaces import SessionDriver
 from vv_agent.tools.function import function_tool
 from vv_agent.types import LLMResponse, ToolCall
 
+from . import test_s3_reservation_adapter as _s3_fixture
 from .test_recovery_matrix import runtime
-from .test_s3_reservation_adapter import _Client
 from .test_sim_injection import ManualClock
 
 
-class JournalTransport(_Client):
+class JournalTransport(_s3_fixture._Client):
     def __init__(self, path: Path) -> None:
         super().__init__(lambda allocation: SQLiteAllocationJournal.open(path).get(allocation))
 
@@ -158,6 +158,13 @@ def test_sqlite_s3_custom_drive_rejects_level_four_before_worker_configuration(o
 def test_cold_receipt_recovery_verifies_external_history(object_store_with_clock, monkeypatch, failure):
     store, transport, clock = object_store_with_clock
     sid = "s"
+    # Faults target retained reads after dispatch. Use the fixture clocks for publication too.
+    binding = content_runtime_binding_for(store)
+    assert binding is not None and binding._object_content is not None
+    monkeypatch.setattr(_sqlite_allocation_journal, "_NOW_MS", str(clock.ms))
+    monkeypatch.setattr(binding._object_content.objects, "_monotonic_ns", clock.monotonic_ns)
+    monkeypatch.setattr(s3_content, "time", clock)
+    monkeypatch.setattr(_s3_fixture, "time", clock)
 
     class ReceiptCut(BaseException):
         pass
@@ -167,7 +174,7 @@ def test_cold_receipt_recovery_verifies_external_history(object_store_with_clock
             raise ReceiptCut
 
     def selected(source, steps, **kwargs):
-        result = runtime(store.path, steps, **kwargs)
+        result = runtime(store.path, steps, clock=clock, **kwargs)
         result.content_reader = durable_content_reader(source, tenant_id="default", session_id=sid)
         result.heartbeat_store = source.heartbeat_store
         return result
@@ -193,14 +200,19 @@ def test_cold_receipt_recovery_verifies_external_history(object_store_with_clock
 
     execute = transport.execute
     get_owned = SQLiteAllocationJournal.get_owned
+    fault_injected = False
 
     def unconfirmed(journal, candidate, owner, *, published=False):
+        nonlocal fault_injected
         if candidate == allocation_id and published:
+            fault_injected = True
             return None
         return get_owned(journal, candidate, owner, published=published)
 
     def get_failed(request, **kwargs):
+        nonlocal fault_injected
         if request.operation == "get_object" and request.key == object_key:
+            fault_injected = True
             if failure == "missing":
                 return _S3Reply(status=404, error="missing")
             if failure == "permission":
@@ -223,6 +235,7 @@ def test_cold_receipt_recovery_verifies_external_history(object_store_with_clock
         else:
             with pytest.raises(HydrationError):
                 kernel.drive(successor, sid, runtime=selected(successor, []), expected_head=head)
+        assert fault_injected
         assert successor.verify_ledger(sid) == head
 
     with reopen() as successor:
