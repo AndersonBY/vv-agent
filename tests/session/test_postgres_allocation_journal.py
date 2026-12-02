@@ -210,12 +210,14 @@ def test_restore_journal_digest_requires_the_expected_binding_and_full_read_scop
         _restore_journal_digest(limited, identity=identity, tenant_id=tenant_id)
 
 
-def _wait_for_row_lock(admin, query_pattern):
-    for _ in range(100):
+def _wait_for_row_lock(admin, query_pattern, *, blocker_pid=None):
+    deadline = monotonic_ns() + 5_000_000_000
+    while monotonic_ns() < deadline:
         if admin.execute(
-            "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE %s",
-            (query_pattern,),
-        ).fetchone()[0]:
+            "SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE %s "
+            "AND (%s::integer IS NULL OR %s=ANY(pg_blocking_pids(pid))) LIMIT 1",
+            (query_pattern, blocker_pid, blocker_pid),
+        ).fetchone():
             return
         admin.execute("SELECT pg_stat_clear_snapshot()")
         Event().wait(0.01)
@@ -674,19 +676,25 @@ def test_exact_key_readback_mutations_and_cleanup_require_authority(provisioned)
 
 
 def test_key_allocation_pin_is_rechecked_after_waiting_for_row_lock(provisioned):
-    admin, _, journals, _, _ = provisioned
-    keys = journals[JournalRole("key-intent", "tenant-a")]
-    pin = _now(admin) + 1500
+    admin, identity, journals, logins, _ = provisioned
+    role = JournalRole("key-intent", "tenant-a")
+    # The test deliberately holds the row beyond the pin and needs scheduling headroom.
+    keys = PostgresAllocationJournal(logins[role], identity, role, lock_timeout_ms=20_000, statement_timeout_ms=25_000)
+    pin = _now(admin) + 5000
     intent = _ExactKeyIntent("s1-exact-key-" + "b" * 64, "provider", "tenant-a", "child", "parent", "admission")
     reserved = keys.reserve_key_intent(intent, pin_until_ms=pin)
     assert reserved is not None
     with ThreadPoolExecutor(max_workers=1) as pool:
         with admin.transaction():
-            admin.execute(f"SELECT key_id FROM {KEY_TABLE} FOR UPDATE")
+            assert admin.execute(
+                f"SELECT key_id FROM {KEY_TABLE} WHERE provider_instance_id=%s AND key_id=%s FOR UPDATE",
+                (intent.provider_instance_id, intent.key_id),
+            ).fetchone() == (intent.key_id,)
             future = pool.submit(keys.claim_key_allocation, reserved)
-            _wait_for_row_lock(admin, "%key_intent%FOR UPDATE%")
+            _wait_for_row_lock(admin, "%key_intent%FOR UPDATE%", blocker_pid=admin.info.backend_pid)
             assert _now(admin) < pin
-            admin.execute("SELECT pg_sleep(%s)", ((pin - _now(admin) + 20) / 1000,))
+            admin.execute("SELECT pg_sleep_until(to_timestamp(%s / 1000.0))", (pin + 20,))
+            assert _now(admin) >= pin
         assert future.result(timeout=5) is None
     assert keys.get_key_intent(intent.provider_instance_id, intent.key_id) == reserved
     assert journals[JournalRole("cleanup", "tenant-a")].claim_key_intent(reserved).state == "reaping"
