@@ -36,6 +36,7 @@ from vv_agent.kernel._content import (
     TombstoneState,
     _tombstone_message,
 )
+from vv_agent.kernel._content_sql import CoreSQLContentStore
 from vv_agent.kernel._records import InboxItem, SessionSpec
 from vv_agent.kernel._sql import SessionNotLive, SQLStore
 from vv_agent.kernel._store import Conflict
@@ -416,12 +417,17 @@ def test_staged_late_usage_export_and_readback_stay_fenced_at_every_boundary(
                 purge_states.append(("after", _session_state(observer, "session")))
                 return scope
 
-            def cleanup_timeout(_tenant_id: str, _session_id: str) -> None:
+            def cleanup_timeout(content: CoreSQLContentStore, tenant_id: str, session_id: str) -> None:
+                assert (tenant_id, session_id) == (TENANT, "session")
+                assert content._tx is not None
+                content._tx._active()
+                assert _session_state(observer, session_id) == ("purging", "pending")
                 raise KeyUnavailable("content cleanup timed out")
 
             with monkeypatch.context() as scoped:
                 scoped.setattr(SQLStore, "begin_purge", observed_begin_purge)
-                scoped.setattr(adapter, "forget_session", cleanup_timeout)
+                # Binding the purge transaction copies the core adapter before cleanup.
+                scoped.setattr(CoreSQLContentStore, "forget_session", cleanup_timeout)
                 with pytest.raises(KeyUnavailable, match="cleanup timed out"):
                     deletion.purge_session(TENANT, "session", actor=actor)
 
