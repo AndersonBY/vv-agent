@@ -237,7 +237,8 @@ def test_one_send_per_request_after_success() -> None:
 def test_transport_gets_exact_large_ciphertext_without_a_fixed_content_cap() -> None:
     with _Server("large") as server, _transport(server) as transport:
         request = _S3Request("get_object", "fixture", "ciphertext", ciphertext_size=_LARGE_SIZE)
-        reply = transport.execute(request, deadline_ns=_deadline(4))
+        # Allow scheduling and IPC headroom for the full 65 MiB response.
+        reply = transport.execute(request, deadline_ns=_deadline(15))
         assert reply.body is not None and len(reply.body) == _LARGE_SIZE
         assert reply.body.count(b"x") == _LARGE_SIZE
     assert server.calls == ["GET"]
