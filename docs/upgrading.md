@@ -179,7 +179,7 @@ separate signed scope, the issuer binds the completed child tombstone into the
 parent's deletion scope.
 The child's original tombstone and retirement receipt remain verifiable.
 
-If PostgreSQL confirms rollback of a registered root creation or child admission,
+If PostgreSQL confirms rollback of a registered root creation, root fork or child admission,
 the original active host can retire the exact keys and confirmed S3 uploads
 created by that attempt. The generation reservation clears after the primary
 has no references and the issuer confirms object absence. The issuer retains
@@ -193,9 +193,10 @@ the generation-fenced root publication path. An accepted input is tied to its
 original `inputId`. With the shared S3 transport, the local coordinator tails
 durable notifications when the active drive yields the slot. Live deltas use
 the normal stream callback. A fork re-encrypts its retained context under its
-own session key. Retry the same `forkId` and parameters to recover an existing
-authenticated receipt. An unconfirmed object write leaves its publication
-pending. A recovered receipt confirms the matching commit and leaves pending
+own session key. Retry the same `forkId` and parameters to submit after confirmed
+rollback cleanup or recover an existing authenticated receipt. An unconfirmed
+object write leaves its publication pending. A recovered receipt confirms the
+matching commit and leaves pending
 generation settlement subject to the existing recovery rules.
 
 On SQLite, fork coordination uses empty lock files named

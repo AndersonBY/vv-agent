@@ -2043,14 +2043,23 @@ def _object_retention(store, content, driver, storage, journal, clock_ms, inspec
 
 @pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
 @pytest.mark.parametrize("erase", ["source", "destination"])
-def test_public_postgres_object_fork_reencrypts_and_retains_either_side(object_primary, tmp_path, erase):
+def test_public_postgres_object_fork_reencrypts_and_retains_either_side(
+    object_primary, publication_authority, tmp_path, erase, monkeypatch
+):
     _, dsn, _, provider, objects, _, inspector, bucket = object_primary
+    journal = objects.journal._key_retirement_journal
+    register_path = publication_authority["path"]
+    policy = publication_authority["policy"]
+    clock = objects.clock_ns
+    deadline_offset = 0
+    objects = replace(objects, clock_ns=lambda: clock() + deadline_offset)
     agent = Agent("fixture", "Answer.", model="m")
     config = RunConfig(
         model_provider=ScriptedModelProvider.from_steps("fixture", "m", [LLMResponse("copied assistant output")]),
         workspace=tmp_path,
     )
     params = {"threadId": "source", "forkId": "copy"}
+    destination = "fork/" + digest(["source", "copy"])
     turn_params = {
         "threadId": "source",
         "inputId": "message",
@@ -2058,7 +2067,8 @@ def test_public_postgres_object_fork_reencrypts_and_retains_either_side(object_p
         "input": [{"type": "text", "text": "copied user message"}],
     }
     with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
-        store.configure_input_admission(Ed25519LedgerSigner("fork-fixture", Ed25519PrivateKey.generate()))
+        signer = Ed25519LedgerSigner("fork-fixture", Ed25519PrivateKey.generate())
+        store.configure_input_admission(signer)
         transport = ChannelTransport(connection_id="test", outbound_capacity=1000)
         server = AppServer(
             store=store,
@@ -2087,7 +2097,10 @@ def test_public_postgres_object_fork_reencrypts_and_retains_either_side(object_p
                         notices.append(wire["params"])
             except Empty:
                 state, rows, _ = store.read_state("source")
-                pytest.fail(f"turn observation stopped at {state.phase}, last={rows[-1].record.kind}, warnings={notices}")
+                pytest.fail(
+                    f"turn observation stopped at {state.phase}, last={rows[-1].record.kind}, warnings={notices}; "
+                    f"publication={_pending_publication(register_path)!r}; worker={driver._worker.last_error!r}"
+                )
             assert accepted["accepted"] and not accepted["replayed"]
             assert completed["turnId"] == accepted["turnId"]
             if completed.get("finalOutput") != "copied assistant output":
@@ -2101,16 +2114,37 @@ def test_public_postgres_object_fork_reencrypts_and_retains_either_side(object_p
             assert send(server, "turn-retry", "turn/start", turn_params) == accepted | {"replayed": True}
             assert store.read_input("source", "message") == retained
             assert list(store.read_state("source")[0].turns) == [accepted["turnId"]]
-            created = send(server, "fork", "thread/fork", params)
-            destination = created["threadId"]
-            assert destination == "fork/" + digest(["source", "copy"])
+            driver._worker.wait_idle(timeout=15)
+            for fork_attempt in range(3):
+                submitted = request(server, f"fork-{fork_attempt}", "thread/fork", params)
+                if "result" in submitted:
+                    created = submitted["result"]
+                    break
+                pending = _pending_publication(register_path)
+                sessions = store.list_sessions()
+                staged = journal.scoped_allocations(TENANT, (destination,))
+                staged_keys = journal.scoped_key_intents(TENANT, (destination,))
+                assert pending is None and sessions == ("source",) and not staged and not staged_keys, (
+                    submitted,
+                    pending,
+                    sessions,
+                    [item.put_confirmed for item in staged],
+                    [item.state for item in staged_keys],
+                )
+                assert submitted["error"]["code"] == AppServerErrorCode.INTERNAL_ERROR, submitted
+                assert submitted["error"]["message"] == "external persistence deadline expired", submitted
+            else:
+                pytest.fail(f"fork publication exhausted its pre-admission retries: {submitted!r}")
+            assert destination == created["threadId"]
             assert not created["replayed"]
+            published = inspector.list_objects_v2(Bucket=bucket)["Contents"]
             assert send(server, "same", "thread/fork", params) == created | {"replayed": True}
+            assert inspector.list_objects_v2(Bucket=bucket)["Contents"] == published
+            assert set(store.list_sessions()) == {"source", destination}
             assert request(server, "changed", "thread/fork", params | {"workspace": {}})["error"]["code"] == (
                 AppServerErrorCode.SUBMISSION_CONFLICT
             )
 
-            journal = objects.journal._key_retirement_journal
             keys, locators = {}, {}
             for sid in ("source", destination):
                 row = store.read(sid, limit=1).records[0]
@@ -2133,15 +2167,69 @@ def test_public_postgres_object_fork_reencrypts_and_retains_either_side(object_p
             survivor = destination if erase == "source" else "source"
             root = store.read(forgotten, limit=1).records[0].record._payload
             actor = Principal.from_dict(root["principal"])
+            key = WrappedDataKey(
+                TENANT, forgotten, *store._one("SELECT key_id,wrapped_key FROM sk_session_key WHERE session_id=%s", (forgotten,))
+            )
+            forgotten_head = store.verify_ledger(forgotten)
+            survivor_head = store.verify_ledger(survivor)
             deletion = SessionDeletionStore(store, PostgresContentStore(store, provider))
-            receipt = deletion.forget_session(TENANT, forgotten, actor=actor)
+            confirm = journal.confirm_bound_delete
+            first_confirmed = None
+            interruptions = []
+
+            def expire_after_confirmation(claim):
+                nonlocal deadline_offset, first_confirmed
+                confirmed = confirm(claim)
+                if first_confirmed is None:
+                    first_confirmed = confirmed.allocation_id
+                    deadline_offset += 5_000_000_000
+                return confirmed
+
+            with monkeypatch.context() as patch:
+                patch.setattr(journal, "confirm_bound_delete", expire_after_confirmation)
+                for _ in range(8):
+                    try:
+                        receipt = deletion.forget_session(TENANT, forgotten, actor=actor)
+                        break
+                    except KeyUnavailable as exc:
+                        if str(exc) != "external persistence deadline expired":
+                            raise
+                    except ContentCleanupUnavailable as exc:
+                        if str(exc.__cause__) != "external allocation policy request did not confirm success":
+                            raise
+                        policy.close()
+                        policy.start()
+                    pending = store._tombstone(forgotten)
+                    confirmed = {
+                        item.allocation_id for item in journal.scoped_allocations(TENANT, (forgotten,)) if item.delete_confirmed
+                    }
+                    interruptions.append((pending, confirmed, _pending_publication(register_path)))
+                    assert store.verify_ledger(survivor) == survivor_head
+                else:
+                    pytest.fail(f"fork {erase} erasure did not converge: {interruptions!r}")
+            assert first_confirmed is not None
+            pending, _, operation = next(state for state in interruptions if first_confirmed in state[1])
+            assert pending is not None and pending.state is TombstoneState.PENDING and pending.actor == actor
+            assert json.loads(operation) == ["session/retire-key", forgotten, key.key_id, pending.signature]
+            store._verify_tombstone_object(pending, signer, allow_unsigned=False)
             assert receipt.session_ids == (forgotten,) and receipt.authenticity == "signed"
+            complete = store._tombstone(forgotten)
+            assert complete is not None and complete.state is TombstoneState.COMPLETE
+            assert complete.signature == pending.signature
+            store._verify_tombstone_object(complete, signer, allow_unsigned=False)
+            assert deletion.read_skeleton(TENANT, forgotten).chain_digest == forgotten_head[1]
+            with pytest.raises(KeyUnavailable):
+                provider.unwrap(TENANT, forgotten, key)
+            assert _pending_publication(register_path) is None
+            assert deletion.forget_session(TENANT, forgotten, actor=actor) == receipt
             assert not journal.scoped_allocations(TENANT, (forgotten,))
             present = {entry["Key"] for entry in inspector.list_objects_v2(Bucket=bucket)["Contents"]}
             assert locators[survivor] <= present and locators[forgotten].isdisjoint(present)
-            assert store.verify_ledger(survivor)[0] >= 1
+            assert store.verify_ledger(survivor) == survivor_head
             if survivor == destination:
-                assert driver.session_attributes(survivor)["app_server_fork"]["lineage"] == created["lineage"]
+                survivor_attributes = driver.session_attributes(survivor)
+                assert survivor_attributes["app_server_fork"]["lineage"] == created["lineage"]
+                assert json.dumps(survivor_attributes["seed"]["messages"]) == copied
                 assert send(server, "after-forget", "thread/fork", params) == created | {"replayed": True}
             else:
                 records = store.read(survivor).records
@@ -2244,13 +2332,30 @@ def test_public_postgres_object_turn_start_keeps_an_unconfirmed_ingress_fenced(o
 
 
 @pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
-@pytest.mark.parametrize("cut", ["put", "after_commit"])
-def test_public_postgres_object_fork_retries_without_duplicating_objects(object_primary, publication_authority, cut):
+@pytest.mark.parametrize("cut", ["put", "confirmed_timeout", "after_commit"])
+def test_public_postgres_object_fork_retries_without_duplicating_objects(object_primary, publication_authority, cut, monkeypatch):
     _, dsn, _, provider, objects, upload, inspector, bucket = object_primary
+    journal = objects.journal._key_retirement_journal
     params = {"threadId": "source", "forkId": "copy"}
     destination = "fork/" + digest(["source", "copy"])
     operation = json.dumps(["session/fork", destination, digest(params)], separators=(",", ":"))
     original_reserve = objects.reserve_publication
+    clock = objects.clock_ns
+    offset = 0
+    aborted_key = None
+    create = SessionContentWriter.create_session
+
+    def expire_after_confirmed_create(writer, *args, **kwargs):
+        nonlocal aborted_key, offset
+        receipt = create(writer, *args, **kwargs)
+        if writer.session_id == destination and aborted_key is None:
+            (key,) = journal.scoped_key_intents(TENANT, (destination,))
+            allocations = journal.scoped_allocations(TENANT, (destination,))
+            assert allocations and all(item.put_confirmed for item in allocations)
+            assert writer.tx.store._rows("SELECT session_id FROM sk_session WHERE session_id=%s", (destination,))
+            aborted_key = key.intent
+            offset += 5_000_000_000
+        return receipt
 
     def reserve(operation_id):
         settle = original_reserve(operation_id)
@@ -2262,7 +2367,7 @@ def test_public_postgres_object_fork_retries_without_duplicating_objects(object_
             return lose_ack
         return settle
 
-    objects = replace(objects, reserve_publication=reserve)
+    objects = replace(objects, reserve_publication=reserve, clock_ns=lambda: clock() + offset)
     agent = Agent("fixture", "Answer.", model="m")
     host = DefaultAppServerHost(
         agent=agent, run_config=RunConfig(model_provider=ScriptedModelProvider.from_steps("fixture", "m", []))
@@ -2273,11 +2378,31 @@ def test_public_postgres_object_fork_retries_without_duplicating_objects(object_
         with closing(server.kernel):
             send(server, "init", "initialize", {"clientInfo": {"name": "test"}})
             send(server, "source", "thread/start", {"inputId": "source"})
+            original_objects = inspector.list_objects_v2(Bucket=bucket)["Contents"]
+            if cut == "confirmed_timeout":
+                monkeypatch.setattr(SessionContentWriter, "create_session", expire_after_confirmed_create)
             upload.fail = cut == "put"
             try:
-                assert "error" in request(server, "lost", "thread/fork", params)
+                failed = request(server, "lost", "thread/fork", params)
+                assert "error" in failed, failed
             finally:
                 upload.fail = False
+            if cut == "confirmed_timeout":
+                assert failed["error"]["message"] == "external persistence deadline expired"
+                assert aborted_key is not None
+                assert not store._rows("SELECT session_id FROM sk_session WHERE session_id=%s", (destination,))
+                assert _pending_publication(publication_authority["path"]) is None
+                assert not journal.scoped_allocations(TENANT, (destination,))
+                assert not journal.scoped_key_intents(TENANT, (destination,))
+                assert provider._verify_exact_retirement(aborted_key) is not None
+                assert inspector.list_objects_v2(Bucket=bucket)["Contents"] == original_objects
+                retry = send(server, "retry", "thread/fork", params)
+                assert retry["threadId"] == destination and retry["replayed"] is False
+                published = inspector.list_objects_v2(Bucket=bucket)["Contents"]
+                assert send(server, "same", "thread/fork", params) == retry | {"replayed": True}
+                assert inspector.list_objects_v2(Bucket=bucket)["Contents"] == published
+                assert set(store.list_sessions()) == {"source", destination}
+                return
             assert _pending_publication(publication_authority["path"]) == operation
             expected_rows = [(destination,)] if cut == "after_commit" else []
             assert store._rows("SELECT session_id FROM sk_session WHERE session_id=%s", (destination,)) == expected_rows

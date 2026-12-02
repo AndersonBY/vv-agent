@@ -1269,7 +1269,11 @@ class _ContentSessionStoreAdapter:
                 raise _ObjectPublicationBusy("object publication is busy for this tenant")
             publication.callback(objects._publication_lock.release)
             recover = objects.recover_rollback
-            if recover is not None and operation is not None and (child_admission or operation[:1] == ("session/create",)):
+            if (
+                recover is not None
+                and operation is not None
+                and (child_admission or operation[:1] in {("session/create",), ("session/fork",)})
+            ):
                 attempt = _PostgresRollbackAttempt(operation)
                 token = objects._rollback_attempt.set(attempt)
                 publication.callback(objects._rollback_attempt.reset, token)

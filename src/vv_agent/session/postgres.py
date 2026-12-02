@@ -687,7 +687,7 @@ class PostgresStore(CorePostgresStore, SQLStore):
         reservation = settlement
         tenant_id = objects.journal.tenant_id
         kind, parent_id, *_ = attempt.operation
-        root_create = kind == "session/create"
+        root_create = kind in {"session/create", "session/fork"}
         clock = objects.clock_ns
         deadline_ns = clock() + 15_000_000_000
         cutoff_ns = deadline_ns - _EXTERNAL_COMMIT_RESERVE_NS
