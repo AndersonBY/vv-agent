@@ -3,7 +3,6 @@
 import errno
 import hashlib
 import json
-import multiprocessing
 import os
 import runpy
 import tracemalloc
@@ -29,7 +28,7 @@ from vv_agent.workspace.artifacts import PREVIEW_MARKER, persist_text_artifact
 from .conftest import open_store
 from .controlled import ControlledProvider
 from .helpers import push_fixture_input, wrap_fixture_store
-from .test_recovery_matrix import effect_tool, kill, receive, records_of, runtime, start
+from .test_recovery_matrix import effect_tool, kill, receive, records_of, runtime, spawn_worker, start
 
 PRODUCER = runpy.run_path(str(Path(__file__).parents[2] / "scripts/tool_result_artifact_fixtures.py"))
 ArchiveWorkspace, produce = PRODUCER["ArchiveWorkspace"], PRODUCER["produce"]
@@ -408,18 +407,16 @@ def test_actual_builtin_handlers_reach_the_completion_boundary(store, database, 
         assert "vv_artifact" in raw["metadata"]
 
 
-def artifact_worker(database, root, pipe, cut):
-    from vv_agent import workspace
-
-    class FaultWorkspace(workspace.LocalWorkspaceBackend):
+def artifact_recovery_runtime(database, pipe, *, root, cut):
+    class FaultWorkspace(LocalWorkspaceBackend):
         def write_text_chunks_exclusive(self, path, chunks):
             if cut == "before_artifact":
                 pipe.send(("barrier", None))
-                pipe.recv()
+                assert pipe.recv() == "continue"
             written = super().write_text_chunks_exclusive(path, chunks)
             if cut == "after_artifact":
                 pipe.send(("barrier", path))
-                pipe.recv()
+                assert pipe.recv() == "continue"
             return written
 
     def hook(point, record):
@@ -430,19 +427,17 @@ def artifact_worker(database, root, pipe, cut):
             and "/tool/" in str(record.operation_id)
         ):
             pipe.send(("barrier", None))
-            pipe.recv()
+            assert pipe.recv() == "continue"
 
-    with open_store(database) as raw_store:
-        store = wrap_fixture_store(raw_store)
-        rt = runtime(
-            database,
-            [LLMResponse("", [ToolCall("a", "effect", {})]), LLMResponse("done")],
-            [effect_tool()],
-            providers={"effect": LongProvider(database)},
-            hook=hook,
-        )
-        rt.config = replace(rt.config, workspace_backend=FaultWorkspace(Path(root)))
-        drive(store, "s", runtime=rt)
+    rt = runtime(
+        database,
+        [LLMResponse("", [ToolCall("a", "effect", {})]), LLMResponse("done")],
+        [effect_tool()],
+        providers={"effect": LongProvider(database)},
+        hook=hook,
+    )
+    rt.config = replace(rt.config, workspace_backend=FaultWorkspace(Path(root)))
+    return rt
 
 
 @pytest.mark.sqlite_file
@@ -452,11 +447,7 @@ def test_process_death_around_artifact_and_receipt_never_replays_effect(store, d
     provider.install()
     start(store)
     store = wrap_fixture_store(store)
-    ctx = multiprocessing.get_context("spawn")
-    pipe, child = ctx.Pipe()
-    proc = ctx.Process(target=artifact_worker, args=(database, str(tmp_path / "workspace"), child, cut))
-    proc.start()
-    child.close()
+    proc, pipe = spawn_worker(database, make_runtime=artifact_recovery_runtime, root=str(tmp_path / "workspace"), cut=cut)
     try:
         receive(pipe, "barrier")
         kill(proc, pipe, database)
@@ -477,6 +468,9 @@ def test_process_death_around_artifact_and_receipt_never_replays_effect(store, d
     finally:
         if proc.is_alive():
             kill(proc, pipe, database)
+        else:
+            proc.join(5)
+            pipe.close()
 
 
 def test_contract_vectors_come_from_the_real_producer():
