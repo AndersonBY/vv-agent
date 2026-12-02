@@ -684,30 +684,51 @@ class PostgresStore(CorePostgresStore, SQLStore):
         store: CorePostgresStore, objects: _PostgresObjectContent, owner: AllocationOwner, provider: LocalKeyProvider
     ) -> bool:
         if owner.admission_session_id == owner.session_id:
-            return owner.admission_id == "session/create" and PostgresStore._s3_live_root_owns_key(store, owner, provider)
-        if not isinstance(store, PostgresStore) or not objects.supports_child_turns:
-            return False
-        if store._rows(
-            "SELECT k.key_id,k.provider_id,s.parent_session_id FROM sk_session_key k "
-            "JOIN sk_session s USING(tenant_id,session_id) JOIN sk_session p "
-            "ON p.tenant_id=s.tenant_id AND p.session_id=s.parent_session_id "
-            "WHERE k.tenant_id=%s AND k.session_id=%s AND k.state='active' "
-            "AND s.deletion_state='live' AND p.deletion_state='live' FOR SHARE OF k,s,p",
-            (owner.tenant_id, owner.session_id),
-        ) != [(owner.key_id, provider.provider_id, owner.admission_session_id)]:
-            return False
-        if store._restore_key_admissions({owner.session_id}) != {
-            owner.session_id: (owner.admission_session_id, owner.admission_id)
-        }:
-            return False
-        created = store.read(owner.session_id, limit=1).records[0].record
-        if ContentRef.from_dict(created._payload["workspace"]).key_id != owner.key_id:
-            return False
+            if owner.admission_id != "session/create" or not PostgresStore._s3_live_root_owns_key(store, owner, provider):
+                return False
+        else:
+            if not isinstance(store, PostgresStore) or not objects.supports_child_turns:
+                return False
+            if store._rows(
+                "SELECT k.key_id,k.provider_id,s.parent_session_id FROM sk_session_key k "
+                "JOIN sk_session s USING(tenant_id,session_id) JOIN sk_session p "
+                "ON p.tenant_id=s.tenant_id AND p.session_id=s.parent_session_id "
+                "WHERE k.tenant_id=%s AND k.session_id=%s AND k.state='active' "
+                "AND s.deletion_state='live' AND p.deletion_state='live' FOR SHARE OF k,s,p",
+                (owner.tenant_id, owner.session_id),
+            ) != [(owner.key_id, provider.provider_id, owner.admission_session_id)]:
+                return False
+            if store._restore_key_admissions({owner.session_id}) != {
+                owner.session_id: (owner.admission_session_id, owner.admission_id)
+            }:
+                return False
+            created = store.read(owner.session_id, limit=1).records[0].record
+            if ContentRef.from_dict(created._payload["workspace"]).key_id != owner.key_id:
+                return False
         key = objects._key(owner.tenant_id, owner.session_id, owner.key_id).intent
         if objects._owner(key, owner.content_id) != owner:
             return False
         with provider._try_exact_key_state():
             return provider._verify_exact_retirement(key, require_owned=True) is None
+
+    @staticmethod
+    def _s3_rollback_delivery_parent(
+        store: CorePostgresStore, objects: _PostgresObjectContent, child_id: str, cursor: str
+    ) -> str:
+        if not isinstance(store, PostgresStore) or not objects.supports_child_turns:
+            raise ContentCleanupUnavailable("PostgreSQL rollback child delivery is not registered")
+        rows = store._rows(
+            "SELECT s.parent_session_id,c.last_seq FROM sk_session s JOIN sk_consumer c USING(tenant_id,session_id) "
+            "WHERE s.tenant_id=%s AND s.session_id=%s AND s.deletion_state='live' "
+            "AND c.consumer='child_delivery' FOR SHARE OF s,c",
+            (store.tenant_id, child_id),
+        )
+        if len(rows) != 1 or rows[0][0] is None or str(rows[0][1]) != cursor:
+            raise ContentCleanupUnavailable("PostgreSQL rollback child delivery cursor or owner changed")
+        (parent_id, _) = store._restore_key_admissions({child_id})[child_id]
+        if parent_id != rows[0][0]:
+            raise ContentCleanupUnavailable("PostgreSQL rollback child delivery lacks its signed parent")
+        return parent_id
 
     @staticmethod
     def _recover_s3_publication_rollback(
@@ -725,15 +746,13 @@ class PostgresStore(CorePostgresStore, SQLStore):
             or settlement.operation_id != canonical_json_bytes(attempt.operation).decode("utf-8")
             or not isinstance(adapter, S3CiphertextStore)
             or not isinstance(journal, PostgresAllocationJournal)
-            or (issuer := adapter._issuer) is None
         ):
             raise ContentCleanupUnavailable("PostgreSQL rollback lacks its exact publication authority")
 
         reservation = settlement
         tenant_id = objects.journal.tenant_id
-        kind, parent_id, *_ = attempt.operation
+        kind, session_id, *identity = attempt.operation
         root_create = kind in {"session/create", "session/fork"}
-        live_append = kind == "session/append" and not attempt.keys
         clock = objects.clock_ns
         deadline_ns = clock() + 15_000_000_000
         cutoff_ns = deadline_ns - _EXTERNAL_COMMIT_RESERVE_NS
@@ -764,6 +783,11 @@ class PostgresStore(CorePostgresStore, SQLStore):
                 store._rows("SELECT set_config('transaction_timeout',%s,true)", (f"{remaining_ms}ms",))
             if store._one("SELECT pg_catalog.pg_xact_status(%s::xid8)", (xid,)) != ("aborted",):
                 raise ContentCleanupUnavailable("PostgreSQL publication rollback was not confirmed")
+            if not attempt.keys and not attempt.puts:
+                return
+            issuer = adapter._issuer
+            if issuer is None:
+                raise ContentCleanupUnavailable("PostgreSQL rollback lacks its exact allocation issuer")
             attempt_id = reservation.rollback_attempt_id(xid)
 
             def check_fence() -> None:
@@ -776,19 +800,21 @@ class PostgresStore(CorePostgresStore, SQLStore):
                 {locator for _, locator in attempt.puts}
             ) != len(attempt.puts):
                 raise ContentCleanupUnavailable("PostgreSQL rollback recorded a duplicate resource")
+            if attempt.keys and not (root_create or kind == "session/append"):
+                raise ContentCleanupUnavailable("PostgreSQL rollback operation cannot allocate new session keys")
             keys: list[KeyIntent] = []
-            allocations: list[Allocation] = []
+            allocations: list[tuple[Allocation, bool]] = []
             for intent in attempt.keys:
                 check_fence()
                 if (
                     intent.tenant_id != tenant_id
                     or intent.provider_instance_id != objects.provider_instance_id
                     or not intent.key_id.startswith(objects._key_prefix())
-                    or intent.admission_root_id != parent_id
+                    or intent.admission_root_id != session_id
                     or (
-                        (intent.session_id, intent.admission_id) != (parent_id, "session/create")
+                        (intent.session_id, intent.admission_id) != (session_id, "session/create")
                         if root_create
-                        else intent.session_id == parent_id or not intent.admission_id.startswith("session/child-admission/")
+                        else intent.session_id == session_id or not intent.admission_id.startswith("session/child-admission/")
                     )
                     or store._rows(
                         "SELECT 1 FROM sk_session WHERE tenant_id=%s AND session_id=%s "
@@ -813,13 +839,21 @@ class PostgresStore(CorePostgresStore, SQLStore):
                 keys.append(key)
 
             by_key = {key.intent.key_id: key for key in keys}
-            live_owner = attempt.puts[0][0] if live_append and attempt.puts else None
+            live_owner = next((owner for owner, _ in attempt.puts if owner.key_id not in by_key), None)
             if live_owner is not None:
                 check_fence()
+                if kind == "session/child-delivery":
+                    (cursor,) = identity
+                    live_sid = PostgresStore._s3_rollback_delivery_parent(store, objects, session_id, cursor)
+                elif kind in {"session/append", "session/input"}:
+                    live_sid = session_id
+                else:
+                    raise ContentCleanupUnavailable("PostgreSQL rollback operation cannot use an existing session key")
                 if (
                     live_owner.tenant_id != tenant_id
                     or live_owner.provider_instance_id != objects.provider_instance_id
-                    or live_owner.session_id != parent_id
+                    or live_owner.session_id != live_sid
+                    or (kind == "session/input" and live_owner.admission_session_id != live_sid)
                     or not PostgresStore._s3_live_append_owns_key(store, objects, live_owner, provider)
                 ):
                     raise ContentCleanupUnavailable("PostgreSQL rollback ciphertext has a mismatched live key owner")
@@ -827,11 +861,12 @@ class PostgresStore(CorePostgresStore, SQLStore):
             for owner, locator in attempt.puts:
                 check_fence()
                 key = by_key.get(owner.key_id)
+                uses_live_key = key is None
                 if (
                     owner.tenant_id != tenant_id
                     or owner.provider_instance_id != objects.provider_instance_id
-                    or (owner != objects._owner(key.intent, owner.content_id) if key else owner.session_id != parent_id)
-                    or (live_owner is not None and owner != replace(live_owner, content_id=owner.content_id))
+                    or (key is not None and owner != objects._owner(key.intent, owner.content_id))
+                    or (uses_live_key and (live_owner is None or owner != replace(live_owner, content_id=owner.content_id)))
                     or len(locator) != 33
                     or not locator.startswith(_LOCATOR_VERSION)
                     or store._rows(
@@ -842,7 +877,7 @@ class PostgresStore(CorePostgresStore, SQLStore):
                 allocation = journal.get(locator[1:])
                 if allocation is None or allocation.owner != owner or not allocation.put_confirmed:
                     raise ContentCleanupUnavailable("PostgreSQL rollback lacks a confirmed exact PUT")
-                allocations.append(allocation)
+                allocations.append((allocation, uses_live_key))
                 if key is not None:
                     created_allocations[owner.key_id].add(allocation)
             for key in keys:
@@ -859,12 +894,12 @@ class PostgresStore(CorePostgresStore, SQLStore):
                     if provider._verify_exact_retirement(key.intent, require_owned=True) is not None:
                         raise ContentCleanupUnavailable("PostgreSQL rollback key owner is already retired")
             pin_until_ns = 0
-            for allocation in allocations:
+            for allocation, uses_live_key in allocations:
                 check_fence()
                 absent = issuer.require_retired_allocation(allocation, deadline_ns=transport_deadline())
                 if allocation.state != "bound" or allocation.delete_confirmed or absent:
                     raise ContentCleanupUnavailable("PostgreSQL rollback ciphertext retirement has changed")
-                if live_append:
+                if uses_live_key:
                     pin_remaining_ms = journal._live_allocation_ms(allocation, check_deadline=check_fence)
                     if pin_remaining_ms is not None:
                         pin_until_ns = max(pin_until_ns, clock() + pin_remaining_ms * 1_000_000)
@@ -875,9 +910,9 @@ class PostgresStore(CorePostgresStore, SQLStore):
                 if pin_until_ns >= cutoff_ns:
                     raise ContentCleanupUnavailable("PostgreSQL rollback upload pin outlasts its cleanup budget")
                 sleep(pin_wait_ns / 1_000_000_000)
-            for allocation in allocations:
+            for allocation, uses_live_key in allocations:
                 check_fence()
-                claim = journal.claim_bound(allocation, require_expired_pin=live_append)
+                claim = journal.claim_bound(allocation, require_expired_pin=uses_live_key)
                 if claim is None:
                     raise ContentCleanupUnavailable("PostgreSQL rollback lost its exact ciphertext claim")
                 adapter._require_cleanup_claim(claim, check_fence)

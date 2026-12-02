@@ -1236,7 +1236,6 @@ class _ContentSessionStoreAdapter:
         read_session_id: str | None = None,
         wait_for_publication: bool = False,
         duration_ns: int = 5_000_000_000,
-        child_admission: bool = False,
     ) -> Iterator[SessionTx]:
         root = self._root
         objects = self._binding._object_content
@@ -1274,16 +1273,16 @@ class _ContentSessionStoreAdapter:
                 and operation is not None
                 and (
                     (read_session_id is not None and operation[:1] == ("session/append",))
-                    or operation[:1] in {("session/create",), ("session/fork",)}
+                    or operation[:1]
+                    in {("session/create",), ("session/fork",), ("session/input",), ("session/child-delivery",)}
                 )
             ):
                 attempt = _PostgresRollbackAttempt(operation)
                 token = objects._rollback_attempt.set(attempt)
                 publication.callback(objects._rollback_attempt.reset, token)
-                live_root_append = read_session_id is not None and not child_admission and operation[:1] == ("session/append",)
-
                 def recover_rollback(xid: str, settle: Callable[[], None]) -> None:
-                    if not attempt.incomplete and (attempt.keys or (live_root_append and attempt.puts)):
+                    # The registered producer records every key allocation and PUT before dispatch.
+                    if not attempt.incomplete:
                         recover(root, attempt, xid, settle)
 
             tx, fence = publication.enter_context(
@@ -1332,7 +1331,6 @@ class _ContentSessionStoreAdapter:
                 wait_for_publication=True,
                 # One atomic child batch stages several individually bounded uploads.
                 duration_ns=15_000_000_000 if child_admission and _supports_postgres_child_turns(self) else 5_000_000_000,
-                child_admission=child_admission,
             ) as tx:
                 self._require_object_execution_session(sid)
                 row = root._lock(sid)

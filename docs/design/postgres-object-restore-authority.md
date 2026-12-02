@@ -134,9 +134,16 @@ original active host can recover after PostgreSQL confirms that exact outer
 transaction aborted. The host uses the existing key and reclaims only objects
 whose PUT the attempt confirmed. For a child it checks the signed creation and
 parent admission, and matches the existing key against the signed reference,
-the primary, the journal and the provider. Cleanup also requires absent SQL
-references, expired allocation pins and independent write retirement and
-object absence. An unconfirmed PUT or a pin that outlasts the cleanup budget
+the primary, the journal and the provider. The same recovery covers immediate
+root input and registered child delivery. Child delivery checks the original
+consumer cursor and derives its parent from the signed admission. The host
+clears a reservation without object cleanup when the original attempt tracked
+no key allocations or PUTs and PostgreSQL confirms its rollback.
+
+Cleanup requires absent SQL references, independent write retirement and object
+absence. Objects staged under an existing key also require expired pins. This
+applies to the parent's existing key in a child admission batch as well as to
+ordinary appends. An unconfirmed PUT or a pin that outlasts the cleanup budget
 leaves the reservation pending.
 
 Managed root publishers on the owning host share a slot through generation
