@@ -12,6 +12,7 @@ from importlib import import_module
 from ipaddress import IPv4Address
 from secrets import token_hex
 from threading import Event, Thread
+from time import monotonic_ns
 from urllib.parse import parse_qsl, urlsplit
 
 import pytest
@@ -26,7 +27,7 @@ from vv_agent import cli
 from vv_agent.kernel._content import KeyUnavailable, Principal
 from vv_agent.kernel._records import InboxItem
 from vv_agent.kernel._sql import LedgerIntegrityError
-from vv_agent.session._aliyun_kms_ledger import _AliyunKmsLedgerSigner, _get_public_key, _KeyVersion
+from vv_agent.session._aliyun_kms_ledger import _AliyunKmsLedgerSigner, _get_public_key, _KeyVersion, _SdkTransport
 from vv_agent.session.deletion import SessionDeletionStore
 from vv_agent.session.ledger import Ed25519LedgerSigner, aliyun_kms_ledger_signer
 from vv_agent.session.sqlite import SQLiteContentStore, SQLiteStore
@@ -308,6 +309,8 @@ def https_sdk_fixture(tmp_path, monkeypatch):
     emulator = _KmsEmulator(ManualClock())
     access_key_id = f"fixture-{token_hex(16)}"
     trickle_signature = Event()
+    trickle_requests: list[str] = []
+    first_trickle_chunks: dict[str, int] = {}
     stop = Event()
 
     class Handler(BaseHTTPRequestHandler):
@@ -320,18 +323,23 @@ def https_sdk_fixture(tmp_path, monkeypatch):
             assert authorized, "KMS request must use the fixture access key"
             action = self.headers["x-acs-action"]
             request = dict(parse_qsl(urlsplit(self.path).query, strict_parsing=True))
+            trickle = action == "AsymmetricSign" and trickle_signature.is_set()
+            if trickle:
+                trickle_requests.append(request["Digest"])
             body = json.dumps(emulator.execute(action, request, deadline_ns=0, clock_ns=emulator.clock.monotonic_ns)).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             with suppress(BrokenPipeError, ConnectionResetError, ssl.SSLEOFError):
-                if action != "AsymmetricSign" or not trickle_signature.is_set():
+                if not trickle:
                     self.wfile.write(body)
                     return
                 # Keep each socket read active while the full response exceeds the transaction budget.
                 for offset in range(0, len(body), 32):
                     self.wfile.write(body[offset : offset + 32])
+                    if offset == 0:
+                        first_trickle_chunks[request["Digest"]] = monotonic_ns()
                     if stop.wait(0.06):
                         break
 
@@ -347,7 +355,7 @@ def https_sdk_fixture(tmp_path, monkeypatch):
         thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         try:
-            yield config, emulator, trickle_signature
+            yield config, emulator, trickle_signature, trickle_requests, first_trickle_chunks
         finally:
             stop.set()
             server.shutdown()
@@ -355,7 +363,7 @@ def https_sdk_fixture(tmp_path, monkeypatch):
 
 
 def test_https_sdk_signer_on_ordinary_store_rotates_and_verifies_tombstone(tmp_path, https_sdk_fixture, capsys):
-    config, emulator, _ = https_sdk_fixture
+    config, emulator, *_ = https_sdk_fixture
     untrusted_config = copy(config)
     untrusted_config.ca = None
     with pytest.raises(KeyUnavailable, match="Aliyun KMS request unavailable"):
@@ -400,8 +408,8 @@ def test_https_sdk_signer_on_ordinary_store_rotates_and_verifies_tombstone(tmp_p
     assert [action for action, *_ in emulator.calls] == actions
 
 
-def test_https_sdk_signature_deadline_rolls_back_admission(tmp_path, https_sdk_fixture):
-    config, emulator, trickle_signature = https_sdk_fixture
+def test_https_sdk_signature_deadline_rolls_back_admission(tmp_path, https_sdk_fixture, monkeypatch):
+    config, emulator, trickle_signature, trickle_requests, first_trickle_chunks = https_sdk_fixture
     with SQLiteStore.standalone(str(tmp_path / "sessions.sqlite3")) as root:
         root.install_schema()
         signer = aliyun_kms_ledger_signer(config, key_id=_KEY.cmk_id, key_version_id=_KEY.version_id, timeout_ms=500)
@@ -409,17 +417,46 @@ def test_https_sdk_signature_deadline_rolls_back_admission(tmp_path, https_sdk_f
         store = wrap_fixture_store(root)
         create_fixture_session(store, "target")
         counts = root._one("SELECT (SELECT count(*) FROM sk_content),(SELECT count(*) FROM sk_inbox)")
+        head = root.verify_ledger("target")
+        assert head[0] == 1
+        assert [action for action, *_ in emulator.calls] == ["GetPublicKey", "AsymmetricSign"]
 
+        execute = _SdkTransport.execute
+        attempts: list[tuple[str, int]] = []
+
+        def record_sign(transport, action, request, *, deadline_ns, clock_ns):
+            assert action == "AsymmetricSign"
+            assert deadline_ns - clock_ns() <= 250_000_000
+            attempts.append((request["Digest"], deadline_ns))
+            return execute(transport, action, request, deadline_ns=deadline_ns, clock_ns=clock_ns)
+
+        monkeypatch.setattr(_SdkTransport, "execute", record_sign)
         trickle_signature.set()
-        with pytest.raises(KeyUnavailable, match="Aliyun KMS request unavailable"):
-            push_fixture_input(store, "target", item("late"))
-        assert root._one("SELECT (SELECT count(*) FROM sk_content),(SELECT count(*) FROM sk_inbox)") == counts
-        assert root.verify_ledger("target")[0] == 1
-    assert [action for action, *_ in emulator.calls] == ["GetPublicKey", "AsymmetricSign", "AsymmetricSign"]
+        # The deadline may expire before HTTPS is established. Each sample is a fresh admission.
+        for index in range(3):
+            with pytest.raises(KeyUnavailable, match="Aliyun KMS request unavailable"):
+                push_fixture_input(store, "target", item(f"late-{index}"))
+            assert len(attempts) == index + 1
+            assert root._one("SELECT (SELECT count(*) FROM sk_content),(SELECT count(*) FROM sk_inbox)") == counts
+            assert root.verify_ledger("target") == head
+            digest, cutoff = attempts[-1]
+            if first_trickle_chunks.get(digest, cutoff) < cutoff:
+                break
+        else:
+            pytest.fail("No real HTTPS signature response began trickling before its deadline")
+
+    attempted = {digest for digest, _ in attempts}
+    assert len(attempted) == len(attempts)
+    calls = emulator.calls[2:]
+    received = tuple(trickle_requests)
+    assert len(received) == len(set(received)) and set(received) <= attempted
+    assert all(action == "AsymmetricSign" for action, *_ in calls)
+    processed = [request["Digest"] for _, request, *_ in calls]
+    assert len(processed) == len(set(processed)) and digest in processed and set(processed) <= set(received)
 
 
 def test_sdk_signature_timeout_does_not_commit_ordinary_admission(tmp_path, sdk_fixture):
-    config, _, attempted, stall = sdk_fixture
+    config, emulator, attempted, stall = sdk_fixture
     with SQLiteStore.standalone(str(tmp_path / "sessions.sqlite3")) as root:
         root.install_schema()
         signer = aliyun_kms_ledger_signer(config, key_id=_KEY.cmk_id, key_version_id=_KEY.version_id, timeout_ms=400)
@@ -435,4 +472,5 @@ def test_sdk_signature_timeout_does_not_commit_ordinary_admission(tmp_path, sdk_
             push_fixture_input(store, "target", item("failed"))
         assert root._one("SELECT (SELECT count(*) FROM sk_content),(SELECT count(*) FROM sk_inbox)") == counts
         assert attempted == ["GetPublicKey", "AsymmetricSign", "AsymmetricSign"]
+        assert [action for action, *_ in emulator.calls] == ["GetPublicKey", "AsymmetricSign"]
         assert root.verify_ledger("target")[0] == 1
