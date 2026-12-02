@@ -153,7 +153,8 @@ inputs, unacknowledged consumers and in-progress fork sources. A child can
 become eligible once the parent has an authenticated delivery receipt and its
 own result links and the child's delivery cursor acknowledges the committed
 prefix. That child can be forgotten independently while its parent still has
-work. A later deletion of the parent preserves any completed child tombstone.
+work, provided the parent has no unexpired execution lease. A later deletion
+of the parent preserves any completed child tombstone.
 App Server event reads alone do not acknowledge durable consumer cursors.
 
 Automatic retention supports object-backed sessions with a registered

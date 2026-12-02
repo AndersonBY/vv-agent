@@ -1712,10 +1712,20 @@ class SessionDeletionStore:
         objects: _PostgresObjectContent | _SQLiteObjectContent | None,
         deadline_ns: int,
     ) -> dict[str, ForgetTombstone]:
-        if scope[-1].deletion_state != "live" or not try_retention_fork_fences(
+        root = scope[-1]
+        if root.deletion_state != "live" or not try_retention_fork_fences(
             scoped, retention.session_ids, retention.database_id, fences
         ):
             raise _RetentionSkipped
+        if root.parent_session_id is not None:
+            lock = scoped.lock_clause + " SKIP LOCKED" if scoped.lock_clause else ""
+            # The parent driver may read the live child twice under its own execution lease.
+            if scoped._rows(
+                "SELECT 1 FROM sk_session WHERE tenant_id=%s AND session_id=%s AND deletion_state='live' "
+                f"AND (lease_owner IS NULL OR lease_until_ms<=({scoped.clock_sql})){lock}",
+                (scoped.tenant_id, root.parent_session_id),
+            ) != [(1,)]:
+                raise _RetentionSkipped
         preserved = {}
         members_by_id = {entry.session_id: entry for entry in scope}
         for entry in scope:
