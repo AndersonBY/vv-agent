@@ -12,7 +12,7 @@ from os import getpid
 from time import monotonic_ns
 from typing import TYPE_CHECKING, Any, Literal, LiteralString
 
-from vv_agent.kernel._allocation_journal import _require_id
+from vv_agent.kernel._allocation_journal import Allocation, KeyIntent, _require_id
 from vv_agent.kernel._canonical_json import canonical_json_bytes, canonical_json_sha256
 from vv_agent.kernel._content import (
     ContentCleanupUnavailable,
@@ -24,9 +24,15 @@ from vv_agent.kernel._content import (
     WrappedDataKey,
     _ExactKeyIntent,
 )
-from vv_agent.kernel._content_sql import _content_columns_prefixed, _content_from_row, _decrypt_verified_content, _key_from_row
+from vv_agent.kernel._content_sql import (
+    _EXTERNAL_COMMIT_RESERVE_NS,
+    _content_columns_prefixed,
+    _content_from_row,
+    _decrypt_verified_content,
+    _key_from_row,
+)
 from vv_agent.kernel._content_store import ContentState, SessionKeyState
-from vv_agent.kernel._external_content import _child_admission_id, _PostgresObjectContent
+from vv_agent.kernel._external_content import _child_admission_id, _PostgresObjectContent, _PostgresRollbackAttempt
 from vv_agent.kernel._postgres import CLOCK as CLOCK
 from vv_agent.kernel._postgres import DDL as DDL
 from vv_agent.kernel._postgres import (
@@ -43,7 +49,7 @@ from vv_agent.kernel._sql import LedgerIntegrityError, _level
 from vv_agent.kernel._state import _child_admission_plan_id
 
 from ._postgres_allocation_journal import PostgresAllocationJournal, _restore_journal_snapshot
-from ._restore_generation import _RestoreEvidence, _RestoreManifest
+from ._restore_generation import _RestoreEvidence, _RestoreManifest, _RestorePublicationSettlement
 from ._s3_allocation_policy import _S3AllocationPolicy
 from ._s3_transport import _S3Transport
 from ._sqlite_allocation_issuer import _erasure_id, _SQLiteAllocationIssuer
@@ -578,6 +584,7 @@ class PostgresStore(CorePostgresStore, SQLStore):
         reserve_subtree_retirement: Callable[[str, str, str], Callable[[], None]] | None = None
         reserve_orphan_cleanup: Callable[[bytes, bool], Callable[[], None] | None] | None = None
         pending_key_retirement: Callable[[], tuple[str, str] | None] | None = None
+        recover_rollback = None
         if restore_generation is not None:
             register, active = restore_generation
             scope = (journal.identity.database_id, journal.tenant_id)
@@ -614,6 +621,11 @@ class PostgresStore(CorePostgresStore, SQLStore):
                     def reserve_orphan_cleanup(allocation_id: bytes, resume_only: bool) -> Callable[[], None] | None:
                         return register._reserve_orphan_cleanup(active, allocation_id, resume_only=resume_only)
 
+                    def recover_rollback(
+                        store: CorePostgresStore, attempt: _PostgresRollbackAttempt, xid: str, settle: Callable[[], None]
+                    ) -> None:
+                        self._recover_s3_publication_rollback(store, activation, key_provider, attempt, xid, settle)
+
         def check_activation(store: CorePostgresStore, provider: KeyProvider) -> None:
             # A provider snapshot preserves the instance ID.
             if provider is not key_provider:
@@ -629,7 +641,7 @@ class PostgresStore(CorePostgresStore, SQLStore):
             if check_host_fence is not None:
                 check_host_fence()
 
-        return _PostgresObjectContent(
+        activation = _PostgresObjectContent(
             journal,
             storage,
             provider_id,
@@ -642,7 +654,152 @@ class PostgresStore(CorePostgresStore, SQLStore):
             reserve_orphan_cleanup=reserve_orphan_cleanup,
             pending_key_retirement=pending_key_retirement,
             reserve_subtree_retirement=reserve_subtree_retirement,
+            recover_rollback=recover_rollback,
         )
+        return activation
+
+    @staticmethod
+    def _recover_s3_publication_rollback(
+        store: CorePostgresStore,
+        objects: _PostgresObjectContent,
+        provider: LocalKeyProvider,
+        attempt: _PostgresRollbackAttempt,
+        xid: str,
+        settlement: Callable[[], None],
+    ) -> None:
+        adapter = objects.objects
+        journal = objects.journal._key_retirement_journal
+        if (
+            not isinstance(settlement, _RestorePublicationSettlement)
+            or settlement.operation_id != canonical_json_bytes(attempt.operation).decode("utf-8")
+            or not isinstance(adapter, S3CiphertextStore)
+            or not isinstance(journal, PostgresAllocationJournal)
+            or (issuer := adapter._issuer) is None
+        ):
+            raise ContentCleanupUnavailable("PostgreSQL rollback lacks its exact publication authority")
+
+        tenant_id = objects.journal.tenant_id
+        kind, parent_id, *_ = attempt.operation
+        root_create = kind == "session/create"
+        clock = objects.clock_ns
+        deadline_ns = clock() + 15_000_000_000
+        cutoff_ns = deadline_ns - _EXTERNAL_COMMIT_RESERVE_NS
+
+        def check_activation() -> None:
+            objects.check_activation(store, provider)
+            settlement.require_pending()
+
+        with store._object_publication_atomic(
+            objects.journal,
+            content_digest=objects._binding_digest(),
+            deadline_ns=deadline_ns,
+            clock_ns=clock,
+            check_activation=check_activation,
+        ) as (tx, check_publication):
+            if store._one("SELECT pg_catalog.pg_xact_status(%s::xid8)", (xid,)) != ("aborted",):
+                raise ContentCleanupUnavailable("PostgreSQL publication rollback was not confirmed")
+
+            def check_fence() -> None:
+                check_publication()
+                check_activation()
+                tx._check_external_budget(cutoff_ns, clock)
+
+            keys: list[KeyIntent] = []
+            allocations: list[Allocation] = []
+            for intent in attempt.keys:
+                if (
+                    intent.tenant_id != tenant_id
+                    or intent.provider_instance_id != objects.provider_instance_id
+                    or not intent.key_id.startswith(objects._key_prefix())
+                    or intent.admission_root_id != parent_id
+                    or (
+                        (intent.session_id, intent.admission_id) != (parent_id, "session/create")
+                        if root_create
+                        else intent.session_id == parent_id or not intent.admission_id.startswith("session/child-admission/")
+                    )
+                    or store._rows(
+                        "SELECT 1 FROM sk_session WHERE tenant_id=%s AND session_id=%s "
+                        "UNION ALL SELECT 1 FROM sk_session_key WHERE tenant_id=%s AND (session_id=%s OR key_id=%s) "
+                        "UNION ALL SELECT 1 FROM sk_content WHERE tenant_id=%s AND (session_id=%s OR key_id=%s)",
+                        (
+                            tenant_id,
+                            intent.session_id,
+                            tenant_id,
+                            intent.session_id,
+                            intent.key_id,
+                            tenant_id,
+                            intent.session_id,
+                            intent.key_id,
+                        ),
+                    )
+                ):
+                    raise ContentCleanupUnavailable("PostgreSQL rollback key has a mismatched owner or primary reference")
+                key = journal.get_key_intent(intent.provider_instance_id, intent.key_id)
+                if key is None or key.intent != intent or key.state != "allocating":
+                    raise ContentCleanupUnavailable("PostgreSQL rollback key intent changed")
+                keys.append(key)
+
+            by_key = {key.intent.key_id: key for key in keys}
+            for owner, locator in attempt.puts:
+                key = by_key.get(owner.key_id)
+                if (
+                    owner.tenant_id != tenant_id
+                    or owner.provider_instance_id != objects.provider_instance_id
+                    or (owner != objects._owner(key.intent, owner.content_id) if key else owner.session_id != parent_id)
+                    or len(locator) != 33
+                    or not locator.startswith(_LOCATOR_VERSION)
+                    or store._rows(
+                        "SELECT 1 FROM sk_content WHERE tenant_id=%s AND object_locator=%s LIMIT 1", (tenant_id, locator)
+                    )
+                ):
+                    raise ContentCleanupUnavailable("PostgreSQL rollback ciphertext has a mismatched owner or primary reference")
+                allocation = journal.get(locator[1:])
+                if allocation is None or allocation.owner != owner or not allocation.put_confirmed:
+                    raise ContentCleanupUnavailable("PostgreSQL rollback lacks a confirmed exact PUT")
+                allocations.append(allocation)
+            for key in keys:
+                if set(journal.exact_key_allocations(key)) != {
+                    row for row in allocations if row.owner is not None and row.owner.key_id == key.intent.key_id
+                }:
+                    raise ContentCleanupUnavailable("PostgreSQL rollback key has unattributed ciphertext")
+
+            def transport_deadline() -> int:
+                return adapter._transport_deadline(cutoff_ns, clock)
+
+            with provider._try_exact_key_state():
+                for key in keys:
+                    if provider._verify_exact_retirement(key.intent, require_owned=True) is not None:
+                        raise ContentCleanupUnavailable("PostgreSQL rollback key owner is already retired")
+            for allocation in allocations:
+                check_fence()
+                absent = issuer.require_retired_allocation(allocation, deadline_ns=transport_deadline())
+                if allocation.state != "bound" or allocation.delete_confirmed or absent:
+                    raise ContentCleanupUnavailable("PostgreSQL rollback ciphertext retirement has changed")
+            if allocations:
+                adapter._require_unversioned(transport_deadline())
+            for allocation in allocations:
+                check_fence()
+                claim = journal.claim_bound(allocation)
+                if claim is None:
+                    raise ContentCleanupUnavailable("PostgreSQL rollback lost its exact ciphertext claim")
+                adapter._require_cleanup_claim(claim, check_fence)
+                issuer.erase_retired_object(claim.allocation_id, deadline_ns=transport_deadline())
+                check_fence()
+                confirmed = journal.confirm_bound_delete(claim)
+                if not journal.finish_reap(confirmed, remote_terminal=True):
+                    raise ContentCleanupUnavailable("PostgreSQL rollback ciphertext release was unconfirmed")
+                check_fence()
+                issuer.release_erased_allocation(claim.allocation_id)
+            for key in keys:
+                with provider._try_exact_key_state():
+                    retired = objects._retire(provider, key, journal=journal, check_fence=check_fence)
+                    if provider._verify_exact_retirement(key.intent, require_owned=True) != retired.evidence_id:
+                        raise ContentCleanupUnavailable("PostgreSQL rollback key retirement was unconfirmed")
+                check_fence()
+                if not journal.finish_key_intent(retired):
+                    raise ContentCleanupUnavailable("PostgreSQL rollback key release was unconfirmed")
+        check_activation()
+        settlement()
 
     def _s3_reopen_source_id(self) -> str:
         from psycopg import Error

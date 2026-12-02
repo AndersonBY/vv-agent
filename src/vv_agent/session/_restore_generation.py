@@ -74,6 +74,16 @@ class _RestoreActivation:
         return self.generation, self.target_id, self.nonce
 
 
+@dataclass(frozen=True, slots=True)
+class _RestorePublicationSettlement:
+    operation_id: str
+    require_pending: Callable[[], None]
+    settle: Callable[[], None]
+
+    def __call__(self) -> None:
+        self.settle()
+
+
 def _identity(value: str) -> str:
     if not isinstance(value, str) or not value or value != value.strip() or "\x00" in value:
         raise ValueError("restore identity must be nonempty and canonical")
@@ -292,18 +302,29 @@ class _RestoreGenerationRegister:
 
         return self._publication_settlement(active, operation_id, nonce)
 
-    def _publication_settlement(self, active: _RestoreActivation, operation_id: str, nonce: str) -> Callable[[], None]:
+    def _publication_settlement(self, active: _RestoreActivation, operation_id: str, nonce: str) -> _RestorePublicationSettlement:
+        binding = (*active._binding(), operation_id, nonce)
+
+        def require_pending() -> None:
+            with self._transaction() as db:
+                if db.execute(
+                    "SELECT 1 FROM restore_generation WHERE phase='active' AND generation=? AND target_id=? "
+                    "AND nonce=? AND pending=? AND pending_nonce=?",
+                    binding,
+                ).fetchone() != (1,):
+                    raise ContentUnavailable("restore publication reservation is no longer current")
+
         def settle() -> None:
             with self._transaction() as db:
                 settled = db.execute(
                     "UPDATE restore_generation SET pending=NULL,pending_nonce=NULL WHERE phase='active' AND generation=? "
                     "AND target_id=? AND nonce=? AND pending=? AND pending_nonce=?",
-                    (*active._binding(), operation_id, nonce),
+                    binding,
                 )
                 if settled.rowcount != 1:
                     raise ContentUnavailable("restore publication settlement could not be confirmed")
 
-        return settle
+        return _RestorePublicationSettlement(operation_id, require_pending, settle)
 
     def drain(self, active: _RestoreActivation) -> _SealTicket:
         """Stop new publication before collecting evidence for another manifest."""

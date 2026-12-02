@@ -1024,6 +1024,7 @@ class PostgresStore(SQLStore):
         clock_ns: Callable[[], int],
         check_activation: Callable[[], None],
         reserve_publication: Callable[[], Callable[[], None]] | None = None,
+        recover_rollback: Callable[[str, Callable[[], None]], None] | None = None,
     ) -> Iterator[tuple[SQLSessionTx, Callable[[], None]]]:
         """Own the isolated root producer's transaction and tenant advisory fence."""
         from psycopg.pq import TransactionStatus
@@ -1032,13 +1033,14 @@ class PostgresStore(SQLStore):
             raise KeyUnavailable("external persistence deadline expired")
         if not self._connection_lock.acquire(blocking=False):
             raise Conflict("object publication connection is busy")
+        settle = None
+        failed_xid = None
         try:
             if self._transaction_in_progress():
                 raise ContentUnavailable("object publication requires a store-owned outer PostgreSQL transaction")
             tenant_id = self.credential_tenant_id
             if tenant_id is None or tenant_id != journal.tenant_id or self.tenant_id != tenant_id:
                 raise ContentUnavailable("object publication requires the authenticated journal tenant")
-            settle = None
             commit_ready = False
             with self._transaction() as owns_commit:
                 if not owns_commit:
@@ -1083,18 +1085,30 @@ class PostgresStore(SQLStore):
                     deadline_ns, clock_ns, before_external_call=reserve_if_needed if reserve_publication is not None else None
                 )
                 check_fence()
-                yield tx, check_fence
-                check_activation()
-                check_fence()
-                tx._finalize_lease_fence()
-                # SQL-only work still needs the generation fence through COMMIT.
-                reserve_if_needed()
+                try:
+                    yield tx, check_fence
+                    check_activation()
+                    check_fence()
+                    tx._finalize_lease_fence()
+                    # SQL-only work still needs the generation fence through COMMIT.
+                    reserve_if_needed()
+                except Exception:
+                    if recover_rollback is not None:
+                        failed_xid = str(tx.transaction_id)
+                    raise
                 commit_ready = True
             if reserve_publication is not None:
                 # psycopg may consume its explicit Rollback marker at the transaction boundary.
                 if settle is None or not commit_ready or self.connection.info.transaction_status != TransactionStatus.IDLE:
                     raise ContentUnavailable("restore publication outer commit could not be confirmed")
                 settle()
+        except Exception as exc:
+            if recover_rollback is not None and settle is not None and failed_xid is not None:
+                try:
+                    recover_rollback(failed_xid, settle)
+                except Exception as recovery:
+                    exc.add_note(f"PostgreSQL object rollback recovery was unconfirmed ({type(recovery).__name__})")
+            raise
         finally:
             self._connection_lock.release()
 

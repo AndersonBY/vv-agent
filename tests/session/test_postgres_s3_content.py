@@ -934,17 +934,18 @@ def test_postgres_s3_child_admission_requires_a_registered_retirement_scope(obje
 
 
 @pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
-@pytest.mark.parametrize("cut", ["second_child_put", "after_parent_append"])
+@pytest.mark.parametrize("cut", ["second_child_put", "after_parent_append", "changed_reservation", "cleanup_ack_lost"])
 def test_postgres_s3_child_batch_preserves_atomicity_on_publication_failure(
     object_primary, publication_authority, cut, monkeypatch
 ):
     from psycopg import sql
 
-    owner, dsn, _, provider, objects, upload, _, _ = object_primary
+    owner, dsn, _, provider, objects, upload, inspector, bucket = object_primary
     assert objects.supports_child_turns
     child_ids = ("batch/one", "batch/two")
     journal = objects.journal._key_retirement_journal
     called, reached_cut = [], Event()
+    staged_keys, staged_allocations, xids, lost_deletes = [], [], [], []
     prefix = objects.objects._key(b"\0" * 32).removesuffix("0" * 64)
     owner._rows("CREATE TABLE host_child (session_id text PRIMARY KEY)")
 
@@ -982,6 +983,14 @@ def test_postgres_s3_child_batch_preserves_atomicity_on_publication_failure(
         if session_id == "root" and any(record.kind == "op_parked" for record in records):
             assert tx.store._rows("SELECT session_id FROM host_child ORDER BY session_id") == [(sid,) for sid in child_ids]
             assert set(tx.store.list_sessions()) == {"root", *child_ids}
+            staged_keys.extend(key for key in journal.scoped_key_intents(TENANT, child_ids))
+            staged_allocations.extend(journal.scoped_allocations(TENANT, child_ids))
+            xids.append(tx.transaction_id)
+            assert {key.intent.session_id for key in staged_keys} == set(child_ids)
+            assert {row.owner.session_id for row in staged_allocations} == set(child_ids)
+            if cut == "changed_reservation":
+                with closing(sqlite3.connect(publication_authority["path"])) as register, register:
+                    register.execute("UPDATE restore_generation SET pending_nonce=lower(hex(randomblob(32)))")
             reached_cut.set()
             raise RuntimeError("cut after parent child-admission append")
         return result
@@ -990,6 +999,19 @@ def test_postgres_s3_child_batch_preserves_atomicity_on_publication_failure(
         monkeypatch.setattr(upload, "execute", lose_second_put)
     else:
         monkeypatch.setattr(SQLSessionTx, "append", after_parent_append)
+    if cut == "cleanup_ack_lost":
+        policy = publication_authority["policy"]
+        execute_policy = policy.execute
+
+        def lose_delete_reply(request, **kwargs):
+            reply = execute_policy(request, **kwargs)
+            if request.operation == "delete_object":
+                assert reply.status == 204
+                lost_deletes.append(request.key)
+                raise _S3TransportTimeout(may_have_dispatched=True)
+            return reply
+
+        monkeypatch.setattr(policy, "execute", lose_delete_reply)
     with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
         owner.connection.execute(
             sql.SQL("GRANT SELECT, INSERT ON host_child TO {}").format(sql.Identifier(store.connection.info.user))
@@ -1007,16 +1029,33 @@ def test_postgres_s3_child_batch_preserves_atomicity_on_publication_failure(
             assert not any(record.record.kind == "op_parked" for record in store.read("root").records)
             (expected_head,) = called
             assert store.verify_ledger("root")[0] == expected_head
-            _, lease_epoch, _ = store.lease_status("root")
-            assert json.loads(_pending_publication(publication_authority["path"])) == [
-                "session/append",
-                "root",
-                str(lease_epoch),
-                str(expected_head),
-            ]
+            pending = _pending_publication(publication_authority["path"])
             allocations = journal.scoped_allocations(TENANT, ("root",))
-            assert {entry.owner.session_id for entry in allocations if entry.owner is not None} >= set(child_ids)
-            assert any(not entry.put_confirmed for entry in allocations) == (cut == "second_child_put")
+            for xid in xids:
+                assert store._one("SELECT pg_catalog.pg_xact_status(%s::xid8)", (xid,)) == ("aborted",)
+            if cut == "after_parent_append":
+                assert pending is None
+                assert not journal.scoped_key_intents(TENANT, child_ids)
+                assert all(provider._verify_exact_retirement(key.intent, require_owned=True) for key in staged_keys)
+                stored = {entry["Key"] for entry in inspector.list_objects_v2(Bucket=bucket)["Contents"]}
+                assert {entry.owner.session_id for entry in allocations} == {"root"}
+                assert stored == {objects.objects._key(entry.allocation_id) for entry in allocations}
+                assert not stored.intersection(objects.objects._key(entry.allocation_id) for entry in staged_allocations)
+                actor = Principal.from_dict(store.read("root", limit=1).records[0].record.payload["principal"])
+                deletion = SessionDeletionStore(store, PostgresContentStore(store, provider))
+                assert deletion.purge_session(TENANT, "root", actor=actor).session_ids == ("root",)
+                assert _pending_publication(publication_authority["path"]) is None
+            else:
+                _, lease_epoch, _ = store.lease_status("root")
+                assert json.loads(pending) == ["session/append", "root", str(lease_epoch), str(expected_head)]
+                assert {entry.owner.session_id for entry in allocations if entry.owner is not None} >= set(child_ids)
+                assert any(not entry.put_confirmed for entry in allocations) == (cut == "second_child_put")
+                assert all(provider._verify_exact_retirement(key.intent) is None for key in staged_keys)
+                if cut == "cleanup_ack_lost":
+                    (lost_key,) = lost_deletes
+                    entry = journal.get(bytes.fromhex(lost_key.removeprefix(prefix)))
+                    assert entry.state == "reaping" and entry.put_confirmed and not entry.delete_confirmed
+                    assert lost_key not in {row["Key"] for row in inspector.list_objects_v2(Bucket=bucket)["Contents"]}
 
 
 @pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
@@ -2871,3 +2910,40 @@ def test_postgres_s3_witnessed_root_rollback_keeps_intent_for_separate_cleanup(o
             driver.create(admission[1], "/retry")
     assert journal.key_intents_for_admission(*admission) == (intent,)
     assert inspector.list_objects_v2(Bucket=bucket).get("Contents", []) == before
+
+
+@pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
+def test_registered_postgres_s3_witnessed_root_rollback_releases_only_failed_creation(
+    object_primary, publication_authority, monkeypatch
+):
+    _, dsn, _, provider, objects, _, inspector, bucket = object_primary
+    journal = objects.journal._key_retirement_journal
+    staged = []
+    link = SessionContentWriter.link_record
+
+    def fail_after_link(*args, **kwargs):
+        link(*args, **kwargs)
+        assert store._rows("SELECT 1 FROM sk_content_link WHERE session_id='failed-root'")
+        staged.extend(journal.scoped_key_intents(TENANT, ("failed-root",)))
+        raise ValueError("root creation interrupted")
+
+    with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
+        store.configure_input_admission(Ed25519LedgerSigner("fixture", Ed25519PrivateKey.generate()))
+        with closing(SessionDriver(store=store)) as driver:
+            driver.create("kept-root", "/kept")
+            retained = inspector.list_objects_v2(Bucket=bucket)["Contents"]
+            with monkeypatch.context() as cut:
+                cut.setattr(SessionContentWriter, "link_record", fail_after_link)
+                with pytest.raises(ValueError, match="root creation interrupted"):
+                    driver.create("failed-root", "/interrupted")
+
+            (intent,) = staged
+            assert provider._verify_exact_retirement(intent.intent, require_owned=True)
+            assert not journal.scoped_key_intents(TENANT, ("failed-root",))
+            assert not journal.scoped_allocations(TENANT, ("failed-root",))
+            assert store.list_sessions() == ("kept-root",)
+            assert inspector.list_objects_v2(Bucket=bucket)["Contents"] == retained
+            assert _pending_publication(publication_authority["path"]) is None
+            driver.create("failed-root", "/retry")
+            (replacement,) = journal.scoped_key_intents(TENANT, ("failed-root",))
+            assert replacement.intent.key_id != intent.intent.key_id

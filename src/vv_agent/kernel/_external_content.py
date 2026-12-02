@@ -6,6 +6,7 @@ import secrets
 from _thread import LockType, allocate_lock
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from hashlib import sha256
 from typing import TYPE_CHECKING, Protocol, cast
@@ -211,6 +212,9 @@ class _ObjectContent[JournalT: _ContentJournal]:
             admission_id,
         )
         pin_until_ms = self.pin()
+        attempt = self._rollback_attempt.get() if isinstance(self, _PostgresObjectContent) else None
+        if attempt is not None:
+            attempt.incomplete += 1
         with _journal_key_access():
             reservation = self.journal.reserve_key_intent(intent, pin_until_ms=pin_until_ms)
         check_fence()
@@ -223,6 +227,9 @@ class _ObjectContent[JournalT: _ContentJournal]:
         check_fence()
         if wrapped.key_id != intent.key_id:
             raise ContentBindingMismatch("external content provider returned a different exact key")
+        if attempt is not None:
+            attempt.keys.append(intent)
+            attempt.incomplete -= 1
         return wrapped
 
     def pin(self) -> int:
@@ -249,9 +256,16 @@ class _ObjectContent[JournalT: _ContentJournal]:
         owner = self._owner(key, content_id)
         pin_until_ms = self.pin()
         check_fence()
-        return self.objects.put(
+        attempt = self._rollback_attempt.get() if isinstance(self, _PostgresObjectContent) else None
+        if attempt is not None:
+            attempt.incomplete += 1
+        locator = self.objects.put(
             owner, ciphertext, pin_until_ms=pin_until_ms, check_fence=check_fence, deadline_ns=deadline_ns, clock_ns=clock_ns
         )
+        if attempt is not None:
+            attempt.puts.append((owner, locator))
+            attempt.incomplete -= 1
+        return locator
 
     def get(
         self,
@@ -329,6 +343,16 @@ class _ObjectContent[JournalT: _ContentJournal]:
         return retired
 
 
+@dataclass(slots=True)
+class _PostgresRollbackAttempt:
+    """Receipts from the current producer only, valid during its outer rollback."""
+
+    operation: tuple[str, ...]
+    keys: list[_ExactKeyIntent] = field(default_factory=list)
+    puts: list[tuple[AllocationOwner, bytes]] = field(default_factory=list)
+    incomplete: int = 0
+
+
 @dataclass(frozen=True, slots=True)
 class _PostgresObjectContent(_ObjectContent[_PostgresContentJournal]):
     check_activation: Callable[[PostgresStore, KeyProvider], None]
@@ -341,6 +365,10 @@ class _PostgresObjectContent(_ObjectContent[_PostgresContentJournal]):
     pending_key_retirement: Callable[[], tuple[str, str] | None] | None = None
     _publication_lock: LockType = field(default_factory=allocate_lock, repr=False, compare=False)
     reserve_subtree_retirement: Callable[[str, str, str], Callable[[], None]] | None = None
+    recover_rollback: Callable[[PostgresStore, _PostgresRollbackAttempt, str, Callable[[], None]], None] | None = None
+    _rollback_attempt: ContextVar[_PostgresRollbackAttempt | None] = field(
+        default_factory=lambda: ContextVar("postgres_publication_rollback", default=None), repr=False, compare=False
+    )
 
     @property
     def supports_child_turns(self) -> bool:

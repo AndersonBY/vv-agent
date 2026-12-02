@@ -52,7 +52,13 @@ from ._content_publication import (
 from ._content_reader import _LinkValidatedContentStore, _OwnerBoundContentStore
 from ._content_sql import _EXTERNAL_COMMIT_RESERVE_NS, CoreSQLContentStore, _ContentWriteMemo
 from ._content_store import ContentCipher, DurableContentStore
-from ._external_content import _child_admission_id, _ObjectCallBudget, _PostgresObjectContent, _SQLiteObjectContent
+from ._external_content import (
+    _child_admission_id,
+    _ObjectCallBudget,
+    _PostgresObjectContent,
+    _PostgresRollbackAttempt,
+    _SQLiteObjectContent,
+)
 from ._postgres import CorePostgresContentStore, PostgresStore, _ObjectPublicationBusy
 from ._records import Record, SessionSpec
 from ._sql import SQLSessionTx, _TenantSQLStore
@@ -1230,6 +1236,7 @@ class _ContentSessionStoreAdapter:
         read_session_id: str | None = None,
         wait_for_publication: bool = False,
         duration_ns: int = 5_000_000_000,
+        child_admission: bool = False,
     ) -> Iterator[SessionTx]:
         root = self._root
         objects = self._binding._object_content
@@ -1245,6 +1252,7 @@ class _ContentSessionStoreAdapter:
             duration_ns = min(duration_ns, lease_deadline_ns - lease_clock_ns())
         reserve = objects.reserve_publication
         reserve_publication = None
+        recover_rollback = None
         if reserve is not None:
             if operation is None:
                 raise ContentRuntimeUnavailable("restore publication requires a root operation identity")
@@ -1260,6 +1268,16 @@ class _ContentSessionStoreAdapter:
             if not objects._publication_lock.acquire(timeout=wait_seconds):
                 raise _ObjectPublicationBusy("object publication is busy for this tenant")
             publication.callback(objects._publication_lock.release)
+            recover = objects.recover_rollback
+            if recover is not None and operation is not None and (child_admission or operation[:1] == ("session/create",)):
+                attempt = _PostgresRollbackAttempt(operation)
+                token = objects._rollback_attempt.set(attempt)
+                publication.callback(objects._rollback_attempt.reset, token)
+
+                def recover_rollback(xid: str, settle: Callable[[], None]) -> None:
+                    if attempt.keys and not attempt.incomplete:
+                        recover(root, attempt, xid, settle)
+
             tx, fence = publication.enter_context(
                 root._object_publication_atomic(
                     objects.journal,
@@ -1268,6 +1286,7 @@ class _ContentSessionStoreAdapter:
                     clock_ns=clock_ns,
                     check_activation=lambda: objects.check_activation(root, self._binding.key_provider),
                     reserve_publication=reserve_publication,
+                    recover_rollback=recover_rollback,
                 )
             )
             adapter = _ContentSessionTxAdapter(tx, self._binding, check_publication=fence)
@@ -1305,6 +1324,7 @@ class _ContentSessionStoreAdapter:
                 wait_for_publication=True,
                 # One atomic child batch stages several individually bounded uploads.
                 duration_ns=15_000_000_000 if child_admission and _supports_postgres_child_turns(self) else 5_000_000_000,
+                child_admission=child_admission,
             ) as tx:
                 self._require_object_execution_session(sid)
                 row = root._lock(sid)

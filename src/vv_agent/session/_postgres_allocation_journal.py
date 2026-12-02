@@ -741,16 +741,15 @@ class PostgresAllocationJournal:
                 )
             )
 
-    def exact_key_allocations_exist(self, expected: KeyIntent) -> bool:
-        """Return whether one exact key still owns any journal allocation."""
+    def exact_key_allocations(self, expected: KeyIntent) -> tuple[Allocation, ...]:
         if expected.journal_id != self._identity.journal_id or self._role != JournalRole("cleanup", expected.intent.tenant_id):
             raise ContentCleanupUnavailable("exact key allocation lookup requires the tenant cleanup role")
         with self._transaction() as connection:
-            return bool(
+            return self._allocations(
                 _query_rows(
                     connection,
-                    f"SELECT 1 FROM {_TABLE} WHERE provider_instance_id=%s AND key_id=%s LIMIT 1",
-                    (expected.intent.provider_instance_id, expected.intent.key_id),
+                    f"SELECT {_COLUMNS} FROM {_TABLE} WHERE tenant_id=%s AND provider_instance_id=%s AND key_id=%s",
+                    (expected.intent.tenant_id, expected.intent.provider_instance_id, expected.intent.key_id),
                 )
             )
 
