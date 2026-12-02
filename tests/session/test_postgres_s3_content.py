@@ -1022,8 +1022,11 @@ def test_signed_postgres_s3_native_child_delivery_reencrypts_the_result(
                         store, dsn, provider, objects, deletion, signer, actor, child_id, publication_authority, monkeypatch
                     )
                 else:
-                    receipts, after = deletion.forget_expired_sessions(
-                        TENANT, retention_days=1, actor=actor, authorize=lambda *_: True
+                    receipts, after = _resume_postgres_retention(
+                        lambda: deletion.forget_expired_sessions(
+                            TENANT, retention_days=1, actor=actor, authorize=lambda *_: True
+                        ),
+                        publication_authority,
                     )
                     assert after is None and [receipt.session_ids for receipt in receipts] == [(child_id, "root")]
                     assert not store._rows("SELECT 1 FROM sk_session_key")
@@ -1070,6 +1073,28 @@ def _age_postgres_retention_tree(driver, store, monkeypatch):
     monkeypatch.setattr(SQLStore, "_now", lambda scoped: now(scoped) + 172_800_000)
 
 
+def _resume_postgres_retention(sweep, publication_authority):
+    policy_transport = publication_authority["policy"]
+    reserved = None
+    for attempt in range(8):
+        try:
+            return sweep()
+        except (KeyUnavailable, ContentUnavailable) as exc:
+            if attempt == 7 or str(exc) not in {
+                "external persistence deadline expired",
+                "external allocation policy request did not confirm success",
+            }:
+                raise
+            pending = _pending_publication(publication_authority["path"])
+            assert pending is not None and json.loads(pending)[:2] == ["session/retire-subtree", "root"]
+            assert reserved is None or pending == reserved
+            reserved = pending
+            # A bounded request can invalidate the host-owned process. Restart outside the primary transaction.
+            policy_transport.close()
+            policy_transport.start()
+    raise AssertionError("retention did not converge across bounded persistence windows")
+
+
 def _exercise_postgres_retention_resume(
     store, dsn, provider, objects, deletion, signer, actor, child_id, publication_authority, monkeypatch
 ):
@@ -1084,19 +1109,8 @@ def _exercise_postgres_retention_resume(
 
     with monkeypatch.context() as patch:
         patch.setattr(issuer, "release_erased_owners", lose_settlement)
-        for attempt in range(8):
-            try:
-                sweep(authorize=lambda *_: True)
-            except (KeyUnavailable, ContentUnavailable) as exc:
-                if str(exc) == "lost subtree retention settlement":
-                    break
-                if attempt == 7 or str(exc) not in {
-                    "external persistence deadline expired",
-                    "external allocation policy request did not confirm success",
-                }:
-                    raise
-            else:
-                pytest.fail("subtree retention did not reach the settlement cut")
+        with pytest.raises(ContentUnavailable, match="lost subtree retention settlement"):
+            _resume_postgres_retention(lambda: sweep(authorize=lambda *_: True), publication_authority)
     pending = _pending_publication(publication_authority["path"])
     assert pending is not None and pending.startswith('["session/retire-subtree","root",')
     tombstones = tuple(store._tombstone(sid) for sid in (child_id, "root"))
@@ -1104,7 +1118,10 @@ def _exercise_postgres_retention_resume(
     with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as retry:
         retry.configure_input_admission(signer)
         resumed = SessionDeletionStore(retry, PostgresContentStore(retry, provider))
-        receipts, after = resumed.forget_expired_sessions(TENANT, retention_days=1, actor=actor, authorize=lambda *_: True)
+        receipts, after = _resume_postgres_retention(
+            lambda: resumed.forget_expired_sessions(TENANT, retention_days=1, actor=actor, authorize=lambda *_: True),
+            publication_authority,
+        )
         assert after is None and [receipt.session_ids for receipt in receipts] == [(child_id, "root")]
         assert tuple(retry._tombstone(sid) for sid in (child_id, "root")) == tombstones
         assert not retry._rows("SELECT 1 FROM sk_session_key")
