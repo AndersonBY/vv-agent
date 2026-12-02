@@ -186,8 +186,10 @@ class SessionHydration:
             except ValueError as exc:
                 raise TypedSchemaFailure(f"{slot} nested content inventory is invalid") from exc
             if selected is HydrationSlot.DEFINITION:
-                value = _parse_definition(value)
-            elif selected is HydrationSlot.PRINCIPAL_ATTRIBUTES:
+                definition = _parse_definition(value)
+                # This decode owns the outer JSON, and only its typed task is retained separately.
+                return _definition_value(definition, detach=False), definition
+            if selected is HydrationSlot.PRINCIPAL_ATTRIBUTES:
                 value = _parse_principal_attributes(value)
         elif selected is None:
             value = self._read_exact_json(
@@ -1274,16 +1276,20 @@ def _projection_value(slot: str, value: Any) -> Any:
     return value
 
 
-def _definition_value(definition: DefinitionContent) -> dict[str, Any]:
-    return {
+def _definition_value(definition: DefinitionContent, *, detach: bool = True) -> dict[str, Any]:
+    projected: dict[str, Any] = {
         "agent_name": definition.agent_name,
-        "memory_settings": copy_json(definition.memory_settings),
+        "memory_settings": definition.memory_settings,
         "child_tools": list(definition.child_tools),
-        "model_binding": copy_json(definition.model_binding),
-        "capabilities": copy_json(definition.capabilities),
+        "model_binding": definition.model_binding,
+        "capabilities": definition.capabilities,
         "task": definition.task.to_dict(),
-        "tools": copy_json(list(definition.tools)),
+        "tools": list(definition.tools),
     }
+    if detach:
+        for field_name in ("memory_settings", "model_binding", "capabilities", "tools"):
+            projected[field_name] = copy_json(projected[field_name])
+    return projected
 
 
 def _nested_content_slots(
