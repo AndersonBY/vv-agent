@@ -1017,7 +1017,7 @@ def test_purge_cascades_child_first_and_retains_only_verifiable_tombstones(
         deletion = SessionDeletionStore(store, adapter, signer=signer)
         actor = _principal(store, "root")
         receipt = deletion.purge_session(TENANT, "root", actor=actor)
-        assert receipt.session_ids == ("grandchild", "child", "root")
+        assert receipt.session_ids == ("child", "grandchild", "root")
         assert receipt.authenticity is DeletionAuthenticity.SIGNED
         tombstones = deletion.verify_tombstones(TENANT, "root")
         assert {item.session_id for item in tombstones} == {"root", "child", "grandchild"}
@@ -1036,7 +1036,7 @@ def test_purge_cascades_child_first_and_retains_only_verifiable_tombstones(
             adapter.get(TENANT, "grandchild", ref)
 
         repeated = deletion.purge_session(TENANT, "root", actor=actor)
-        assert set(repeated.session_ids) == {"root", "child", "grandchild"}
+        assert repeated == receipt
         assert deletion.verify_tombstones(TENANT, "root") == tombstones
         signature = store._one("SELECT signature FROM sk_tombstone WHERE session_id='child'")[0]
         store._rows(

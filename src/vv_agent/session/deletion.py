@@ -1187,7 +1187,8 @@ class SessionDeletionStore:
                 else:
                     self._verify_purge_outcome(scoped, tenant_id, session_id, ids, authority)
                 check_fence()
-        return DeletionReceipt(operation, session_id, ids, authority.authenticity)
+        receipt_ids = tuple(sorted(ids)) if operation == "purge" else ids
+        return DeletionReceipt(operation, session_id, receipt_ids, authority.authenticity)
 
     @staticmethod
     def _postgres_purge_tombstone_ids(scoped: SQLStore, issuer: _SQLiteAllocationIssuer, root: str) -> tuple[str, ...]:
@@ -1818,7 +1819,7 @@ class SessionDeletionStore:
         return DeletionReceipt(
             "purge",
             session_id,
-            completed,
+            tuple(sorted(completed)),
             authority.authenticity,
         )
 

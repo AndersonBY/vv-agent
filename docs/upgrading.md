@@ -130,6 +130,8 @@ retention domains. A SQL row backed by an external object locator requires a
 successful idempotent object cleaner before deletion can complete. Missing
 capability and unknown or failed remote outcomes leave deletion fenced and
 retryable.
+Purge receipts list session IDs in lexicographic order, including when a retry
+reads the retained tombstones after the session rows have been removed.
 
 For automatic retention, the host scheduler calls
 `SessionDeletionStore.forget_expired_sessions` with each enrolled tenant's
