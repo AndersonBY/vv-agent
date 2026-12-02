@@ -814,6 +814,7 @@ class SessionDriver:
         # Local callback completion can lag the durable ACK read by other owners.
         self._trace_cursors: dict[str, int] = {}
         self._errors: dict[str, _SessionFailure] = {}
+        self._event_store_failures: dict[str, tuple[_RuntimeRegistration, _SessionFailure]] = {}
         self._close_callbacks = []
         self._next_session_requirements: SessionRequirements | None = None
         self._worker = LocalWorker(
@@ -1308,15 +1309,7 @@ class SessionDriver:
                 if config.event_store is None and config.stream is None:
                     self._observer_cursors[sid] = head_seq
                 elif self._observer_cursors.get(sid, 0) < head_seq:
-                    runtime = _ProjectionRuntime(
-                        owner=self,
-                        agent=registration.agent,
-                        config=config,
-                        _resolved=registration.resolved,
-                        handler_version=registration.handler_version,
-                        wake=self._wake_session,
-                    )
-                    self._deliver_projected_events(store, sid, runtime)
+                    self._deliver_projected_events(store, sid, registration)
                 processors = trace_processors(config)
                 if not processors:
                     self._trace_cursors.pop(sid, None)
@@ -1342,6 +1335,7 @@ class SessionDriver:
         self._runtimes.pop(sid, None)
         self._observer_cursors.pop(sid, None)
         self._trace_cursors.pop(sid, None)
+        self._event_store_failures.pop(sid, None)
         key = (self.tenant_id, sid)
         if _DRIVERS.get(key) is self:
             _DRIVERS.pop(key, None)
@@ -1442,9 +1436,9 @@ class SessionDriver:
         self,
         store: SessionStore,
         sid: str,
-        runtime: Runtime | _ProjectionRuntime,
+        registration: _RuntimeRegistration,
     ) -> None:
-        observer_config = runtime.config
+        observer_config = registration.config
         with _read_snapshot(store):
             concrete = _tenant_bound_sql_store(store)
             prefix = concrete.projection_prefix(sid) if isinstance(concrete, SQLStore) else None
@@ -1463,18 +1457,13 @@ class SessionDriver:
                 try:
                     self._deliver_observer_event(observer_config, event)
                 except Exception as exc:
-                    retry_attempts, retry_base, retry_cap, retry_jitter = self._lease_retry_policy(None, None)
-                    self._errors[sid] = _SessionFailure(
-                        None,
-                        exc,
-                        1,
-                        store.read(sid, limit=1).head_seq,
-                        True,
-                        retry_attempts,
-                        retry_base,
-                        retry_cap,
-                        retry_jitter,
-                    )
+                    previous = self._event_store_failures.get(sid)
+                    if previous is None or previous[0] is not registration:
+                        retry_attempts, retry_base, retry_cap, retry_jitter = self._lease_retry_policy(None, None)
+                        self._event_store_failures[sid] = (
+                            registration,
+                            _SessionFailure(None, exc, 1, cursor, True, retry_attempts, retry_base, retry_cap, retry_jitter),
+                        )
                     self._notify_session(sid)
                     return
             cursor = next_seq
@@ -1625,6 +1614,13 @@ class SessionDriver:
         selected = min(cap_seconds, max(0.0, jitter(0.0, delay)))
         return max(1, round(selected * 1000))
 
+    def _event_store_failure(self, sid: str) -> _SessionFailure | None:
+        observed = self._event_store_failures.get(sid)
+        if observed is None:
+            return None
+        registration, failure = observed
+        return failure if self._runtimes.get(registration.session_id) is registration else None
+
     def _terminal_failure(
         self,
         sid: str,
@@ -1632,7 +1628,7 @@ class SessionDriver:
         *,
         any_turn: bool = False,
     ) -> _SessionFailure | None:
-        failure = self._errors.get(sid)
+        failure = self._event_store_failure(sid) or self._errors.get(sid)
         if failure is None or not failure.terminal:
             return None
         if not any_turn and failure.turn_id not in {None, turn_id}:
@@ -1649,6 +1645,10 @@ class SessionDriver:
     ) -> _SessionFailure | None:
         """Clear a stale terminal error only after another writer made progress."""
 
+        # Drive progress cannot acknowledge a failed append to the event sink.
+        event_store_failure = self._event_store_failure(sid)
+        if event_store_failure is not None:
+            return event_store_failure
         if failure is None or not failure.terminal or isinstance(failure.error, LedgerIntegrityError):
             return failure
         if store.read(sid, limit=1).head_seq <= failure.progress_head:

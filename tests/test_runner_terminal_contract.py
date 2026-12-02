@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 import pytest
@@ -14,6 +15,7 @@ from vv_agent.guardrails import GuardrailResult
 from vv_agent.llm import ScriptedLLM
 from vv_agent.model import ScriptedModelProvider
 from vv_agent.runtime import CancellationToken
+from vv_agent.session import surfaces
 from vv_agent.tools import build_default_registry
 from vv_agent.types import AgentStatus, CompletionReason, LLMResponse, ToolCall, ToolDirective, ToolExecutionResult
 
@@ -262,6 +264,54 @@ def test_event_store_fail_closed_is_a_normal_runner_error() -> None:
                 event_store_fail_closed=True,
             ),
         )
+
+
+def test_event_store_failure_survives_successful_drive_completion(monkeypatch: pytest.MonkeyPatch) -> None:
+    failure_observed = Event()
+    error = RuntimeError("store down")
+    retained_at_drive_end: list[BaseException | None] = []
+
+    class FailOnceAtTerminal:
+        failed = False
+
+        def append(self, event: RunEvent) -> None:
+            if event.type == "run_completed" and not self.failed:
+                self.failed = True
+                raise error
+
+    sink = FailOnceAtTerminal()
+    deliver = surfaces.SessionDriver._deliver_projected_events
+    drive = surfaces.kernel_module.drive
+    drive_session = surfaces.SessionDriver._drive_worker_session
+
+    def observe(driver, store, sid, registration):
+        deliver(driver, store, sid, registration)
+        failure = driver._terminal_failure(sid, None, any_turn=True)
+        if failure is not None and failure.error is error:
+            failure_observed.set()
+
+    def finish_after_observation(*args, **kwargs):
+        result = drive(*args, **kwargs)
+        assert failure_observed.wait(20), "the observer did not record the terminal append failure"
+        return result
+
+    def capture_drive_end(driver, store, sid, *, lease):
+        drive_session(driver, store, sid, lease=lease)
+        failure = driver._terminal_failure(sid, None, any_turn=True)
+        retained_at_drive_end.append(None if failure is None else failure.error)
+
+    monkeypatch.setattr(surfaces.SessionDriver, "_deliver_projected_events", observe)
+    monkeypatch.setattr(surfaces.kernel_module, "drive", finish_after_observation)
+    monkeypatch.setattr(surfaces.SessionDriver, "_drive_worker_session", capture_drive_end)
+    agent, provider = _agent()
+    with pytest.raises(RuntimeError, match="store down") as raised:
+        Runner.run_sync(
+            agent,
+            "go",
+            run_config=RunConfig(model_provider=provider, event_store=sink, event_store_fail_closed=True),
+        )
+    assert raised.value is error
+    assert retained_at_drive_end == [error]
 
 
 class _FailingStore:
