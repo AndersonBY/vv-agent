@@ -222,6 +222,18 @@ def test_host_subclass_without_super_init_has_unbound_runtime_metadata(pg_databa
         assert host.credential_isolation is False
         assert host.credential_tenant_id is None
         assert host.for_tenant(TENANT_ID).tenant_id == TENANT_ID
+
+        target_view = host._scoped(TENANT_ID)
+        other_view = host._scoped("tenant-b")
+        target_key = (TENANT_ID, "s", 1)
+        other_key = ("tenant-b", "s", 1)
+        target_view._stored_input_body_cache[target_key] = b"target"
+        other_view._stored_input_body_cache[other_key] = b"other"
+
+        host._scoped(TENANT_ID)._evict_deletion_caches(("s",))
+
+        assert target_key not in target_view._stored_input_body_cache
+        assert other_view._stored_input_body_cache[other_key] == b"other"
         assert connection.info.transaction_status == TransactionStatus.IDLE
 
 

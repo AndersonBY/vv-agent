@@ -465,13 +465,13 @@ class SQLStore:
     _all_tenants = False
     _reader_level = 2
     _connection_lock: RLock
+    _tenant_views: WeakSet[SQLStore] | None = None
     _checkpoint_preimages: dict[tuple[str, str, int, str, str, int], bytes] | None = None
 
     def __init__(self, *, fold_factory: Callable[[], Fold]):
         self.fold_factory = fold_factory
         self._read_policy_token = object()
         self._transaction_state = _TransactionState()
-        self._tenant_views: WeakSet[SQLStore] = WeakSet()
         self._commit_parse_cache: dict[tuple[str, str, bytes, bytes], _CommitPayload] = {}
         self._input_item_parse_cache: dict[tuple[str, str, str], InboxItem] = {}
         self._stored_input_body_cache: dict[tuple[str, str, int], bytes] = {}
@@ -581,6 +581,8 @@ class SQLStore:
         scoped._stored_input_body_cache = {}
         scoped._stored_input_digest_cache = {}
         with root._connection_lock:
+            if root._tenant_views is None:
+                root._tenant_views = WeakSet()
             root._tenant_views.add(scoped)
         return scoped
 
@@ -621,7 +623,7 @@ class SQLStore:
         scopes = {(self.tenant_id, session_id) for session_id in session_ids}
         # An outer rollback can require a cache refill, but it never relies on the evicted entries.
         with self._connection_lock:
-            for store in (root, *root._tenant_views):
+            for store in (root, *(root._tenant_views or ())):
                 previous = store._previous_prefix
                 if previous is not None and (previous.tenant_id, previous.session_id) in scopes:
                     store._previous_prefix = None
@@ -631,25 +633,29 @@ class SQLStore:
                 snapshot = store._read_snapshot_prefix
                 if snapshot is not None and (snapshot.tenant_id, snapshot.session_id) in scopes:
                     store._read_snapshot_prefix = None
-                for cache in (store._stored_input_body_cache, store._stored_input_digest_cache):
+                for cache in (
+                    getattr(store, "_stored_input_body_cache", {}),
+                    getattr(store, "_stored_input_digest_cache", {}),
+                    getattr(store, "_commit_parse_cache", {}),
+                ):
                     for key in tuple(cache):
                         if key[:2] in scopes:
                             cache.pop(key, None)
-                for key in tuple(store._commit_parse_cache):
-                    if key[:2] in scopes:
-                        store._commit_parse_cache.pop(key, None)
-            for key in tuple(root._input_item_parse_cache):
+            input_cache = getattr(root, "_input_item_parse_cache", {})
+            for key in tuple(input_cache):
                 if key[:2] in scopes:
-                    root._input_item_parse_cache.pop(key, None)
+                    input_cache.pop(key, None)
             preimages = root._checkpoint_preimages
             if preimages is not None:
                 for key in tuple(preimages):
                     if key[:2] in scopes:
                         preimages.pop(key, None)
-            for proof in tuple(root._canonical_json_macs):
-                if proof[:2] in scopes:
-                    with suppress(ValueError):
-                        root._canonical_json_macs.remove(proof)
+            macs = getattr(root, "_canonical_json_macs", None)
+            if macs is not None:
+                for proof in tuple(macs):
+                    if proof[:2] in scopes:
+                        with suppress(ValueError):
+                            macs.remove(proof)
 
     def _rows(self, query: str, params: tuple[Any, ...] = ()) -> list[tuple[Any, ...]]:
         raise NotImplementedError
@@ -1736,7 +1742,13 @@ class SQLStore:
         body, seq, received, consumed, checksum, key_id, signature, signed_ms = row
         if sha256(body).hexdigest() != checksum:
             raise InputAdmissionProofError(f"stored input digest mismatch at input_seq {seq}")
-        cache = (self._root_store or self)._input_item_parse_cache
+        root = self._root_store or self
+        cache = getattr(root, "_input_item_parse_cache", None)
+        if cache is None:
+            with root._connection_lock:
+                cache = getattr(root, "_input_item_parse_cache", None)
+                if cache is None:
+                    cache = root._input_item_parse_cache = {}
         cache_key = (self.tenant_id, session_id, checksum)
         cached = cache.get(cache_key)
         base = InboxItem.parse(body) if cached is None else cached
