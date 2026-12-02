@@ -18,6 +18,7 @@ from vv_agent.kernel._sql import SQLSessionTx
 from vv_agent.session import _sqlite_allocation_journal
 from vv_agent.session._s3_transport import _S3Request, _S3TransportTimeout
 from vv_agent.session._sqlite_allocation_journal import SQLiteAllocationJournal
+from vv_agent.session.content_store import LocalKeyProvider
 from vv_agent.session.deletion import SESSION_DELETION_TABLES, SessionDeletionStore
 from vv_agent.session.kernel import drive
 from vv_agent.session.records import InboxItem
@@ -130,6 +131,7 @@ def test_registered_rustfs_child_batch_rolls_back_sql_and_keeps_exact_allocation
         binding = content_runtime_binding_for(store)
         assert binding is not None and binding._object_content is not None
         provider = binding.key_provider
+        assert isinstance(provider, LocalKeyProvider)
         adapter = binding._object_content.objects
         assert isinstance(adapter, S3CiphertextStore)
         transport = adapter._transport
@@ -262,6 +264,8 @@ def test_registered_rustfs_child_batch_rolls_back_sql_and_keeps_exact_allocation
         assert all(journal.get(row.allocation_id) == row for row in attempts)
         binding = content_runtime_binding_for(store)
         assert binding is not None
+        provider = binding.key_provider
+        assert isinstance(provider, LocalKeyProvider)
         blocked = child_ids[1]
         key = next(row for row in child_intents if row.intent.session_id == blocked)
         if fault in {"without_witness", "lost_second_put", "before_journal_bind"}:
@@ -275,9 +279,12 @@ def test_registered_rustfs_child_batch_rolls_back_sql_and_keeps_exact_allocation
                 assert store.collect_unbound_s3_reservations(after=cursor) is None
                 assert not journal.scoped_key_intents("default", (child_ids[0],), owned_only=True)
                 assert all(journal.get(marker.allocation_id) == marker for marker in unbound)
-            assert binding.key_provider._verify_exact_retirement(key.intent) is None
+            assert provider._verify_exact_retirement(key.intent) is None
             assert journal.scoped_key_intents("default", (blocked,), owned_only=True) == (key,)
-            assert all(journal.get(row.allocation_id) == row for row in attempts if row.owner.session_id == blocked)
+            for allocation in attempts:
+                assert allocation.owner is not None
+                if allocation.owner.session_id == blocked:
+                    assert journal.get(allocation.allocation_id) == allocation
             if lost_requests:
                 assert binding._object_content is not None
                 adapter = binding._object_content.objects
@@ -294,7 +301,7 @@ def test_registered_rustfs_child_batch_rolls_back_sql_and_keeps_exact_allocation
                 lambda *_args: pytest.fail("a live pin should prevent storage calls"),
             )
             assert store.collect_unbound_s3_reservations() is None
-        assert binding.key_provider._verify_exact_retirement(key.intent) is None
+        assert provider._verify_exact_retirement(key.intent) is None
 
     pin_cutoff = max(row.pin_until_ms for row in [*child_intents, *attempts])
     monkeypatch.setattr(_sqlite_allocation_journal, "_NOW_MS", str(pin_cutoff))
@@ -332,14 +339,16 @@ def test_registered_rustfs_child_batch_rolls_back_sql_and_keeps_exact_allocation
         assert store.read(parent_id).records == parent_prefix
         binding = content_runtime_binding_for(store)
         assert binding is not None and binding._object_content is not None
-        assert all(binding.key_provider._verify_exact_retirement(key.intent) for key in child_intents)
+        provider = binding.key_provider
+        assert isinstance(provider, LocalKeyProvider)
+        assert all(provider._verify_exact_retirement(key.intent) for key in child_intents)
         adapter = binding._object_content.objects
         assert isinstance(adapter, S3CiphertextStore)
         for attempt in attempts:
             request = _S3Request("get_object", bucket, prefix + attempt.allocation_id.hex(), ciphertext_size=1)
             assert adapter._transport.execute(request, deadline_ns=monotonic_ns() + 5_000_000_000).error == "missing"
         actor = Principal.from_dict(parent_prefix[0].record.payload["principal"])
-        deletion = SessionDeletionStore(store, SQLiteContentStore(store, binding.key_provider))
+        deletion = SessionDeletionStore(store, SQLiteContentStore(store, provider))
         assert deletion.forget_session("default", parent_id, actor=actor).session_ids == (parent_id,)
         driver.create(blocked, "/reuse")
         assert store.list_sessions() == (blocked,)
