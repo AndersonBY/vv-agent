@@ -15,7 +15,6 @@ from vv_agent.kernel._content import ContentBindingMismatch
 from vv_agent.kernel._record_codec import RecordError
 from vv_agent.kernel._records import InboxItem
 from vv_agent.kernel._sql import (
-    _INPUT_ITEM_PARSE_CACHE,
     InputAdmissionProofError,
     LedgerIntegrityError,
     SQLStore,
@@ -134,9 +133,10 @@ def test_stored_input_with_proof_in_body_does_not_enter_parse_cache(store, datab
     ).encode()
     checksum = sha256(with_proof).hexdigest()
     store._rows("UPDATE sk_inbox SET body=%s,digest=%s WHERE input_id='first'", (with_proof, checksum))
-    with open_store(database) as reader, pytest.raises(InputAdmissionProofError, match="body duplicates admission proof"):
-        reader.read_input("s", "first")
-    assert checksum not in _INPUT_ITEM_PARSE_CACHE
+    with open_store(database) as reader:
+        with pytest.raises(InputAdmissionProofError, match="body duplicates admission proof"):
+            reader.read_input("s", "first")
+        assert (reader.tenant_id, "s", checksum) not in reader._input_item_parse_cache
 
 
 def test_verified_input_cache_owns_the_validated_values(store):

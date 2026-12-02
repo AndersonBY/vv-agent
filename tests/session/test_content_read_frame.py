@@ -438,13 +438,13 @@ def test_large_json_canonical_proof_reuses_only_authenticated_bytes_across_frame
     assert cipher.decrypt_calls == decrypt_before + 2
     assert provider.unwrap_calls == unwrap_before + 2
     assert authenticate.call_count == 2
-    assert list(store._canonical_json_macs) == [ref.mac]
+    assert list(store._canonical_json_macs) == [(store.tenant_id, SESSION, ref.mac)]
 
     with pytest.raises(MissingContentLink):
         read(store, "request.messages[2]", ref)
     with pytest.raises(TypedSchemaFailure, match="is not canonical JSON"):
         read(store, "request.messages[1]", noncanonical)
-    assert list(store._canonical_json_macs) == [ref.mac]
+    assert list(store._canonical_json_macs) == [(store.tenant_id, SESSION, ref.mac)]
 
     with open_store(database) as fresh:
         bind_content_runtime(fresh, key_provider=provider, cipher=cipher)
@@ -497,7 +497,7 @@ def test_small_definition_memo_reuses_only_canonical_proof(content_setup, databa
     first = read(1)
     first["task"]["initial_shared_state"]["changed"] = True
     assert read(1) == value
-    assert list(store._canonical_json_macs) == [ref.mac]
+    assert list(store._canonical_json_macs) == [(store.tenant_id, SESSION, ref.mac)]
     assert canonical.call_count == 1
     assert cipher.decrypt_calls == before + 2
     assert authenticate.call_count == parse_definition.call_count == 2

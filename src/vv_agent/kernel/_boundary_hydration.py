@@ -279,11 +279,12 @@ class SessionHydration:
                 else None
             )
             # Every frame authenticates the exact bytes with the current tenant/session MAC before this lookup.
-            if macs is None or ref.mac not in macs:
+            proof = (self.tenant_id, self.session_id, ref.mac)
+            if macs is None or proof not in macs:
                 if canonical_json_bytes(value, slot) != body:
                     raise TypedSchemaFailure(f"{slot} is not canonical JSON")
                 if macs is not None:
-                    macs.append(ref.mac)
+                    macs.append(proof)
             if validated_refs is not None:
                 validated_refs.add(ref)
         if decoded is not None:

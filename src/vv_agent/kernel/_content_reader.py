@@ -112,7 +112,7 @@ class DurableContentReader:
         tenant_id: str,
         session_id: str,
         _framed: bool = False,
-        _canonical_json_macs: deque[str] | None = None,
+        _canonical_json_macs: deque[tuple[str, str, str]] | None = None,
     ) -> None:
         if not callable(getattr(store, "assert_link", None)) or not callable(getattr(store, "get", None)):
             raise TypeError("store must implement DurableContentStore")

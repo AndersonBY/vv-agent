@@ -19,12 +19,14 @@ from typing import Any, cast
 import pytest
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from support.s1_fixture_values import create_fixture_session, push_fixture_input, wrap_fixture_store
+from support.s1_fixture_values import create_fixture_session, fixture_content_reader, push_fixture_input, wrap_fixture_store
 
 from vv_agent import Agent, RunConfig, ScriptedModelProvider
 from vv_agent.app_server import AppServer, ChannelTransport, DefaultAppServerHost
 from vv_agent.app_server.protocol.errors import AppServerErrorCode
+from vv_agent.kernel._boundary_hydration import SessionHydration
 from vv_agent.kernel._content import (
+    INPUT_CONTENT,
     Classification,
     ContentLabels,
     ContentRef,
@@ -815,6 +817,75 @@ def test_forget_fences_active_and_parked_sessions_and_retries_destroy(
             assert _count(store, "sk_record", session_id) == 1
             with pytest.raises(ContentUnavailable):
                 adapter.get(TENANT, session_id, ref)
+
+
+@pytest.mark.persistent_store
+@pytest.mark.parametrize("operation", ["forget", "purge"])
+def test_same_connection_deletion_evicts_only_its_reference_caches(database, key_provider, monkeypatch, operation):
+    with open_store(database, allow_unsigned=False) as store:
+        store.install_schema()
+        signer = Signer()
+        store.configure_input_admission(signer)
+        wrapped = wrap_fixture_store(store, key_provider)
+        tenant_id = store.tenant_id
+        sibling_view = store._scoped(tenant_id)
+        assert sibling_view.connection is store.connection
+        marker = "private inbox fixture " * 4096
+        refs = {}
+        for session_id in ("keep", "target"):
+            create_fixture_session(wrapped, session_id)
+            push_fixture_input(wrapped, session_id, InboxItem("pending", "user", {"content": marker}))
+            store.read_state(session_id)
+            pending = store.read_input(session_id, "pending")
+            assert pending is not None
+            ref = refs[session_id] = ContentRef.from_dict(pending.item.payload["content"])
+            assert marker.encode() not in store._stored_input_body_cache[(tenant_id, session_id, 1)]
+            reader = fixture_content_reader(wrapped, session_id)
+            with reader._read_frame(input_ids=("pending",)) as framed:
+                hydration = SessionHydration(framed, tenant_id=tenant_id, session_id=session_id)
+                assert hydration.read("input:pending", INPUT_CONTENT, ref) == marker
+        sibling_view.read_state("target")
+        sibling_view.read_state("keep")
+        _, records, _ = store.read_state("target")
+        actor = Principal.from_dict(records[0].record._payload["principal"])
+        deletion = SessionDeletionStore(store, durable_content_store(wrapped), signer=signer)
+        begin = sibling_view.begin_forget if operation == "forget" else sibling_view.begin_purge
+
+        with pytest.raises(RuntimeError, match="rollback fence"), sibling_view.atomic():
+            begin("target", actor, bound_signer=signer.bind_key(), verifier=signer, allow_unsigned=False)
+            raise RuntimeError("rollback fence")
+        assert store.read_state("target")[1] == records
+        assert sibling_view.read_state("target")[1] == records
+        keep_prefix = store._cached_prefix("keep")
+        assert keep_prefix is not None
+
+        delete = deletion.forget_session if operation == "forget" else deletion.purge_session
+        with monkeypatch.context() as pending_key:
+            pending_key.setattr(
+                key_provider,
+                "destroy",
+                lambda _tenant, _key: KeyDestroyOutcome(False, KeyDestroyStatus.KEY_UNAVAILABLE, None, "unavailable"),
+            )
+            with pytest.raises(KeyUnavailable):
+                delete(tenant_id, "target", actor=actor)
+        for instance in (store, sibling_view):
+            assert instance._cached_prefix("target") is None
+            assert (tenant_id, "target", 1) not in instance._stored_input_body_cache
+            assert (tenant_id, "target", 1) not in instance._stored_input_digest_cache
+            assert all(key[:2] != (tenant_id, "target") for key in instance._commit_parse_cache)
+        assert store._cached_prefix("keep") is keep_prefix
+        assert (tenant_id, "keep", 1) in sibling_view._stored_input_body_cache
+        assert all(key[:2] != (tenant_id, "target") for key in store._input_item_parse_cache)
+        assert (tenant_id, "keep", refs["keep"].mac) in store._canonical_json_macs
+        assert (tenant_id, "target", refs["target"].mac) not in store._canonical_json_macs
+
+        receipt = delete(tenant_id, "target", actor=actor)
+        assert delete(tenant_id, "target", actor=actor) == receipt
+        if operation == "forget":
+            skeleton = deletion.read_skeleton(tenant_id, "target")
+            assert skeleton.inputs[0].item.payload["content"] == refs["target"].to_dict()
+        assert all(key[:2] != (tenant_id, "target") for key in store._input_item_parse_cache)
+        assert any(key[:2] == (tenant_id, "keep") for key in store._input_item_parse_cache)
 
 
 def test_forget_crash_after_content_erase_resumes_pending_tombstone(
