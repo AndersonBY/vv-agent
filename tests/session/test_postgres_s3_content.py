@@ -2214,6 +2214,33 @@ def test_retention_erases_only_a_stale_sqlite_object_root(rustfs, rustfs_policy,
                 assert still_live is not None
                 assert sweep() == ((), None)
                 assert store._tombstone("expired") is None
+            prior = set(objects.journal.scoped_allocations(driver.tenant_id, ("expired",)))
+            link_input = SessionContentWriter.link_input
+
+            def cut_after_upload(*args, **kwargs):
+                link_input(*args, **kwargs)
+                raise ValueError("after confirmed upload")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(SessionContentWriter, "link_input", cut_after_upload)
+                with pytest.raises(ValueError, match="after confirmed upload"):
+                    driver.push("expired", InboxItem("rolled-back", "user", {"content": "confirmed orphan"}))
+            (orphan,) = set(objects.journal.scoped_allocations(driver.tenant_id, ("expired",))) - prior
+            _wait_for_retention_pins(objects.journal, objects.journal._pin_until_ms, driver.tenant_id, "expired")
+            assert store.collect_s3_orphan(driver.tenant_id, orphan.allocation_id)
+            terminal = objects.journal.get(orphan.allocation_id)
+            assert terminal is not None and terminal.state == "reaping" and terminal.delete_confirmed
+            issuer = store._current_issuer
+            assert issuer is not None
+            require_inventory = issuer.require_retired_inventory
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    issuer,
+                    "require_retired_inventory",
+                    lambda *args, **kwargs: require_inventory(*args, **kwargs) - {orphan.allocation_id},
+                )
+                assert sweep() == ((), None)
+                assert store._tombstone("expired") is None
             return sweep()
 
         sweep, scoped = _object_retention(

@@ -766,6 +766,8 @@ class SessionDeletionStore:
         def require_root() -> None:
             scope = scoped._deletion_scope(session_id)
             if len(scope) != 1 or scope[0].parent_session_id is not None:
+                if retention is not None and scope:
+                    raise _RetentionSkipped
                 raise ContentCleanupUnavailable("PostgreSQL exact key retirement requires an isolated root")
 
         clock = objects.clock_ns
@@ -1550,6 +1552,7 @@ class SessionDeletionStore:
             """
             SELECT s.session_id FROM sk_session s
             WHERE s.tenant_id=%s AND (%s OR s.session_id>%s) AND s.parent_session_id IS NULL
+              AND NOT EXISTS (SELECT 1 FROM sk_session c WHERE c.tenant_id=s.tenant_id AND c.parent_session_id=s.session_id)
               AND ((s.deletion_state='live' AND s.created_ms<=%s AND s.phase IN ('idle','closed'))
                 OR EXISTS (
                     SELECT 1 FROM sk_tombstone t WHERE t.tenant_id=s.tenant_id AND t.session_id=s.session_id
@@ -1614,6 +1617,11 @@ class SessionDeletionStore:
                     tombstone = scoped._tombstone(session_id, for_update=True)
                     if tombstone is None or tombstone.actor != actor or tombstone.scope_root_session_id != session_id:
                         continue
+                    if scoped._rows(
+                        "SELECT 1 FROM sk_session WHERE tenant_id=%s AND parent_session_id=%s LIMIT 1",
+                        (tenant_id, session_id),
+                    ):
+                        continue
                     session_ids = (session_id,)
                 else:
                     continue
@@ -1631,12 +1639,14 @@ class SessionDeletionStore:
     ) -> bool:
         # Inbox admission, child creation, consumer acknowledgement and lease acquisition all lock this session.
         args = (scoped.tenant_id, session_id)
+        now = scoped._now()
         rows = scoped._rows(
             """
             SELECT s.session_id FROM sk_session s
             WHERE s.tenant_id=%s AND s.session_id=%s AND s.parent_session_id IS NULL
               AND s.level<=%s
-              AND s.lease_owner IS NULL AND s.active_turn_id IS NULL AND s.next_drive_ms IS NULL
+              AND (s.lease_owner IS NULL OR s.lease_until_ms<=%s)
+              AND s.active_turn_id IS NULL AND s.next_drive_ms IS NULL
               AND s.phase IN ('idle','closed') AND s.created_ms<=%s
               AND NOT EXISTS (SELECT 1 FROM sk_session c WHERE c.tenant_id=s.tenant_id AND c.parent_session_id=s.session_id)
               AND NOT EXISTS (SELECT 1 FROM sk_consumer c WHERE c.tenant_id=s.tenant_id AND c.session_id=s.session_id
@@ -1646,7 +1656,7 @@ class SessionDeletionStore:
               AND NOT EXISTS (SELECT 1 FROM sk_inbox i WHERE i.tenant_id=s.tenant_id AND i.session_id=s.session_id
                   AND (i.consumed_seq IS NULL OR i.received_ms>%s))
             """,
-            (*args, scoped.reader_level, cutoff, cutoff, cutoff),
+            (*args, scoped.reader_level, now, cutoff, cutoff, cutoff),
         )
         if not rows:
             return False
@@ -1659,7 +1669,7 @@ class SessionDeletionStore:
         if not key or scoped._rows(
             "SELECT 1 FROM sk_content WHERE tenant_id=%s AND session_id=%s "
             "AND ((%s AND object_locator IS NOT NULL) OR pin_until_ms>%s) LIMIT 1",
-            (*args, objects is None, scoped._now()),
+            (*args, objects is None, now),
         ):
             return False
         state, _, _ = scoped.read_state(session_id)
@@ -1702,16 +1712,20 @@ class SessionDeletionStore:
         if len(keys) != 1 or keys[0].intent != intent or keys[0].state != "allocating" or keys[0].pin_until_ms > now:
             return False
         locators = set()
+        terminal_orphans = set()
         for allocation in allocations:
             owner = allocation.owner
             if (
                 owner is None
                 or owner != objects._owner(intent, owner.content_id)
-                or allocation.state != "bound"
                 or not allocation.put_confirmed
-                or allocation.delete_confirmed
                 or allocation.pin_until_ms > now
             ):
+                return False
+            if isinstance(journal, SQLiteAllocationJournal) and allocation.state == "reaping" and allocation.delete_confirmed:
+                terminal_orphans.add(allocation.allocation_id)
+                continue
+            if allocation.state != "bound" or allocation.delete_confirmed:
                 return False
             locators.add((owner.content_id, key_id, _LOCATOR_VERSION + allocation.allocation_id))
         if not set(
@@ -1724,10 +1738,10 @@ class SessionDeletionStore:
         try:
             deadline = storage._transport_deadline(deadline_ns, clock)
             storage._require_unversioned(deadline)
-            storage._issuer.require_retired_inventory(tenant_id, session_id, allocations, deadline_ns=deadline)
+            proven_absent = storage._issuer.require_retired_inventory(tenant_id, session_id, allocations, deadline_ns=deadline)
         except ContentUnavailable:
             return False
-        return True
+        return terminal_orphans == proven_absent
 
     def _finish_forget(
         self,

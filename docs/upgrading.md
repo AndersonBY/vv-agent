@@ -143,13 +143,13 @@ receipts. Each call examines at most `limit` candidates, up to 100. Start each
 new sweep at the first page.
 
 The store rechecks inactivity from creation, committed work and received input
-under the deletion lock. It skips held leases, active or parked work, unresolved
-attempts, pending inputs, unacknowledged consumers and any sessions in a parent
-or child relationship. App Server histories require their durable consumers to
-acknowledge the committed prefix. Subscribing to or reading App Server events
-alone does not advance those acknowledgements. A fork has its own retention
-lifecycle. For an in-progress built-in fork, retention skips the source until
-preparation and destination publication finish.
+under the deletion lock. It skips unexpired leases, active or parked work,
+unresolved attempts, pending inputs, unacknowledged consumers and any sessions
+in a parent or child relationship. App Server histories require their durable
+consumers to acknowledge the committed prefix. Subscribing to or reading App
+Server events alone does not advance those acknowledgements. A fork has its
+own retention lifecycle. For an in-progress built-in fork, retention skips the
+source until preparation and destination publication finish.
 
 Automatic retention supports isolated object-backed roots with a registered
 issuer and terminal erasure capability. PostgreSQL additionally requires the
@@ -157,7 +157,11 @@ current restore generation and cleanup journal. Live SQL or journal staging
 pins, unconfirmed object writes and mismatched owner inventories leave the
 session live. Busy sessions and keys are retried in later sweeps. After a
 signed fence commits, retry with the same Principal to complete its tombstone
-and any pending PostgreSQL generation settlement.
+and any pending PostgreSQL generation settlement. Pending manual subtree
+deletions are resumed through the manual deletion API. SQLite keeps reclaimed
+orphan allocations in its journal until session erasure. Retention requires
+the independent absence receipt and the absence of a live SQL locator for each
+reclaimed orphan.
 
 The PostgreSQL S3 restore verifier expects the independent allocation issuer
 to retain the exact parent and signed admission plan of an erased child after

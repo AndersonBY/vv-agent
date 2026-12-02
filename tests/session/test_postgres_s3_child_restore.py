@@ -266,6 +266,38 @@ def test_registered_postgres_restore_verifies_the_signed_child_object_owner(obje
 
 
 @pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
+def test_retention_skips_pending_manual_postgres_subtree(object_primary, publication_authority, monkeypatch):
+    _, dsn, _, provider, objects, _, _, _ = object_primary
+    register, _ = publication_authority["generation"]
+    with (
+        PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store,
+        closing(SessionDriver(store=store)) as driver,
+    ):
+        store.configure_input_admission(Ed25519LedgerSigner("retention-fixture", Ed25519PrivateKey.generate()))
+        _seed_signed_child(driver, monkeypatch)
+        actor = Principal.from_dict(store.read("parent", limit=1).records[0].record.payload["principal"])
+        deletion = SessionDeletionStore(store, PostgresContentStore(store, provider))
+
+        def stop_after_fence(*_args):
+            raise ContentUnavailable("after signed fence")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(register, "_reserve_subtree_retirement", stop_after_fence)
+            with pytest.raises(ContentUnavailable, match="after signed fence"):
+                deletion.forget_session(TENANT, "parent", actor=actor)
+        pending = tuple(store._tombstone(sid) for sid in ("parent", "child"))
+        assert all(tombstone is not None and tombstone.state is TombstoneState.PENDING for tombstone in pending)
+        reservation = _pending_publication(publication_authority["path"])
+        assert reservation is not None and reservation.startswith('["session/deletion-fence","forget","parent",')
+        assert deletion.forget_expired_sessions(TENANT, retention_days=1, actor=actor, authorize=lambda *_: True, limit=1) == (
+            (),
+            None,
+        )
+        assert tuple(store._tombstone(sid) for sid in ("parent", "child")) == pending
+        assert _pending_publication(publication_authority["path"]) == reservation
+
+
+@pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
 def test_registered_postgres_restore_proves_child_ownership_after_subtree_purge(
     object_primary, publication_authority, monkeypatch
 ):

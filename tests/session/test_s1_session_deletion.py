@@ -312,6 +312,29 @@ def test_retention_pages_keep_activity_references_and_tenant_boundary(retention_
 
 
 @pytest.mark.persistent_store
+def test_retention_reclaims_an_expired_lease_left_after_turn_commit(retention_store, monkeypatch):
+    store = retention_store
+    sid = "finished"
+    create_fixture_session(store, sid, consumers=(), subject_id="retention-service")
+    actor = Principal.from_dict(store.read(sid, limit=1).records[0].record.payload["principal"])
+    with monkeypatch.context() as patch:
+        patch.setattr(type(store), "release", lambda *_: False)
+        _append_fixture_records(store, sid, tuple(_record(kind, sid=sid) for kind in ("turn_started", "turn_ended")))
+    _age_retention_sessions(store)
+    assert store._one(
+        "SELECT phase,lease_owner,next_drive_ms FROM sk_session WHERE tenant_id=%s AND session_id=%s", (TENANT, sid)
+    ) == ("idle", "s1-fixture-append", None)
+    deletion = SessionDeletionStore(store, durable_content_store(store))
+    sweep = partial(deletion.forget_expired_sessions, TENANT, retention_days=1, actor=actor, authorize=lambda *_: True)
+    assert sweep() == ((), None)
+    store._rows("UPDATE sk_session SET lease_until_ms=%s WHERE tenant_id=%s AND session_id=%s", (store._now() - 1, TENANT, sid))
+    receipts, after = sweep()
+    assert after is None and [receipt.session_ids for receipt in receipts] == [(sid,)]
+    tombstone = deletion.read_skeleton(TENANT, sid).tombstone
+    assert tombstone is not None and tombstone.state is TombstoneState.COMPLETE
+
+
+@pytest.mark.persistent_store
 def test_retention_page_skips_above_reader_level_without_advancing_consumer(retention_store):
     store = retention_store
     store._rows("UPDATE sk_settings SET write_level=2 WHERE singleton=1")
