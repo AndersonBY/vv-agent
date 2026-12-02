@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sqlite3
+import sys
 import time
 from contextlib import closing
 from dataclasses import replace
@@ -454,6 +455,7 @@ if __name__ == "__main__":
     parser.add_argument("--supported", type=int, default=1)
     args = parser.parse_args()
     if args.worker_store:
+        from vv_agent.memory.token_utils import count_messages_tokens
         from vv_agent.session.postgres import PostgresStore
 
         business = BusinessDB(args.business)
@@ -469,10 +471,21 @@ if __name__ == "__main__":
                     return replace(runtime, ttl_ms=CRASH_LEASE_TTL_MS)
 
                 kernel.runtime_factory = crash_runtime
-            server.start()
-            assert server.attempt().state == "parked"
-            business.setting("parked", True)
-            Event().wait(60)
+            # Initialize the fixture model's tokenizer before arming the short lease.
+            count_messages_tokens([{"role": "user", "content": "provider worker warmup"}], model="m")
+            business.setting("worker_ready", True)
+            assert sys.stdin.readline() == "start\n"
+            assert server.start(wait=False)["turnId"] == TURN
+            business.setting("turn_submitted", True)
+            # A local join can return before deferred work drives. The parent
+            # kills only after observing the relevant committed boundary.
+            deadline = time.monotonic() + 60
+            pause = Event()
+            while time.monotonic() < deadline:
+                failure = server.server.kernel._errors.get(THREAD)
+                if failure is not None and failure.terminal:
+                    raise AssertionError("provider worker drive failed") from failure.error
+                pause.wait(0.05)
             raise AssertionError("worker was not killed")
     else:
         assert args.output is not None

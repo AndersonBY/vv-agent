@@ -3,6 +3,7 @@
 import json
 import os
 import runpy
+import signal
 import subprocess
 import sys
 from dataclasses import replace
@@ -37,13 +38,16 @@ def business(tmp_path):
     return BusinessDB(tmp_path / "business.sqlite")
 
 
-def wait_for(predicate, timeout=20):
+def wait_for(predicate, timeout=20, *, phase="requested boundary", worker=None):
     deadline = monotonic() + timeout
+    pause = Event()
     while monotonic() < deadline:
+        if worker is not None and worker.poll() is not None:
+            raise AssertionError(f"producer exited with {worker.returncode} before {phase}")
         if predicate():
             return
-        Event().wait(0.02)
-    raise AssertionError("producer did not reach the requested boundary")
+        pause.wait(0.02)
+    raise AssertionError(f"producer did not reach {phase} within {timeout}s")
 
 
 def test_accept_recreate_resume_wake_and_two_reconnects_use_one_job(store, database, business):
@@ -470,30 +474,53 @@ def test_real_sigkill_at_accept_and_parked_boundaries(database, store, business,
         ],
         cwd=Path(__file__).parents[2],
         env=os.environ.copy(),
+        stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
     try:
+        wait_for(lambda: business.setting("worker_ready") is True, phase="worker readiness", worker=worker)
+        assert worker.stdin is not None
+        worker.stdin.write(b"start\n")
+        worker.stdin.close()
+        worker.stdin = None
+
         if cut == "accepted":
-            wait_for(lambda: business.setting("accepted") is True)
+            wait_for(lambda: business.setting("accepted") is True, phase="durable provider acceptance", worker=worker)
             _, records, _ = store.read_state(THREAD)
             assert not any(row.record.kind == "op_parked" for row in records)
             # Confirm the runtime heartbeat has replaced the longer factory lease.
-            wait_for(lambda: 0 < store.lease_status(THREAD)[2] <= CRASH_LEASE_TTL_MS)
+            wait_for(
+                lambda: 0 < store.lease_status(THREAD)[2] <= CRASH_LEASE_TTL_MS,
+                phase="runtime lease renewal",
+                worker=worker,
+            )
         else:
-            wait_for(lambda: business.setting("parked") is True)
-            assert any(row.record.kind == "op_parked" for row in store.read_state(THREAD)[1])
+            wait_for(
+                lambda: (
+                    business.setting("turn_submitted") is True
+                    and store.lease_status(THREAD)[2] == 0
+                    and any(row.record.kind == "op_parked" for row in store.read_state(THREAD)[1])
+                ),
+                phase="durable op_parked and lease release",
+                worker=worker,
+            )
         worker.kill()
         worker.wait(timeout=5)
-        assert worker.returncode == -9
+        assert worker.returncode == -signal.SIGKILL
         assert business.count("effect") == 1
     finally:
-        if worker.poll() is None:
+        failure = sys.exception()
+        exit_at_cleanup = worker.poll()
+        if exit_at_cleanup is None:
             worker.kill()
             worker.wait(timeout=5)
         stdout, stderr = worker.communicate(timeout=5)
         unexpected = [line for line in stderr.splitlines() if not line.startswith(b"Incremental token counting disabled for ")]
-        assert not stdout and not unexpected, (stdout, stderr)
+        if failure is not None:
+            failure.add_note(f"producer exit before cleanup={exit_at_cleanup}; stdout={stdout!r}; stderr={stderr!r}")
+        else:
+            assert not stdout and not unexpected, (stdout, stderr)
     _, worker_epoch, remaining_ms = store.lease_status(THREAD)
     if remaining_ms:
         Event().wait(remaining_ms / 1000)
