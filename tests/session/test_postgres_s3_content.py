@@ -2473,6 +2473,7 @@ def test_private_postgres_requires_current_provider_and_issuer_evidence(object_p
         record = store.read("root").records[0].record
         actor = Principal.from_dict(record.payload["principal"])
         key = WrappedDataKey(TENANT, "root", *store._one("SELECT key_id,wrapped_key FROM sk_session_key WHERE session_id='root'"))
+        assert _pending_publication(path) is None
         if cut == "lost_put":
             transport.fail = True
             with pytest.raises(CiphertextTemporarilyUnavailable):
@@ -2491,14 +2492,23 @@ def test_private_postgres_requires_current_provider_and_issuer_evidence(object_p
             replacement.replace(issuer_path)
             failure = pytest.raises(ContentUnavailable, match="issuer file changed")
         before = inspector.list_objects_v2(Bucket=bucket)["Contents"]
+        pending_before = _pending_publication(path)
         deletion = SessionDeletionStore(store, PostgresContentStore(store, provider))
         with failure:
             deletion.forget_session(TENANT, "root", actor=actor)
         tombstone = store._tombstone("root")
-        if cut == "lost_put":
-            assert tombstone is None
-        else:
+        pending = _pending_publication(path)
+        if cut == "policy_changed":
             assert tombstone is not None and tombstone.state is TombstoneState.PENDING
+            store._verify_tombstone_object(tombstone, signer, allow_unsigned=False)
+            assert pending is not None
+            assert json.loads(pending) == ["session/retire-key", "root", key.key_id, tombstone.signature]
+            expected_state = "forgetting"
+        else:
+            assert tombstone is None
+            assert pending == pending_before
+            expected_state = "live"
+        assert store._one("SELECT deletion_state FROM sk_session WHERE session_id='root'") == (expected_state,)
         assert len(provider.unwrap(TENANT, "root", key)) == 32
         assert inspector.list_objects_v2(Bucket=bucket)["Contents"] == before
 
