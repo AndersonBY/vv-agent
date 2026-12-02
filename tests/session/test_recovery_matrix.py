@@ -140,7 +140,6 @@ def worker(
     two_tools=False,
     stop_tool=None,
     retain_model=False,
-    signal_ready=False,
     stop_renewing_at_barrier=False,
 ):
     provider = ControlledProvider(database, mode, idempotent=idempotent)
@@ -201,15 +200,15 @@ def worker(
         lease_keeper=keeper,
     )
     try:
-        if signal_ready:
-            from vv_agent.memory.token_utils import count_messages_tokens
+        from vv_agent.memory.token_utils import count_messages_tokens
 
-            # Keep cold tokenizer and provider imports outside the leased fault window.
-            count_messages_tokens([{"role": "user", "content": "recovery worker warmup"}], model=rt.resolved.model_id)
+        # Keep cold tokenizer and store setup outside the leased fault window.
+        count_messages_tokens([{"role": "user", "content": "recovery worker warmup"}], model=rt.resolved.model_id)
         with open_store(database) as raw_store:
-            if signal_ready:
-                pipe.send(("ready", None))
-            drive(wrap_fixture_store(raw_store), "s", runtime=rt)
+            store = wrap_fixture_store(raw_store)
+            pipe.send(("ready", None))
+            assert pipe.recv() == "start"
+            drive(store, "s", runtime=rt)
         pipe.send(("done", None))
     except LeaseLost as exc:
         pipe.send(("fenced", (str(exc), traceback.format_exc())))
@@ -226,12 +225,24 @@ def spawn_worker(database, **kwargs):
     proc = ctx.Process(target=worker, args=(database, child), kwargs=kwargs)
     proc.start()
     child.close()
+    try:
+        receive(parent, "ready", WORKER_STARTUP_TIMEOUT)
+        parent.send("start")
+    except BaseException:
+        if proc.is_alive():
+            proc.kill()
+        proc.join(5)
+        parent.close()
+        raise
     return proc, parent
 
 
 def receive(pipe, expected, timeout=12):
     assert pipe.poll(timeout), f"worker never reached {expected} within {timeout}s"
-    kind, value = pipe.recv()
+    try:
+        kind, value = pipe.recv()
+    except EOFError:
+        pytest.fail(f"worker closed its pipe before {expected}", pytrace=False)
     if kind == "error":
         pytest.fail(value)
     if kind == "fenced" and expected != "fenced":
@@ -272,14 +283,18 @@ def push_item(store, item):
 
 @pytest.mark.parametrize("cut", ["op_planned", "op_completed"])
 @pytest.mark.persistent_store
-def test_kill_between_tools_reuses_model_and_completed_tool(store, database, cut):
+def test_kill_between_tools_reuses_model_and_completed_tool(store, database, cut, record_property):
     provider = ControlledProvider(database)
     provider.install()
     start(store)
     # First cut: model result and both plans committed. Second: A's result committed.
+    spawning = time.monotonic()
     proc, pipe = spawn_worker(database, stop_point="after_commit", stop_kind=cut, two_tools=True, stop_tool=True)
     try:
+        ready = time.monotonic()
+        record_property("worker_startup_wait_s", ready - spawning)
         receive(pipe, "barrier")
+        record_property("barrier_readiness_wait_s", time.monotonic() - ready)
         kill(proc, pipe, database)
         calls_before = provider.counts()[0]
         rt = runtime(database, [LLMResponse("done")], [effect_tool()], providers={"effect": provider})
@@ -401,11 +416,9 @@ def test_zombie_after_admission_is_fenced_but_external_call_can_still_happen(
         stop_point="before_external_call",
         stop_tool=True,
         idempotent=idempotent,
-        signal_ready=True,
         stop_renewing_at_barrier=True,
     )
     try:
-        receive(pipe, "ready", WORKER_STARTUP_TIMEOUT)
         ready = time.monotonic()
         record_property("worker_startup_wait_s", ready - spawning)
         plan = receive(pipe, "barrier", readiness_timeout)
@@ -976,9 +989,8 @@ def test_late_first_model_result_respects_retry_dispatch_boundary(store, databas
     provider = ControlledProvider(database)
     provider.install()
     start(store)
-    proc, pipe = spawn_worker(database, stop_point="after_external_call", stop_tool=False, retain_model=True, signal_ready=True)
+    proc, pipe = spawn_worker(database, stop_point="after_external_call", stop_tool=False, retain_model=True)
     try:
-        receive(pipe, "ready", WORKER_STARTUP_TIMEOUT)
         receive(pipe, "barrier")
         kill(proc, pipe, database)
         pushed = False
