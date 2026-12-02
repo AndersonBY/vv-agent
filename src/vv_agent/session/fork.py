@@ -12,8 +12,8 @@ from vv_agent.app_server.host import AgentResolutionRequest, RunConfigResolution
 from vv_agent.app_server.protocol.identity import client_id
 from vv_agent.kernel._content import ContentRef
 from vv_agent.kernel._content_runtime import _root_content_publication, _supports_postgres_root_turns, _uses_postgres_objects
-from vv_agent.kernel._requirements import SessionRequirements, model_capability_tags
-from vv_agent.kernel._sql import SessionNotLive
+from vv_agent.kernel._requirements import SessionRequirements, model_capability_tags, normalize_requirements
+from vv_agent.kernel._sql import SessionNotLive, _record_level
 from vv_agent.memory.manager import MemoryManager
 from vv_agent.workspace.streaming import scan_text
 
@@ -25,7 +25,7 @@ from .projection import fold_hydrated_records, hydrate_records, hydration_for_se
 from .records import SessionSpec, copy_json, digest, inherited_seed_policies
 from .reducer import _fold_factory_for
 from .store import Conflict
-from .surfaces import _persisted_principal, _principal_payload, _verified_routing_cache
+from .surfaces import _persisted_principal, _principal_payload
 
 if TYPE_CHECKING:
     from .content_runtime import SessionContentWriter
@@ -156,10 +156,9 @@ def _fork_from_source(kernel, host, params, principal, sid, source, source_fence
         _fold_factory=factory,
         _hydration=hydration,
     )
+    latest_turn = state.turns[next(reversed(state.turns))].start if state.turns else None
     definition = copy_json(
-        state.turns[next(reversed(state.turns))].start._payload["definition"]
-        if state.turns
-        else attributes.get("app_server_context")
+        latest_turn._payload["definition"] if latest_turn is not None else attributes.get("app_server_context")
     )
     if definition is None:
         raise ValueError("Fork source has no retained context definition")
@@ -175,6 +174,23 @@ def _fork_from_source(kernel, host, params, principal, sid, source, source_fence
             "route": {},
             "binding": definition["model_binding"],
         }
+    source_level = max(_record_level(stored.record) for stored in source_records)
+    if postgres_objects and source_level != 1:
+        raise ValueError("PostgreSQL object forks require a level-one source session")
+    if source_level > 2:
+        raise ValueError("thread/fork supports only level-1 and level-2 source sessions")
+    fork_bootstrap = None
+    if source_level == 2:
+        frozen = normalize_requirements(
+            latest_turn._payload["requirements"] if latest_turn is not None else source_creation["bootstrap"]
+        )
+        capabilities = {capability for capability in frozen.capabilities if not capability.startswith("model:")}
+        capabilities.update(model_capability_tags(effective["binding"]))
+        fork_bootstrap = SessionRequirements.normalized(
+            level=2,
+            handler_version=frozen.handler_version,
+            capabilities=capabilities,
+        )
     messages = context_messages(
         records,
         state,
@@ -231,25 +247,9 @@ def _fork_from_source(kernel, host, params, principal, sid, source, source_fence
         "effective_model": copy_json(effective),
         "last_compaction": view["lastCompaction"],
     }
-    source_routing, _ = _verified_routing_cache(kernel.store, source)
-    source_level = source_routing.requirements.level
-    if postgres_objects and source_level != 1:
-        raise ValueError("PostgreSQL object forks require a level-one source session")
-    if source_level > 2:
-        raise ValueError("thread/fork supports only level-1 and level-2 source sessions")
-    fork_bootstrap = None
-    if source_level == 2:
-        # Preserve the static route floor while replacing every source model tag
-        # with the fork's effective binding; pending selections must not leak.
-        capabilities = {
-            capability for capability in source_routing.requirements.capabilities if not capability.startswith("model:")
-        }
-        capabilities.update(model_capability_tags(effective["binding"]))
-        fork_bootstrap = SessionRequirements.normalized(
-            level=2,
-            handler_version=source_routing.requirements.handler_version,
-            capabilities=capabilities,
-        )
+    persisted = _persisted_principal(principal)
+    if persisted is not None:
+        fork["persisted_principal_digest"] = digest(persisted.to_dict())
     spec = SessionSpec(
         sid,
         source_creation["principal"],

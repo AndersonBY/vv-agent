@@ -15,10 +15,11 @@ from vv_agent.kernel._postgres import _PostgresContentBackend
 from vv_agent.kernel._requirements import SessionRequirements
 from vv_agent.memory import MemoryManager
 from vv_agent.model import ModelRef
-from vv_agent.session.content_runtime import SESSION_PRINCIPAL_ATTRIBUTES, SessionContentWriter
+from vv_agent.session.content_runtime import SESSION_PRINCIPAL_ATTRIBUTES, SessionContentWriter, durable_content_store
 from vv_agent.session.content_store import LocalKeyProvider
 from vv_agent.session.context import project_context
 from vv_agent.session.context_view import context_view
+from vv_agent.session.deletion import SessionDeletionStore
 from vv_agent.session.fork import fork_thread
 from vv_agent.session.projection import (
     fold_hydrated_records,
@@ -26,9 +27,10 @@ from vv_agent.session.projection import (
     hydrate_records,
     hydration_for_session_store,
 )
+from vv_agent.session.records import InboxItem
 from vv_agent.session.reducer import _fold_factory_for
 from vv_agent.session.runtime import static_model_selection_requirements
-from vv_agent.session.surfaces import _verified_routing_cache
+from vv_agent.session.surfaces import _tenant_bound_sql_store, _verified_routing_cache
 from vv_agent.types import LLMResponse, Message, ToolArtifactRef, ToolCall
 from vv_agent.workspace.local import LocalWorkspaceBackend
 
@@ -292,6 +294,38 @@ def test_selected_model_settings_limits_and_clear_are_frozen_default(store, tmp_
         a.kernel.close()
 
 
+def test_fork_uses_cut_route_without_refreshing_source_when_later_input_becomes_ready(store, tmp_path, monkeypatch):
+    host = DefaultAppServerHost(
+        agent=Agent("test", "Be precise."),
+        run_config=RunConfig(model_provider=ScriptedModelProvider.new("test", "m", [LLMResponse("unused")])),
+    )
+    set_write_level(store, 2)
+    server = server_for(store, host, tmp_path / "fork-cut-keys.sqlite3")
+    try:
+        send(server, "create", "thread/start", {"inputId": "source"})
+        created = store.read("source", limit=1).records[0].record
+        bootstrap = SessionRequirements.from_dict(created._payload["bootstrap"])
+        future = store._now() + 120_000
+        later = SessionRequirements.normalized(level=2, handler_version="later-handler", capabilities=("tool:later",))
+        server.kernel.push(
+            "source",
+            InboxItem("later", "user", {"content": "later turn"}, available_ms=future, feature_level=2, requirements=later),
+        )
+        query = "SELECT handler_version,required_capabilities,active_turn_id FROM sk_session WHERE session_id='source'"
+        cached = store._one(query)
+        assert cached[0] == bootstrap.handler_version and cached[-1] is None
+        concrete = _tenant_bound_sql_store(server.kernel.store)
+        monkeypatch.setattr(concrete, "_now", lambda: future)
+
+        fork = send(server, "fork", "thread/fork", {"threadId": "source", "forkId": "before-later"})
+        fork_creation = store.read(fork["threadId"], limit=1).records[0].record
+        assert fork["lineage"]["sourceRecordSeq"] == 1
+        assert store._one(query) == cached
+        assert fork_creation._payload["bootstrap"] == bootstrap.to_dict()
+    finally:
+        server.kernel.close()
+
+
 def test_level_two_fork_can_select_model_before_first_turn(store, tmp_path, monkeypatch):
     calls = []
     base = ScriptedModelProvider.from_callback("test", "base", lambda r: calls.append(r) or LLMResponse("base"))
@@ -432,6 +466,34 @@ def test_direct_fork_copies_persisted_principal_attributes_once(store, tmp_path)
         assert destination_ref.key_id != source_ref.key_id
         assert destination_ref.labels == source_ref.labels
         assert [link.ref for link in principal_links] == [destination_ref]
+    finally:
+        server.kernel.close()
+
+
+def test_thread_fork_replays_with_persisted_principal_after_source_erasure(store, tmp_path, monkeypatch):
+    host = DefaultAppServerHost(
+        agent=Agent("test", "Be precise."),
+        run_config=RunConfig(model_provider=ScriptedModelProvider.new("test", "m", [LLMResponse("unused")])),
+    )
+    server = server_for(store, host, tmp_path / "fork-replay-keys.sqlite3")
+    try:
+        send(server, "create", "thread/start", {"inputId": "source"})
+        source_creation = store.read("source", limit=1).records[0].record
+        principal = Principal.from_dict(source_creation._payload["principal"])
+        monkeypatch.setattr(host, "resolve_principal", lambda *_: principal)
+        params = {"threadId": "source", "forkId": "persisted-principal"}
+        result = send(server, "fork", "thread/fork", params)
+        expected = result | {"replayed": True}
+        assert result["replayed"] is False
+        assert send(server, "replay-live", "thread/fork", params) == expected
+
+        deletion = SessionDeletionStore(store, durable_content_store(server.kernel.store))
+        deletion.forget_session(store.tenant_id, "source", actor=principal)
+        assert send(server, "replay-forgotten", "thread/fork", params) == expected
+        deletion.purge_session(store.tenant_id, "source", actor=principal)
+        assert send(server, "replay-purged", "thread/fork", params) == expected
+        changed = request(server, "changed", "thread/fork", params | {"workspace": {}})
+        assert changed["error"]["code"] == -32024
     finally:
         server.kernel.close()
 

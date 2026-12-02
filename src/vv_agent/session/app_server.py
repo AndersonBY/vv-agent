@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any, cast
@@ -18,7 +17,7 @@ from vv_agent.app_server.usage_projection import task_token_usage_to_wire
 from vv_agent.events import ApprovalRequestedEvent
 from vv_agent.interaction import derive_controller_command_id
 from vv_agent.kernel._canonical_json import canonical_json_bytes
-from vv_agent.kernel._content import INPUT_ACTOR_ATTRIBUTES, SESSION_PRINCIPAL_ATTRIBUTES, ContentRef
+from vv_agent.kernel._content import INPUT_ACTOR_ATTRIBUTES, SESSION_PRINCIPAL_ATTRIBUTES
 from vv_agent.kernel._content_publication import publish_session_created_content
 from vv_agent.kernel._content_runtime import SessionContentWriter as CoreSessionContentWriter
 from vv_agent.kernel._content_runtime import _root_content_publication, _supports_postgres_root_turns, _uses_postgres_objects
@@ -45,7 +44,7 @@ from .reducer import ExecutionState
 from .result import project_result
 from .runtime import static_model_selection_requirements, static_session_requirements, static_worker_supports
 from .store import Conflict, InputReceipt, StoredInput, StoredRecord
-from .surfaces import PrincipalInput, SessionDriver, _principal_payload, _read_snapshot
+from .surfaces import PrincipalInput, SessionDriver, _persisted_principal, _principal_payload, _read_snapshot
 from .timing import Clock, SystemClock
 
 
@@ -2100,6 +2099,11 @@ class _KernelRunAdapter(RunAdapter):
 
     def _fork_principal_matches(self, thread_id: str, principal: PrincipalInput | None) -> bool:
         creation = self._store._thread_creation(thread_id)
+        persisted = _persisted_principal(principal) if principal is not None else None
+        if persisted is not None:
+            fork = creation["attributes"].get("app_server_fork", {})
+            if fork.get("persisted_principal_digest") == digest(persisted.to_dict()):
+                return True
         expected = (
             {
                 "tenant_id": self.kernel.tenant_id,
@@ -2112,40 +2116,9 @@ class _KernelRunAdapter(RunAdapter):
         )
         return creation.get("principal") == expected or self._store._encoded_thread_principal(thread_id) == expected
 
-    def _normalize_fork_principal(
-        self,
-        source_thread_id: str,
-        principal: PrincipalInput | None,
-    ) -> PrincipalInput | None:
-        if principal is None:
-            return None
-        payload = _principal_payload(principal)
-        attributes = payload["attributes"]
-        if not isinstance(attributes, ContentRef):
-            return payload
-        source_principal = self._store._encoded_thread_principal(source_thread_id)
-        if attributes.to_dict() != source_principal.get("attributes"):
-            raise PermissionError("persisted fork principal does not reference the source session principal")
-        payload["attributes"] = self.kernel.read_record_content(
-            source_thread_id,
-            1,
-            attributes,
-            slot=SESSION_PRINCIPAL_ATTRIBUTES,
-        )
-        return payload
-
     def fork_thread(self, params, *, principal: PrincipalInput | None = None):
-        from ._fork_retention import fork_source_fence
-
-        source = params["threadId"]
-        encoded = principal is not None and isinstance(_principal_payload(principal)["attributes"], ContentRef)
-        with fork_source_fence(self.kernel.store, source) if encoded else nullcontext() as source_fence:
-            return self._fork_with_principal(params, principal, source_fence)
-
-    def _fork_with_principal(self, params, principal, source_fence):
         from .fork import fork_thread
 
-        principal = self._normalize_fork_principal(params["threadId"], principal)
         destination_id = "fork/" + digest([params["threadId"], params["forkId"]])
         try:
             self._store._thread_creation(destination_id)
@@ -2155,7 +2128,7 @@ class _KernelRunAdapter(RunAdapter):
             if not self._fork_principal_matches(destination_id, principal):
                 raise SubmissionConflict("submission_conflict")
 
-        result = fork_thread(self.kernel, self._host, params, principal=principal, source_fence=source_fence)
+        result = fork_thread(self.kernel, self._host, params, principal=principal)
         if result.get("replayed") and not self._fork_principal_matches(destination_id, principal):
             raise SubmissionConflict("submission_conflict")
         return result
