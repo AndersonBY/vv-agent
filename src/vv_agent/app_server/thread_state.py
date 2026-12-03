@@ -69,7 +69,9 @@ class ThreadStateManager:
 
     def unsubscribe(self, thread_id: str, connection_id: str) -> None:
         with self._lock:
-            self.load(thread_id).subscribers.pop(connection_id, None)
+            state = self.load(thread_id)
+            if state.subscribers.pop(connection_id, None) is not None:
+                state.listener_generation += 1
 
     def unsubscribe_connection(self, connection_id: str) -> None:
         with self._lock:

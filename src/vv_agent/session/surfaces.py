@@ -1284,7 +1284,13 @@ class SessionDriver:
                 event,
             ),
         )
-        runtime._on_local_turn_bound = self._queue_client_turn_binding if not child_chain and self._local_turn_bindings else None
+        if self._local_turn_bindings:
+
+            def bind_turn(lease: Lease, turn_id: str, admitted: bool, child: _ChildWaitTarget | None) -> None:
+                if not child_chain or child is not None:
+                    self._queue_client_turn_binding(lease, turn_id, admitted, child)
+
+            runtime._on_local_turn_bound = bind_turn
         runtime.hook = hook
         runtime.wake = self._wake_session
         return runtime
