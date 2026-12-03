@@ -428,9 +428,9 @@ class _Driver(CoreDriver):
         ):
             prefix = self._logical_prefix
             if prefix is not None and self._matches_raw_prefix(prefix.raw_records):
-                owner_links = prefix.owner_links + tuple(logical_owner_links(self.records[len(prefix.raw_records) :]))
+                owner_links = prefix.owner_links + tuple(logical_owner_links(self.records[len(prefix.raw_records) :], reader))
             else:
-                owner_links = tuple(logical_owner_links(self.records))
+                owner_links = tuple(logical_owner_links(self.records, reader))
             self._logical_prefix = _LogicalPrefix(
                 self._active_logical_fold,
                 self._logical_projected_state,

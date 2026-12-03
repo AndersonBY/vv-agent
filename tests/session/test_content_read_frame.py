@@ -674,6 +674,38 @@ def test_driver_frame_fingerprints_one_row_and_rechecks_each_link(
         assert sha256.call_count == 2
 
 
+def test_driver_frame_reuses_exact_ref_parse_without_reusing_owner_link(content_setup, monkeypatch: pytest.MonkeyPatch) -> None:
+    store, _wrapped, reader, _provider, _cipher = content_setup
+    ref = _link_values(store, {"request.messages[0]": "shared"})["request.messages[0]"]
+    parse = Mock(wraps=_boundary_hydration.declared_content_ref)
+    monkeypatch.setattr(_boundary_hydration, "declared_content_ref", parse)
+    owner = (store.tenant_id, SESSION, record_owner(1))
+
+    with reader._read_frame(record_seqs=(1, 2)) as frame:
+        scoped = _boundary_hydration._ScopedContentFrameReader(frame, reader, None, Mock(), record_seqs=(1, 2))
+        parsed = scoped.declared_ref(ref.to_dict())
+        assert parsed is not None
+        assert scoped.declared_ref(ref.to_dict()) is parsed
+        assert parse.call_count == 1
+
+        with pytest.raises(ValueError, match="malformed ContentRef"):
+            scoped.declared_ref(ref.to_dict() | {"size": float(ref.size)})
+        assert scoped.read(*owner, "request.messages[0]", parsed) == b'"shared"'
+        changed_mac = ("0" if ref.mac[0] != "0" else "1") + ref.mac[1:]
+        other = scoped.declared_ref(ref.to_dict() | {"mac": changed_mac})
+        assert other is not None and other.mac != parsed.mac
+        with pytest.raises(IntegrityFailure):
+            scoped.read(*owner, "request.messages[0]", other)
+        with pytest.raises(MissingContentLink):
+            scoped.read(store.tenant_id, SESSION, record_owner(2), "request.messages[0]", parsed)
+
+    with reader._read_frame(record_seqs=(1,)) as frame:
+        scoped = _boundary_hydration._ScopedContentFrameReader(frame, reader, None, Mock(), record_seqs=(1,))
+        current = scoped.declared_ref(ref.to_dict())
+        assert current == parsed and current is not parsed
+    assert parse.call_count == 4
+
+
 def test_frame_enforces_owner_slot_and_tenant_bindings(content_setup) -> None:
     store, _wrapped, reader, _provider, _cipher = content_setup
     ref = _link_values(store, {"request.messages[0]": {"body": "owned"}})["request.messages[0]"]

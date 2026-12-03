@@ -21,6 +21,7 @@ from ._content import (
 from ._content import ContentIntegrityError as BackendContentIntegrityError
 from ._content import KeyUnavailable as BackendKeyUnavailable
 from ._content_publication import (
+    _CONTENT_REF_FIELDS,
     _MISSING,
     _REFERENCE_DIGESTS,
     COUNTING_EVIDENCE,
@@ -77,6 +78,7 @@ _LOGICAL_PREFLIGHT_KINDS = frozenset(
     }
 )
 _CANONICAL_JSON_MEMO_MIN_BYTES = 64 * 1024
+_CONTENT_LABEL_FIELDS = frozenset({"source", "classification"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -314,6 +316,29 @@ class HydratedFoldResult:
     hydrated_records: tuple[StoredRecord, ...]
 
 
+def _matches_ref_wire(value: dict[str, Any], ref: ContentRef) -> bool:
+    if value.keys() != _CONTENT_REF_FIELDS or any(type(key) is not str for key in value):
+        return False
+    labels = value["labels"]
+    if type(labels) is not dict or labels.keys() != _CONTENT_LABEL_FIELDS or any(type(key) is not str for key in labels):
+        return False
+    source = labels["source"]
+    return (
+        value["content_id"] == ref.content_id
+        and type(value["mac"]) is str
+        and value["mac"] == ref.mac
+        and type(value["size"]) is int
+        and value["size"] == ref.size
+        and type(value["key_id"]) is str
+        and value["key_id"] == ref.key_id
+        and type(labels["classification"]) is str
+        and labels["classification"] == ref.labels.classification.value
+        and type(source) is list
+        and len(source) == len(ref.labels.source)
+        and all(type(item) is str and item == kind.value for item, kind in zip(source, ref.labels.source, strict=True))
+    )
+
+
 class _ScopedContentFrameReader:
     """Reuse one snapshot while preserving the original safe path on a frame miss."""
 
@@ -334,8 +359,24 @@ class _ScopedContentFrameReader:
         self._values: dict[tuple[str, str, str, str, ContentRef], bytes] = {}
         self._fingerprints: dict[tuple[str, str, str, str, ContentRef], str] = {}
         self._row_fingerprints: dict[ContentRef, str] = {}
+        self._parsed_refs: dict[str, ContentRef] = {}
         self._record_seqs = frozenset(record_seqs)
         self._input_ids = frozenset(input_ids)
+
+    def declared_ref(self, value: Any) -> ContentRef | None:
+        """Reuse only an exact wire parse. Each owner still uses the durable reader."""
+
+        if type(value) is dict:
+            content_id = value.get("content_id")
+            if type(content_id) is str:
+                cached = self._parsed_refs.get(content_id)
+                if cached is not None and _matches_ref_wire(value, cached):
+                    return cached
+                ref = declared_content_ref(value)
+                if ref is not None and type(ref.content_id) is str and type(ref.mac) is str and type(ref.key_id) is str:
+                    self._parsed_refs[content_id] = ref
+                return ref
+        return declared_content_ref(value)
 
     def covers(self, *, record_seqs: Iterable[int], input_ids: Iterable[str]) -> bool:
         return self._record_seqs.issuperset(record_seqs) and self._input_ids.issuperset(input_ids)
@@ -514,6 +555,7 @@ def _session_content_frame(
         try:
             yield SessionHydration(driver_reader, tenant_id=tenant_id, session_id=driver.sid)
         finally:
+            driver_reader._parsed_refs.clear()
             fingerprints = getattr(driver, "_logical_frame_fingerprints", None)
             if isinstance(fingerprints, dict):
                 fingerprints.update(driver_reader.fingerprints)
@@ -555,14 +597,18 @@ def hydrate_session_input_payload(
     return payload
 
 
-def logical_owner_links(records: Iterable[StoredRecord]) -> Iterator[tuple[str, str, ContentRef]]:
+def logical_owner_links(
+    records: Iterable[StoredRecord], reader: ContentReader | None = None
+) -> Iterator[tuple[str, str, ContentRef]]:
     """Read expected links from the raw committed records."""
+
+    parse_ref = reader.declared_ref if type(reader) is _ScopedContentFrameReader else declared_content_ref
 
     def checked_ref(owner: str, slot: str, value: Any) -> Iterator[tuple[str, str, ContentRef]]:
         if value is _MISSING or value is None:
             return
         try:
-            ref = declared_content_ref(value)
+            ref = parse_ref(value)
         except ValueError as exc:
             raise TypedSchemaFailure(f"{owner}/{slot} contains a malformed ContentRef") from exc
         if ref is None:
@@ -681,6 +727,8 @@ def hydrate_session_record_payload(
     payload = copy_json(source)
     owner = f"record:{stored.seq}"
     hydrator = None
+    reader = hydration.reader if hydration is not None else None
+    parse_ref = reader.declared_ref if type(reader) is _ScopedContentFrameReader else declared_content_ref
     for path, slot, value in _payload_slots(record.kind, source):
         if not include_input and record.kind == "input_applied" and path[:1] == ("input",):
             continue
@@ -689,7 +737,7 @@ def hydrate_session_record_payload(
         if value is _MISSING or value is None:
             continue
         try:
-            ref = declared_content_ref(value)
+            ref = parse_ref(value)
         except ValueError as exc:
             raise TypedSchemaFailure(f"{owner}/{slot} contains a malformed ContentRef") from exc
         if ref is None:
