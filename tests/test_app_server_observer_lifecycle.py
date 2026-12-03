@@ -36,7 +36,7 @@ from vv_agent.session.timing import SystemClock
 from vv_agent.types import LLMResponse, ToolCall
 
 
-def node(stack, path, connection, provider, *, agent=None, content_key_provider=None):
+def node(stack, path, connection, provider, *, agent=None, content_key_provider=None, clock=None):
     server = _distributed_node(
         stack,
         path,
@@ -44,6 +44,7 @@ def node(stack, path, connection, provider, *, agent=None, content_key_provider=
         provider,
         agent=agent,
         content_key_provider=content_key_provider,
+        clock=clock,
     )
     # Static App Server bootstrap persists level-2 sessions. These shared
     # SQLite fixtures install the default level-1 schema directly.
@@ -60,8 +61,8 @@ def _eventually(predicate: Callable[[], bool], timeout: float = 5) -> None:
     assert predicate()
 
 
-def _observer_node(stack: ExitStack, path: Path, connection: str, provider):
-    server = node(stack, path, connection, provider)
+def _observer_node(stack: ExitStack, path: Path, connection: str, provider, *, clock=None):
+    server = node(stack, path, connection, provider, clock=clock)
     support = replace(
         server.kernel._worker.support,
         drive=None,
@@ -134,7 +135,7 @@ def _resolved_model() -> ResolvedModelConfig:
     )
 
 
-def _approval_node(stack: ExitStack, path: Path, connection: str, calls: list[str]):
+def _approval_node(stack: ExitStack, path: Path, connection: str, calls: list[str], *, clock=None):
     @function_tool(needs_approval=True)
     def protected() -> str:
         calls.append("ran")
@@ -153,6 +154,7 @@ def _approval_node(stack: ExitStack, path: Path, connection: str, calls: list[st
         connection,
         provider,
         agent=Agent("test", "Use protected.", tools=[protected]),
+        clock=clock,
     )
 
 
@@ -493,6 +495,60 @@ def test_observer_resume_never_claims_live_approval_request_owner(tmp_path):
         assert ("thread", tid) not in b.run_adapter._turn_connections
         assert b.router.pending_server_request_count() == 0
         assert a.router.pending_server_request_count() == 1
+
+
+def test_resume_on_warm_observer_reissues_approval_without_historical_lifecycle(tmp_path, provider_setup_clock):
+    calls: list[str] = []
+    with ExitStack() as stack:
+        path = tmp_path / "shared-approval.sqlite"
+        a = _approval_node(stack, path, "A", calls, clock=provider_setup_clock)
+        b = _observer_node(
+            stack,
+            path,
+            "B",
+            FixedModelProvider(ScriptedLLM([LLMResponse("unused")]), _resolved_model()),
+            clock=provider_setup_clock,
+        )
+        sid = "thread"
+        assert "result" in request(a, 1, "thread/start", {"inputId": sid})
+        assert "result" in request(b, 2, "thread/resume", {"threadId": sid})
+        tid = request(a, 3, "turn/start", submission(sid))["result"]["turnId"]
+        approval, _ = _until(a.transport, lambda message: message.get("method") == "approval/request", timeout=15)
+        _, observed = _until(b.transport, lambda message: message.get("method") == "approval/requested", timeout=15)
+        assert _lifecycle(observed) == [("turn/started", tid)]
+        state, rows, _ = b.kernel.store.read_state(sid)
+        assert state.active_turn_id == tid
+        parked = next(row for row in rows if row.record.kind == "op_parked")
+        assert b.run_adapter._notification_positions[sid].seq >= parked.seq
+        assert (sid, tid) not in b.run_adapter._turn_connections
+        assert b.router.pending_server_request_count() == 0
+        assert a.kernel.store.lease_status(sid)[2] == 0
+        a.router.unregister_transport(a.transport.connection_id)
+
+        reconnect = ChannelTransport(connection_id="C")
+        b.router.register_transport(reconnect)
+        initialized, _ = _request_with_messages(b, reconnect, 10, "initialize", {"clientInfo": {"name": "C"}})
+        assert "result" in initialized
+        _send(b, reconnect, {"jsonrpc": "2.0", "method": "initialized"})
+        resumed, messages = _request_with_messages(b, reconnect, 11, "thread/resume", {"threadId": sid})
+        assert resumed["result"]["state"]["projectionWatermark"] >= parked.seq
+        assert resumed["result"]["state"]["status"] == "approval_wait"
+        assert resumed["result"]["state"]["pendingInteraction"]["requestId"] == approval["id"]
+        assert resumed["result"]["turns"][0]["status"] == "interrupted"
+        reissued, messages = _until(
+            reconnect, lambda message: message.get("method") == "approval/request", timeout=15, messages=messages
+        )
+        assert reissued["id"] == approval["id"]
+        assert b.run_adapter._turn_connections[(sid, tid)] == reconnect.connection_id
+
+        # The parked notifications can follow the request on the same coordinator pass.
+        settled = threading.Event()
+        b.kernel._worker.post_observation(lambda _store: settled.set())
+        assert settled.wait(5)
+        messages.extend(_drain(reconnect))
+        assert _lifecycle(messages) == []
+        assert not any(message.get("method") == "thread/status/changed" for message in messages)
+        assert calls == []
 
 
 def test_seeded_observer_drive_does_not_rebind_live_approval(tmp_path, provider_setup_clock):
