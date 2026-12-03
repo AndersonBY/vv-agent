@@ -125,6 +125,7 @@ class LocalWorker:
         self._executor: ThreadPoolExecutor | None = None
         self._inflight: Future[_DriveCompletion] | None = None
         self._inflight_lease: Lease | None = None
+        self._last_named_claim: str | None = None
         self._drive_thread_ident: int | None = None
         self._thread: Thread | None = None
         self._last_error: Exception | None = None
@@ -465,9 +466,14 @@ class LocalWorker:
         try:
             if support._named_object_sessions is not None:
                 claim = cast(Any, store)._claim_object_root
-                for sid in support._named_object_sessions(store):
+                sessions = support._named_object_sessions(store)
+                if self._last_named_claim is not None and self._last_named_claim in sessions:
+                    start = sessions.index(self._last_named_claim) + 1
+                    sessions = (*sessions[start:], *sessions[:start])
+                for sid in sessions:
                     lease = claim(sid, owner=self._owner, ttl_ms=support.lease_ttl_ms)
                     if lease is not None:
+                        self._last_named_claim = sid
                         dispatch_claimed(sid, lease)
                         break
                 return error
