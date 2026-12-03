@@ -1377,7 +1377,11 @@ class _ContentSessionStoreAdapter:
             return None
         try:
             with self._object_lease_write(sid, "session/lease-acquire", owner):
-                return self._root._acquire_named(sid, owner=owner, ttl_ms=ttl_ms, check_claim=False)
+                lease = self._root._claim_drive(sid, owner=owner, ttl_ms=ttl_ms)
+                if lease is None:
+                    # An empty claim can roll back before reserving the generation.
+                    raise _ObjectPublicationBusy("named object drive could not be claimed")
+                return lease
         except (_ObjectPublicationBusy, ContentUnavailable):
             return None
 

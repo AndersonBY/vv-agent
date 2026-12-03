@@ -712,7 +712,7 @@ class PostgresStore(SQLStore):
         return self._root_store is None and (self.runtime_mode == "worker" or self._all_tenants)
 
     def _runnable_lock_clause(self) -> str:
-        return " FOR NO KEY UPDATE OF s SKIP LOCKED" if self.runtime_mode == "worker" else ""
+        return " FOR NO KEY UPDATE OF s SKIP LOCKED"
 
     def _unmatched_runnable(self, profiles: tuple[WorkerSupports, ...]) -> list[tuple[Any, ...]]:
         if self._object_content_pinned:
