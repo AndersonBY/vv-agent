@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack
 from dataclasses import replace
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -11,6 +12,7 @@ from test_app_server_second_review import eventually, provider
 
 from vv_agent import Agent, ScriptedModelProvider, function_tool
 from vv_agent.app_server import ChannelTransport
+from vv_agent.session.timing import SystemClock
 from vv_agent.types import LLMResponse, ToolCall
 
 
@@ -43,6 +45,118 @@ def test_expiry_retry_survives_a_second_abandoned_holder(tmp_path, monkeypatch):
         server.run_adapter.join()
         assert server.kernel.store.read_state("thread")[0].turns["thread/turn/prompt"].ended
         assert not any(m.get("params", {}).get("code") == "lease_retry_exhausted" for m in messages)
+
+
+def test_resume_before_lease_expiry_routes_fresh_takeover_approval(tmp_path, monkeypatch):
+    committed_start, release_writer = Event(), Event()
+    effects = []
+    clock = SystemClock()
+    now_ms = clock.now_ms()
+    monkeypatch.setattr(clock, "now_ms", lambda: now_ms)
+
+    @function_tool(needs_approval=True)
+    def protected() -> str:
+        effects.append("once")
+        return "ok"
+
+    def stop_after_turn_start(point, record):
+        if point == "after_commit" and record is not None and record.kind == "turn_started":
+            committed_start.set()
+            assert release_writer.wait(60)
+
+    models = ScriptedModelProvider.new(
+        "test", "m", [LLMResponse("", [ToolCall("protected-call", "protected", {})]), LLMResponse("done")]
+    )
+    agent = Agent("test", "Use protected.", tools=[protected])
+    path = tmp_path / "store"
+    sid = "thread"
+    with ExitStack() as stack:
+        a = node(stack, path, "A", models, agent=agent, clock=clock)
+        b = node(stack, path, "B", models, agent=agent, clock=clock)
+        observer = node(stack, path, "observer", models, agent=agent, clock=clock)
+        worker = observer.kernel._worker
+        worker.support = replace(worker.support, drive=None, project=None, projection_consumers=())
+        stack.callback(release_writer.set)
+        original_runtime = a.kernel.runtime
+
+        def stalled_runtime(*args, **kwargs):
+            runtime = original_runtime(*args, **kwargs)
+            runtime.hook = stop_after_turn_start
+            return runtime
+
+        monkeypatch.setattr(a.kernel, "runtime", stalled_runtime)
+        assert "result" in request(a, 1, "thread/start", {"inputId": sid})
+        tid = request(a, 2, "turn/start", submission(sid))["result"]["turnId"]
+        assert committed_start.wait(15)
+        store = b.kernel.store
+        state, rows, _ = store.read_state(sid)
+        (started,) = (row for row in rows if row.record.kind == "turn_started")
+        assert state.active_turn_id == tid and not state.operations
+        a.processor.disconnect_connection("A")
+        _, old_epoch, remaining = store.lease_status(sid)
+        assert old_epoch == started.writer_epoch and remaining > 0
+
+        b_messages = record_output(b, monkeypatch)
+        observer_messages = record_output(observer, monkeypatch)
+        assert "result" in request(b, 3, "thread/resume", {"threadId": sid})
+        assert "result" in request(observer, 4, "thread/resume", {"threadId": sid})
+        assert b.kernel._has_armed_client_runtime(sid)
+        assert (sid, tid) not in b.run_adapter._turn_connections
+        assert store.lease_status(sid)[1:] == (old_epoch, remaining)
+
+        # Keep A stopped at its durable cut while B's regular scan reaches lease expiry.
+        now_ms += remaining
+
+        def approval_parks():
+            return [
+                row
+                for row in store.read(sid, after_seq=started.seq).records
+                if row.record.kind == "op_parked" and row.record._payload["handle"]["kind"] == "approval"
+            ]
+
+        eventually(lambda: bool(approval_parks()), timeout=15)
+        (parked,) = approval_parks()
+        assert parked.writer_epoch == old_epoch + 1 and parked.record.turn_id == tid
+        request_id = parked.record._payload["handle"]["request_id"]
+        assert not effects
+        eventually(lambda: observer.run_adapter._notification_positions[sid].seq >= parked.seq)
+        eventually(lambda: any(msg.get("method") == "approval/requested" for msg in observer_messages))
+        eventually(lambda: b.run_adapter._notification_positions[sid].seq >= parked.seq)
+        eventually(
+            lambda: any(msg.get("method") == "turn/completed" and msg["params"]["status"] == "interrupted" for msg in b_messages)
+        )
+
+        causal = [
+            msg
+            for msg in b_messages
+            if msg.get("method") in {"approval/requested", "approval/request", "turn/completed"}
+            or (msg.get("method") == "thread/status/changed" and msg["params"]["status"] == "approval_wait")
+        ]
+        assert [msg["method"] for msg in causal] == [
+            "approval/requested",
+            "approval/request",
+            "thread/status/changed",
+            "turn/completed",
+        ]
+        approval = causal[1]
+        assert approval["id"] == request_id and approval["params"]["turnId"] == tid
+        assert b.router.pending_server_request_count() == 1
+        assert observer.router.pending_server_request_count() == 0
+
+        b.processor.process_message("B", {"jsonrpc": "2.0", "id": request_id, "result": {"decision": "allow"}})
+        terminal = until_method(observer, "turn/completed", timeout=15)
+        assert terminal["params"]["turnId"] == tid and terminal["params"]["status"] == "completed"
+        assert effects == ["once"]
+        assert worker._drive_thread_ident is None
+        assert (sid, tid) not in observer.run_adapter._turn_connections
+        assert [msg["params"]["requestId"] for msg in observer_messages if msg.get("method") == "approval/requested"] == [
+            request_id
+        ]
+        assert not any(
+            msg.get("method") == "approval/request"
+            or (msg.get("method") == "thread/status/changed" and msg["params"]["status"] == "approval_wait")
+            for msg in observer_messages
+        )
 
 
 @pytest.mark.parametrize("trigger", ["retry", "wake"])
