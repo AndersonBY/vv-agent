@@ -6,9 +6,11 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from hashlib import sha256
 from pathlib import Path
+from queue import SimpleQueue
 from threading import Barrier, Event, Thread
 
 import pytest
+from support.app_server_replay import AppServerReplay, app_server_replay
 from support.s1_fixture_values import wrap_fixture_store
 
 from vv_agent import Agent, RunConfig, ScriptedModelProvider, function_tool
@@ -297,6 +299,15 @@ def test_steer_and_followup_receipts_survive_turn_completion(tmp_path):
 
 
 def test_join_waits_for_a_scheduled_wake_to_reach_the_local_drive(tmp_path, monkeypatch):
+    _scheduled_wake_join(tmp_path, monkeypatch)
+
+
+def test_seeded_join_waits_for_a_scheduled_local_drive(tmp_path, monkeypatch):
+    with app_server_replay("scheduled_join") as replay:
+        _scheduled_wake_join(tmp_path, monkeypatch, replay)
+
+
+def _scheduled_wake_join(tmp_path, monkeypatch, replay: AppServerReplay | None = None):
     count_messages_tokens([{"role": "user", "content": "tokenizer warmup"}], model="m")
     clock = SystemClock()
     now_ms = clock.now_ms()
@@ -316,8 +327,13 @@ def test_join_waits_for_a_scheduled_wake_to_reach_the_local_drive(tmp_path, monk
         peer.wake("scheduled")
         assert worker.wait_for_coordinate_pass(worker.coordinate_pass, 5)
         assert not peer.state_manager.subscribers("scheduled")
+        if replay is not None:
+            replay.record("future input woke once without subscribers")
 
+        seeded_handoff = replay is not None and replay.choose("join/claim-release", ["claim-first", "join-first"]) == "join-first"
         claiming, joining_local, allow_claim = Event(), Event(), Event()
+        allow_scan_step = Event()
+        join_progress: SimpleQueue[str] = SimpleQueue()
         scan = worker._periodic_scan
         post = worker.post_observation
         handoff = kernel._wait_for_local_claim_handoff
@@ -332,10 +348,19 @@ def test_join_waits_for_a_scheduled_wake_to_reach_the_local_drive(tmp_path, monk
             def claim_runnable(self, **kwargs):
                 if now_ms >= due and not allow_claim.is_set():
                     claiming.set()
-                    assert allow_claim.wait(5), "claim test gate was not released"
+                    if seeded_handoff:
+                        assert allow_scan_step.wait(5), "scheduled scan did not advance"
+                        if not allow_claim.is_set():
+                            return ()
+                    else:
+                        assert allow_claim.wait(5), "claim test gate was not released"
                 return self.store.claim_runnable(**kwargs)
 
         def advance_in_observation(observe):
+            if seeded_handoff and now_ms >= due:
+                # Let a later observer run while the claim remains unscheduled.
+                allow_scan_step.set()
+
             def at_due(store):
                 nonlocal now_ms
                 now_ms = due
@@ -346,25 +371,47 @@ def test_join_waits_for_a_scheduled_wake_to_reach_the_local_drive(tmp_path, monk
         def observe_join_handoff(sid, clock):
             assert sid == "scheduled"
             joining_local.set()
+            if seeded_handoff:
+                join_progress.put("local handoff entered")
             return handoff(sid, clock)
+
+        def join():
+            peer.run_adapter.join()
+            if seeded_handoff:
+                join_progress.put("public join returned")
 
         monkeypatch.setattr(worker, "post_observation", advance_in_observation)
         monkeypatch.setattr(worker, "_periodic_scan", lambda store: scan(ClaimGate(store)))
         monkeypatch.setattr(kernel, "_wait_for_local_claim_handoff", observe_join_handoff)
         with ThreadPoolExecutor(max_workers=1) as executor:
-            joined = executor.submit(peer.run_adapter.join)
+            joined = executor.submit(join)
             try:
                 assert claiming.wait(5)
-                assert joining_local.wait(2), "join skipped the coordinator's scheduled local work"
-                assert not joined.done()
+                if replay is not None:
+                    replay.record("coordinator reached the real claim before acquiring a lease")
+                if seeded_handoff:
+                    assert replay is not None
+                    progress = join_progress.get(timeout=5)
+                    replay.record(progress)
+                    assert progress == "local handoff entered", "join returned before the scheduled local turn"
+                    assert not joined.done()
+                elif replay is None:
+                    assert joining_local.wait(2), "join skipped the coordinator's scheduled local work"
+                    assert not joined.done()
                 assert kernel.store.lease_status("scheduled")[1:] == (0, 0)
             finally:
                 allow_claim.set()
+                allow_scan_step.set()
+                if replay is not None:
+                    replay.record("coordinator claim released")
             joined.result(timeout=5)
 
         state, _, _ = kernel.store.read_state("scheduled")
         assert state.turns["scheduled/turn/later"].ended
         assert peer.store.read_thread("scheduled").turns[0].result["finalOutput"] == "done"
+        if replay is not None:
+            assert len(state.turns) == 1
+            replay.record("join returned after the single durable turn completed")
 
 
 def test_control_resume_and_approval_from_second_processor_after_disconnect(tmp_path, monkeypatch):

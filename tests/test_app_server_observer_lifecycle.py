@@ -18,6 +18,7 @@ from session.test_app_server_providers import TURN as PROVIDER_TURN
 from session.test_app_server_providers import BusinessDB, JobsProvider
 from session.test_app_server_providers import Server as ProviderServer
 from support import FixedModelProvider
+from support.app_server_replay import AppServerReplay, app_server_replay
 from test_app_server_distributed import node as _distributed_node
 from test_app_server_distributed import request, submission
 
@@ -779,6 +780,15 @@ def test_trusted_wake_recovers_future_input_after_restart_without_a_second_hint(
 
 
 def test_resume_during_scheduled_local_drive_binds_only_its_approval_owner(tmp_path, provider_setup_clock):
+    _scheduled_local_approval(tmp_path, provider_setup_clock)
+
+
+def test_seeded_scheduled_approval_routes_to_its_local_owner(tmp_path, provider_setup_clock):
+    with app_server_replay("scheduled_approval") as replay:
+        _scheduled_local_approval(tmp_path, provider_setup_clock, replay)
+
+
+def _scheduled_local_approval(tmp_path, provider_setup_clock, replay: AppServerReplay | None = None):
     count_messages_tokens([{"role": "user", "content": "tokenizer warmup"}], model="test-model")
     entered, release = threading.Event(), threading.Event()
     calls: list[str] = []
@@ -814,16 +824,27 @@ def test_resume_during_scheduled_local_drive_binds_only_its_approval_owner(tmp_p
         assert entered.wait(15)
         assert local.kernel.store.lease_status(sid)[2] > 0
         assert local.state_manager.active_turn(sid) is None
+        if replay is not None:
+            replay.record("local drive holds the lease with the model blocked")
 
-        # A remote observer can have a local cursor handle without owning the drive.
-        assert "result" in request(remote, 2, "thread/resume", {"threadId": sid})
-        assert remote.state_manager.active_turn(sid) is not None
-        assert "result" in request(remote, 3, "thread/resume", {"threadId": sid})
-        assert (sid, tid) not in remote.run_adapter._turn_connections
+        def foreign_observe():
+            # The remote cursor is a local handle for observation only.
+            assert "result" in request(remote, 2, "thread/resume", {"threadId": sid})
+            assert remote.state_manager.active_turn(sid) is not None
+            assert "result" in request(remote, 3, "thread/resume", {"threadId": sid})
+            assert (sid, tid) not in remote.run_adapter._turn_connections
 
-        resumed = request(local, 4, "thread/resume", {"threadId": sid})
-        assert resumed["result"]["turns"][-1]["turnId"] == tid
-        assert local.run_adapter._turn_connections[(sid, tid)] == "local"
+        def local_resume():
+            resumed = request(local, 4, "thread/resume", {"threadId": sid})
+            assert resumed["result"]["turns"][-1]["turnId"] == tid
+            assert local.run_adapter._turn_connections[(sid, tid)] == "local"
+
+        ready = {"foreign-observe": foreign_observe, "local-resume": local_resume}
+        while ready:
+            action = next(iter(ready)) if replay is None else replay.choose("approval/subscribe", list(ready))
+            ready.pop(action)()
+            if replay is not None:
+                replay.record(action)
         assert not calls and local.router.pending_server_request_count() == 0
         release.set()
 
@@ -844,6 +865,8 @@ def test_resume_during_scheduled_local_drive_binds_only_its_approval_owner(tmp_p
         )
         assert completed["params"]["turnId"] == tid
         assert calls == ["ran"]
+        if replay is not None:
+            replay.record("local approval caused one effect after the observer remained read-only")
 
 
 def test_due_provider_query_survives_subscription_and_local_handle_release(tmp_path):
