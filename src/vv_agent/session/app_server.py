@@ -207,7 +207,7 @@ class _NotificationPosition:
     delay: float = 0.05
     warning_at: float = 0.0
     replay_approvals: bool = False
-    unrouted_approval_seq: int | None = None
+    unrouted_approval: tuple[int, dict[str, object]] | None = None
     child_wait_pending: bool = False
     approval_owner_generation: int = 0
 
@@ -1196,15 +1196,15 @@ class _KernelRunAdapter(RunAdapter):
             if self._notification_positions.get(sid) is not position:
                 return False
             position.seq = max(position.seq, rows[-1].seq)
-            if unrouted_approval_seq is not None and not position.implicit_child:
-                # Retain the omitted owner notifications without replaying the record page.
-                position.unrouted_approval_seq = unrouted_approval_seq
             return True
 
         # Joining a subscription cannot change the recipients of an in-flight page.
         subscribers = self._state_manager.reserve_notification_batch(sid, advance_cursor)
         if subscribers is None:
             return False
+        if unrouted_approval_seq is not None and not position.implicit_child:
+            # Late delivery follows the original page's subscription identities.
+            position.unrouted_approval = (unrouted_approval_seq, subscribers)
         rank = {"turn/started": 0, "turn/completed": 2}
         for seq, method, params in sorted(notifications, key=lambda entry: (entry[0], rank.get(entry[1], 1))):
             owner = approval_owners.get(seq)
@@ -1590,9 +1590,12 @@ class _KernelRunAdapter(RunAdapter):
             ).to_dict()
             if not replay_approvals and getattr(self, "_state_manager", None) is not None:
                 self._notify_subscribers(sid, "approval/requested", request_params)
+            unrouted = position.unrouted_approval if position is not None else None
+            if unrouted is not None and unrouted[0] != event_seq:
+                unrouted = None
+            subscription = unrouted[1].get(owner) if unrouted is not None else None
             late_notifications = ()
-            subscription = None
-            if position is not None and position.unrouted_approval_seq == event_seq:
+            if subscription is not None and self._state_manager.is_subscribed(sid, owner, subscription=subscription):
                 late_notifications = self._interrupted_turn_notifications(
                     sid,
                     turn_id,
@@ -1601,11 +1604,6 @@ class _KernelRunAdapter(RunAdapter):
                     snapshot=snapshot,
                     approval_request_id=request_id,
                 )
-                if late_notifications:
-                    subscribers = self._state_manager.reserve_notification_batch(
-                        sid, lambda: self._notification_positions.get(sid) is position
-                    )
-                    subscription = subscribers.get(owner) if subscribers is not None else None
             try:
                 self._router.send_server_request(
                     owner,
@@ -1617,11 +1615,12 @@ class _KernelRunAdapter(RunAdapter):
                 if not str(exc).startswith("Duplicate server request id:"):
                     raise
             else:
-                if position is not None and late_notifications:
-                    position.unrouted_approval_seq = None
-                    for method, params in late_notifications:
-                        if subscription is not None and self._state_manager.is_subscribed(sid, owner, subscription=subscription):
-                            self._router.send_notification(owner, method, params)
+                # A failed transport write unregisters the owner in the router.
+                if position is not None and unrouted is not None and self._router.is_registered(owner):
+                    position.unrouted_approval = None
+                for method, params in late_notifications:
+                    if subscription is not None and self._state_manager.is_subscribed(sid, owner, subscription=subscription):
+                        self._router.send_notification(owner, method, params)
             delivery = _ApprovalDelivery.SENT
             self.kernel._signal_client_input(sid)
         return delivery
