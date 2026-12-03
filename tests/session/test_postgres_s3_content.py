@@ -11,7 +11,7 @@ from hashlib import sha256
 from multiprocessing import get_context
 from queue import Empty
 from threading import Event, Lock
-from time import monotonic_ns
+from time import monotonic_ns, sleep
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -654,7 +654,7 @@ def test_unmatched_work_observer_reports_only_bound_postgres_object_roots(object
 
 
 @pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
-def test_unmatched_work_observer_requires_signed_named_postgres_child_scope(object_primary, monkeypatch, caplog):
+def test_unmatched_work_observer_requires_signed_named_postgres_child_scope(object_primary, monkeypatch, caplog, tmp_path):
     owner, dsn, foreign_dsn, provider, objects, _, _, _ = object_primary
     owner._rows("UPDATE sk_settings SET write_level=2 WHERE singleton=1")
     key = Ed25519PrivateKey.generate()
@@ -676,12 +676,29 @@ def test_unmatched_work_observer_requires_signed_named_postgres_child_scope(obje
         foreign.configure_input_admission(verifier)
         with closing(SessionDriver(store=store, worker_level=2)) as driver:
             monkeypatch.setattr(driver._worker, "start", lambda: None)
-            driver.create("root", "/fixture")
-            driver.start("root", parent, RunConfig(model_provider=model), "Delegate once.")
-            driver._worker._scan()
-            state, _, _ = reader.read_state("root")
-            (handle,) = [a.child_handle for op in state.operations.values() for a in op.attempts.values() if a.child_handle]
+            driver.create("root", str(tmp_path))
+            driver.start("root", parent, RunConfig(model_provider=model, workspace=tmp_path), "Delegate once.")
+            # Stop scanning as soon as the parent has admitted its child so the child remains unclaimed.
+            deadline = monotonic_ns() + 30_000_000_000
+            while True:
+                driver._worker._scan()
+                state, records, _ = reader.read_state("root")
+                children = [a.child_handle for op in state.operations.values() for a in op.attempts.values() if a.child_handle]
+                if children:
+                    break
+                failure = driver._errors.get("root")
+                if (failure is not None and failure.terminal) or state.terminal_seq or monotonic_ns() >= deadline:
+                    kinds = [row.record.kind for row in records]
+                    cause = type(failure.error).__name__ if failure is not None else None
+                    _, epoch, remaining_ms = reader.lease_status("root")
+                    pytest.fail(
+                        f"Root did not admit a child: retained records={kinds}, worker failure={cause}, "
+                        f"terminal_seq={state.terminal_seq}, lease_epoch={epoch}, lease_remaining_ms={remaining_ms}"
+                    )
+                sleep(0.1)
+            (handle,) = children
             child_id = handle["session_id"]
+            assert child_id in {work.session_id for work in reader.list_runnable(work_kinds=("drive",))}
             before = {sid: reader.lease_status(sid) for sid in ("root", child_id)}
 
             root_only = {"root": (store.worker_supports,)}
