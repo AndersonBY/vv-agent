@@ -27,6 +27,7 @@ from vv_agent.config import EndpointConfig, EndpointOption, ResolvedModelConfig
 from vv_agent.kernel._canonical_json import canonical_json_bytes
 from vv_agent.kernel._provider_outcomes import ProviderResultInvalid
 from vv_agent.llm import ScriptedLLM
+from vv_agent.memory.token_utils import count_messages_tokens
 from vv_agent.session.records import InboxItem
 from vv_agent.session.runtime import static_session_requirements
 from vv_agent.session.sqlite import SQLiteStore
@@ -742,6 +743,8 @@ def test_wake_after_kernel_close_is_a_dropped_hint(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("due_on_wake", [False, True], ids=["future", "ready"])
 def test_trusted_wake_recovers_future_input_after_restart_without_a_second_hint(tmp_path, provider_setup_clock, due_on_wake):
+    # Load the tokenizer before testing the coordinator's wake and claim behavior.
+    count_messages_tokens([{"role": "user", "content": "tokenizer warmup"}], model="m")
     path = tmp_path / "scheduled-session.sqlite"
     provider = ScriptedModelProvider.new("test", "m", [LLMResponse("done")])
     with ExitStack() as stack:
