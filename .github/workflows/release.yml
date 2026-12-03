@@ -127,6 +127,12 @@ jobs:
 
           {
             echo "changelog<<EOF"
+            source_lines=$(git archive "$SOURCE_REF" -- src | tar -xO | wc -l)
+            echo "Git-tracked files under \`src/\` contain $source_lines lines (newline count)."
+            if [[ -f "docs/releases/$VERSION.md" ]]; then
+              echo "[Release notes](https://github.com/$GITHUB_REPOSITORY/blob/$SOURCE_REF/docs/releases/$VERSION.md)"
+            fi
+            echo
             if [ -n "$PREVIOUS_TAG" ]; then
               echo "## Changes since $PREVIOUS_TAG"
               git log --pretty=format:"- %s (%h)" "${PREVIOUS_TAG}..${SOURCE_REF}"
