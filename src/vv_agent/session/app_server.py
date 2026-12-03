@@ -890,7 +890,7 @@ class _KernelRunAdapter(RunAdapter):
 
         self._state_manager.unsubscribe(thread_id, connection_id, on_unsubscribe=release_routes)
         for owned_thread, turn_id in released:
-            self._router.cancel_matching_server_requests(connection_id=connection_id, thread_id=owned_thread, turn_id=turn_id)
+            self._router._cancel_matching_server_requests(connection_id, thread_id=owned_thread, turn_id=turn_id)
         if self._discard_unsubscribed_cursor(thread_id):
             state, _, _ = self.kernel.store.read_state(thread_id)
             self._settle_turn_connections(thread_id, state, self.kernel.store)

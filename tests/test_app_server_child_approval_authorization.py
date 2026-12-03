@@ -153,17 +153,17 @@ def test_parent_unsubscribe_preserves_replacement_child_callback(monkeypatch):
     request_id = RequestId("approval")
     params = {"threadId": "child", "turnId": "turn"}
     router.send_server_request("owner", "approval/request", params, request_id=request_id)
-    cancel_matching = router.cancel_matching_server_requests
+    cancel_matching = router._cancel_matching_server_requests
 
-    def replace_before_cancel(**filters):
+    def replace_before_cancel(connection_id, **filters):
         assert "child" not in adapter._notification_positions
         assert ("child", "turn") not in adapter._turn_connections
         assert router.cancel_server_request(request_id)
         assert adapter._open_implicit_child("child", "turn", "replacement", 0, parent_id="root", reopening=True)
         router.send_server_request("replacement", "approval/request", params, request_id=request_id)
-        return cancel_matching(**filters)
+        return cancel_matching(connection_id, **filters)
 
-    monkeypatch.setattr(router, "cancel_matching_server_requests", replace_before_cancel)
+    monkeypatch.setattr(router, "_cancel_matching_server_requests", replace_before_cancel)
     adapter.unsubscribe("root", "owner")
 
     assert adapter._turn_connections[("child", "turn")] == "replacement"

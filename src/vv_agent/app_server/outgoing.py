@@ -123,7 +123,17 @@ class OutgoingRouter:
     def cancel_matching_server_requests(
         self,
         *,
-        connection_id: str | None = None,
+        method: str | None = None,
+        thread_id: str | None = None,
+        turn_id: str | None = None,
+        error: AppServerError | None = None,
+    ) -> list[PendingServerRequest]:
+        return self._cancel_matching_server_requests(None, method=method, thread_id=thread_id, turn_id=turn_id, error=error)
+
+    def _cancel_matching_server_requests(
+        self,
+        connection_id: str | None,
+        *,
         method: str | None = None,
         thread_id: str | None = None,
         turn_id: str | None = None,
