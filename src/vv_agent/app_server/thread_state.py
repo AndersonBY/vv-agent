@@ -19,7 +19,7 @@ class ThreadState:
     thread_id: str
     status: str = "idle"
     active_turn: ActiveTurn | None = None
-    subscribers: set[str] = field(default_factory=set)
+    subscribers: dict[str, object] = field(default_factory=dict)
     listener_generation: int = 0
     turn_lock: Any = field(default_factory=RLock, repr=False)
 
@@ -39,7 +39,7 @@ class ThreadStateManager:
 
     def subscribe(self, thread_id: str, connection_id: str) -> None:
         with self._lock:
-            self.load(thread_id).subscribers.add(connection_id)
+            self.load(thread_id).subscribers.setdefault(connection_id, object())
 
     def notification_generation(self, thread_id: str) -> int:
         with self._lock:
@@ -56,17 +56,25 @@ class ThreadStateManager:
             state = self.load(thread_id)
             if generation != state.listener_generation or not attach_cursor():
                 return False
-            state.subscribers.add(connection_id)
+            state.subscribers.setdefault(connection_id, object())
             return True
+
+    def reserve_notification_batch(self, thread_id: str, advance_cursor: Callable[[], bool]) -> dict[str, object] | None:
+        with self._lock:
+            if not advance_cursor():
+                return None
+            state = self.load(thread_id)
+            state.listener_generation += 1
+            return state.subscribers.copy()
 
     def unsubscribe(self, thread_id: str, connection_id: str) -> None:
         with self._lock:
-            self.load(thread_id).subscribers.discard(connection_id)
+            self.load(thread_id).subscribers.pop(connection_id, None)
 
     def unsubscribe_connection(self, connection_id: str) -> None:
         with self._lock:
             for state in self._states.values():
-                state.subscribers.discard(connection_id)
+                state.subscribers.pop(connection_id, None)
 
     def subscribers(self, thread_id: str, *, publishing: bool = False) -> set[str]:
         with self._lock:
@@ -75,9 +83,10 @@ class ThreadStateManager:
                 state.listener_generation += 1
             return set(state.subscribers)
 
-    def is_subscribed(self, thread_id: str, connection_id: str) -> bool:
+    def is_subscribed(self, thread_id: str, connection_id: str, *, subscription: object | None = None) -> bool:
         with self._lock:
-            return connection_id in self.load(thread_id).subscribers
+            current = self.load(thread_id).subscribers.get(connection_id)
+            return current is not None and (subscription is None or current is subscription)
 
     def set_status(self, thread_id: str, status: str) -> None:
         with self._lock:
