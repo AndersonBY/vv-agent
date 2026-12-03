@@ -28,15 +28,7 @@ def _terminal(result: RunResult) -> bool:
 def _finish_run(handle: RunHandle, *, drain_background: bool = True) -> RunResult:
     try:
         result = handle.result()
-        registration = handle.kernel._runtimes.get(handle.session_id)
-        if registration is not None and registration.config.event_store_fail_closed:
-            observer = handle.kernel._worker.support.observe
-            if observer is not None:
-                handle.kernel._worker.post_observation(observer)
-            handle.kernel._worker.wait_idle()
-            failure = handle.kernel._terminal_failure(handle.session_id, handle.run_id)
-            if failure is not None:
-                raise failure.error
+        handle.kernel._flush_terminal_events(handle.session_id, handle.run_id)
         if _terminal(result):
             if (
                 drain_background

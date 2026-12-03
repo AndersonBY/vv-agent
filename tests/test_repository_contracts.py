@@ -222,8 +222,9 @@ def test_external_scope_is_explicit_and_not_guessed_from_prose(repository):
     assert check_repository(repository) == []
 
 
-def test_app_server_adapter_keeps_worker_and_content_publication_in_driver():
-    path = SCRIPT.parents[1] / "src" / "vv_agent" / "session" / "app_server.py"
+@pytest.mark.parametrize("adapter", ["session/app_server.py", "runner.py"])
+def test_client_adapter_keeps_worker_and_content_publication_in_driver(adapter):
+    path = SCRIPT.parents[1] / "src" / "vv_agent" / adapter
     tree = ast.parse(path.read_text(encoding="utf-8"))
     driver_internals = {
         "_worker",

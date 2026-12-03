@@ -1831,6 +1831,18 @@ class SessionDriver:
         registration, failure = observed
         return failure if self._runtimes.get(registration.session_id) is registration else None
 
+    def _flush_terminal_events(self, sid: str, turn_id: str) -> None:
+        registration = self._runtimes.get(sid)
+        if registration is None or not registration.config.event_store_fail_closed:
+            return
+        observe = self._worker.support.observe
+        if observe is not None:
+            self._worker.post_observation(observe)
+        self._worker.wait_idle()
+        failure = self._terminal_failure(sid, turn_id)
+        if failure is not None:
+            raise failure.error
+
     def _terminal_failure(
         self,
         sid: str,
