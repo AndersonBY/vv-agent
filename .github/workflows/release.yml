@@ -81,7 +81,13 @@ jobs:
           printf 'VV_AGENT_0360_PYTHON=%s\n' "$RUNNER_TEMP/vv-agent-0.36.0/bin/python" >> "$GITHUB_ENV"
 
       - name: Run full tests
-        run: TMPDIR=/tmp uv run pytest -k 'not simulation_smoke'
+        env:
+          TMPDIR: /tmp
+        run: |
+          # tracemalloc measures every thread in the pytest process.
+          peak_test=tests/test_workspace_io_parity.py::test_read_file_peak_allocations_stay_below_source_size
+          uv run pytest "$peak_test"
+          uv run pytest -k 'not simulation_smoke' --deselect="$peak_test"
 
       - name: Run simulation smoke
         env:
