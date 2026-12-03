@@ -1166,11 +1166,15 @@ class SessionDriver:
         registration = self._runtimes.get(sid)
         return registration is not None and registration.armed
 
+    def _owns_client_lease(self, sid: str, epoch: int) -> bool:
+        return self._worker._owns_lease(self.tenant_id, sid, epoch)
+
     def _bind_scheduled_client_runtime(self, sid: str, runtime: Runtime, store: SessionStore, *, head: int) -> bool:
         registration = self._register_runtime(sid, runtime, armed=True, publish=False, store=store)
         active = self._runtimes.setdefault(sid, registration)
         if active is registration:
             self._observer_cursors.setdefault(sid, head)
+            self._worker.wake(sid)
         return active.armed
 
     def _registered_client_turn(self, sid: str, turn_id: str) -> tuple[Agent, RunConfig] | None:
@@ -1535,10 +1539,14 @@ class SessionDriver:
             return
         worker.post_observation(observe)
         worker.wait_idle()
+        # Observing a scheduled binding can upgrade the coordinator's support.
+        # Apply that declaration before probing runnable work on this thread.
+        worker._configure_store(self.store)
         handles = tuple(handle for handle in self.handles if handle.consumer == consumer)
         session_ids = dict.fromkeys(
             (
                 *observed_sessions(),
+                *wake_sessions,
                 *worker.active_wake_sessions,
                 *(handle.session_id for handle in handles),
             )
@@ -1567,6 +1575,7 @@ class SessionDriver:
             # local join quiescent.
             worker.post_observation(observe)
             worker.wait_idle()
+            worker._configure_store(self.store)
             for wake_sid in worker.active_wake_sessions:
                 if self._join_drive_plan(wake_sid).state in {
                     _JoinDriveState.DUE,

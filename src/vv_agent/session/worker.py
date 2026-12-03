@@ -166,6 +166,11 @@ class LocalWorker:
         with self._state:
             return frozenset(self._pending_wake_sessions | self._scanning_wake_sessions)
 
+    def _owns_lease(self, tenant_id: str, session_id: str, epoch: int) -> bool:
+        with self._state:
+            lease = self._inflight_lease
+            return lease is not None and (lease.tenant_id, lease.session_id, lease.epoch) == (tenant_id, session_id, epoch)
+
     def start(self) -> None:
         with self._state:
             self._start_locked()
@@ -514,6 +519,9 @@ class LocalWorker:
             return self._periodic_scan(store)
         finally:
             with self._state:
+                if self._inflight_lease is not None:
+                    # Other hints still need a scan with a free drive slot.
+                    self._pending_wake_sessions.update(self._scanning_wake_sessions - {self._inflight_lease.session_id})
                 self._scanning_wake_sessions = frozenset()
                 self._coordinate_pass += 1
                 self._state.notify_all()

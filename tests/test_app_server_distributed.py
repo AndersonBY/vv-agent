@@ -17,9 +17,11 @@ from vv_agent.kernel._content import KeyUnavailable
 from vv_agent.kernel._hydration import HydrationError
 from vv_agent.kernel._requirements import SessionRequirements
 from vv_agent.kernel._sql import LedgerIntegrityError, UnsupportedFeatureLevel
+from vv_agent.memory.token_utils import count_messages_tokens
 from vv_agent.model import ModelError, ModelRef
 from vv_agent.session.content_store import LocalKeyProvider
 from vv_agent.session.projection import hydration_for_session_store, project_records
+from vv_agent.session.records import InboxItem
 from vv_agent.session.replay import InvalidCursor, list_events
 from vv_agent.session.runtime import static_model_selection_requirements
 from vv_agent.session.sqlite import SQLiteStore
@@ -292,6 +294,77 @@ def test_steer_and_followup_receipts_survive_turn_completion(tmp_path):
             params = submission(identity=identity, expected=tid)
             assert request(b, "replay-" + method, method, params)["result"] == receipts[method] | {"replayed": True}
         assert len(b.kernel.store.read_state("thread")[0].turns) == 2
+
+
+def test_join_waits_for_a_scheduled_wake_to_reach_the_local_drive(tmp_path, monkeypatch):
+    count_messages_tokens([{"role": "user", "content": "tokenizer warmup"}], model="m")
+    clock = SystemClock()
+    now_ms = clock.now_ms()
+    due = now_ms + 60_000
+    monkeypatch.setattr(clock, "now_ms", lambda: now_ms)
+    provider = ScriptedModelProvider.new("test", "m", [LLMResponse("done")])
+    with ExitStack() as stack:
+        first = node(stack, tmp_path / "store", "A", provider, clock=clock)
+        assert "result" in request(first, 1, "thread/start", {"inputId": "scheduled"})
+        assert first.kernel.store.read("scheduled", limit=1).records[0].record.feature_level == 2
+        first.kernel.close()
+        peer = node(stack, tmp_path / "store", "B", provider, clock=clock)
+        kernel = peer.kernel
+        worker = kernel._worker
+        assert kernel.store.worker_level == 1
+        kernel.push("scheduled", InboxItem("later", "user", {"content": "run when due"}, available_ms=due))
+        peer.wake("scheduled")
+        assert worker.wait_for_coordinate_pass(worker.coordinate_pass, 5)
+        assert not peer.state_manager.subscribers("scheduled")
+
+        claiming, joining_local, allow_claim = Event(), Event(), Event()
+        scan = worker._periodic_scan
+        post = worker.post_observation
+        handoff = kernel._wait_for_local_claim_handoff
+
+        class ClaimGate:
+            def __init__(self, store):
+                self.store = store
+
+            def __getattr__(self, name):
+                return getattr(self.store, name)
+
+            def claim_runnable(self, **kwargs):
+                if now_ms >= due and not allow_claim.is_set():
+                    claiming.set()
+                    assert allow_claim.wait(5), "claim test gate was not released"
+                return self.store.claim_runnable(**kwargs)
+
+        def advance_in_observation(observe):
+            def at_due(store):
+                nonlocal now_ms
+                now_ms = due
+                observe(store)
+
+            return post(at_due)
+
+        def observe_join_handoff(sid, clock):
+            assert sid == "scheduled"
+            joining_local.set()
+            return handoff(sid, clock)
+
+        monkeypatch.setattr(worker, "post_observation", advance_in_observation)
+        monkeypatch.setattr(worker, "_periodic_scan", lambda store: scan(ClaimGate(store)))
+        monkeypatch.setattr(kernel, "_wait_for_local_claim_handoff", observe_join_handoff)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            joined = executor.submit(peer.run_adapter.join)
+            try:
+                assert claiming.wait(5)
+                assert joining_local.wait(2), "join skipped the coordinator's scheduled local work"
+                assert not joined.done()
+                assert kernel.store.lease_status("scheduled")[1:] == (0, 0)
+            finally:
+                allow_claim.set()
+            joined.result(timeout=5)
+
+        state, _, _ = kernel.store.read_state("scheduled")
+        assert state.turns["scheduled/turn/later"].ended
+        assert peer.store.read_thread("scheduled").turns[0].result["finalOutput"] == "done"
 
 
 def test_control_resume_and_approval_from_second_processor_after_disconnect(tmp_path, monkeypatch):
