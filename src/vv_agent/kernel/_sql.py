@@ -849,13 +849,15 @@ class SQLStore:
     def _require_reader_row(self, row: tuple[Any, ...]) -> None:
         self._require_reader_level(row[6] if len(row) >= 10 else row[3])
 
-    def _worker_filter_params(self) -> tuple[str, str]:
-        handlers = canonical_json_bytes(list(self.worker_supports.handler_versions), "worker handler_versions")
-        capabilities = canonical_json_bytes(list(self.worker_supports.capabilities), "worker capabilities")
+    @staticmethod
+    def _worker_filter_params(supports: WorkerSupports) -> tuple[str, str]:
+        handlers = canonical_json_bytes(list(supports.handler_versions), "worker handler_versions")
+        capabilities = canonical_json_bytes(list(supports.capabilities), "worker capabilities")
         return handlers.decode("utf-8"), capabilities.decode("utf-8")
 
     def _worker_inbox_candidate_predicate(
         self,
+        supports: WorkerSupports,
         *,
         session_alias: str = "s",
         inbox_alias: str = "candidate",
@@ -864,7 +866,7 @@ class SQLStore:
     ) -> tuple[str, tuple[Any, ...]]:
         """Match a due route-defining inbox row from its body-free projection."""
 
-        handlers, capabilities = self._worker_filter_params()
+        handlers, capabilities = self._worker_filter_params(supports)
         handler_sql = self._worker_handler_filter_sql.replace("s.", f"{inbox_alias}.routing_")
         capability_sql = self._worker_capability_filter_sql.replace("s.", f"{inbox_alias}.routing_")
         kinds = "'user','follow_up'" if new_turn_only else "'user','follow_up','model_selection','control'"
@@ -877,20 +879,25 @@ class SQLStore:
             f"AND {inbox_alias}.kind IN ({kinds}) "
             f"AND {inbox_alias}.routing_level<=%s AND {handler_sql} AND {capability_sql})"
         )
-        return sql, (self.worker_level, handlers, capabilities)
+        return sql, (supports.max_level, handlers, capabilities)
 
-    def _worker_candidate_predicate(self, *, session_alias: str = "s") -> tuple[str, tuple[Any, ...]]:
+    def _worker_candidate_predicate(
+        self, supports: WorkerSupports | None = None, *, session_alias: str = "s"
+    ) -> tuple[str, tuple[Any, ...]]:
         """Match the session cache or a compatible due inbox without decoding either body."""
 
-        handlers, capabilities = self._worker_filter_params()
+        supports = self.worker_supports if supports is None else supports
+        handlers, capabilities = self._worker_filter_params(supports)
         handler_sql = self._worker_handler_filter_sql.replace("s.", f"{session_alias}.")
         capability_sql = self._worker_capability_filter_sql.replace("s.", f"{session_alias}.")
-        inbox_sql, inbox_params = self._worker_inbox_candidate_predicate(session_alias=session_alias)
+        inbox_sql, inbox_params = self._worker_inbox_candidate_predicate(supports, session_alias=session_alias)
         sql = f"{session_alias}.level<=%s AND (({handler_sql} AND {capability_sql}) OR {inbox_sql})"
-        params: tuple[Any, ...] = (self.worker_level, handlers, capabilities, *inbox_params)
-        if self.worker_level == 2:
+        params: tuple[Any, ...] = (supports.max_level, handlers, capabilities, *inbox_params)
+        if supports.max_level == 2:
             # A ready typed input can replace an idle level-4 bootstrap route. The locked check still owns admission.
-            ready, ready_params = self._worker_inbox_candidate_predicate(session_alias=session_alias, new_turn_only=True)
+            ready, ready_params = self._worker_inbox_candidate_predicate(
+                supports, session_alias=session_alias, new_turn_only=True
+            )
             sql = f"(({sql}) OR ({session_alias}.level=4 AND {session_alias}.active_turn_id IS NULL AND {ready}))"
             params += ready_params
         return sql, params
@@ -2933,6 +2940,27 @@ class SQLStore:
             apply_worker_filter=False,
             work_kinds=work_kinds,
             projection_consumers=projection_consumers,
+        )
+
+    def _unmatched_runnable(self, profiles: tuple[WorkerSupports, ...]) -> list[tuple[Any, ...]]:
+        """Observe one tenant's due work against complete profiles without locking or hydrating."""
+
+        self._require_configured_ledger("unmatched work observation")
+        predicates, parameters = zip(*(self._worker_candidate_predicate(profile) for profile in profiles), strict=True)
+        matches = " OR ".join(f"({predicate})" for predicate in predicates)
+        return self._rows(
+            f"""
+            WITH clock AS MATERIALIZED (SELECT {self.clock_sql} AS ms)
+            SELECT s.session_id,s.head_seq,s.inbox_seq,s.lease_epoch,s.lease_until_ms,s.next_drive_ms,s.drive_retry_at_ms,
+                   s.level,s.handler_version,s.required_capabilities,s.active_turn_id,
+                   (SELECT COUNT(*) FROM sk_inbox ready
+                    WHERE ready.tenant_id=s.tenant_id AND ready.session_id=s.session_id
+                      AND ready.consumed_seq IS NULL AND ready.available_ms<=t.ms)
+            FROM sk_session s CROSS JOIN clock t
+            WHERE s.tenant_id=%s AND s.schema_version='S1' AND s.deletion_state='live'
+              AND {_DRIVE_RUNNABLE_SQL} AND NOT ({matches})
+            """,
+            (self.tenant_id, *(value for clause_parameters in parameters for value in clause_parameters)),
         )
 
     def _claim_drive(self, session_id: str, *, owner: str, ttl_ms: int) -> Lease | None:

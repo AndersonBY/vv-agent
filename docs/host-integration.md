@@ -275,6 +275,49 @@ App Server can keep scanning without starting drives. Losing the last local
 subscriber drops the live notification position; it does not stop or complete
 the durable session.
 
+### Observing work with no compatible worker
+
+Hosts with a complete deployment inventory can pass `UnmatchedWorkObserver`
+as the `observe` callback of a `WorkerSupport`. Configure one publisher per
+observed tenant with a tenant-scoped SQLite or PostgreSQL store. If another
+observer already uses the callback, call both from that callback. The normal
+worker does not query this diagnostic unless the host installs it.
+
+```python
+from vv_agent.session.worker import LocalWorker, UnmatchedWorkObserver, WorkerSupport
+
+observe = UnmatchedWorkObserver(
+    profiles_for_tenant,
+    publish_unmatched,
+    interval_seconds=15,
+    alert_after_seconds=120,
+)
+worker = LocalWorker(WorkerSupport(open_store=open_tenant_store, drive=drive, observe=observe))
+```
+
+`profiles_for_tenant()` supplies `(deployment_generation, profiles)` from the
+host's deployment configuration. Each `WorkerSupports` in `profiles` describes
+one independently eligible worker configuration for the tenant. Omit
+observer-only workers. Return `None` while the inventory is incomplete. A
+matching declared profile can route the work even if the host has no evidence
+that the worker is currently online. Use separate availability monitoring for
+that condition.
+
+`publish_unmatched(count, oldest_age_seconds)` receives a tenant aggregate, or
+two `None` values when the sample is unknown. The age starts on first
+observation and resets on changes to the deployment generation or the
+session's scheduling and routing metadata. The worker logger warns once when
+the oldest sample crosses the configured threshold, and can warn again after
+the condition clears. Expire the last sample if the observing worker stops.
+
+The query uses only routing and scheduling metadata from the tenant's shared SQL
+drive queue. Future work, work under an unexpired lease and deferred work are
+excluded. A transient row lock or a busy compatible worker does not change
+profile compatibility. The warning and callback carry only aggregate values.
+This observation neither verifies a claim nor changes execution state. Only
+install it for shared-queue profiles in scope. In a managed named-object-only
+deployment, the shared queue is insufficient to establish per-session coverage.
+
 ### Readiness and failure backoff
 
 If the host cannot build the runtime yet, raise
