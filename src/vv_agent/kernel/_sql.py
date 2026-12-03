@@ -446,6 +446,7 @@ class SQLStore:
 
     lock_clause = ""
     write_ceiling_lock_clause = ""
+    _worker_root_ids_sql = "SELECT CAST(value AS TEXT) FROM json_each(%s)"
     _worker_handler_filter_sql = (
         "(s.handler_version IS NULL OR s.handler_version IN (SELECT CAST(value AS TEXT) FROM json_each(%s)))"
     )
@@ -464,6 +465,7 @@ class SQLStore:
     _tenant_id = DEFAULT_TENANT_ID
     _root_store: SQLStore | None = None
     _worker_supports = WorkerSupports()
+    _local_drive_roots: tuple[str, ...] | None = None
     _all_tenants = False
     _reader_level = 2
     _connection_lock: RLock
@@ -574,6 +576,7 @@ class SQLStore:
         scoped = copy(self)
         scoped._root_store = root
         scoped._tenant_id = tenant_id
+        scoped._local_drive_roots = None
         scoped._fold_cache = None
         scoped._previous_prefix = None
         # A new tenant view does not own the read snapshot that created it.
@@ -2805,6 +2808,16 @@ class SQLStore:
             )
         )
 
+    @contextmanager
+    def _local_drive_claim_scope(self, roots: tuple[str, ...]) -> Iterator[None]:
+        """Scope this coordinator's drive claims to bound roots and their descendants."""
+        previous = self._local_drive_roots
+        self._local_drive_roots = roots
+        try:
+            yield
+        finally:
+            self._local_drive_roots = previous
+
     def _runnable_work(
         self,
         *,
@@ -2814,6 +2827,7 @@ class SQLStore:
         work_kinds: WorkKinds | None,
         projection_consumers: ProjectionConsumers | None,
         session_id: str | None = None,
+        local_drive_roots: tuple[str, ...] | None = None,
     ) -> tuple[WorkItem, ...]:
         _positive(limit, "limit")
         if work_kinds is not None:
@@ -2842,6 +2856,22 @@ class SQLStore:
             project_filter = ""
             project_filter_params = ()
         drive_filter = "" if "drive" in selected_kinds else "AND 1=0"
+        drive_roots_cte = ""
+        drive_roots_params: tuple[str, ...] = ()
+        if local_drive_roots and "drive" in selected_kinds:
+            drive_roots_cte = f"""RECURSIVE local_drive_scope(tenant_id, session_id) AS (
+                    SELECT tenant_id,session_id FROM sk_session
+                    WHERE tenant_id=%s AND session_id IN ({self._worker_root_ids_sql})
+                    UNION
+                    SELECT child.tenant_id,child.session_id FROM sk_session child
+                    JOIN local_drive_scope parent ON child.tenant_id=parent.tenant_id
+                        AND child.parent_session_id=parent.session_id
+                ),
+            """
+            drive_roots_params = (self.tenant_id, canonical_json_bytes(list(local_drive_roots)).decode("utf-8"))
+            drive_filter += " AND (s.tenant_id,s.session_id) IN (SELECT tenant_id,session_id FROM local_drive_scope)"
+        elif local_drive_roots == ():
+            drive_filter = "AND 1=0"
         if "project" not in selected_kinds:
             project_filter = "AND 1=0"
             project_filter_params = ()
@@ -2879,7 +2909,7 @@ class SQLStore:
         project_select_params: tuple[Any, ...] = () if tenant_id is None else (tenant_id,)
         rows = self._rows(
             f"""
-            WITH clock AS MATERIALIZED (SELECT {self.clock_sql} AS ms), driving AS (
+            WITH {drive_roots_cte}clock AS MATERIALIZED (SELECT {self.clock_sql} AS ms), driving AS (
                 SELECT {select_tenant} AS tenant_id,s.session_id,'drive' AS work_kind,'' AS consumer
                 FROM sk_session s CROSS JOIN clock t
                 WHERE {drive_scope}(s.tenant_id,s.session_id,'drive','')>(%s,%s,%s,%s)
@@ -2905,6 +2935,7 @@ class SQLStore:
             ORDER BY tenant_id,session_id,work_kind,consumer LIMIT %s
             """,
             (
+                *drive_roots_params,
                 *drive_select_params,
                 *scope_params,
                 *cursor,
@@ -3058,6 +3089,7 @@ class SQLStore:
                     apply_worker_filter=True,
                     work_kinds=work_kinds,
                     projection_consumers=projection_consumers,
+                    local_drive_roots=self._local_drive_roots,
                 )
                 if not work:
                     break

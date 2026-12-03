@@ -303,12 +303,13 @@ matching declared profile can route the work even if the host has no evidence
 that the worker is currently online. Use separate availability monitoring for
 that condition.
 
-On a PostgreSQL primary provisioned for managed object storage, supply
+For a local SessionDriver with tracked runtime bindings, supply
 `(deployment_generation, {root_session_id: (profile, ...)})` for the named roots
 whose bindings the host tracks. For each included root, supply the complete
 nonempty set of profiles for workers registered to scan that root. Update the
-mapping when those bindings change. A flat tenant inventory, empty mapping, or
-reference to a missing, non-live or child session produces an unknown sample.
+mapping when those bindings change. An empty mapping or reference to a missing,
+non-live or child session produces an unknown sample. Managed PostgreSQL object
+storage also treats a flat tenant inventory as unknown.
 The named aggregate covers those roots only. Registration and child discovery
 stay with the workers. A separate tenant observer can query the aggregate
 without opening the object store.

@@ -200,6 +200,11 @@ then remain durably parked for approval/resolve from any authorized connection,
 subject to the retained deadline. Notification
 observers never acquire execution leases. Read status or replay
 records to recover after missing a notification.
+With the built-in stores, an execution worker scans sessions it can rebuild
+from its bound runtimes.
+An accepted steer cues a scan without binding a runtime on the receiving
+node. A trusted host wake can restore the requested thread's runtime after a
+restart.
 Each subscribed session backs off independently from 50 ms to 1 s, including
 after transient store failures. The last local unsubscribe drops its position;
 the next subscription starts at the head or the active turn's start. Use

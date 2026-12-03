@@ -570,6 +570,38 @@ def test_claim_runnable_never_preclaims_multiple_drive_leases(store) -> None:
 
 
 @pytest.mark.persistent_store
+def test_local_drive_claim_scope_keeps_descendants_and_skips_unbound_roots(store) -> None:
+    _start(store, "a-unbound")
+    _start(store, "b-root", push=False)
+    with store.atomic() as tx:
+        for sid, parent in (("c-child", "b-root"), ("d-grandchild", "c-child")):
+            tx.create(
+                SessionSpec(
+                    sid,
+                    principal(),
+                    content_ref("workspace"),
+                    parent_session_id=parent,
+                    parent_operation_id=f"{parent}/operation",
+                    attributes=content_ref(f"attributes/{sid}"),
+                ),
+                consumers=(),
+            )
+        tx.push("d-grandchild", item("initial", actor=principal("test")))
+
+    with store._local_drive_claim_scope(()):
+        assert store.claim_runnable(owner="local", ttl_ms=10_000, work_kinds=("drive",)) == ()
+    with store._local_drive_claim_scope(("b-root",)):
+        (claimed,) = store.claim_runnable(owner="local", ttl_ms=10_000, work_kinds=("drive",))
+    assert claimed.work.session_id == "d-grandchild"
+    assert _lease_row(store, "a-unbound") == (0, None, None, 0)
+    assert store.release(claimed.lease)
+
+    (shared,) = store.claim_runnable(owner="shared", ttl_ms=10_000, work_kinds=("drive",))
+    assert shared.work.session_id == "a-unbound"
+    assert store.release(shared.lease)
+
+
+@pytest.mark.persistent_store
 @pytest.mark.parametrize("tenant_bound", [False, True])
 def test_factory_heartbeat_opens_a_fresh_store_for_each_renewal(store, database, monkeypatch, tenant_bound) -> None:
     _start(store, "factory-heartbeat")

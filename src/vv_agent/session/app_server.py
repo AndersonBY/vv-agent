@@ -900,7 +900,12 @@ class _KernelRunAdapter(RunAdapter):
     def _subscriber(self, sid):
         return next((cid for cid in self._state_manager.subscribers(sid) if self._router.is_registered(cid)), None)
 
-    def wake(self, thread_id):
+    def wake(self, thread_id, *, recover_unbound: bool = False):
+        if self.kernel._can_drive_client_sessions and not self.kernel._is_closed:
+            if recover_unbound and thread_id not in self.kernel._runtimes:
+                self.recover(None, thread_id)
+            elif thread_id in self.kernel._runtimes:
+                self.kernel._signal_client_input(thread_id)
         position = self._notification_positions.get(thread_id)
         if position is not None:
             position.due = 0.0
@@ -1857,7 +1862,9 @@ class _KernelRunAdapter(RunAdapter):
             return
         try:
             with self._state_manager.turn_lock(thread_id):
-                if self._state_manager.active_turn(thread_id) is None:
+                if self._state_manager.active_turn(thread_id) is not None:
+                    self.kernel._signal_client_input(thread_id)
+                else:
                     state, _, _ = self.kernel.store.read_state(thread_id)
                     if state.active_turn_id is not None:
                         self._start(
@@ -2082,6 +2089,8 @@ class _KernelRunAdapter(RunAdapter):
                     level=requirements.level,
                     capabilities=requirements.capabilities,
                 )
+                if thread_id in self.kernel._runtimes:
+                    self.kernel._signal_client_input(thread_id)
         except UnsupportedFeatureLevel:
             raise
         except Conflict as exc:

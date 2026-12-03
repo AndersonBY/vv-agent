@@ -637,6 +637,7 @@ class PostgresStore(SQLStore):
     lock_clause = " FOR NO KEY UPDATE"
     # Readers pin the ceiling against configuration updates and can coexist.
     write_ceiling_lock_clause = " FOR SHARE"
+    _worker_root_ids_sql = "SELECT jsonb_array_elements_text(%s::jsonb)"
     _worker_handler_filter_sql = (
         "(s.handler_version IS NULL OR s.handler_version IN (SELECT jsonb_array_elements_text(%s::jsonb)))"
     )

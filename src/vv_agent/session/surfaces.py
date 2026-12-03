@@ -848,6 +848,7 @@ class SessionDriver:
                 handler_versions=self.handler_versions,
                 capabilities=self.capabilities,
                 _named_object_sessions=self._named_postgres_sessions if managed_root_turns else None,
+                _local_drive_roots=self._armed_runtime_roots,
             )
         )
         self._closed = False
@@ -1717,6 +1718,9 @@ class SessionDriver:
                     if wake:
                         self._worker.wake(child_sid)
         return tuple(dict.fromkeys(child_ids))
+
+    def _armed_runtime_roots(self) -> tuple[str, ...]:
+        return tuple(sid for sid, registration in self._runtimes.copy().items() if registration.armed)
 
     def _named_postgres_sessions(self, store: SessionStore) -> tuple[str, ...]:
         roots = tuple(self._runtimes.copy())

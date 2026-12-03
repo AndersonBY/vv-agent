@@ -1203,6 +1203,61 @@ def test_declared_yield_provider_steer_continues_parent_without_query(tmp_path, 
             provider_server.close()
 
 
+def test_peer_steer_skips_unbound_lease_until_trusted_wake(tmp_path, monkeypatch, provider_setup_clock):
+    business = BusinessDB(tmp_path / "peer-steer-business.sqlite")
+    path = str(tmp_path / "peer-steer-session.sqlite")
+
+    def install_yield_provider(node):
+        build = node.host.build_run_config
+
+        def build_with_yield(request):
+            return replace(build(request), tool_providers={"work": _YieldOnSteerJobsProvider(business)})
+
+        monkeypatch.setattr(node.host, "build_run_config", build_with_yield)
+
+    with SQLiteStore.standalone(path, clock=provider_setup_clock) as first_store:
+        first_store.configure_input_admission(allow_unsigned=True)
+        first_store.install_schema()
+        with first_store.atomic():
+            first_store._rows("UPDATE sk_settings SET write_level=2 WHERE singleton=1")
+        first = ProviderServer(first_store, business)
+        try:
+            install_yield_provider(first)
+            _create_level2_provider_thread(first)
+            first.start()
+            assert first.attempt().wait["yield_on_steer"]
+            support = first.server.kernel._worker.support
+        finally:
+            first.close()
+
+    with SQLiteStore.standalone(path, clock=provider_setup_clock) as peer_store:
+        peer = ProviderServer(peer_store, business)
+        try:
+            install_yield_provider(peer)
+            kernel = peer.server.kernel
+            kernel._ensure_static_worker_support(level=support.level, capabilities=support.capabilities)
+            _, epoch, remaining = kernel.store.lease_status(PROVIDER_THREAD)
+            assert remaining == 0
+            worker = kernel._worker
+            before = worker.coordinate_pass
+            result = peer.rpc("turn/steer", submission(PROVIDER_THREAD, "peer-steer", PROVIDER_TURN))
+            assert result["result"]["accepted"]
+            assert worker.wait_for_coordinate_pass(before, 5)
+            worker.wait_idle(5)
+            assert kernel.store.is_runnable(PROVIDER_THREAD)
+            assert kernel.store.lease_status(PROVIDER_THREAD)[1:] == (epoch, 0)
+            assert peer.server.state_manager.active_turn(PROVIDER_THREAD) is None
+
+            peer.server.wake(PROVIDER_THREAD)
+            peer.wait_terminal()
+            assert not peer.server.state_manager.subscribers(PROVIDER_THREAD)
+            assert peer.terminal()["status"] == "completed"
+            assert business.count("query") == 0
+            assert business.count("submit") == business.count("effect") == 1
+        finally:
+            peer.close()
+
+
 def test_archive_and_forged_callback_keep_invalid_failure_without_query(tmp_path, provider_setup_clock):
     business = BusinessDB(tmp_path / "archive-forged-business.sqlite")
     with SQLiteStore.standalone(str(tmp_path / "archive-forged-session.sqlite"), clock=provider_setup_clock) as store:
