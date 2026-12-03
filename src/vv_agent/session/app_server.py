@@ -614,16 +614,21 @@ class _KernelRunAdapter(RunAdapter):
             capabilities=capabilities,
         )
 
-    def _restore_worker_support(self, thread_id: str, *, state=None, records=None) -> None:
+    def _restore_worker_support(self, thread_id: str, *, state=None, records=None, store=None, runtime=None) -> None:
+        active = self.kernel.store if store is None else store
         if state is None or records is None:
-            state, records, _ = self.kernel.store.read_state(thread_id)
-        stored_inputs = self.kernel.store.peek_inbox(thread_id, ready_only=False)
+            state, records, _ = active.read_state(thread_id)
+        # A recovery binding comes from the work ready to run on this worker.
+        stored_inputs = active.peek_inbox(thread_id, ready_only=runtime is not None)
         required = self._routing_requirements(thread_id, state, records, stored_inputs=stored_inputs)
         if required.level < 2:
             return
         handler_version = self.kernel._handler_version(required.handler_version or self.kernel.default_handler_version)
-        _thread, agent, config = self._binding(thread_id)
-        runtime = self.kernel.runtime(agent, config, session_id=thread_id)
+        if runtime is None:
+            _thread, agent, config = self._binding(thread_id)
+            runtime = self.kernel.runtime(agent, config, session_id=thread_id)
+        else:
+            agent, config = runtime.agent, runtime.config
         base = static_session_requirements(
             agent,
             config,
@@ -653,7 +658,7 @@ class _KernelRunAdapter(RunAdapter):
         for stored in stored_inputs:
             if stored.item.kind == "model_selection":
                 selections.setdefault(stored.item.input_id, stored.item)
-        hydration = self._hydration(thread_id)
+        hydration = self._hydration(thread_id, active)
         required_capabilities = set(required.capabilities)
         for item in selections.values():
             selection = hydrate_input(item, hydration).payload.get("selection")
@@ -688,6 +693,7 @@ class _KernelRunAdapter(RunAdapter):
         self.kernel._ensure_static_worker_support(
             level=level,
             capabilities=supported,
+            store=store,
         )
 
     def _warn_worker_support_restore(self, thread_id: str, error: Exception, reason: str) -> None:
@@ -954,6 +960,7 @@ class _KernelRunAdapter(RunAdapter):
             config = self._with_app_server_controls(config, connection_id=self._subscriber(sid), thread_id=sid, turn_id=tid)
             config = self._turn_runtime_config(config, thread_id=sid, turn_id=tid)
             runtime = self.kernel.runtime(agent, config, session_id=sid, store=store)
+            self._restore_worker_support(sid, state=state, records=records, store=store, runtime=runtime)
             if self.kernel._bind_scheduled_client_runtime(sid, runtime, store, head=records[-1].seq):
                 self._scheduled_host_wakes.discard(sid)
         except (Conflict, KeyError, ModelError, ValueError) as exc:
@@ -1836,7 +1843,8 @@ class _KernelRunAdapter(RunAdapter):
         lease_retry=True,
         actor: PrincipalInput | None = None,
     ):
-        if connection_id is not None and self._router.is_registered(connection_id):
+        subscribe = connection_id is not None and self._router.is_registered(connection_id)
+        if subscribe:
             self.subscribe(thread_id, connection_id)
         else:
             connection_id = self._subscriber(thread_id)
@@ -1871,6 +1879,8 @@ class _KernelRunAdapter(RunAdapter):
             )
             runtime_config = self._turn_runtime_config(config, thread_id=thread_id, turn_id=tid)
             runtime = self.kernel.runtime(agent, runtime_config, session_id=thread_id)
+            if content is None and not subscribe:
+                self._restore_worker_support(thread_id, state=state, records=_records, runtime=runtime)
             self.kernel._register_runtime(thread_id, runtime, armed=True)
         handle = self.kernel.start(
             thread_id,
