@@ -5,9 +5,10 @@ from __future__ import annotations
 import secrets
 import sqlite3
 import warnings
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, suppress
 from dataclasses import dataclass, field, replace
+from enum import StrEnum
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import sleep
@@ -119,10 +120,10 @@ from .runtime import (
     static_worker_supports,
 )
 from .sqlite import SQLiteStore
-from .store import Conflict, Lease, LeaseLost, SessionStore, StoredRecord
-from .timing import SystemClock
+from .store import Conflict, CreateReceipt, InputReceipt, Lease, LeaseLost, SessionStore, StoredInput, StoredRecord
+from .timing import Clock, SystemClock
 from .tracing import deliver_spans
-from .worker import LocalWorker, WorkerSupport
+from .worker import LocalWorker, ObservationCallback, WorkerSupport
 
 _DRIVERS: WeakValueDictionary[tuple[str, str], SessionDriver] = WeakValueDictionary()
 _STORE_CLOSERS: WeakKeyDictionary[SessionStore, list[Any]] = WeakKeyDictionary()
@@ -141,6 +142,25 @@ store or connection are unsupported and must be rebuilt by this factory. Any
 host capabilities it adds must be declared through ``SessionDriver.capabilities``
 so pre-admission requirements and LocalWorker support use the same trusted tags.
 """
+
+
+class _RetainedObjectSubmission(Exception):
+    def __init__(self, stored: StoredInput) -> None:
+        self.stored = stored
+
+
+class _JoinDriveState(StrEnum):
+    LOCAL_LEASE = "local_lease"
+    REMOTE_LEASE = "remote_lease"
+    DUE = "due"
+    FUTURE = "future"
+    NONE = "none"
+
+
+@dataclass(frozen=True, slots=True)
+class _JoinDrivePlan:
+    state: _JoinDriveState
+    head: int
 
 
 def _session_requirements(store: SessionStore, sid: str) -> SessionRequirements:
@@ -1129,6 +1149,16 @@ class SessionDriver:
             self._runtimes[sid] = registration
         return registration
 
+    def _registered_client_turn(self, sid: str, turn_id: str) -> tuple[Agent, RunConfig] | None:
+        registration = self._runtimes.get(sid)
+        if registration is None or registration.config.metadata.get("turn_id") != turn_id:
+            return None
+        return registration.agent, registration.config
+
+    def _uses_host_approval_provider(self, sid: str) -> bool:
+        registration = self._runtimes.get(sid)
+        return registration is not None and registration.config.approval_provider is not None
+
     def _runtime_registration(self, sid: str) -> _RuntimeRegistration:
         registration = self._runtimes.get(sid)
         if registration is None:
@@ -1345,6 +1375,186 @@ class SessionDriver:
         for handle in tuple(self.handles):
             if handle.session_id == sid:
                 handle.notify()
+
+    @property
+    def _can_drive_client_sessions(self) -> bool:
+        return self._worker.support.drive is not None
+
+    def _client_worker_declaration(self) -> tuple[int, tuple[str, ...]]:
+        support = self._worker.support
+        return support.level, support.capabilities
+
+    def _install_client_observer(
+        self,
+        observe: ObservationCallback,
+    ) -> tuple[ObservationCallback, Callable[[], None]]:
+        support = self._worker.support
+
+        def with_driver(store: SessionStore) -> None:
+            # The registered object transport shares its slot with the drive.
+            if _uses_postgres_objects(store) and self._can_drive_client_sessions and not self._worker.drive_available:
+                return
+            if support.observe is not None:
+                support.observe(store)
+            observe(store)
+
+        def detach() -> None:
+            current = self._worker.support
+            if current.observe == with_driver:
+                self._worker.support = replace(
+                    current,
+                    observe=support.observe,
+                    projection_consumers=support.projection_consumers,
+                )
+
+        self._worker.support = replace(
+            support,
+            observe=with_driver,
+            projection_consumers=("child_delivery",) if support.project is not None else (),
+        )
+        return with_driver, detach
+
+    def _schedule_client_observation(self, observe: ObservationCallback, *, ignore_stopped: bool = False) -> None:
+        try:
+            self._worker.post_observation(observe)
+        except RuntimeError as exc:
+            if not ignore_stopped or str(exc) not in {"LocalWorker is stopped", "LocalWorker cannot be restarted"}:
+                raise
+
+    def _signal_client_input(self, sid: str) -> None:
+        self._worker.wake(sid)
+
+    def _wait_for_local_claim_handoff(self, session_id: str, clock: Clock) -> bool:
+        worker = self._worker
+        deadline = clock.monotonic() + max(5.0, worker.scan_interval * 4)
+        # A completed previous drive can remain visible until the coordinator
+        # reaps it. Drain that metadata before observing a fresh pass so a stale
+        # local lease cannot be mistaken for this handoff.
+        worker.wait_idle(max(0.0, deadline - clock.monotonic()))
+        # The owner can release between two scans. Check two complete passes so
+        # that release race cannot strand runnable work after ``join`` returns.
+        for _ in range(2):
+            previous = worker.coordinate_pass
+            worker.wake(session_id)
+            worker.wait_for_coordinate_pass(previous, max(0.0, deadline - clock.monotonic()))
+            inflight = worker._inflight_lease
+            if inflight is not None and inflight.session_id == session_id:
+                return True
+        return False
+
+    def _join_drive_plan(self, session_id: str) -> _JoinDrivePlan:
+        worker = self._worker
+        head, _, lease_ms = self.store.lease_status(session_id)
+        inflight = worker._inflight_lease
+        if inflight is not None and inflight.session_id == session_id:
+            return _JoinDrivePlan(_JoinDriveState.LOCAL_LEASE, head)
+        if lease_ms > 0:
+            # A wake that has claimed but not yet handed its lease to the
+            # executor is local work. Without that worker marker the lease
+            # belongs to another node and join must only observe it.
+            state = _JoinDriveState.LOCAL_LEASE if session_id in worker.active_wake_sessions else _JoinDriveState.REMOTE_LEASE
+            return _JoinDrivePlan(state, head)
+        if self.store.is_runnable(session_id):
+            return _JoinDrivePlan(_JoinDriveState.DUE, head)
+        delay_ms = self.store.next_drive_delay_ms(session_id)
+        if delay_ms is None:
+            return _JoinDrivePlan(_JoinDriveState.NONE, head)
+        if isinstance(delay_ms, bool) or not isinstance(delay_ms, int):
+            raise TypeError("next_drive_delay_ms() must return integer milliseconds or None")
+        state = _JoinDriveState.DUE if delay_ms == 0 else _JoinDriveState.FUTURE
+        return _JoinDrivePlan(state, head)
+
+    def _join_session(self, session_id: str, clock: Clock) -> None:
+        worker = self._worker
+        while True:
+            plan = self._join_drive_plan(session_id)
+            if plan.state is _JoinDriveState.LOCAL_LEASE:
+                inflight = worker._inflight_lease
+                if (inflight is None or inflight.session_id != session_id) and not self._wait_for_local_claim_handoff(
+                    session_id, clock
+                ):
+                    return
+                worker.wait_idle()
+            elif plan.state is _JoinDriveState.DUE:
+                if not self._wait_for_local_claim_handoff(session_id, clock):
+                    return
+                worker.wait_idle()
+            elif plan.state is _JoinDriveState.REMOTE_LEASE:
+                # Observe the explicit join with one local coordination pass.
+                # The remote owner itself is never awaited.
+                previous = worker.coordinate_pass
+                worker.wake(session_id)
+                if worker.started:
+                    worker.wait_for_coordinate_pass(previous, worker.scan_interval * 4)
+                return
+            else:
+                return
+            if self.store.lease_status(session_id)[0] == plan.head:
+                return
+
+    def _join_client(
+        self,
+        *,
+        consumer: str,
+        observed_sessions: Callable[[], Iterable[str]],
+        observe: ObservationCallback,
+        clock: Clock,
+    ) -> None:
+        """Wait for this node's accepted work without joining a remote lease."""
+
+        worker = self._worker
+        handles = tuple(handle for handle in self.handles if handle.consumer == consumer)
+        wake_sessions = worker.active_wake_sessions
+        if not tuple(observed_sessions()) and not handles and not wake_sessions and not worker.started:
+            return
+        if worker.started and not worker.running:
+            return
+        worker.post_observation(observe)
+        worker.wait_idle()
+        handles = tuple(handle for handle in self.handles if handle.consumer == consumer)
+        session_ids = dict.fromkeys(
+            (
+                *observed_sessions(),
+                *worker.active_wake_sessions,
+                *(handle.session_id for handle in handles),
+            )
+        )
+        pending_sessions = list(session_ids)
+        pending_ids = set(pending_sessions)
+
+        def enqueue(session_id: str) -> None:
+            if session_id in pending_ids:
+                return
+            session_ids.setdefault(session_id, None)
+            pending_ids.add(session_id)
+            pending_sessions.append(session_id)
+
+        quiet_passes = 0
+        while True:
+            while pending_sessions:
+                sid = pending_sessions.pop(0)
+                pending_ids.remove(sid)
+                self._join_session(sid, clock)
+                for child_sid in self._discover_child_runtimes(self.store, sid):
+                    enqueue(child_sid)
+
+            # A child-delivery projection can wake a parent after its child drive
+            # has been reaped. Reconcile that observation before declaring this
+            # local join quiescent.
+            worker.post_observation(observe)
+            worker.wait_idle()
+            for wake_sid in worker.active_wake_sessions:
+                if self._join_drive_plan(wake_sid).state in {
+                    _JoinDriveState.DUE,
+                    _JoinDriveState.LOCAL_LEASE,
+                }:
+                    enqueue(wake_sid)
+            if pending_sessions:
+                quiet_passes = 0
+                continue
+            quiet_passes += 1
+            if quiet_passes >= 2:
+                break
 
     def _abandon_handle(self, handle: RunHandle) -> None:
         """Remove one client cursor and its unarmed start reservation, if any."""
@@ -1634,6 +1844,14 @@ class SessionDriver:
         if not any_turn and failure.turn_id not in {None, turn_id}:
             return None
         return failure
+
+    def _observed_client_failure(self, store: SessionStore, sid: str) -> _SessionFailure | None:
+        return self._failure_after_progress(store, sid, self._errors.get(sid))
+
+    def _clear_provider_error_for_retry(self, thread_id: str) -> None:
+        failure = self._errors.get(thread_id)
+        if failure is not None and isinstance(failure.error, ProviderResultInvalid):
+            self._errors.pop(thread_id, None)
 
     def _failure_after_progress(
         self,
@@ -2608,16 +2826,31 @@ class SessionDriver:
                 bootstrap = None
             elif _uses_postgres_objects(self.store):
                 raise ContentRuntimeUnavailable("PostgreSQL object creation supports level-one root sessions")
+        self._create_session_receipt(
+            sid, str(workspace), attributes or {}, principal=principal, subject_id="local", bootstrap=bootstrap
+        )
+        _DRIVERS[(self.tenant_id, sid)] = self
+
+    def _create_session_receipt(
+        self,
+        sid: str,
+        workspace: str,
+        attributes: dict[str, Any],
+        *,
+        principal: PrincipalInput | None,
+        subject_id: str,
+        bootstrap: SessionRequirements | None,
+    ) -> CreateReceipt:
         with _root_content_publication(self.store, ("session/create", sid)) as tx:
             writer = SessionContentWriter.bind(tx, tenant_id=self.tenant_id, session_id=sid)
 
             def session_spec(content: SessionContentWriter) -> SessionSpec:
-                bound_principal = self._bound_principal(principal, subject_id="local", writer=content)
+                bound_principal = self._bound_principal(principal, subject_id=subject_id, writer=content)
                 created = publish_session_created_content(
                     content,
                     principal=bound_principal,
-                    workspace=str(workspace),
-                    attributes=attributes or {},
+                    workspace=workspace,
+                    attributes=attributes,
                 )
                 return SessionSpec(
                     sid,
@@ -2628,8 +2861,34 @@ class SessionDriver:
                     bootstrap=bootstrap,
                 )
 
-            writer.create_session(cast(Any, session_spec), consumers=("events", "app_server", "traces"))
-        _DRIVERS[(self.tenant_id, sid)] = self
+            return writer.create_session(cast(Any, session_spec), consumers=("events", "app_server", "traces"))
+
+    def _prepare_client_static_session(self, requirements: SessionRequirements) -> bool:
+        requirements = normalize_requirements(requirements)
+        if requirements.level < 2:
+            raise ValueError("App Server static bootstrap requires requirements.level >= 2")
+        if self._owns_store:
+            self._ensure_static_worker_support(
+                level=requirements.level,
+                capabilities=requirements.capabilities,
+            )
+        feature_level = self.store.max_feature_level
+        if isinstance(feature_level, bool) or not isinstance(feature_level, int) or feature_level < 1:
+            raise ValueError("SessionStore.max_feature_level must be a positive integer")
+        return feature_level >= requirements.level
+
+    def _prepare_client_thread(self, bootstrap: SessionRequirements | None) -> SessionRequirements | None:
+        if _uses_postgres_objects(self.store):
+            if not _supports_postgres_root_turns(self.store):
+                raise ValueError("PostgreSQL object creation requires registered root publication")
+            if bootstrap is not None:
+                raise ValueError("PostgreSQL object creation supports level-one root sessions")
+        if bootstrap is not None:
+            bootstrap = normalize_requirements(bootstrap)
+            if bootstrap.level < 2:
+                raise ValueError("App Server static bootstrap requires requirements.level >= 2")
+            self._ensure_static_worker_support(level=bootstrap.level, capabilities=bootstrap.capabilities)
+        return bootstrap
 
     def runtime(
         self,
@@ -3089,6 +3348,124 @@ class SessionDriver:
         self._worker.wake(sid)
         self._notify_session(sid)
         return receipt
+
+    def _prepare_client_turn(self, *, start: bool, runtime: Runtime | None) -> None:
+        postgres_objects = _uses_postgres_objects(self.store)
+        if postgres_objects:
+            if (
+                not _supports_postgres_root_turns(self.store)
+                or not start
+                or runtime is None
+                or self._worker.support.level != 1
+                or runtime.requirements_bound().level != 1
+            ):
+                raise ValueError("PostgreSQL object App Server admission requires a registered level-one root turn start")
+            cancellation = runtime.config.cancellation_token
+            if cancellation is not None and cancellation.cancelled:
+                raise ValueError("PostgreSQL object drive requires an uncancelled initial input")
+        if start and runtime is not None:
+            self._ensure_static_worker_support(
+                level=runtime.requirements_bound().level,
+                capabilities=static_worker_supports(
+                    runtime.agent, runtime.config, runtime.resolved, extra_capabilities=self.capabilities
+                ),
+            )
+
+    def _submit_client_turn(
+        self,
+        sid: str,
+        input_id: str,
+        *,
+        start: bool,
+        runtime: Runtime | None,
+        actor: PrincipalInput | None,
+        check_retained: Callable[[InboxItem], None],
+        prepare_new: Callable[[ExecutionState], InboxItem],
+    ) -> InputReceipt:
+        """Admit a client turn and its local runtime under the existing SQL admission lock."""
+        postgres_objects = _uses_postgres_objects(self.store)
+        while True:
+            state, records, _ = self.store.read_state(sid)
+            previous_registration = None
+            start_registration = None
+            try:
+                with _root_content_publication(self.store, ("session/input", sid, input_id)) as tx:
+                    if postgres_objects:
+                        cast(Any, self._root_store)._require_object_root_session(sid)
+                    writer = self._input_admission_writer(tx, sid)
+                    tx.lock_session(sid)
+                    previous_registration = self._runtimes.get(sid)
+                    if self.store.lease_status(sid)[0] != records[-1].seq:
+                        continue
+                    stored = self.store.read_input(sid, input_id)
+                    if stored:
+                        if postgres_objects:
+                            # End publication before replay hydrates from the shared object slot.
+                            raise _RetainedObjectSubmission(stored)
+                        check_retained(stored.item)
+                        return tx.push(sid, stored.item)
+                    item = prepare_new(state)
+                    if start and runtime is not None:
+                        start_registration = self._register_runtime(sid, runtime, armed=True, publish=not postgres_objects)
+                    receipt = self._push_in_transaction(
+                        tx,
+                        sid,
+                        item,
+                        actor=actor,
+                        actor_subject_id="app-server",
+                        registration=start_registration,
+                        writer=writer,
+                    )
+                if postgres_objects and start_registration is not None:
+                    # Keep the runtime out of the scan while ingress owns the shared object slot.
+                    self._observer_cursors.setdefault(sid, records[-1].seq)
+                    self._runtimes[sid] = start_registration
+                return receipt
+            except _RetainedObjectSubmission as replay:
+                retained = replay.stored
+                check_retained(retained.item)
+                return InputReceipt(input_id, retained.input_seq, retained.received_ms, replayed=True)
+            except BaseException:
+                if start_registration is not None and self._runtimes.get(sid) is start_registration:
+                    if previous_registration is None:
+                        self._runtimes.pop(sid, None)
+                    else:
+                        self._runtimes[sid] = previous_registration
+                raise
+
+    def _submit_client_compaction(
+        self,
+        sid: str,
+        item: InboxItem,
+        *,
+        actor: PrincipalInput | None,
+        read_context_version: Callable[[], str | None],
+        check_current: Callable[[ExecutionState, str | None], None],
+    ) -> InputReceipt:
+        """Compare the observed context under the inbox admission lock before publishing."""
+        while True:
+            state, records, watermark = self.store.read_state(sid)
+            context_version = read_context_version()
+            head = records[-1].seq
+            position = self.store.read(sid, after_seq=head, through_seq=head, limit=1)
+            if (position.head_seq, position.inbox_seq) != (head, watermark):
+                continue
+            with self.store.atomic() as tx:
+                writer = self._input_admission_writer(tx, sid)
+                tx.lock_session(sid)
+                position = self.store.read(sid, after_seq=head, through_seq=head, limit=1)
+                if (position.head_seq, position.inbox_seq) != (head, watermark):
+                    continue
+                if self.store.read_input(sid, item.input_id) is None:
+                    check_current(state, context_version)
+                return self._push_in_transaction(
+                    tx,
+                    sid,
+                    item,
+                    actor=actor,
+                    actor_subject_id="app-server",
+                    writer=writer,
+                )
 
     def _input_admission_writer(self, tx, sid: str) -> SessionContentWriter:
         writer = SessionContentWriter.bind(tx, tenant_id=self.tenant_id, session_id=sid)

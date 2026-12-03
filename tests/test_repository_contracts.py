@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import runpy
 import shutil
 import subprocess
@@ -219,3 +220,27 @@ def test_external_scope_is_explicit_and_not_guessed_from_prose(repository):
     assert check_repository(repository) == ["docs/reference.md:1: missing repository path: docs/missing.md"]
     write(repository, "docs/reference.md", "The contract owns `../vv-agent-contract/docs/missing.md`.\n")
     assert check_repository(repository) == []
+
+
+def test_app_server_adapter_keeps_worker_and_content_publication_in_driver():
+    path = SCRIPT.parents[1] / "src" / "vv_agent" / "session" / "app_server.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    driver_internals = {
+        "_worker",
+        "_root_store",
+        "_runtimes",
+        "_observer_cursors",
+        "_errors",
+        "_input_admission_writer",
+        "_push_in_transaction",
+    }
+    content_internals = {
+        "vv_agent.kernel._content_publication",
+        "vv_agent.kernel._content_runtime",
+    }
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Attribute) and node.value.attr == "kernel":
+            assert node.attr not in driver_internals
+        if isinstance(node, ast.ImportFrom):
+            assert node.module not in content_internals

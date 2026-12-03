@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-from dataclasses import replace
 from pathlib import Path
 from threading import Event
 from typing import Any, cast
@@ -171,13 +170,9 @@ def _kernel_server(path: Path, cut: str | None = None):
     server.kernel = kernel
     server.store.kernel = kernel
     server.run_adapter.kernel = kernel
-    support = kernel._worker.support
-    server.run_adapter._driver_observe = support.observe
-    server.run_adapter._driver_projection_consumers = support.projection_consumers
-    kernel._worker.support = replace(
-        support,
-        observe=server.run_adapter._observe_with_driver,
-        projection_consumers=("child_delivery",) if support.project is not None else (),
+    server.run_adapter._detach_observer()
+    server.run_adapter._observe_with_driver, server.run_adapter._detach_observer = kernel._install_client_observer(
+        server.run_adapter._observe_client
     )
     server.processor.process_message(
         "owner", {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"clientInfo": {"name": "restart"}}}

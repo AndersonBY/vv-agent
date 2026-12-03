@@ -18,9 +18,6 @@ from vv_agent.events import ApprovalRequestedEvent
 from vv_agent.interaction import derive_controller_command_id
 from vv_agent.kernel._canonical_json import canonical_json_bytes
 from vv_agent.kernel._content import INPUT_ACTOR_ATTRIBUTES, SESSION_PRINCIPAL_ATTRIBUTES
-from vv_agent.kernel._content_publication import publish_session_created_content
-from vv_agent.kernel._content_runtime import SessionContentWriter as CoreSessionContentWriter
-from vv_agent.kernel._content_runtime import _root_content_publication, _supports_postgres_root_turns, _uses_postgres_objects
 from vv_agent.kernel._postgres import _ObjectPublicationBusy
 from vv_agent.kernel._provider_outcomes import ProviderResultInvalid
 from vv_agent.kernel._requirements import SessionRequirements, normalize_requirements
@@ -30,7 +27,6 @@ from vv_agent.model import ModelError
 from vv_agent.types import AgentStatus, Message
 
 from .bindings import MissingHostBinding
-from .content_runtime import SessionContentWriter
 from .context_view import context_view
 from .projection import (
     SessionHydration,
@@ -39,11 +35,11 @@ from .projection import (
     hydration_for_store,
     project_records,
 )
-from .records import InboxItem, SessionSpec, digest
+from .records import InboxItem, digest
 from .reducer import ExecutionState
 from .result import project_result
 from .runtime import static_model_selection_requirements, static_session_requirements, static_worker_supports
-from .store import Conflict, InputReceipt, StoredInput, StoredRecord
+from .store import Conflict, StoredRecord
 from .surfaces import PrincipalInput, SessionDriver, _persisted_principal, _principal_payload, _read_snapshot
 from .timing import Clock, SystemClock
 
@@ -173,11 +169,6 @@ class SubmissionConflict(ValueError):
     pass
 
 
-class _RetainedObjectSubmission(Exception):
-    def __init__(self, stored: StoredInput) -> None:
-        self.stored = stored
-
-
 class ContextVersionMismatch(ValueError):
     pass
 
@@ -186,23 +177,9 @@ class TurnMismatch(ValueError):
     pass
 
 
-class _JoinDriveState(StrEnum):
-    LOCAL_LEASE = "local_lease"
-    REMOTE_LEASE = "remote_lease"
-    DUE = "due"
-    FUTURE = "future"
-    NONE = "none"
-
-
 class _ApprovalDelivery(StrEnum):
     BLOCKED = "blocked"
     SENT = "sent"
-
-
-@dataclass(frozen=True, slots=True)
-class _JoinDrivePlan:
-    state: _JoinDriveState
-    head: int
 
 
 def _database_now_ms(store) -> int | None:
@@ -234,18 +211,7 @@ class _KernelThreadStore:
     def prepare_static_session(self, requirements: SessionRequirements) -> bool:
         """Prepare the App Server store for one level-2 creation bootstrap."""
 
-        requirements = normalize_requirements(requirements)
-        if requirements.level < 2:
-            raise ValueError("App Server static bootstrap requires requirements.level >= 2")
-        if self.kernel._owns_store:
-            self.kernel._ensure_static_worker_support(
-                level=requirements.level,
-                capabilities=requirements.capabilities,
-            )
-        feature_level = self.kernel.store.max_feature_level
-        if isinstance(feature_level, bool) or not isinstance(feature_level, int) or feature_level < 1:
-            raise ValueError("SessionStore.max_feature_level must be a positive integer")
-        return feature_level >= requirements.level
+        return self.kernel._prepare_client_static_session(requirements)
 
     def _hydration(self, thread_id: str, store=None) -> SessionHydration:
         return hydration_for_store(
@@ -348,48 +314,11 @@ class _KernelThreadStore:
             ):
                 raise SubmissionConflict("submission_conflict")
             return self._thread_receipt(input_id, agent_key=agent_key, cwd=cwd, replayed=True)
-        if _uses_postgres_objects(self.kernel.store):
-            if not _supports_postgres_root_turns(self.kernel.store):
-                raise ValueError("PostgreSQL object creation requires registered root publication")
-            if bootstrap is not None:
-                raise ValueError("PostgreSQL object creation supports level-one root sessions")
-        if bootstrap is not None:
-            bootstrap = normalize_requirements(bootstrap)
-            if bootstrap.level < 2:
-                raise ValueError("App Server static bootstrap requires requirements.level >= 2")
-            self.kernel._ensure_static_worker_support(
-                level=bootstrap.level,
-                capabilities=bootstrap.capabilities,
-            )
+        bootstrap = self.kernel._prepare_client_thread(bootstrap)
         try:
-            with _root_content_publication(self.kernel.store, ("session/create", input_id)) as tx:
-                writer = SessionContentWriter.bind(tx, tenant_id=self.kernel.tenant_id, session_id=input_id)
-
-                def session_spec(content: CoreSessionContentWriter) -> SessionSpec:
-                    bound_principal = self.kernel._bound_principal(
-                        principal,
-                        subject_id="app-server",
-                        writer=cast(SessionContentWriter, content),
-                    )
-                    created = publish_session_created_content(
-                        content,
-                        principal=bound_principal,
-                        workspace=cwd or ".",
-                        attributes=values,
-                    )
-                    return SessionSpec(
-                        input_id,
-                        created.principal,
-                        created.workspace.to_dict(),
-                        attributes=created.attributes.to_dict(),
-                        feature_level=2 if bootstrap is not None else 1,
-                        bootstrap=bootstrap,
-                    )
-
-                receipt = writer.create_session(
-                    session_spec,
-                    consumers=("events", "app_server", "traces"),
-                )
+            receipt = self.kernel._create_session_receipt(
+                input_id, cwd or ".", values, principal=principal, subject_id="app-server", bootstrap=bootstrap
+            )
             replayed = receipt.replayed
         except Conflict as create_error:
             try:
@@ -610,14 +539,7 @@ class _KernelRunAdapter(RunAdapter):
         self.kernel.model_resolver = self._host.resolve_model
         self._notification_positions: dict[str, _NotificationPosition] = {}
         self._turn_connections: dict[tuple[str, str], str | None] = {}
-        support = self.kernel._worker.support
-        self._driver_observe = support.observe
-        self._driver_projection_consumers = support.projection_consumers
-        self.kernel._worker.support = replace(
-            support,
-            observe=self._observe_with_driver,
-            projection_consumers=("child_delivery",) if support.project is not None else (),
-        )
+        self._observe_with_driver, self._detach_observer = self.kernel._install_client_observer(self._observe_client)
         self.kernel._on_close(self.close)
 
     def _hydration(self, thread_id: str, store=None) -> SessionHydration:
@@ -706,7 +628,8 @@ class _KernelRunAdapter(RunAdapter):
         )
         # Registration widens support monotonically. Preserve capabilities that
         # this worker has already declared when restoring a later turn.
-        capabilities = set(self.kernel._worker.support.capabilities)
+        _, worker_capabilities = self.kernel._client_worker_declaration()
+        capabilities = set(worker_capabilities)
         capabilities.update(
             static_worker_supports(
                 agent,
@@ -747,7 +670,8 @@ class _KernelRunAdapter(RunAdapter):
         if counting_capability is not None:
             capabilities.add(counting_capability)
 
-        level = max(self.kernel._worker.support.level, min(base.level, MAX_WORKER_FEATURE_LEVEL))
+        worker_level, _ = self.kernel._client_worker_declaration()
+        level = max(worker_level, min(base.level, MAX_WORKER_FEATURE_LEVEL))
         supported = tuple(sorted(capabilities))
         self.kernel._require_session_support(
             required,
@@ -807,7 +731,7 @@ class _KernelRunAdapter(RunAdapter):
             for method, params in projection.additional_notifications:
                 if method.endswith("/delta"):
                     self._notify_subscribers(thread_id, method, params)
-            self.kernel._worker.wake(thread_id)
+            self.kernel._signal_client_input(thread_id)
 
         return replace(run_config, stream=stream)
 
@@ -888,7 +812,7 @@ class _KernelRunAdapter(RunAdapter):
             # takeover while another node is driving the turn.
             self._claim_disconnected_turn_owner(connection_id, thread_id, state, allow_missing=True)
         self._state_manager.subscribe(thread_id, connection_id)
-        if self.kernel._worker.support.drive is not None:
+        if self.kernel._can_drive_client_sessions:
             try:
                 self._restore_worker_support(thread_id, state=state, records=records)
             except ModelError as exc:
@@ -903,12 +827,12 @@ class _KernelRunAdapter(RunAdapter):
         pending_start = self._has_pending_start_input(thread_id, self.kernel.store, state)
         # Observe durable state without a local runtime, but leave worker scans
         # to the admission/recovery path when there is runnable turn work.
-        if self.kernel._worker.support.drive is not None and (
+        if self.kernel._can_drive_client_sessions and (
             (pending_start and self._state_manager.active_turn(thread_id) is None)
             or (state.active_turn_id is not None and registration is None)
         ):
             return
-        self.kernel._worker.post_observation(self._observe_with_driver)
+        self.kernel._schedule_client_observation(self._observe_with_driver)
 
     def unsubscribe(self, thread_id, connection_id):
         self._state_manager.unsubscribe(thread_id, connection_id)
@@ -950,20 +874,9 @@ class _KernelRunAdapter(RunAdapter):
         if position is not None:
             position.due = 0.0
             position.delay = 0.05
-        try:
-            self.kernel._worker.post_observation(self._observe_with_driver)
-        except RuntimeError as exc:
-            if str(exc) not in {"LocalWorker is stopped", "LocalWorker cannot be restarted"}:
-                raise
+        self.kernel._schedule_client_observation(self._observe_with_driver, ignore_stopped=True)
 
-    def _observe_with_driver(self, store) -> None:
-        # The registered S3 transport has one slot shared with the local drive.
-        # Tail durable events when the coordinator owns the slot again.
-        worker = self.kernel._worker
-        if _uses_postgres_objects(store) and worker.support.drive is not None and not worker.drive_available:
-            return
-        if self._driver_observe is not None:
-            self._driver_observe(store)
+    def _observe_client(self, store) -> None:
         for parent_id in tuple(self._notification_positions):
             for child_id in self.kernel._discover_child_runtimes(store, parent_id):
                 self._ensure_child_observation(child_id, store)
@@ -1060,7 +973,7 @@ class _KernelRunAdapter(RunAdapter):
                 position.due = now + position.delay
 
     def _publish_operational_error(self, sid: str, store) -> bool:
-        failure = self.kernel._failure_after_progress(store, sid, self.kernel._errors.get(sid))
+        failure = self.kernel._observed_client_failure(store, sid)
         if failure is None or not isinstance(failure.error, (ProviderResultInvalid, MissingHostBinding)) or failure.warning_sent:
             return False
         if not self._state_manager.subscribers(sid):
@@ -1212,7 +1125,7 @@ class _KernelRunAdapter(RunAdapter):
             self._router.cancel_matching_server_requests(thread_id=sid, turn_id=turn_id)
         self._settle_turn_connections(sid, state, store)
         if state.active_turn_id is not None or self._has_pending_start_input(sid, store, state):
-            self.kernel._worker.wake(sid)
+            self.kernel._signal_client_input(sid)
         if publish_child_wait:
             self._publish_child_wait(sid, store, position)
         return True
@@ -1471,8 +1384,7 @@ class _KernelRunAdapter(RunAdapter):
         through_seq: int,
         replay_approvals: bool = False,
     ) -> _ApprovalDelivery | None:
-        registration = self.kernel._runtimes.get(sid)
-        if registration is not None and registration.config.approval_provider is not None:
+        if self.kernel._uses_host_approval_provider(sid):
             return None
         state, records, inbox_seq = store.read_state(sid)
         events = {
@@ -1540,7 +1452,7 @@ class _KernelRunAdapter(RunAdapter):
                 if not str(exc).startswith("Duplicate server request id:"):
                     raise
             delivery = _ApprovalDelivery.SENT
-            self.kernel._worker.wake(sid)
+            self.kernel._signal_client_input(sid)
         return delivery
 
     def close(self):
@@ -1555,13 +1467,7 @@ class _KernelRunAdapter(RunAdapter):
                 self.kernel._abandon_handle(handle)
         self._notification_positions.clear()
         self._turn_connections.clear()
-        support = self.kernel._worker.support
-        if support.observe == self._observe_with_driver:
-            self.kernel._worker.support = replace(
-                support,
-                observe=self._driver_observe,
-                projection_consumers=self._driver_projection_consumers,
-            )
+        self._detach_observer()
 
     def _binding(self, thread_id, content=None, *, turn_id=None):
         state, records, _ = self.kernel.store.read_state(thread_id)
@@ -1635,127 +1541,57 @@ class _KernelRunAdapter(RunAdapter):
         content = (
             _prepared_content if _prepared_content is not None else _content(self, input, metadata or {}, kind, expected_turn_id)
         )
-        postgres_objects = _uses_postgres_objects(self.kernel.store)
-        if postgres_objects and (
-            not _supports_postgres_root_turns(self.kernel.store)
-            or kind != "start"
-            or _start_runtime is None
-            or self.kernel._worker.support.level != 1
-            or _start_runtime.requirements_bound().level != 1
-        ):
-            raise ValueError("PostgreSQL object App Server admission requires a registered level-one root turn start")
-        if postgres_objects and _start_runtime is not None:
-            cancellation = _start_runtime.config.cancellation_token
-            if cancellation is not None and cancellation.cancelled:
-                raise ValueError("PostgreSQL object drive requires an uncancelled initial input")
-        if kind == "start" and _start_runtime is not None:
-            self.kernel._ensure_static_worker_support(
-                level=_start_runtime.requirements_bound().level,
-                capabilities=static_worker_supports(
-                    _start_runtime.agent,
-                    _start_runtime.config,
-                    _start_runtime.resolved,
-                    extra_capabilities=self.kernel.capabilities,
-                ),
+
+        def check_retained(item: InboxItem) -> None:
+            if not self._submission_matches(
+                thread_id,
+                item,
+                kind=kind,
+                expected_turn_id=expected_turn_id,
+                content=content,
+                actor_payload=self._controller_actor_payload(thread_id, actor),
+            ):
+                raise SubmissionConflict("submission_conflict")
+
+        def prepare_new(state: ExecutionState) -> InboxItem:
+            if state.closed or state.archived:
+                raise TurnMismatch("Thread is closed or archived")
+            latest = next(reversed(state.turns), None)
+            if expected_turn_id != (state.active_turn_id if kind == "steer" else latest):
+                raise TurnMismatch("turn_mismatch")
+            if kind == "start" and (
+                state.active_turn_id
+                or any(
+                    key not in state.admitted_inputs and queued_input_starts_turn(record)
+                    for key, record in state.applied_inputs.items()
+                )
+                or any(
+                    entry.item.kind in {"user", "follow_up"} and entry.item.target_turn_id is None
+                    for entry in self.kernel.store.peek_inbox(thread_id)
+                )
+            ):
+                raise TurnMismatch("Thread already has an active turn")
+            if kind != "start" and expected_turn_id is None:
+                raise TurnMismatch("turn_mismatch")
+            return InboxItem(
+                input_id,
+                "user" if kind == "start" else kind,
+                {"content": content},
+                expected_turn_id if kind == "steer" else None,
+                state.turns[expected_turn_id].start._payload["generation"] if kind == "steer" else None,
             )
-        previous_registration = None
-        start_registration = None
+
+        self.kernel._prepare_client_turn(start=kind == "start", runtime=_start_runtime)
         try:
-            while True:
-                state, records, _ = self.kernel.store.read_state(thread_id)
-                try:
-                    with _root_content_publication(self.kernel.store, ("session/input", thread_id, input_id)) as tx:
-                        if postgres_objects:
-                            cast(Any, self.kernel._root_store)._require_object_root_session(thread_id)
-                        writer = self.kernel._input_admission_writer(tx, thread_id)
-                        tx.lock_session(thread_id)
-                        previous_registration = self.kernel._runtimes.get(thread_id)
-                        if self.kernel.store.lease_status(thread_id)[0] != records[-1].seq:
-                            continue
-                        stored = self.kernel.store.read_input(thread_id, input_id)
-                        if stored:
-                            if postgres_objects:
-                                raise _RetainedObjectSubmission(stored)
-                            retained = stored.item
-                            actor_payload = self._controller_actor_payload(thread_id, actor)
-                            if not self._submission_matches(
-                                thread_id,
-                                retained,
-                                kind=kind,
-                                expected_turn_id=expected_turn_id,
-                                content=content,
-                                actor_payload=actor_payload,
-                            ):
-                                raise SubmissionConflict("submission_conflict")
-                            receipt = tx.push(thread_id, retained)
-                            break
-                        if state.closed or state.archived:
-                            raise TurnMismatch("Thread is closed or archived")
-                        latest = next(reversed(state.turns), None)
-                        if expected_turn_id != (state.active_turn_id if kind == "steer" else latest):
-                            raise TurnMismatch("turn_mismatch")
-                        if kind == "start" and (
-                            state.active_turn_id
-                            or any(
-                                key not in state.admitted_inputs and queued_input_starts_turn(r)
-                                for key, r in state.applied_inputs.items()
-                            )
-                            or any(
-                                x.item.kind in {"user", "follow_up"} and x.item.target_turn_id is None
-                                for x in self.kernel.store.peek_inbox(thread_id)
-                            )
-                        ):
-                            raise TurnMismatch("Thread already has an active turn")
-                        if kind != "start" and expected_turn_id is None:
-                            raise TurnMismatch("turn_mismatch")
-                        item = InboxItem(
-                            input_id,
-                            "user" if kind == "start" else kind,
-                            {"content": content},
-                            expected_turn_id if kind == "steer" else None,
-                            state.turns[expected_turn_id].start._payload["generation"] if kind == "steer" else None,
-                        )
-                        if kind == "start" and _start_runtime is not None:
-                            start_registration = self.kernel._register_runtime(
-                                thread_id,
-                                _start_runtime,
-                                armed=True,
-                                publish=not postgres_objects,
-                            )
-                        receipt = self.kernel._push_in_transaction(
-                            tx,
-                            thread_id,
-                            item,
-                            actor=actor,
-                            actor_subject_id="app-server",
-                            registration=start_registration,
-                            writer=writer,
-                        )
-                    if postgres_objects and start_registration is not None:
-                        # Keep the runtime out of the scan while ingress owns the shared S3 slot.
-                        self.kernel._observer_cursors.setdefault(thread_id, records[-1].seq)
-                        self.kernel._runtimes[thread_id] = start_registration
-                    break
-                except _RetainedObjectSubmission as replay:
-                    retained = replay.stored
-                    if not self._submission_matches(
-                        thread_id,
-                        retained.item,
-                        kind=kind,
-                        expected_turn_id=expected_turn_id,
-                        content=content,
-                        actor_payload=self._controller_actor_payload(thread_id, actor),
-                    ):
-                        raise SubmissionConflict("submission_conflict") from None
-                    receipt = InputReceipt(input_id, retained.input_seq, retained.received_ms, replayed=True)
-                    break
-                except BaseException:
-                    if start_registration is not None and self.kernel._runtimes.get(thread_id) is start_registration:
-                        if previous_registration is None:
-                            self.kernel._runtimes.pop(thread_id, None)
-                        else:
-                            self.kernel._runtimes[thread_id] = previous_registration
-                    raise
+            receipt = self.kernel._submit_client_turn(
+                thread_id,
+                input_id,
+                start=kind == "start",
+                runtime=_start_runtime,
+                actor=actor,
+                check_retained=check_retained,
+                prepare_new=prepare_new,
+            )
         except _ObjectPublicationBusy:
             raise
         except Conflict as exc:
@@ -1825,7 +1661,7 @@ class _KernelRunAdapter(RunAdapter):
                     raise
             return replayed
         start_runtime = None
-        if self.kernel._worker.support.drive is not None:
+        if self.kernel._can_drive_client_sessions:
             try:
                 start_runtime = self._prepare_turn_runtime(
                     connection_id=connection_id,
@@ -1934,10 +1770,9 @@ class _KernelRunAdapter(RunAdapter):
                 self._turn_connections[owner_key] = inherited_owner
             elif self.kernel.store.lease_status(thread_id)[2] == 0:
                 self._turn_connections[owner_key] = connection_id
-        registration = self.kernel._runtimes.get(thread_id)
-        if registration is not None and registration.config.metadata.get("turn_id") == tid:
-            agent = registration.agent
-            runtime_config = registration.config
+        binding = self.kernel._registered_client_turn(thread_id, tid)
+        if binding is not None:
+            agent, runtime_config = binding
         else:
             _thread, agent, config = self._binding(thread_id, content)
             config = self._with_app_server_controls(
@@ -1972,7 +1807,7 @@ class _KernelRunAdapter(RunAdapter):
                     **({"runId": handle.run_id} if content is None else {}),
                 },
             )
-        self.kernel._worker.post_observation(self._observe_with_driver)
+        self.kernel._schedule_client_observation(self._observe_with_driver)
         try:
             handle.start()
         except Exception as exc:
@@ -1987,8 +1822,8 @@ class _KernelRunAdapter(RunAdapter):
         return handle
 
     def recover(self, connection_id, thread_id, *, follow_up_only=False, lease_retry=True):
-        if self.kernel._worker.support.drive is None:
-            self.kernel._worker.post_observation(self._observe_with_driver)
+        if not self.kernel._can_drive_client_sessions:
+            self.kernel._schedule_client_observation(self._observe_with_driver)
             return
         try:
             with self._state_manager.turn_lock(thread_id):
@@ -2069,7 +1904,7 @@ class _KernelRunAdapter(RunAdapter):
             return
         if state.active_turn_id != turn_id:
             raise TurnResumeError("Thread has a different active turn")
-        if self.kernel._worker.support.drive is None:
+        if not self.kernel._can_drive_client_sessions:
             self._claim_disconnected_turn_owner(connection_id, thread_id, state)
             self.recover(connection_id, thread_id)
             if request_id is not None:
@@ -2080,7 +1915,7 @@ class _KernelRunAdapter(RunAdapter):
                 )
             return
         self.subscribe(thread_id, connection_id)
-        self._clear_provider_error_for_retry(thread_id)
+        self.kernel._clear_provider_error_for_retry(thread_id)
         if self._state_manager.active_turn(thread_id) is not None:
             if request_id is not None:
                 self._router.send_response(
@@ -2088,11 +1923,6 @@ class _KernelRunAdapter(RunAdapter):
                 )
             return
         self._start(connection_id, thread_id, None, request_id=request_id)
-
-    def _clear_provider_error_for_retry(self, thread_id: str) -> None:
-        failure = self.kernel._errors.get(thread_id)
-        if failure is not None and isinstance(failure.error, ProviderResultInvalid):
-            self.kernel._errors.pop(thread_id, None)
 
     def public_thread_status(self, thread_id):
         return thread_status(self.kernel, thread_id, clock=self.clock)
@@ -2155,36 +1985,23 @@ class _KernelRunAdapter(RunAdapter):
             "metadata": {"request_compaction": True},
             "app_server_compaction": params,
         }
+
+        def check_compaction(state: ExecutionState, context_version: str | None) -> None:
+            if state.closed or state.archived:
+                raise TurnResumeError("Thread is closed or archived")
+            if expected_context_version is not None and context_version != expected_context_version:
+                raise ContextVersionMismatch("context_version_mismatch")
+
         try:
-            while True:
-                state, records, watermark = self.kernel.store.read_state(thread_id)
-                context_version = self.read_context(thread_id)["contextVersion"] if expected_context_version is not None else None
-                head = records[-1].seq
-                position = self.kernel.store.read(thread_id, after_seq=head, through_seq=head, limit=1)
-                if (position.head_seq, position.inbox_seq) != (head, watermark):
-                    continue
-                with self.kernel.store.atomic() as tx:
-                    writer = self.kernel._input_admission_writer(tx, thread_id)
-                    tx.lock_session(thread_id)
-                    position = self.kernel.store.read(thread_id, after_seq=head, through_seq=head, limit=1)
-                    if (position.head_seq, position.inbox_seq) != (head, watermark):
-                        continue
-                    previous = self.kernel.store.read_input(thread_id, request_id)
-                    if previous is None:
-                        if state.closed or state.archived:
-                            raise TurnResumeError("Thread is closed or archived")
-                        if expected_context_version is not None and context_version != expected_context_version:
-                            raise ContextVersionMismatch("context_version_mismatch")
-                    item = InboxItem(request_id, "user", {"content": content})
-                    receipt = self.kernel._push_in_transaction(
-                        tx,
-                        thread_id,
-                        item,
-                        actor=actor,
-                        actor_subject_id="app-server",
-                        writer=writer,
-                    )
-                    break
+            receipt = self.kernel._submit_client_compaction(
+                thread_id,
+                InboxItem(request_id, "user", {"content": content}),
+                actor=actor,
+                read_context_version=lambda: (
+                    self.read_context(thread_id)["contextVersion"] if expected_context_version is not None else None
+                ),
+                check_current=check_compaction,
+            )
         except Conflict as exc:
             if str(exc) == "session or cursor not found":
                 raise KeyError(thread_id) from exc
@@ -2206,7 +2023,7 @@ class _KernelRunAdapter(RunAdapter):
         if snapshot.thread.status in {ThreadStatus.CLOSED, ThreadStatus.ARCHIVED}:
             raise SubmissionConflict("submission_conflict")
         requirements = None
-        if selection is not None and self.kernel._worker.support.drive is not None:
+        if selection is not None and self.kernel._can_drive_client_sessions:
             try:
                 requirements = static_model_selection_requirements(
                     selection,
@@ -2408,131 +2225,17 @@ class _KernelRunAdapter(RunAdapter):
         # The durable answer is authoritative. Release any legacy provider
         # waiter, then wake the sole local worker to consume the inbox answer.
         self._router.cancel_server_request(RequestId(request_id))
-        self.kernel._worker.wake(thread_id)
+        self.kernel._signal_client_input(thread_id)
         active = self._state_manager.active_turn(thread_id)
         if active is None or active.handle.done():
             self.recover(connection_id, thread_id)
         else:
-            self.kernel._worker.post_observation(self._observe_with_driver)
-
-    def _wait_for_local_claim_handoff(self, session_id: str) -> bool:
-        worker = self.kernel._worker
-        deadline = self.clock.monotonic() + max(5.0, worker.scan_interval * 4)
-        # A completed previous drive can remain visible until the coordinator
-        # reaps it. Drain that metadata before observing a fresh pass so a stale
-        # local lease cannot be mistaken for this handoff.
-        worker.wait_idle(max(0.0, deadline - self.clock.monotonic()))
-        # The owner can release between two scans. Check two complete passes so
-        # that release race cannot strand runnable work after ``join`` returns.
-        for _ in range(2):
-            previous = worker.coordinate_pass
-            worker.wake(session_id)
-            worker.wait_for_coordinate_pass(previous, max(0.0, deadline - self.clock.monotonic()))
-            inflight = worker._inflight_lease
-            if inflight is not None and inflight.session_id == session_id:
-                return True
-        return False
-
-    def _join_drive_plan(self, session_id: str) -> _JoinDrivePlan:
-        worker = self.kernel._worker
-        head, _, lease_ms = self.kernel.store.lease_status(session_id)
-        inflight = worker._inflight_lease
-        if inflight is not None and inflight.session_id == session_id:
-            return _JoinDrivePlan(_JoinDriveState.LOCAL_LEASE, head)
-        if lease_ms > 0:
-            # A wake that has claimed but not yet handed its lease to the
-            # executor is local work. Without that worker marker the lease
-            # belongs to another node and join must only observe it.
-            state = _JoinDriveState.LOCAL_LEASE if session_id in worker.active_wake_sessions else _JoinDriveState.REMOTE_LEASE
-            return _JoinDrivePlan(state, head)
-        if self.kernel.store.is_runnable(session_id):
-            return _JoinDrivePlan(_JoinDriveState.DUE, head)
-        delay_ms = self.kernel.store.next_drive_delay_ms(session_id)
-        if delay_ms is None:
-            return _JoinDrivePlan(_JoinDriveState.NONE, head)
-        if isinstance(delay_ms, bool) or not isinstance(delay_ms, int):
-            raise TypeError("next_drive_delay_ms() must return integer milliseconds or None")
-        state = _JoinDriveState.DUE if delay_ms == 0 else _JoinDriveState.FUTURE
-        return _JoinDrivePlan(state, head)
-
-    def _join_session(self, session_id: str) -> None:
-        worker = self.kernel._worker
-        while True:
-            plan = self._join_drive_plan(session_id)
-            if plan.state is _JoinDriveState.LOCAL_LEASE:
-                inflight = worker._inflight_lease
-                if (inflight is None or inflight.session_id != session_id) and not self._wait_for_local_claim_handoff(session_id):
-                    return
-                worker.wait_idle()
-            elif plan.state is _JoinDriveState.DUE:
-                if not self._wait_for_local_claim_handoff(session_id):
-                    return
-                worker.wait_idle()
-            elif plan.state is _JoinDriveState.REMOTE_LEASE:
-                # Observe the explicit join with one local coordination pass.
-                # The remote owner itself is never awaited.
-                previous = worker.coordinate_pass
-                worker.wake(session_id)
-                if worker.started:
-                    worker.wait_for_coordinate_pass(previous, worker.scan_interval * 4)
-                return
-            else:
-                return
-            if self.kernel.store.lease_status(session_id)[0] == plan.head:
-                return
+            self.kernel._schedule_client_observation(self._observe_with_driver)
 
     def join(self):
-        """Wait for this node's accepted work without joining a remote lease."""
-
-        handles = tuple(handle for handle in self.kernel.handles if handle.consumer == "app_server")
-        wake_sessions = self.kernel._worker.active_wake_sessions
-        if not self._notification_positions and not handles and not wake_sessions and not self.kernel._worker.started:
-            return
-        if self.kernel._worker.started and not self.kernel._worker.running:
-            return
-        self.kernel._worker.post_observation(self._observe_with_driver)
-        self.kernel._worker.wait_idle()
-        handles = tuple(handle for handle in self.kernel.handles if handle.consumer == "app_server")
-        session_ids = dict.fromkeys(
-            (
-                *self._notification_positions,
-                *self.kernel._worker.active_wake_sessions,
-                *(handle.session_id for handle in handles),
-            )
+        self.kernel._join_client(
+            consumer="app_server",
+            observed_sessions=self._notification_positions.__iter__,
+            observe=self._observe_with_driver,
+            clock=self.clock,
         )
-        pending_sessions = list(session_ids)
-        pending_ids = set(pending_sessions)
-
-        def enqueue(session_id: str) -> None:
-            if session_id in pending_ids:
-                return
-            session_ids.setdefault(session_id, None)
-            pending_ids.add(session_id)
-            pending_sessions.append(session_id)
-
-        quiet_passes = 0
-        while True:
-            while pending_sessions:
-                sid = pending_sessions.pop(0)
-                pending_ids.remove(sid)
-                self._join_session(sid)
-                for child_sid in self.kernel._discover_child_runtimes(self.kernel.store, sid):
-                    enqueue(child_sid)
-
-            # A child-delivery projection can wake a parent after its child drive
-            # has been reaped. Reconcile that observation before declaring this
-            # local join quiescent.
-            self.kernel._worker.post_observation(self._observe_with_driver)
-            self.kernel._worker.wait_idle()
-            for wake_sid in self.kernel._worker.active_wake_sessions:
-                if self._join_drive_plan(wake_sid).state in {
-                    _JoinDriveState.DUE,
-                    _JoinDriveState.LOCAL_LEASE,
-                }:
-                    enqueue(wake_sid)
-            if pending_sessions:
-                quiet_passes = 0
-                continue
-            quiet_passes += 1
-            if quiet_passes >= 2:
-                break

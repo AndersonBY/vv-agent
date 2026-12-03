@@ -20,8 +20,9 @@ from vv_agent.events import ApprovalRequestedEvent
 from vv_agent.llm import ScriptedLLM
 from vv_agent.model import resolve_model_selection
 from vv_agent.runtime.hooks import BaseRuntimeHook, BeforeToolCallPatch, RuntimeHook
-from vv_agent.session.app_server import _JoinDriveState, _KernelRunAdapter
+from vv_agent.session.app_server import _KernelRunAdapter
 from vv_agent.session.reducer import ExecutionState
+from vv_agent.session.surfaces import SessionDriver, _JoinDriveState
 from vv_agent.types import LLMResponse, ToolCall
 
 pytestmark = pytest.mark.usefixtures("surface")
@@ -339,14 +340,13 @@ def test_pending_approval_replay_respects_database_clock_and_durable_answer(
         def send_server_request(self, connection_id, method, params, *, request_id):
             self.sent.append((connection_id, method, params, request_id))
 
-    class Worker:
-        def wake(self, session_id: str) -> None:
-            assert session_id == "thread_1"
-
     class Kernel:
-        def __init__(self) -> None:
-            self._runtimes: dict[str, object] = {}
-            self._worker = Worker()
+        def _uses_host_approval_provider(self, session_id: str) -> bool:
+            assert session_id == "thread_1"
+            return False
+
+        def _signal_client_input(self, session_id: str) -> None:
+            assert session_id == "thread_1"
 
         def waits(self, session_id: str, *, snapshot, store):
             del snapshot
@@ -415,14 +415,13 @@ def test_pending_approval_without_durable_wait_is_skipped(monkeypatch: pytest.Mo
         def send_server_request(self, *args, **kwargs):
             self.sent.append((args, kwargs))
 
-    class Worker:
-        def wake(self, session_id: str) -> None:
-            raise AssertionError(f"unexpected wake for {session_id}")
-
     class Kernel:
-        def __init__(self) -> None:
-            self._runtimes: dict[str, object] = {}
-            self._worker = Worker()
+        def _uses_host_approval_provider(self, session_id: str) -> bool:
+            assert session_id == "thread_1"
+            return False
+
+        def _signal_client_input(self, session_id: str) -> None:
+            raise AssertionError(f"unexpected wake for {session_id}")
 
         def waits(self, session_id: str, *, snapshot, store):
             del snapshot, store
@@ -573,10 +572,11 @@ def test_join_drive_plan_distinguishes_schedule_and_lease_states(
         _inflight_lease=SimpleNamespace(session_id=inflight_session) if inflight_session is not None else None,
         active_wake_sessions=frozenset({wake_session}) if wake_session is not None else frozenset(),
     )
-    adapter = object.__new__(_KernelRunAdapter)
-    adapter.kernel = SimpleNamespace(store=Store(), _worker=worker)
+    driver = object.__new__(SessionDriver)
+    driver.store = cast(Any, Store())
+    driver._worker = cast(Any, worker)
 
-    assert adapter._join_drive_plan("thread_1").state is expected
+    assert driver._join_drive_plan("thread_1").state is expected
 
 
 @pytest.mark.parametrize(
