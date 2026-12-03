@@ -15,6 +15,7 @@ from sim.world import Choices
 ROOT = Path(__file__).resolve().parents[2]
 PROBES = (
     "tests/support/app_server_replay.py",
+    "tests/test_app_server_approval_summary_takeover.py",
     "tests/test_app_server_distributed.py",
     "tests/test_app_server_observer_lifecycle.py",
 )

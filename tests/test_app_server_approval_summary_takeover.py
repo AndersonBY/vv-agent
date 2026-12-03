@@ -3,6 +3,7 @@
 from contextlib import ExitStack
 from threading import Event
 
+from support.app_server_replay import app_server_replay
 from support.s1_fixture_values import fixture_child_spec
 from test_app_server_distributed import eventually, node, request, submission, until_method
 from test_app_server_review_regressions import record_output
@@ -40,7 +41,7 @@ def test_takeover_routes_sibling_approval_after_answered_summary_prerequisite(tm
     models_b = ScriptedModelProvider.new("test", "m", [])
     path, sid = tmp_path / "store", "thread"
 
-    with ExitStack() as stack:
+    with app_server_replay("summary_approval_takeover") as replay, ExitStack() as stack:
 
         def create_node(connection, models):
             host = DefaultAppServerHost(agent=agent, run_config=RunConfig(model_provider=models, approval_timeout_seconds=180))
@@ -112,6 +113,17 @@ def test_takeover_routes_sibling_approval_after_answered_summary_prerequisite(tm
         assert "result" in resumed, resumed
         assert resumed["result"]["state"]["pendingInteraction"]["requestId"] == first_request_id
         assert b.state_manager.is_subscribed(sid, "B")
+        replay.record("B subscribed while A still held the lease for the first approval")
+
+        disconnect_first = replay.choose("summary-approval/disconnect", ["before-answer", "after-answer"]) == "before-answer"
+
+        def disconnect_a():
+            a.processor.disconnect_connection("A")
+            assert not a.router.is_registered("A")
+            replay.record("A disconnected with its worker still stopped at the first committed park")
+
+        if disconnect_first:
+            disconnect_a()
         answer = request(
             b, 5, "approval/resolve", {"threadId": sid, "turnId": tid, "requestId": first_request_id, "decision": "allow"}
         )
@@ -122,9 +134,26 @@ def test_takeover_routes_sibling_approval_after_answered_summary_prerequisite(tm
         assert b.kernel._has_armed_client_runtime(sid)
         assert (sid, tid) not in b.run_adapter._turn_connections
         assert store.lease_status(sid)[1:] == (old_epoch, remaining)
-        a.processor.disconnect_connection("A")
-        assert not a.router.is_registered("A")
-        now_ms += remaining
+        replay.record("B durably queued the answer while A still held the lease")
+        if not disconnect_first:
+            disconnect_a()
+
+        worker = b.kernel._worker
+        expiry = now_ms + remaining
+        handoff = replay.choose("summary-approval/lease-expiry", ["observe-before-expiry", "advance-to-expiry"])
+        if handoff == "observe-before-expiry":
+            now_ms = expiry - 1
+            assert worker.wait_for_coordinate_pass(worker.coordinate_pass, 10)
+            assert store.lease_status(sid)[1:] == (old_epoch, 1)
+            queued = store.read_input(sid, answer_id)
+            assert queued is not None and queued.consumed_seq is None
+            assert (sid, tid) not in b.run_adapter._turn_connections
+            assert b.router.pending_server_request_count() == 0
+            replay.record("B coordinated one millisecond before expiry without taking the lease or routing an approval")
+
+        # Let normal worker coordination acquire the next lease at the database deadline.
+        now_ms = expiry
+        replay.record("A's lease reached expiry with B subscribed and the answer still queued")
 
         def sibling_parks():
             return [
@@ -151,9 +180,9 @@ def test_takeover_routes_sibling_approval_after_answered_summary_prerequisite(tm
         assert answer_row.writer_epoch == summary_row.writer_epoch == second.writer_epoch
         assert not release_a.is_set() and not a.router.is_registered("A")
         eventually(lambda: b.run_adapter._notification_positions[sid].seq >= second.seq)
-        worker = b.kernel._worker
         worker.wait_idle(10)
         assert worker.wait_for_coordinate_pass(worker.coordinate_pass, 10)
+        replay.record("B applied the answer, planned the child summary and committed the sibling park under its new lease")
 
         delivered = [message for message in messages if message.get("method") == "approval/request"]
         methods = [message["method"] for message in messages if "method" in message]
@@ -166,3 +195,4 @@ def test_takeover_routes_sibling_approval_after_answered_summary_prerequisite(tm
         status = request(b, 6, "thread/status", {"threadId": sid})["result"]
         assert status["status"] == "approval_wait"
         assert status["pendingInteraction"]["requestId"] == second_request_id
+        replay.record("Only the unanswered sibling approval was routed to B and projected in thread status")
