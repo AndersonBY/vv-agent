@@ -788,6 +788,90 @@ def test_seeded_scheduled_approval_routes_to_its_local_owner(tmp_path, provider_
         _scheduled_local_approval(tmp_path, provider_setup_clock, replay)
 
 
+def test_seeded_trusted_wake_delivers_approval_to_a_preexisting_subscriber(tmp_path, provider_setup_clock):
+    count_messages_tokens([{"role": "user", "content": "tokenizer warmup"}], model="test-model")
+    calls: list[str] = []
+
+    @function_tool(needs_approval=True)
+    def protected() -> str:
+        calls.append("ran")
+        return "allowed"
+
+    clock = provider_setup_clock
+    sid, tid = "scheduled", "scheduled/turn/later"
+    with app_server_replay("presubscribed_wake_approval") as replay, ExitStack() as stack:
+        warm = replay.choose("wake/runtime", ["warm-ready", "cold-future"]) == "warm-ready"
+        subscription = replay.choose("wake/subscription", ["thread-start", "thread-resume"])
+        provider = FixedModelProvider(
+            ScriptedLLM(
+                [
+                    *([LLMResponse("warmup")] if warm else []),
+                    LLMResponse("", [ToolCall("protected", "protected", {})]),
+                    LLMResponse("done"),
+                ]
+            ),
+            _resolved_model(),
+        )
+        agent = Agent("test", "Use protected.", tools=[protected])
+        server = _distributed_node(stack, tmp_path / "presubscribed-approval.sqlite", "local", provider, agent=agent, clock=clock)
+        assert "result" in request(server, 1, "thread/start", {"inputId": sid})
+        if subscription == "thread-resume":
+            assert "result" in request(server, 2, "thread/unsubscribe", {"threadId": sid})
+            assert "result" in request(server, 3, "thread/resume", {"threadId": sid})
+        assert server.state_manager.subscribers(sid) == {"local"}
+        assert not server.kernel._has_armed_client_runtime(sid)
+        if warm:
+            prior = request(server, 4, "turn/start", submission(sid, "warmup"))["result"]["turnId"]
+            _until(
+                server.transport,
+                lambda message: message.get("method") == "turn/completed" and message["params"]["turnId"] == prior,
+            )
+            _eventually(lambda: (sid, prior) not in server.run_adapter._turn_connections)
+            assert server.kernel._has_armed_client_runtime(sid)
+        assert server.kernel.store.read_state(sid)[0].active_turn_id is None
+        replay.record("authorized local client subscribed before any scheduled turn")
+
+        available = clock.now_ms() + (0 if warm else 60_000)
+        server.kernel.push(sid, InboxItem("later", "user", {"content": "run when due"}, available_ms=available))
+        server.wake(sid)
+        if not warm:
+            worker = server.kernel._worker
+            assert worker.wait_for_coordinate_pass(worker.coordinate_pass, 5)
+            assert server.kernel.store.read_state(sid)[0].active_turn_id is None
+            clock.release_at(available)
+
+        def parked_after_publication():
+            state, rows, _ = server.kernel.store.read_state(sid)
+            return (
+                state.active_turn_id == tid
+                and server.kernel.store.lease_status(sid)[2] == 0
+                and any(
+                    row.record.kind == "op_parked"
+                    and row.record._payload["handle"]["kind"] == "approval"
+                    and server.run_adapter._notification_positions[sid].seq >= row.seq
+                    for row in rows
+                )
+            )
+
+        _eventually(parked_after_publication, timeout=15)
+        assert server.run_adapter.public_thread_status(sid)["waitKind"] == "approval"
+        replay.record("durable approval parked and its notification page advanced")
+        requests = [message for message in _drain(server.transport) if message.get("method") == "approval/request"]
+        assert requests, "pre-subscribed local client missed the trusted-wake approval request"
+        assert len(requests) == 1 and not calls
+        approval = requests[0]
+        assert approval["params"]["turnId"] == tid
+        _send(server, server.transport, {"jsonrpc": "2.0", "id": approval["id"], "result": {"decision": "allow"}})
+        completed, messages = _until(
+            server.transport,
+            lambda message: message.get("method") == "turn/completed" and message["params"]["status"] == "completed",
+            timeout=15,
+        )
+        assert completed["params"]["turnId"] == tid and calls == ["ran"]
+        assert all(message.get("method") != "approval/request" for message in messages)
+        replay.record("authorized local approval produced exactly one effect")
+
+
 def _scheduled_local_approval(tmp_path, provider_setup_clock, replay: AppServerReplay | None = None):
     count_messages_tokens([{"role": "user", "content": "tokenizer warmup"}], model="test-model")
     entered, release = threading.Event(), threading.Event()
