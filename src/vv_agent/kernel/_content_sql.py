@@ -147,7 +147,7 @@ def _content_aad(
     )
 
 
-def _content_mac(data_key: bytes, tenant_id: str, session_id: str, plaintext: bytes) -> str:
+def _content_mac_prefix(tenant_id: str, session_id: str) -> bytes:
     framing = canonical_json_bytes(
         {
             "domain": "vv-agent/S1/content-mac",
@@ -158,7 +158,13 @@ def _content_mac(data_key: bytes, tenant_id: str, session_id: str, plaintext: by
         },
         "content MAC framing",
     )
-    mac = hmac.new(data_key, framing + b"\0", hashlib.sha256)
+    return framing + b"\0"
+
+
+def _content_mac(data_key: bytes, tenant_id: str, session_id: str, plaintext: bytes, *, prefix: bytes | None = None) -> str:
+    if prefix is None:
+        prefix = _content_mac_prefix(tenant_id, session_id)
+    mac = hmac.new(data_key, prefix, hashlib.sha256)
     mac.update(plaintext)
     return mac.hexdigest()
 
@@ -307,6 +313,8 @@ def _decrypt_verified_content(
     ref: ContentRef,
     nonce: bytes,
     ciphertext: bytes,
+    *,
+    mac_prefix: bytes | None = None,
 ) -> bytes:
     plaintext = cipher.decrypt(
         data_key,
@@ -316,7 +324,7 @@ def _decrypt_verified_content(
     )
     if len(plaintext) != ref.size:
         raise ContentIntegrityError("content size does not match its reference")
-    if not hmac.compare_digest(_content_mac(data_key, tenant_id, session_id, plaintext), ref.mac):
+    if not hmac.compare_digest(_content_mac(data_key, tenant_id, session_id, plaintext, prefix=mac_prefix), ref.mac):
         raise ContentIntegrityError("content failed HMAC authentication")
     return plaintext
 
@@ -408,6 +416,7 @@ class _ContentReadFrame:
         self._parsed_content: dict[str, tuple[ContentRef, ContentState, bytes, bytes | None, bytes | None]] = {}
         self._labels_cache: dict[bytes, ContentLabels] = {}
         self._data_key: bytes | None = None
+        self._mac_prefix: bytes | None = None
         self._plaintext: dict[ContentRef, bytes] = {}
 
     def _require_binding(self, tenant_id: str, session_id: str) -> None:
@@ -575,8 +584,11 @@ class _ContentReadFrame:
             )
             if not isinstance(data_key, bytes) or len(data_key) != _DATA_KEY_BYTES:
                 raise KeyUnavailable("session data key has an invalid size")
+            self._mac_prefix = _content_mac_prefix(self.tenant_id, self.session_id)
             self._data_key = data_key
-        plaintext = _decrypt_verified_content(self._cipher, self._data_key, tenant_id, session_id, ref, nonce, encrypted)
+        plaintext = _decrypt_verified_content(
+            self._cipher, self._data_key, tenant_id, session_id, ref, nonce, encrypted, mac_prefix=self._mac_prefix
+        )
         if not self._validate_each_read:
             return self._cache_plaintext(
                 ref,
@@ -638,6 +650,7 @@ class _ContentReadFrame:
         self._parsed_content.clear()
         self._labels_cache.clear()
         self._data_key = None
+        self._mac_prefix = None
         self._plaintext.clear()
         self._links.clear()
         self._content.clear()
