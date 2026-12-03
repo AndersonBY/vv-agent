@@ -1,0 +1,107 @@
+"""Implicit foreground-child approvals require the host's read authorization."""
+
+from contextlib import ExitStack
+from threading import Event
+
+import pytest
+from test_app_server_distributed import eventually, node, request, submission
+from test_app_server_review_regressions import record_output
+
+from vv_agent import Agent, RunConfig, ScriptedModelProvider, function_tool
+from vv_agent.app_server import DefaultAppServerHost, RequestId
+from vv_agent.types import LLMResponse, ToolCall
+
+
+@pytest.mark.parametrize("access", ["denied", "revoked", "allowed"])
+def test_implicit_child_approval_requires_host_read_access(tmp_path, monkeypatch, access):
+    child_model_entered, release_model = Event(), Event()
+    sid, connection = "thread", "owner"
+
+    @function_tool(needs_approval=True)
+    def protected(value: str) -> str:
+        return value
+
+    child = Agent("child", "Call protected.", tools=[protected])
+    parent = Agent("parent", "Delegate.", tools=[child.as_tool(name="child")])
+
+    def child_model(_request):
+        child_model_entered.set()
+        assert release_model.wait(30), "child model was not released"
+        return LLMResponse("", [ToolCall("protected-call", "protected", {"value": "synthetic-child-value"})])
+
+    provider = ScriptedModelProvider.from_steps(
+        "test",
+        "m",
+        [LLMResponse("", [ToolCall("child-call", "child", {"task_description": "go"})]), child_model],
+    )
+    child_reads = []
+
+    class Host(DefaultAppServerHost):
+        child_read_allowed = access != "denied"
+
+        def authorize(self, connection_id, method, params):
+            if method != "thread/read" or params.get("threadId") == sid:
+                return super().authorize(connection_id, method, params)
+            child_reads.append((connection_id, dict(params), self.child_read_allowed))
+            return self.child_read_allowed
+
+    host = Host(agent=parent, run_config=RunConfig(model_provider=provider, approval_timeout_seconds=180))
+    with ExitStack() as stack:
+        server = node(stack, tmp_path / "store", connection, provider, host=host)
+        stack.callback(release_model.set)
+        messages = record_output(server, monkeypatch)
+        created = request(server, 1, "thread/start", {"inputId": sid})
+        assert "result" in created, created
+        started = request(server, 2, "turn/start", submission(sid))
+        assert "result" in started, started
+        assert child_model_entered.wait(20), "the admitted child did not run its model"
+        store = server.kernel.store
+        (child_sid,) = (session_id for session_id in store.list_sessions() if session_id != sid)
+        read_request = (connection, {"threadId": child_sid})
+        assert server.state_manager.is_subscribed(sid, connection)
+
+        if access == "revoked":
+            eventually(lambda: server.state_manager.is_subscribed(child_sid, connection))
+            assert (*read_request, True) in child_reads
+            host.child_read_allowed = False
+        release_model.set()
+
+        def approval_parks():
+            return [
+                row
+                for row in store.read(child_sid).records
+                if row.record.kind == "op_parked" and row.record._payload["handle"]["kind"] == "approval"
+            ]
+
+        eventually(approval_parks, timeout=15)
+        (parked,) = approval_parks()
+        request_id = parked.record._payload["handle"]["request_id"]
+        eventually(lambda: store.lease_status(child_sid)[2] == 0)
+
+        def approval_messages():
+            return [
+                message
+                for message in messages
+                if message.get("method") in {"approval/requested", "approval/request"}
+                and (message["params"]["threadId"] == child_sid or message["params"]["requestId"] == request_id)
+            ]
+
+        if access == "allowed":
+            eventually(lambda: server.router.get_pending_server_request(RequestId(request_id)) is not None, timeout=10)
+            eventually(lambda: len(approval_messages()) >= 2)
+        worker = server.kernel._worker
+        assert worker.wait_for_coordinate_pass(worker.coordinate_pass, 10)
+        delivery = approval_messages()
+        pending = server.router.get_pending_server_request(RequestId(request_id))
+        if access == "allowed":
+            assert (*read_request, True) in child_reads
+            assert [message["method"] for message in delivery] == ["approval/requested", "approval/request"]
+            assert all(message["params"]["threadId"] == child_sid for message in delivery)
+            assert all(message["params"]["turnId"] == parked.record.turn_id for message in delivery)
+            assert all(message["params"]["requestId"] == request_id for message in delivery)
+            assert delivery[1]["id"] == request_id
+            assert delivery[1]["params"]["arguments"] == {"value": "synthetic-child-value"}
+            assert pending is not None and pending.connection_id == connection
+        else:
+            assert delivery == [] and pending is None
+            assert (*read_request, False) in child_reads
