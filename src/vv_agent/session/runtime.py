@@ -353,7 +353,7 @@ class Runtime:
     _dynamic_enablement_turn_id: str | None = field(default=None, init=False, repr=False)
     _requirements_bound: SessionRequirements | None = field(default=None, init=False, repr=False)
     _key_unavailable: bool = field(default=False, init=False, repr=False)
-    _on_local_turn_bound: Callable[[Lease, str], None] | None = field(default=None, init=False, repr=False, compare=False)
+    _on_local_turn_bound: Callable[[Lease, str, bool], None] | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if (

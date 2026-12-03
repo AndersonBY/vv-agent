@@ -832,7 +832,7 @@ class SessionDriver:
         # starts are arbitrated by the SQL admission lock before this map is
         # replaced with the winning armed registration.
         self._runtimes: dict[str, _RuntimeRegistration] = {}
-        self._local_turn_bindings: Callable[[Lease, str], tuple[Callable[[SessionStore, bool], bool], ...]] | None = None
+        self._local_turn_bindings: Callable[[Lease, str, bool], tuple[Callable[[SessionStore, bool], bool], ...]] | None = None
         self._observer_cursors: dict[str, int] = {}
         # Local callback completion can lag the durable ACK read by other owners.
         self._trace_cursors: dict[str, int] = {}
@@ -1420,7 +1420,7 @@ class SessionDriver:
         self,
         observe: ObservationCallback,
         *,
-        on_local_turn_bound: Callable[[Lease, str], _LocalTurnBinding | None] | None = None,
+        on_local_turn_bound: Callable[[Lease, str, bool], _LocalTurnBinding | None] | None = None,
     ) -> tuple[ObservationCallback, Callable[[], None]]:
         support = self._worker.support
         previous_bindings = self._local_turn_bindings
@@ -1435,9 +1435,9 @@ class SessionDriver:
             if attached:
                 observe(store)
 
-        def local_turn_bindings(lease: Lease, turn_id: str) -> tuple[Callable[[SessionStore, bool], bool], ...]:
-            prior = previous_bindings(lease, turn_id) if previous_bindings is not None else ()
-            if not attached or on_local_turn_bound is None or (bind := on_local_turn_bound(lease, turn_id)) is None:
+        def local_turn_bindings(lease: Lease, turn_id: str, admitted: bool) -> tuple[Callable[[SessionStore, bool], bool], ...]:
+            prior = previous_bindings(lease, turn_id, admitted) if previous_bindings is not None else ()
+            if not attached or on_local_turn_bound is None or (bind := on_local_turn_bound(lease, turn_id, admitted)) is None:
                 return prior
 
             def bind_if_attached(store: SessionStore, select: bool) -> bool:
@@ -1468,9 +1468,9 @@ class SessionDriver:
         )
         return with_driver, detach
 
-    def _queue_client_turn_binding(self, lease: Lease, turn_id: str) -> None:
+    def _queue_client_turn_binding(self, lease: Lease, turn_id: str, admitted: bool) -> None:
         prepare = self._local_turn_bindings
-        if self._closed or prepare is None or not (bindings := prepare(lease, turn_id)):
+        if self._closed or prepare is None or not (bindings := prepare(lease, turn_id, admitted)):
             return
 
         def route(store: SessionStore) -> None:
