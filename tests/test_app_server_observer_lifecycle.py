@@ -778,6 +778,74 @@ def test_trusted_wake_recovers_future_input_after_restart_without_a_second_hint(
         assert not peer.state_manager.subscribers("scheduled")
 
 
+def test_resume_during_scheduled_local_drive_binds_only_its_approval_owner(tmp_path, provider_setup_clock):
+    count_messages_tokens([{"role": "user", "content": "tokenizer warmup"}], model="test-model")
+    entered, release = threading.Event(), threading.Event()
+    calls: list[str] = []
+
+    @function_tool(needs_approval=True)
+    def protected() -> str:
+        calls.append("ran")
+        return "allowed"
+
+    def first_model(_request):
+        entered.set()
+        assert release.wait(30)
+        return LLMResponse("", [ToolCall("protected", "protected", {})])
+
+    agent = Agent("test", "Use protected.", tools=[protected])
+    provider = FixedModelProvider(ScriptedLLM([first_model, LLMResponse("done")]), _resolved_model())
+    other_provider = FixedModelProvider(ScriptedLLM([LLMResponse("unused")]), _resolved_model())
+    path = tmp_path / "scheduled-approval.sqlite"
+    sid, tid = "scheduled", "scheduled/turn/later"
+    with ExitStack() as stack:
+        first = _distributed_node(stack, path, "bootstrap", provider, agent=agent, clock=provider_setup_clock)
+        assert "result" in request(first, 1, "thread/start", {"inputId": sid})
+        first.kernel.close()
+        local = _distributed_node(stack, path, "local", provider, agent=agent, clock=provider_setup_clock)
+        remote = _distributed_node(stack, path, "remote", other_provider, agent=agent, clock=provider_setup_clock)
+        stack.callback(release.set)
+
+        due = provider_setup_clock.now_ms() + 60_000
+        local.kernel.push(sid, InboxItem("later", "user", {"content": "run when due"}, available_ms=due))
+        local.wake(sid)
+        assert not local.kernel.store.read_state(sid)[0].turns
+        provider_setup_clock.release_at(due)
+        assert entered.wait(15)
+        assert local.kernel.store.lease_status(sid)[2] > 0
+        assert local.state_manager.active_turn(sid) is None
+
+        # A remote observer can have a local cursor handle without owning the drive.
+        assert "result" in request(remote, 2, "thread/resume", {"threadId": sid})
+        assert remote.state_manager.active_turn(sid) is not None
+        assert "result" in request(remote, 3, "thread/resume", {"threadId": sid})
+        assert (sid, tid) not in remote.run_adapter._turn_connections
+
+        resumed = request(local, 4, "thread/resume", {"threadId": sid})
+        assert resumed["result"]["turns"][-1]["turnId"] == tid
+        assert local.run_adapter._turn_connections[(sid, tid)] == "local"
+        assert not calls and local.router.pending_server_request_count() == 0
+        release.set()
+
+        approval, _ = _until(local.transport, lambda message: message.get("method") == "approval/request", timeout=15)
+        assert approval["params"]["turnId"] == tid
+        assert remote.router.pending_server_request_count() == 0
+        assert not calls
+        remote.kernel.close()
+        _send(
+            local,
+            local.transport,
+            {"jsonrpc": "2.0", "id": approval["id"], "result": {"decision": "allow"}},
+        )
+        completed, _ = _until(
+            local.transport,
+            lambda message: message.get("method") == "turn/completed" and message["params"]["status"] == "completed",
+            timeout=15,
+        )
+        assert completed["params"]["turnId"] == tid
+        assert calls == ["ran"]
+
+
 def test_due_provider_query_survives_subscription_and_local_handle_release(tmp_path):
     business = BusinessDB(tmp_path / "provider-business.sqlite")
     with SQLiteStore.standalone(str(tmp_path / "provider-session.sqlite")) as store:

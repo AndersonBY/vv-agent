@@ -819,7 +819,7 @@ class _KernelRunAdapter(RunAdapter):
             return True
         if resume_position is None:
             self._notification_positions.setdefault(thread_id, _NotificationPosition(position, due=0.0))
-            self._bind_subscription_owner(thread_id, connection_id, state)
+            self._claim_disconnected_turn_owner(connection_id, thread_id, state, allow_missing=True)
             self._state_manager.subscribe(thread_id, connection_id)
         if self.kernel._can_drive_client_sessions:
             try:
@@ -848,7 +848,7 @@ class _KernelRunAdapter(RunAdapter):
 
             if not self._state_manager.subscribe_at_snapshot(thread_id, connection_id, generation, cursor_covers_snapshot):
                 return False
-            self._bind_subscription_owner(thread_id, connection_id, state)
+            self._claim_disconnected_turn_owner(connection_id, thread_id, state, allow_missing=True)
         # Observe durable state without a local runtime, but leave worker scans
         # to the admission/recovery path when there is runnable turn work.
         if self.kernel._can_drive_client_sessions and (
@@ -858,20 +858,6 @@ class _KernelRunAdapter(RunAdapter):
             return True
         self.kernel._schedule_client_observation(self._observe_with_driver)
         return True
-
-    def _bind_subscription_owner(self, thread_id: str, connection_id: str, state: ExecutionState) -> None:
-        local = self._state_manager.active_turn(thread_id)
-        if state.active_turn_id is not None and local is not None and local.turn_id == state.active_turn_id:
-            owner_key = (thread_id, state.active_turn_id)
-            owner = self._turn_connections.get(owner_key)
-            if owner_key not in self._turn_connections or owner is None or not self._router.is_registered(owner):
-                self._turn_connections[owner_key] = connection_id
-                self._request_approval_replay(thread_id)
-        elif state.active_turn_id is not None:
-            # A fresh observer process has no local owner map. An explicit
-            # subscription may install it, but the lease check still blocks
-            # takeover while another node is driving the turn.
-            self._claim_disconnected_turn_owner(connection_id, thread_id, state, allow_missing=True)
 
     def _discard_unsubscribed_cursor(self, thread_id: str) -> bool:
         def discard() -> None:
@@ -1326,13 +1312,15 @@ class _KernelRunAdapter(RunAdapter):
     ) -> bool:
         if state.active_turn_id is None or connection_id is None or not self._router.is_registered(connection_id):
             return False
-        if self.kernel.store.lease_status(thread_id)[2] > 0:
-            return False
         owner_key = (thread_id, state.active_turn_id)
         if owner_key not in self._turn_connections and not allow_missing:
             return False
         owner = self._turn_connections.get(owner_key)
         if owner is not None and self._router.is_registered(owner):
+            return False
+        _, lease_epoch, lease_remaining = self.kernel.store.lease_status(thread_id)
+        # A local cursor can observe another worker's drive without owning its lease.
+        if lease_remaining > 0 and not self.kernel._owns_client_lease(thread_id, lease_epoch):
             return False
         self._turn_connections[owner_key] = connection_id
         self._request_approval_replay(thread_id)
