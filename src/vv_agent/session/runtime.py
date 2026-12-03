@@ -64,6 +64,9 @@ from .timing import Clock, Invoker, LeaseKeeper, SystemClock, ThreadInvoker, Thr
 DEFAULT_SQLITE_HEARTBEAT_RETRY_BUDGET_SECONDS = 5.0
 DEFAULT_SQLITE_HEARTBEAT_RETRY_DELAY_SECONDS = 0.05
 
+type _ChildWaitTarget = tuple[Record, tuple[str, str]]
+type _LocalTurnObserver = Callable[[Lease, str, bool, _ChildWaitTarget | None], None]
+
 
 class RuntimeNotReady(Exception):
     """Host input preparation needs another scheduled attempt, without failing a turn."""
@@ -353,7 +356,7 @@ class Runtime:
     _dynamic_enablement_turn_id: str | None = field(default=None, init=False, repr=False)
     _requirements_bound: SessionRequirements | None = field(default=None, init=False, repr=False)
     _key_unavailable: bool = field(default=False, init=False, repr=False)
-    _on_local_turn_bound: Callable[[Lease, str, bool], None] | None = field(default=None, init=False, repr=False, compare=False)
+    _on_local_turn_bound: _LocalTurnObserver | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if (

@@ -39,7 +39,7 @@ from .projection import (
 from .records import InboxItem, digest
 from .reducer import ExecutionState
 from .result import project_result
-from .runtime import static_model_selection_requirements, static_session_requirements, static_worker_supports
+from .runtime import _ChildWaitTarget, static_model_selection_requirements, static_session_requirements, static_worker_supports
 from .store import Conflict, Lease, SessionStore, StoredRecord
 from .surfaces import PrincipalInput, SessionDriver, _LocalTurnBinding, _persisted_principal, _principal_payload, _read_snapshot
 from .timing import Clock, SystemClock
@@ -1325,7 +1325,9 @@ class _KernelRunAdapter(RunAdapter):
                 owner = candidate
         return owner
 
-    def _prepare_local_turn_connection(self, lease: Lease, turn_id: str, admitted: bool) -> _LocalTurnBinding | None:
+    def _prepare_local_turn_connection(
+        self, lease: Lease, turn_id: str, admitted: bool, child: _ChildWaitTarget | None
+    ) -> _LocalTurnBinding | None:
         sid = lease.session_id
         key = (sid, turn_id)
         position = self._notification_positions.get(sid)
@@ -1333,6 +1335,7 @@ class _KernelRunAdapter(RunAdapter):
         if position is None or lease.tenant_id != self.kernel.tenant_id or (not admitted and key not in self._turn_connections):
             return None
         generation = position.approval_owner_generation
+        child_wait, route_key = child if child is not None else (None, key)
 
         def same_subscription() -> bool:
             return self._notification_positions.get(sid) is position and position.approval_owner_generation == generation
@@ -1341,25 +1344,51 @@ class _KernelRunAdapter(RunAdapter):
             def publish_owner(connection_id: str) -> bool:
                 if not observer_active() or not same_subscription():
                     return False
-                current = self._turn_connections.get(key)
+                if child_wait is not None:
+                    parent_owner = self._turn_connections.get(key)
+                    if parent_owner is not None and self._router.is_registered(parent_owner):
+                        return True
+                current = self._turn_connections.get(route_key)
                 if current is None or not self._router.is_registered(current):
-                    if not admitted and (current is not None or key not in self._turn_connections):
+                    if child_wait is not None and route_key in self._turn_connections:
                         return False
-                    self._turn_connections[key] = connection_id
+                    if not admitted and (current is not None or route_key not in self._turn_connections):
+                        return False
+                    self._turn_connections[route_key] = connection_id
+                    if child_wait is not None:
+                        child_id, _ = route_key
+                        self._notification_positions.setdefault(child_id, _NotificationPosition(0, implicit_child=True))
+                        self._state_manager.subscribe(child_id, connection_id)
                 return True
 
-            existing = self._turn_connections.get(key)
-            if existing is not None and self._router.is_registered(existing):
-                return True
+            for existing_key in (key, route_key) if child_wait is not None else (key,):
+                existing = self._turn_connections.get(existing_key)
+                if existing is not None and self._router.is_registered(existing):
+                    return True
             # Observation may run after this local epoch has already released.
-            if not select or not same_subscription() or store.lease_status(sid)[1] != lease.epoch:
+            if not select or not same_subscription():
+                return False
+            if child_wait is not None:
+                handle_target = child_wait._payload["handle"]["delivery_target"]
+                state, _, _ = store.read_state(sid)
+                if (
+                    state.active_turn_id != turn_id
+                    or state.waits.get((handle_target["operation_id"], handle_target["attempt"])) != child_wait._payload
+                ):
+                    return False
+                child_id, child_turn_id = route_key
+                child_state, _, _ = store.read_state(child_id)
+                child_turn = child_state.turns.get(child_turn_id)
+                if child_state.active_turn_id not in {None, child_turn_id} or (child_turn is not None and child_turn.ended):
+                    return False
+            if store.lease_status(sid)[1] != lease.epoch:
                 return False
             preferred = self._latest_turn_owner(sid, exclude=turn_id)
             for owner in sorted(self._state_manager.subscribers(sid), key=lambda cid: (cid != preferred, cid)):
                 if self._router.is_registered(owner) and self._state_manager._bind_subscriber(
                     sid, owner, lambda owner=owner: publish_owner(owner)
                 ):
-                    self._request_approval_replay(sid)
+                    self._request_approval_replay(route_key[0])
                     return True
             return False
 

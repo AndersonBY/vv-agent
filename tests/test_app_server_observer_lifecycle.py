@@ -987,7 +987,7 @@ def test_seeded_trusted_wake_delivers_approval_to_a_preexisting_subscriber(tmp_p
             _eventually(lambda: (sid, prior) not in server.run_adapter._turn_connections)
             assert server.kernel._has_armed_client_runtime(sid)
             _, detach = server.kernel._install_client_observer(
-                lambda _store: None, on_local_turn_bound=lambda _lease, _turn_id, _admitted: None
+                lambda _store: None, on_local_turn_bound=lambda _lease, _turn_id, _admitted, _child: None
             )
             stack.callback(detach)
         assert server.kernel.store.read_state(sid)[0].active_turn_id is None
