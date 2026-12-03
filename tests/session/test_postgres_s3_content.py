@@ -590,6 +590,49 @@ def test_unmatched_work_observer_reports_unknown_for_named_postgres_object_queue
 
 
 @pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
+def test_postgres_s3_named_worker_skips_locked_root_without_wake(object_primary, publication_authority):
+    _, dsn, _, provider, objects, _, _, _ = object_primary
+    signer = Ed25519LedgerSigner("named-claim-lock", Ed25519PrivateKey.generate())
+    agent = Agent("fixture", "Answer.", model="m")
+    model = ScriptedModelProvider.new("scripted", "m", [LLMResponse("ready"), LLMResponse("unlocked")])
+    config = RunConfig(model_provider=model)
+
+    with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
+        store.configure_input_admission(signer)
+        with closing(SessionDriver(store=store)) as producer:
+            for sid in ("a-locked", "b-ready", "unbound"):
+                producer.create(sid, "/fixture")
+                producer.push(sid, InboxItem("start", "user", {"content": "pending work"}))
+
+        def terminal_statuses(sid):
+            records = store.read(sid, limit=100).records
+            return [row.record._payload["status"] for row in records if row.record.kind == "turn_ended"]
+
+        locked_before = store.lease_status("a-locked")
+        unbound_before = store.lease_status("unbound")
+        with closing(SessionDriver(store=store)) as driver:
+            for sid in ("a-locked", "b-ready"):
+                runtime = driver.runtime(agent, config, session_id=sid)
+                driver._register_runtime(sid, runtime, armed=True)
+            assert not driver._worker.active_wake_sessions
+
+            with PostgresStore.tenant_standalone(dsn, tenant_id=TENANT) as locker, locker._transaction():
+                assert locker._one(
+                    "SELECT session_id FROM sk_session WHERE tenant_id=%s AND session_id=%s FOR NO KEY UPDATE",
+                    (TENANT, "a-locked"),
+                ) == ("a-locked",)
+                driver._worker._scan()
+                assert terminal_statuses("b-ready") == ["completed"]
+                assert store.lease_status("a-locked") == locked_before
+
+            driver._worker._scan()
+            assert terminal_statuses("a-locked") == ["completed"]
+            assert terminal_statuses("b-ready") == ["completed"]
+            assert store.lease_status("unbound") == unbound_before
+            assert _pending_publication(publication_authority["path"]) is None
+
+
+@pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
 @pytest.mark.parametrize("cut", ["before-put", "confirmed-put"])
 def test_registered_postgres_input_recovers_witnessed_rollback(object_primary, publication_authority, cut, monkeypatch):
     _, dsn, _, provider, objects, _, inspector, bucket = object_primary

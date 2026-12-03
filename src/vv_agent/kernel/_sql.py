@@ -2617,14 +2617,10 @@ class SQLStore:
         return tuple(self._stored_input(session_id, row) for row in rows)
 
     def acquire(self, session_id: str, *, owner: str, ttl_ms: int) -> Lease | None:
-        return self._acquire_named(session_id, owner=owner, ttl_ms=ttl_ms, check_claim=True)
-
-    def _acquire_named(self, session_id: str, *, owner: str, ttl_ms: int, check_claim: bool) -> Lease | None:
         self._require_configured_ledger("lease acquisition")
         _identity(owner)
         _positive(ttl_ms, "ttl_ms")
-        if check_claim:
-            self._require_claim_capable(direct=True)
+        self._require_claim_capable(direct=True)
         with self._transaction():
             row = self._lock(session_id)
             self._require_live_row(row)
@@ -2964,6 +2960,8 @@ class SQLStore:
         )
 
     def _claim_drive(self, session_id: str, *, owner: str, ttl_ms: int) -> Lease | None:
+        _identity(owner)
+        _positive(ttl_ms, "ttl_ms")
         candidate_predicate, worker_params = self._worker_candidate_predicate()
         claim_lock_clause = self._runnable_lock_clause()
         rows = self._rows(
