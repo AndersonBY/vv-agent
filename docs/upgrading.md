@@ -52,9 +52,13 @@ exact signature and connection obligations.
 During a rolling upgrade, a host with a complete worker inventory can monitor
 the number of unmatched runnable sessions and how long the oldest has waited
 since first observation. Keep each worker's profile intact when reporting the deployment.
-For managed PostgreSQL object storage, preserve the host's trusted root bindings
-across worker replacement. The replacement scans its registered sessions and
-can skip a locked root to claim another. See
+For managed PostgreSQL object storage, quiesce the old SDK driver before a
+planned owner handoff and reactivate storage through the independent authority.
+The SDK supports retained reads and new turns after that handoff. A fresh
+`SessionDriver.start(..., None)` cannot rebind an already admitted object-backed
+turn. For SDK execution continuity, resolve that work under the original
+activation before handoff. See the
+[PostgreSQL restore authority](design/postgres-object-restore-authority.md) and
 [observing unmatched work](host-integration.md#observing-work-with-no-compatible-worker).
 
 Tenant identity is part of the persisted key. Session, record, inbox, consumer,

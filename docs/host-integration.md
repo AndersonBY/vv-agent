@@ -309,9 +309,16 @@ whose bindings the host tracks. For each included root, supply the complete
 nonempty set of profiles for workers registered to scan that root. Update the
 mapping when those bindings change. A flat tenant inventory, empty mapping, or
 reference to a missing, non-live or child session produces an unknown sample.
-The named aggregate covers those roots only. Registration and child discovery
-stay with the workers. A separate tenant observer can query the aggregate
-without opening the object store.
+The named aggregate covers those roots only. Use it to interpret root routing
+health. Descendants retain their separate scheduling scope. Registration and
+child discovery stay with the workers. A separate tenant observer can query
+the root aggregate without opening the object store.
+
+The local coordinator rotates the named scan after its last successful claim.
+It skips a row locked by an unrelated transaction when the tenant publication
+fence is available. Concurrent publication under the same tenant fence can
+delay all named claims until a later scan. The rotation order is local to each
+worker.
 
 `publish_unmatched(count, oldest_age_seconds)` receives an aggregate, or
 two `None` values when the sample is unknown. The age starts on first

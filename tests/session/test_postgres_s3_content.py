@@ -696,6 +696,48 @@ def test_postgres_s3_named_worker_skips_locked_root_without_wake(object_primary,
 
 
 @pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
+def test_postgres_s3_named_scan_rotates_after_tenant_publication_busy(object_primary, publication_authority, monkeypatch):
+    _, dsn, _, provider, objects, _, _, _ = object_primary
+    signer = Ed25519LedgerSigner("named-scan-fairness", Ed25519PrivateKey.generate())
+    agent = Agent("fixture", "Answer.", model="m")
+    model = ScriptedModelProvider.new("scripted", "m", [LLMResponse("a1"), LLMResponse("b"), LLMResponse("a2")])
+    config = RunConfig(model_provider=model)
+
+    with (
+        PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store,
+        PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as publisher,
+    ):
+        store.configure_input_admission(signer)
+        publisher.configure_input_admission(signer)
+        with closing(SessionDriver(store=store)) as driver, closing(SessionDriver(store=publisher)) as other:
+            # Admit through the public surface; run the coordinator one scan at a time.
+            monkeypatch.setattr(driver._worker, "start", lambda: None)
+            driver.create("a-hot", "/fixture")
+            driver.create("b-waiting", "/fixture")
+            a1 = driver.start("a-hot", agent, config, "first", input_id="a1")
+            b = driver.start("b-waiting", agent, config, "waiting", input_id="b")
+
+            before = {sid: store.lease_status(sid) for sid in ("a-hot", "b-waiting")}
+            with _root_content_publication(other.store, ("session/lease-acquire", "a-hot", "host-publisher")):
+                driver._worker._scan()
+                assert {sid: store.lease_status(sid) for sid in before} == before
+            assert not driver._worker.active_wake_sessions
+
+            driver._worker._scan()
+            assert a1.result(timeout=0).final_output == "a1"
+            assert not b.done()
+
+            a2 = driver.start("a-hot", agent, config, "second", input_id="a2")
+            driver._worker._scan()
+            assert b.result(timeout=0).final_output == "b"
+            assert not a2.done()
+
+            driver._worker._scan()
+            assert a2.result(timeout=0).final_output == "a2"
+            assert _pending_publication(publication_authority["path"]) is None
+
+
+@pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
 @pytest.mark.parametrize("cut", ["before-put", "confirmed-put"])
 def test_registered_postgres_input_recovers_witnessed_rollback(object_primary, publication_authority, cut, monkeypatch):
     _, dsn, _, provider, objects, _, inspector, bucket = object_primary
