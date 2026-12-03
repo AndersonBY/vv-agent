@@ -3,13 +3,14 @@ from __future__ import annotations
 import gc
 import threading
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 import vv_agent.interactive as interactive_module
-from vv_agent import Agent, AgentSessionOptions, ScriptedModelProvider, create_agent_session
+from vv_agent import Agent, AgentSessionOptions, AgentSessionState, ScriptedModelProvider, create_agent_session
 from vv_agent.events import DiagnosticEvent
 from vv_agent.interactive import AgentSessionEventGapError, AgentSessionEventStreamClosed
 from vv_agent.types import LLMResponse
@@ -86,6 +87,82 @@ def test_callback_failure_isolated_from_other_listeners_and_pull_subscribers(
     assert received == ["session_follow_up_queued"]
     assert pulled.recv(timeout=0).event == "session_follow_up_queued"
     assert "Agent session listener failed" in caplog.text
+
+
+def test_slow_state_hydration_allows_drive_events_and_reentrant_state(create_session, monkeypatch):
+    model_started, release_model = threading.Event(), threading.Event()
+    reading_messages, release_messages = threading.Event(), threading.Event()
+    handle_ready = threading.Event()
+
+    def respond(_request):
+        model_started.set()
+        assert release_model.wait(5)
+        return LLMResponse("done")
+
+    session = create_session(ScriptedModelProvider.from_callback("test", "m", respond))
+    messages = session.driver.messages
+    state_reader = None
+
+    def get_messages(sid):
+        if threading.current_thread() is state_reader:
+            reading_messages.set()
+            assert release_messages.wait(15)
+        return messages(sid)
+
+    def read_state():
+        nonlocal state_reader
+        state_reader = threading.current_thread()
+        return session.state()
+
+    monkeypatch.setattr(session.driver, "messages", get_messages)
+    reentered: list[AgentSessionState] = []
+    emitted = []
+
+    def listener(event, payload):
+        emitted.append(event)
+        if event == "session_active_run_handle_changed" and payload["handle"] is not None:
+            handle_ready.set()
+        if event == "session_run_end":
+            reentered.append(session.state())
+
+    session.subscribe(listener)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        prompt = pool.submit(session.prompt, "hello", auto_follow_up=False)
+        try:
+            assert model_started.wait(5)
+            assert handle_ready.wait(5)
+            active = session.active_run_handle
+            assert active is not None
+            reading = pool.submit(read_state)
+            assert reading_messages.wait(5)
+            release_model.set()
+            run = prompt.result(timeout=5)
+        finally:
+            release_model.set()
+            release_messages.set()
+
+        concurrent = reading.result(timeout=5)
+
+    assert concurrent.running and concurrent.active_run_handle is active and concurrent.latest_run is None
+    (completed,) = reentered
+    assert not completed.running and completed.active_run_handle is None and completed.latest_run is run
+    assert completed.messages[-1].content == "done"
+    assert "run_completed" in emitted
+
+
+def test_prompt_hydration_failure_releases_running_reservation(create_session, monkeypatch):
+    session = create_session()
+
+    def unavailable(_sid):
+        raise ValueError("retained history unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(session.driver, "messages", unavailable)
+        with pytest.raises(ValueError, match="retained history unavailable"):
+            session.prompt("first", auto_follow_up=False)
+
+    assert not session.running and session.active_run_handle is None
+    assert session.prompt("second", auto_follow_up=False).final_output == "done"
 
 
 class _BackgroundManager:

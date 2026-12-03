@@ -409,18 +409,20 @@ class AgentSession:
         return run.result.final_answer or run.result.wait_reason or error or ""
 
     def state(self) -> AgentSessionState:
+        # Durable hydration can wait on I/O while drive events need this lock.
         with self._lock:
-            return AgentSessionState(
+            snapshot = AgentSessionState(
                 running=self._running,
                 workspace=self.workspace,
                 closed=self._closed,
-                messages=self.messages,
-                shared_state=self.shared_state,
                 latest_run=self._latest_run,
                 active_run_handle=self._active_run_handle,
-                pending_steering=self._pending("steer"),
-                pending_follow_ups=self._pending("follow_up"),
             )
+        snapshot.messages = self.messages
+        snapshot.shared_state = self.shared_state
+        snapshot.pending_steering = self._pending("steer")
+        snapshot.pending_follow_ups = self._pending("follow_up")
+        return snapshot
 
     def _run_once(
         self,
@@ -437,10 +439,10 @@ class AgentSession:
             self._active_approval_broker = approval_broker
             self._active_cancellation_token = self._new_run_cancellation_token()
             self._active_cancellation_token.on_cancel(self._cancel_active_run)
-            existing_message_count = len(self.messages)
-            current_shared_state = self.shared_state
 
         try:
+            existing_message_count = len(self.messages)
+            current_shared_state = self.shared_state
             self._emit("session_run_start", prompt=prompt, existing_messages=existing_message_count)
             run_kwargs: dict[str, Any] = {
                 "prompt": prompt,
