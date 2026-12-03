@@ -314,7 +314,7 @@ class _Driver(CoreDriver):
             counter = _draft_counting_counter(_compaction_counting._bound_message_counter)
         try:
             with counter:
-                return super().commit(
+                super().commit(
                     records,
                     consumed,
                     guarded=guarded,
@@ -332,6 +332,42 @@ class _Driver(CoreDriver):
                 else:
                     self._state = logical_state
                     self._logical_dirty = advanced
+
+        observer = self.runtime._on_local_turn_bound
+        if (
+            observer is not None
+            and not self.scope.lost
+            and any(record.kind == "op_parked" and record._payload["handle"]["kind"] == "approval" for record in records)
+        ):
+            with suppress(Exception):
+                self._bind_committed_approval(observer, self.records[record_count:])
+
+    def _bind_committed_approval(self, observer: Callable[[Lease, str, bool], None], rows: tuple[StoredRecord, ...]) -> None:
+        state = self.fold.state
+        tid = state.active_turn_id
+        if not rows or tid is None:
+            return
+        lease = self.scope.lease
+        started = self._stored_by_id[state.turns[tid].start.record_id]
+        if started.writer_epoch == lease.epoch:
+            return
+        parked = {
+            (row.record.operation_id, row.record.attempt)
+            for row in rows
+            if row.writer_epoch == lease.epoch
+            and row.record.turn_id == tid
+            and row.record.kind == "op_parked"
+            and row.record._payload["handle"]["kind"] == "approval"
+        }
+        if parked:
+            pending = {
+                key
+                for key, wait in state.waits.items()
+                if state.operations[key[0]].turn_id == tid and wait["handle"]["kind"] == "approval"
+            }
+            # The route covers the turn and cannot adopt an earlier pending request.
+            if pending and pending <= parked:
+                observer(lease, tid, True)
 
     @property
     def state(self) -> ExecutionState:
