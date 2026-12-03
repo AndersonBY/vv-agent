@@ -221,20 +221,29 @@ def test_cumulative_deadline_rejects_stalled_or_trickled_response(mode: str, met
         assert server.calls == [method]
 
 
-def test_upload_deadline_rejects_server_that_never_reads_and_invalidates_slot() -> None:
+@pytest.mark.parametrize(
+    "seconds,require_upload",
+    [pytest.param(0.35, False, id="tight-budget"), pytest.param(2, True, id="blocked-write")],
+)
+def test_upload_deadline_rejects_server_that_never_reads_and_invalidates_slot(seconds: float, require_upload: bool) -> None:
     request = _put(b"x" * (16 * 1024 * 1024))
     with _Server("stop-reading") as server, _transport(server, socket_timeout=3) as transport:
-        # Budget the full IPC and network request while keeping SDK timeouts outside it.
-        deadline_ns = _deadline(2)
+        deadline_ns = _deadline(seconds)
         with pytest.raises(_S3TransportTimeout) as raised:
             transport.execute(request, deadline_ns=deadline_ns)
-        assert raised.value.may_have_dispatched is True
         assert deadline_ns <= monotonic_ns() < deadline_ns + 250_000_000
         with pytest.raises(_S3TransportError, match="slot is unavailable"):
             transport.execute(_put(), deadline_ns=_deadline())
-        assert server.upload_observed.wait(2)
-        assert server.upload_prefix == b"x"
-    assert server.calls == ["PUT"]
+        if require_upload:
+            assert raised.value.may_have_dispatched is True
+            assert server.upload_observed.wait(2)
+            assert server.upload_prefix == b"x"
+    if require_upload:
+        assert server.calls == ["PUT"]
+    elif raised.value.may_have_dispatched:
+        assert server.calls in ([], ["PUT"])
+    else:
+        assert server.calls == []
 
 
 def test_one_send_per_request_after_success() -> None:
