@@ -653,6 +653,73 @@ def test_unmatched_work_observer_reports_only_bound_postgres_object_roots(object
 
 
 @pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
+def test_unmatched_work_observer_requires_signed_named_postgres_child_scope(object_primary, monkeypatch, caplog):
+    owner, dsn, foreign_dsn, provider, objects, _, _, _ = object_primary
+    owner._rows("UPDATE sk_settings SET write_level=2 WHERE singleton=1")
+    key = Ed25519PrivateKey.generate()
+    signer = Ed25519LedgerSigner("named-child-scope", key)
+    verifier = Ed25519LedgerVerifier({"named-child-scope": key.public_key()})
+    child = Agent("worker", "Return the child result.", model="m")
+    parent = Agent("parent", "Delegate once.", model="m", tools=[child.as_tool()])
+    model = ScriptedModelProvider.new(
+        "scripted", "m", [LLMResponse("", [ToolCall("delegate", "worker", {"task_description": "Work"})])]
+    )
+
+    with (
+        PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store,
+        PostgresStore.tenant_standalone(dsn, tenant_id=TENANT) as reader,
+        PostgresStore.tenant_standalone(foreign_dsn, tenant_id="foreign") as foreign,
+    ):
+        store.configure_input_admission(signer)
+        reader.configure_input_admission(verifier)
+        foreign.configure_input_admission(verifier)
+        with closing(SessionDriver(store=store, worker_level=2)) as driver:
+            monkeypatch.setattr(driver._worker, "start", lambda: None)
+            driver.create("root", "/fixture")
+            driver.start("root", parent, RunConfig(model_provider=model), "Delegate once.")
+            driver._worker._scan()
+            state, _, _ = reader.read_state("root")
+            (handle,) = [a.child_handle for op in state.operations.values() for a in op.attempts.values() if a.child_handle]
+            child_id = handle["session_id"]
+            before = {sid: reader.lease_status(sid) for sid in ("root", child_id)}
+
+            root_only = {"root": (store.worker_supports,)}
+            child_only = {child_id: (WorkerSupports(),)}
+            scope = root_only
+            now = 0
+            samples = []
+            observer = UnmatchedWorkObserver(
+                lambda: (1, scope),
+                lambda count, age: samples.append((count, age)),
+                interval_seconds=1,
+                alert_after_seconds=10,
+                monotonic=lambda: now,
+            )
+            worker = LocalWorker(WorkerSupport(open_store=reader.drive_store_factory(), observe=observer))
+            worker._scan()
+            scope = {**root_only, **child_only}
+            now = 1
+            worker._scan()
+            now = 11
+            worker._scan()
+            scope = child_only
+            now = 12
+            worker._scan()
+            scope = {**root_only, **child_only}
+            now = 13
+            LocalWorker(WorkerSupport(open_store=foreign.drive_store_factory(), observe=observer))._scan()
+            now = 14
+            with PostgresStore.tenant_standalone(dsn, tenant_id=TENANT) as unsigned:
+                unsigned.configure_input_admission(allow_unsigned=True)
+                LocalWorker(WorkerSupport(open_store=unsigned.drive_store_factory(), observe=observer))._scan()
+
+            assert samples == [(0, 0), (1, 0), (1, 10), (None, None), (None, None), (None, None)]
+            warnings = [record.message for record in caplog.records if record.name == "vv_agent.session.worker"]
+            assert warnings == ["Runnable session work has no compatible declared worker (1 unmatched, oldest 10.0s)"]
+            assert {sid: reader.lease_status(sid) for sid in before} == before
+
+
+@pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
 def test_postgres_s3_named_worker_skips_locked_root_without_wake(object_primary, publication_authority):
     _, dsn, _, provider, objects, _, _, _ = object_primary
     signer = Ed25519LedgerSigner("named-claim-lock", Ed25519PrivateKey.generate())

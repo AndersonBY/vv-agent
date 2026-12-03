@@ -36,7 +36,7 @@ logger = logging.getLogger(__name__)
 
 
 class UnmatchedWorkObserver(_UnmatchedWorkObserver):
-    """Sample shared SQL work or a host-specified set of named roots."""
+    """Sample shared SQL work or a host-specified set of named sessions."""
 
     def __init__(
         self,

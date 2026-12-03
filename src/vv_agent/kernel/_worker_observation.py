@@ -11,7 +11,7 @@ from vv_agent.kernel._store import SessionStore, WorkerSupports
 
 
 class _UnmatchedWorkObserver:
-    """Sample shared SQL work or a host-specified set of named roots."""
+    """Sample shared SQL work or a host-specified set of named sessions."""
 
     def __init__(
         self,

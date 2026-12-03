@@ -304,14 +304,18 @@ that the worker is currently online. Use separate availability monitoring for
 that condition.
 
 For a local SessionDriver with tracked runtime bindings, supply
-`(deployment_generation, {root_session_id: (profile, ...)})` for the named roots
-whose bindings the host tracks. For each included root, supply the complete
-nonempty set of profiles for workers registered to scan that root. Update the
-mapping when those bindings change. An empty mapping or reference to a missing,
-non-live or child session produces an unknown sample. Managed PostgreSQL object
-storage also treats a flat tenant inventory as unknown. The named aggregate
-covers the listed roots. Descendants retain their separate scheduling scope.
-A tenant observer can query this aggregate without opening the object store.
+`(deployment_generation, {session_id: (profile, ...)})` for the named roots.
+For each entry, supply the complete nonempty set of profiles for workers known
+to scan it. Update the mapping when bindings change. A missing or non-live
+session or an empty mapping produces an unknown sample.
+
+On a PostgreSQL primary provisioned for managed object storage, the host can
+include a native child with its own profiles and its bound root in the same
+mapping. The observer verifies the original signed parent admission back to
+that root. A root-only mapping measures root coverage. A flat tenant
+inventory or unavailable signed admission evidence yields an unknown sample
+for managed object storage. A separate authenticated tenant observer with a
+ledger verifier can sample without opening the object store.
 
 The local coordinator rotates the named scan after its last successful claim.
 It skips a row locked by an unrelated transaction when the tenant publication

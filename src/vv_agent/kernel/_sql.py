@@ -2972,23 +2972,23 @@ class SQLStore:
         )
 
     def _unmatched_runnable(self, profiles: _WorkerObservationProfiles) -> list[tuple[Any, ...]]:
-        """Observe one tenant's due work against shared or root-specific profiles."""
+        """Observe one tenant's due work against shared or session-specific profiles."""
 
         self._require_configured_ledger("unmatched work observation")
         groups: Iterable[tuple[str | None, tuple[WorkerSupports, ...]]]
-        named_roots: tuple[str, ...] = ()
+        named_sessions: tuple[str, ...] = ()
         named_filter = ""
         if isinstance(profiles, tuple):
             groups = ((None, cast(tuple[WorkerSupports, ...], profiles)),)
         else:
             if not profiles:
-                raise ValueError("named worker observation requires covered roots")
-            named_roots = tuple(profiles)
-            for sid in named_roots:
+                raise ValueError("named worker observation requires covered sessions")
+            named_sessions = tuple(profiles)
+            for sid in named_sessions:
                 _identity(sid)
             groups = profiles.items()
-            placeholders = ",".join("%s" for _ in named_roots)
-            named_filter = f"AND s.parent_session_id IS NULL AND s.session_id IN ({placeholders})"
+            placeholders = ",".join("%s" for _ in named_sessions)
+            named_filter = f"AND s.session_id IN ({placeholders})"
 
         matches = []
         params: list[Any] = []
@@ -3009,16 +3009,23 @@ class SQLStore:
                        (SELECT COUNT(*) FROM sk_inbox ready
                         WHERE ready.tenant_id=s.tenant_id AND ready.session_id=s.session_id
                           AND ready.consumed_seq IS NULL AND ready.available_ms<=t.ms),
+                       s.parent_session_id,
                        ({_DRIVE_RUNNABLE_SQL} AND NOT ({" OR ".join(matches)})) AS unmatched
                 FROM sk_session s CROSS JOIN clock t
                 WHERE s.tenant_id=%s AND s.schema_version='S1' AND s.deletion_state='live' {named_filter}
-            ) SELECT * FROM observed {"" if named_roots else "WHERE unmatched"}
+            ) SELECT * FROM observed {"" if named_sessions else "WHERE unmatched"}
             """,
-            (*params, self.tenant_id, *named_roots),
+            (*params, self.tenant_id, *named_sessions),
         )
-        if named_roots and len(rows) != len(named_roots):
-            raise Conflict("named worker observation requires live roots in the observed tenant")
-        return [row[:-1] for row in rows if row[-1]]
+        if named_sessions:
+            if len(rows) != len(named_sessions):
+                raise Conflict("named worker observation requires live sessions in the observed tenant")
+            self._require_named_observation_scope({row[0]: row[-2] for row in rows})
+        return [row[:-2] for row in rows if row[-1]]
+
+    def _require_named_observation_scope(self, parents: dict[str, str | None]) -> None:
+        if any(parent_id is not None for parent_id in parents.values()):
+            raise Conflict("named worker observation requires root scope")
 
     def _claim_drive(self, session_id: str, *, owner: str, ttl_ms: int) -> Lease | None:
         _identity(owner)
