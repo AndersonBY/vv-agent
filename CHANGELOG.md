@@ -1,6 +1,11 @@
 # Changelog
 
-## 0.40.0 — Unreleased
+## 0.41.0 — Unreleased
+
+The W4 candidate uses a shared session driver for local and distributed execution
+on S1 storage. See the [candidate release notes](docs/releases/0.41.0.md).
+
+## 0.40.0
 
 The S1 store uses tenant-bound sessions, authenticated ledger checkpoints and
 input admission proofs, and encrypted session content. Drain sessions on the
@@ -9,7 +14,7 @@ Contract 42 changes ordinary tracing. Tool and agent spans expose structural
 identifiers and lifecycle status. Applications that previously read final
 output from span metadata should read the run result. S1 stores with inline SQL
 content can explicitly enable level-4 compaction receipts for cold replay.
-See the [upgrade instructions](docs/upgrading.md#0400--unreleased).
+See the [upgrade instructions](docs/upgrading.md#0400).
 
 ## 0.36.0
 
