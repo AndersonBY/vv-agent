@@ -425,6 +425,10 @@ class LocalWorker:
                 support.observe(store)
             except Exception as exc:
                 error = exc
+        current_support = self.support
+        if current_support is not support:
+            support = current_support
+            self._configure_store(store, all_tenants=support.all_tenants, support=support)
 
         with self._state:
             drive_busy = self._inflight is not None

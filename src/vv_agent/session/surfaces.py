@@ -879,7 +879,7 @@ class SessionDriver:
             # the caller-owned root's renewal connection, never this drive store
             # and never a borrowed heartbeat connection for model/host work.
             def heartbeat_factory():
-                return self._heartbeat_store_factory
+                return self._open_worker_heartbeat_store
 
             cast(Any, store).heartbeat_store_factory = heartbeat_factory
             # Worker path rebinding calls ``for_tenant`` on the content adapter,
@@ -889,6 +889,13 @@ class SessionDriver:
             if inner is not None and inner is not store:
                 cast(Any, inner).heartbeat_store_factory = heartbeat_factory
             self._worker._configure_store(store)
+            yield store
+
+    @contextmanager
+    def _open_worker_heartbeat_store(self):
+        support = self._worker.support
+        with self._heartbeat_store_factory() as store:
+            self._worker._configure_store(store, support=support)
             yield store
 
     def _open_default_drive_store(self) -> AbstractContextManager[SessionStore]:
@@ -938,6 +945,7 @@ class SessionDriver:
         *,
         level: int,
         capabilities: tuple[str, ...],
+        store: SessionStore | None = None,
     ) -> None:
         """Bind a session's complete static support to this worker before claims."""
 
@@ -945,12 +953,13 @@ class SessionDriver:
             raise UnsupportedFeatureLevel(f"worker feature level {level} exceeds supported level {MAX_WORKER_FEATURE_LEVEL}")
         current = self._worker.support
         support_level = max(current.level, level)
-        _require_inline_counting_content(self.store, support_level)
+        active = self.store if store is None else store
+        _require_inline_counting_content(active, support_level)
         legacy_level = min(level, MAX_WORKER_FEATURE_LEVEL)
         if legacy_level >= 2 and self._owns_store and isinstance(self._root_store, CoreSQLiteStore):
-            write_level = self._root_store.max_feature_level
+            write_level = cast(Any, active).max_feature_level
             if write_level < legacy_level:
-                self._root_store._rows(
+                cast(Any, active)._rows(
                     "UPDATE sk_settings SET write_level=? WHERE singleton=1",
                     (legacy_level,),
                 )
@@ -965,11 +974,12 @@ class SessionDriver:
             capabilities=tuple(sorted(set(current.capabilities) | set(capabilities))),
         )
         self._worker.support = support
-        self._worker._configure_store(self.store)
+        self._worker._configure_store(active)
         # Keeper heartbeat factories capture support when created. Rebuild the
         # caller-owned factory after every support upgrade so renewal uses the
         # same L2 level and capability set that admission just declared.
-        self._heartbeat_store_factory = cast(Any, self.store).heartbeat_store_factory()
+        if store is None:
+            self._heartbeat_store_factory = cast(Any, self.store).heartbeat_store_factory()
 
     def _configure_static_worker(
         self,
@@ -1103,6 +1113,7 @@ class SessionDriver:
         handler_version: str | None = None,
         armed: bool = False,
         publish: bool = True,
+        store: SessionStore | None = None,
     ) -> _RuntimeRegistration:
         del tid
         selected_handler = self._handler_version(handler_version or runtime.handler_version)
@@ -1133,6 +1144,7 @@ class SessionDriver:
         self._ensure_static_worker_support(
             level=worker_level,
             capabilities=supports,
+            store=store,
         )
         registration = _RuntimeRegistration(
             session_id=sid,
@@ -1149,6 +1161,17 @@ class SessionDriver:
         if publish:
             self._runtimes[sid] = registration
         return registration
+
+    def _has_armed_client_runtime(self, sid: str) -> bool:
+        registration = self._runtimes.get(sid)
+        return registration is not None and registration.armed
+
+    def _bind_scheduled_client_runtime(self, sid: str, runtime: Runtime, store: SessionStore, *, head: int) -> bool:
+        registration = self._register_runtime(sid, runtime, armed=True, publish=False, store=store)
+        active = self._runtimes.setdefault(sid, registration)
+        if active is registration:
+            self._observer_cursors.setdefault(sid, head)
+        return active.armed
 
     def _registered_client_turn(self, sid: str, turn_id: str) -> tuple[Agent, RunConfig] | None:
         registration = self._runtimes.get(sid)

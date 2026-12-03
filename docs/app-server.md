@@ -204,7 +204,10 @@ With the built-in stores, an execution worker scans sessions it can rebuild
 from its bound runtimes.
 An accepted steer cues a scan without binding a runtime on the receiving
 node. A trusted host wake can restore the requested thread's runtime after a
-restart.
+restart. When its committed input is scheduled for later on ordinary SQL
+storage, the coordinator waits for that input to become runnable before
+restoring the runtime. A replacement node needs the host's trusted thread
+binding before it can recover work left by the previous owner.
 Each subscribed session backs off independently from 50 ms to 1 s, including
 after transient store failures. The last local unsubscribe drops its position;
 the next subscription starts at the head or the active turn's start. Use

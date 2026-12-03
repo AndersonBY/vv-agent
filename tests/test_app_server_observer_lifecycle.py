@@ -27,6 +27,7 @@ from vv_agent.config import EndpointConfig, EndpointOption, ResolvedModelConfig
 from vv_agent.kernel._canonical_json import canonical_json_bytes
 from vv_agent.kernel._provider_outcomes import ProviderResultInvalid
 from vv_agent.llm import ScriptedLLM
+from vv_agent.session.records import InboxItem
 from vv_agent.session.runtime import static_session_requirements
 from vv_agent.session.sqlite import SQLiteStore
 from vv_agent.session.timing import SystemClock
@@ -737,6 +738,34 @@ def test_wake_after_kernel_close_is_a_dropped_hint(tmp_path, monkeypatch):
         with pytest.raises(RuntimeError, match="observation store unavailable"):
             server.run_adapter.wake("thread")
         assert not server.kernel._worker.running
+
+
+def test_trusted_wake_recovers_future_input_after_restart_without_a_second_hint(tmp_path, provider_setup_clock):
+    path = tmp_path / "scheduled-session.sqlite"
+    provider = ScriptedModelProvider.new("test", "m", [LLMResponse("done")])
+    with ExitStack() as stack:
+        first = _distributed_node(stack, path, "A", provider, clock=provider_setup_clock)
+        assert "result" in request(first, 1, "thread/start", {"inputId": "scheduled"})
+        first.kernel.close()
+
+        peer = _distributed_node(stack, path, "B", provider, clock=provider_setup_clock)
+        due = provider_setup_clock.now_ms() + 60_000
+        peer.kernel.push("scheduled", InboxItem("later", "user", {"content": "run when due"}, available_ms=due))
+        peer.wake("scheduled")
+        worker = peer.kernel._worker
+        assert worker.wait_for_coordinate_pass(worker.coordinate_pass, 5)
+        assert peer.kernel.store.lease_status("scheduled")[1:] == (0, 0)
+        assert not peer.kernel.store.read_state("scheduled")[0].turns
+
+        provider_setup_clock.release_at(due)
+
+        def completed():
+            turn = peer.kernel.store.read_state("scheduled")[0].turns.get("scheduled/turn/later")
+            return turn is not None and turn.ended
+
+        _eventually(completed)
+        assert peer.store.read_thread("scheduled").turns[0].result["finalOutput"] == "done"
+        assert not peer.state_manager.subscribers("scheduled")
 
 
 def test_due_provider_query_survives_subscription_and_local_handle_release(tmp_path):

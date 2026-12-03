@@ -353,11 +353,12 @@ class _KernelThreadStore:
         )
         return attributes["agent_key"], attributes["cwd"], metadata
 
-    def _thread_metadata(self, thread_id, state, records, *, pending=None):
-        creation = hydrate_record_payload(records[0], self._hydration(thread_id))
+    def _thread_metadata(self, thread_id, state, records, *, pending=None, store=None):
+        active = self.kernel.store if store is None else store
+        creation = hydrate_record_payload(records[0], self._hydration(thread_id, active))
         agent_key, cwd, metadata = self._thread_binding_fields(thread_id, creation)
         if pending is None:
-            pending = tuple(_pending_thread_inputs(self.kernel.store, thread_id, state, records))
+            pending = tuple(_pending_thread_inputs(active, thread_id, state, records))
         archived = next(
             (
                 r.created_ms / 1000
@@ -542,6 +543,7 @@ class _KernelRunAdapter(RunAdapter):
         self.clock = self._store.clock
         self.kernel.model_resolver = self._host.resolve_model
         self._notification_positions: dict[str, _NotificationPosition] = {}
+        self._scheduled_host_wakes: set[str] = set()
         self._turn_connections: dict[tuple[str, str], str | None] = {}
         self._observe_with_driver, self._detach_observer = self.kernel._install_client_observer(self._observe_client)
         self.kernel._on_close(self.close)
@@ -906,10 +908,10 @@ class _KernelRunAdapter(RunAdapter):
 
     def wake(self, thread_id, *, recover_unbound: bool = False):
         if self.kernel._can_drive_client_sessions and not self.kernel._is_closed:
-            if recover_unbound and thread_id not in self.kernel._runtimes:
-                self.recover(None, thread_id)
-            elif thread_id in self.kernel._runtimes:
+            if self.kernel._has_armed_client_runtime(thread_id):
                 self.kernel._signal_client_input(thread_id)
+            elif recover_unbound:
+                self.recover(None, thread_id, watch_scheduled=True)
         position = self._notification_positions.get(thread_id)
         if position is not None:
             position.due = 0.0
@@ -917,6 +919,8 @@ class _KernelRunAdapter(RunAdapter):
         self.kernel._schedule_client_observation(self._observe_with_driver, ignore_stopped=True)
 
     def _observe_client(self, store) -> None:
+        for sid in self._scheduled_host_wakes.copy():
+            self._recover_scheduled_host_wake(store, sid)
         for parent_id in tuple(self._notification_positions):
             for child_id in self.kernel._discover_child_runtimes(store, parent_id):
                 self._ensure_child_observation(child_id, store)
@@ -930,6 +934,31 @@ class _KernelRunAdapter(RunAdapter):
         }
         for sid in active_threads:
             self._reconcile_local_turn(sid, store)
+
+    def _recover_scheduled_host_wake(self, store, sid: str) -> None:
+        if not self.kernel._can_drive_client_sessions or self.kernel._has_armed_client_runtime(sid):
+            self._scheduled_host_wakes.discard(sid)
+            return
+        try:
+            state, records, _ = store.read_state(sid)
+            if state.closed or state.archived:
+                self._scheduled_host_wakes.discard(sid)
+                return
+            kinds = {"user", "follow_up"}
+            if not self._has_recovery_work(state, store, sid, kinds):
+                if not self._has_recovery_input(store, sid, kinds, ready_only=False):
+                    self._scheduled_host_wakes.discard(sid)
+                return
+            tid = self._next_turn_id(sid, store, state)
+            _, agent, config = self._binding(sid, store=store, snapshot=(state, records))
+            config = self._with_app_server_controls(config, connection_id=self._subscriber(sid), thread_id=sid, turn_id=tid)
+            config = self._turn_runtime_config(config, thread_id=sid, turn_id=tid)
+            runtime = self.kernel.runtime(agent, config, session_id=sid, store=store)
+            if self.kernel._bind_scheduled_client_runtime(sid, runtime, store, head=records[-1].seq):
+                self._scheduled_host_wakes.discard(sid)
+        except (Conflict, KeyError, ModelError, ValueError) as exc:
+            self._scheduled_host_wakes.discard(sid)
+            self._notify_subscribers(sid, "error/warning", {"message": str(exc), "code": "drive_start"})
 
     def _observe(self, store) -> None:
         """Tail committed records and durable waits on the coordinator thread."""
@@ -1524,12 +1553,17 @@ class _KernelRunAdapter(RunAdapter):
             if handle.consumer == "app_server":
                 self.kernel._abandon_handle(handle)
         self._notification_positions.clear()
+        self._scheduled_host_wakes.clear()
         self._turn_connections.clear()
         self._detach_observer()
 
-    def _binding(self, thread_id, content=None, *, turn_id=None):
-        state, records, _ = self.kernel.store.read_state(thread_id)
-        thread = self._store._thread_metadata(thread_id, state, records)
+    def _binding(self, thread_id, content=None, *, turn_id=None, store=None, snapshot=None):
+        active = self.kernel.store if store is None else store
+        if snapshot is None:
+            state, records, _ = active.read_state(thread_id)
+        else:
+            state, records = snapshot
+        thread = self._store._thread_metadata(thread_id, state, records, store=active)
         if content is None:
             selected_turn = turn_id or state.active_turn_id
             initial_id = state.turns[selected_turn].start._payload["input_ids"][0] if selected_turn else None
@@ -1544,31 +1578,27 @@ class _KernelRunAdapter(RunAdapter):
             pending = next(
                 (
                     x.item
-                    for x in self.kernel.store.peek_inbox(thread_id)
+                    for x in active.peek_inbox(thread_id)
                     if x.item.kind in {"user", "follow_up"} and x.item.target_turn_id is None
                 ),
                 None,
             )
-            item = (
-                self.kernel.store.read_input(thread_id, initial_id).item
-                if initial_id
-                else (InboxItem(**queued) if queued else pending)
-            )
+            item = active.read_input(thread_id, initial_id).item if initial_id else (InboxItem(**queued) if queued else pending)
             if item is not None:
-                content = hydrate_input(item, self._hydration(thread_id)).payload.get("content")
+                content = hydrate_input(item, self._hydration(thread_id, active)).payload.get("content")
         agent, config = self._resolve_host_binding(thread_id, thread.agent_key, thread.cwd, thread.metadata, content)
         if state.turns:
             prior = project_result(
-                self.kernel.store,
+                active,
                 thread_id,
                 turn_id or next(reversed(state.turns)),
-                runtime=self._store._runtime_view(thread_id),
+                runtime=self._store._runtime_view(thread_id, store=active),
             )
             config = replace(config, shared_state=prior.raw_result.shared_state)
         return thread, agent, config
 
     def _resolve_host_binding(self, thread_id, agent_key, cwd, metadata, content):
-        metadata = metadata | (content.get("app_server", {}).get("metadata", {}) if content else {})
+        metadata = metadata | (content.get("app_server", {}).get("metadata", {}) if isinstance(content, dict) else {})
         agent = self._host.resolve_agent(AgentResolutionRequest(thread_id, agent_key, cwd, metadata))
         config = self._host.build_run_config(RunConfigResolutionRequest(thread_id, agent_key, cwd, metadata))
         return agent, replace(config, initial_messages=None, metadata=config.metadata | metadata)
@@ -1879,7 +1909,27 @@ class _KernelRunAdapter(RunAdapter):
                 self.kernel._abandon_handle(handle)
         return handle
 
-    def recover(self, connection_id, thread_id, *, follow_up_only=False, lease_retry=True):
+    @staticmethod
+    def _has_recovery_input(store, thread_id, kinds, *, ready_only=True):
+        return any(
+            (entry.item.kind in kinds and entry.item.target_turn_id is None)
+            or entry.item.kind in {"control", "provider_result", "provider_evidence", "child_result"}
+            for entry in store.peek_inbox(thread_id, ready_only=ready_only)
+        )
+
+    def _has_recovery_work(self, state, store, thread_id, kinds):
+        return (
+            state.active_turn_id is not None
+            or any(
+                key not in state.admitted_inputs
+                and queued_input_starts_turn(record)
+                and record._payload["input"]["kind"] in kinds
+                for key, record in state.applied_inputs.items()
+            )
+            or self._has_recovery_input(store, thread_id, kinds)
+        )
+
+    def recover(self, connection_id, thread_id, *, follow_up_only=False, lease_retry=True, watch_scheduled=False):
         if not self.kernel._can_drive_client_sessions:
             self.kernel._schedule_client_observation(self._observe_with_driver)
             return
@@ -1889,34 +1939,16 @@ class _KernelRunAdapter(RunAdapter):
                     self.kernel._signal_client_input(thread_id)
                 else:
                     state, _, _ = self.kernel.store.read_state(thread_id)
-                    if state.active_turn_id is not None:
-                        self._start(
-                            connection_id,
-                            thread_id,
-                            None,
-                            lease_retry=lease_retry,
-                        )
-                        return
                     kinds = {"follow_up"} if follow_up_only else {"user", "follow_up"}
-                    queued = any(
-                        key not in state.admitted_inputs and queued_input_starts_turn(r) and r._payload["input"]["kind"] in kinds
-                        for key, r in state.applied_inputs.items()
-                    )
-                    if (
-                        state.active_turn_id
-                        or queued
-                        or any(
-                            (x.item.kind in kinds and x.item.target_turn_id is None)
-                            or x.item.kind in {"control", "provider_result", "provider_evidence", "child_result"}
-                            for x in self.kernel.store.peek_inbox(thread_id)
-                        )
-                    ):
+                    if self._has_recovery_work(state, self.kernel.store, thread_id, kinds):
                         self._start(
                             connection_id,
                             thread_id,
                             None,
                             lease_retry=lease_retry,
                         )
+                    elif watch_scheduled and self._has_recovery_input(self.kernel.store, thread_id, kinds, ready_only=False):
+                        self._scheduled_host_wakes.add(thread_id)
         except Exception as exc:
             self._notify_subscribers(thread_id, "error/warning", {"message": str(exc), "code": "drive_start"})
 
@@ -2112,7 +2144,7 @@ class _KernelRunAdapter(RunAdapter):
                     level=requirements.level,
                     capabilities=requirements.capabilities,
                 )
-                if thread_id in self.kernel._runtimes:
+                if self.kernel._has_armed_client_runtime(thread_id):
                     self.kernel._signal_client_input(thread_id)
         except UnsupportedFeatureLevel:
             raise
