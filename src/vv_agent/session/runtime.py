@@ -58,7 +58,7 @@ from .children import ChildSession, ChildTool, SummaryChildTool
 from .providers import FunctionProvider, Provider
 from .records import MODEL_BINDING, Record, copy_json, validate
 from .reducer import ExecutionState
-from .store import SessionStore
+from .store import Lease, SessionStore
 from .timing import Clock, Invoker, LeaseKeeper, SystemClock, ThreadInvoker, ThreadLeaseKeeper
 
 DEFAULT_SQLITE_HEARTBEAT_RETRY_BUDGET_SECONDS = 5.0
@@ -353,6 +353,7 @@ class Runtime:
     _dynamic_enablement_turn_id: str | None = field(default=None, init=False, repr=False)
     _requirements_bound: SessionRequirements | None = field(default=None, init=False, repr=False)
     _key_unavailable: bool = field(default=False, init=False, repr=False)
+    _on_local_turn_bound: Callable[[Lease, str], None] | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if (
@@ -481,7 +482,6 @@ class Runtime:
         return bind_shared_state(state, self.host_bindings, required) if required or self.host_bindings else state
 
     def for_agent(self, agent: Agent, config: RunConfig) -> Runtime:
-
         client, resolved = (
             resolve_run_model(agent=agent, run_config=config) if config.model_provider else (self.llm, self.resolved)
         )
@@ -645,7 +645,6 @@ class Runtime:
         return client.complete(request)
 
     def compile(self, content: str, tid: str, *, seed: dict[str, Any] | None = None, control: bool = False) -> AgentTask:
-
         if "vv_session" in self.agent.metadata or "vv_session" in self.config.metadata:
             raise ValueError("vv_session is reserved for kernel metadata")
         if self.frozen_task is not None:

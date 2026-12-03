@@ -535,7 +535,7 @@ def test_observer_turn_resume_of_remote_owned_queued_turn_only_observes(tmp_path
         assert _lifecycle(messages) == [("turn/started", tid), ("turn/completed", tid)]
 
 
-@pytest.mark.parametrize("release", ["disconnect", "unsubscribe"])
+@pytest.mark.parametrize("release", ["disconnect", "unsubscribe", "trusted-wake"])
 def test_reconnect_replays_same_request_and_standard_response_answers_it(tmp_path, release):
     calls: list[str] = []
     with ExitStack() as stack:
@@ -554,13 +554,24 @@ def test_reconnect_replays_same_request_and_standard_response_answers_it(tmp_pat
         first, _ = _until(server.transport, lambda message: message.get("method") == "approval/request", timeout=15)
         first_params = cast(dict[str, Any], first["params"])
 
-        if release == "disconnect":
+        if release in {"disconnect", "trusted-wake"}:
             server.processor.disconnect_connection("A")
         else:
             request(server, "unsubscribe", "thread/unsubscribe", {"threadId": "thread"})
         assert server.router.pending_server_request_count() == 0
         assert server.run_adapter._turn_connections[(tid.split("/turn/")[0], tid)] is None
         server.run_adapter.join()
+        assert not any(message.get("method") == "approval/request" for message in _drain(keepalive))
+
+        if release == "trusted-wake":
+            previous_epoch = server.kernel.store.lease_status("thread")[1]
+            server.kernel.push("thread", InboxItem("queued", "follow_up", {"content": "after approval"}))
+            server.wake("thread")
+            replay, _ = _until(keepalive, lambda message: message.get("method") == "approval/request")
+            assert server.kernel.store.lease_status("thread")[1] > previous_epoch
+            assert replay["id"] == first["id"] and replay["params"]["turnId"] == tid
+            assert calls == []
+            return
 
         reconnected = ChannelTransport(connection_id="B")
         server.router.register_transport(reconnected)
@@ -828,6 +839,10 @@ def test_seeded_trusted_wake_delivers_approval_to_a_preexisting_subscriber(tmp_p
             )
             _eventually(lambda: (sid, prior) not in server.run_adapter._turn_connections)
             assert server.kernel._has_armed_client_runtime(sid)
+            _, detach = server.kernel._install_client_observer(
+                lambda _store: None, on_local_turn_bound=lambda _lease, _turn_id: None
+            )
+            stack.callback(detach)
         assert server.kernel.store.read_state(sid)[0].active_turn_id is None
         replay.record("authorized local client subscribed before any scheduled turn")
 

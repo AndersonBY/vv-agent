@@ -125,6 +125,8 @@ from .timing import Clock, SystemClock
 from .tracing import deliver_spans
 from .worker import LocalWorker, ObservationCallback, WorkerSupport
 
+type _LocalTurnBinding = Callable[[SessionStore, bool, Callable[[], bool]], bool]
+
 _DRIVERS: WeakValueDictionary[tuple[str, str], SessionDriver] = WeakValueDictionary()
 _STORE_CLOSERS: WeakKeyDictionary[SessionStore, list[Any]] = WeakKeyDictionary()
 _DEFAULT_SQLITE_PATH = object()
@@ -830,6 +832,7 @@ class SessionDriver:
         # starts are arbitrated by the SQL admission lock before this map is
         # replaced with the winning armed registration.
         self._runtimes: dict[str, _RuntimeRegistration] = {}
+        self._local_turn_bindings: Callable[[Lease, str], tuple[Callable[[SessionStore, bool], bool], ...]] | None = None
         self._observer_cursors: dict[str, int] = {}
         # Local callback completion can lag the durable ACK read by other owners.
         self._trace_cursors: dict[str, int] = {}
@@ -1278,6 +1281,7 @@ class SessionDriver:
                 event,
             ),
         )
+        runtime._on_local_turn_bound = self._queue_client_turn_binding if not child_chain and self._local_turn_bindings else None
         runtime.hook = hook
         runtime.wake = self._wake_session
         return runtime
@@ -1415,8 +1419,12 @@ class SessionDriver:
     def _install_client_observer(
         self,
         observe: ObservationCallback,
+        *,
+        on_local_turn_bound: Callable[[Lease, str], _LocalTurnBinding | None] | None = None,
     ) -> tuple[ObservationCallback, Callable[[], None]]:
         support = self._worker.support
+        previous_bindings = self._local_turn_bindings
+        attached = True
 
         def with_driver(store: SessionStore) -> None:
             # The registered object transport shares its slot with the drive.
@@ -1424,9 +1432,25 @@ class SessionDriver:
                 return
             if support.observe is not None:
                 support.observe(store)
-            observe(store)
+            if attached:
+                observe(store)
+
+        def local_turn_bindings(lease: Lease, turn_id: str) -> tuple[Callable[[SessionStore, bool], bool], ...]:
+            prior = previous_bindings(lease, turn_id) if previous_bindings is not None else ()
+            if not attached or on_local_turn_bound is None or (bind := on_local_turn_bound(lease, turn_id)) is None:
+                return prior
+
+            def bind_if_attached(store: SessionStore, select: bool) -> bool:
+                def observer_active() -> bool:
+                    return attached and not self._closed
+
+                return observer_active() and bind(store, select, observer_active)
+
+            return (*prior, bind_if_attached)
 
         def detach() -> None:
+            nonlocal attached
+            attached = False
             current = self._worker.support
             if current.observe == with_driver:
                 self._worker.support = replace(
@@ -1434,13 +1458,30 @@ class SessionDriver:
                     observe=support.observe,
                     projection_consumers=support.projection_consumers,
                 )
+                self._local_turn_bindings = previous_bindings
 
+        self._local_turn_bindings = local_turn_bindings if on_local_turn_bound is not None else previous_bindings
         self._worker.support = replace(
             support,
             observe=with_driver,
             projection_consumers=("child_delivery",) if support.project is not None else (),
         )
         return with_driver, detach
+
+    def _queue_client_turn_binding(self, lease: Lease, turn_id: str) -> None:
+        prepare = self._local_turn_bindings
+        if self._closed or prepare is None or not (bindings := prepare(lease, turn_id)):
+            return
+
+        def route(store: SessionStore) -> None:
+            # A shared driver may feed several live adapters. Keep an existing recipient first.
+            if self._closed or any(bind(store, False) for bind in bindings):
+                return
+            for bind in bindings:
+                if bind(store, True):
+                    return
+
+        self._schedule_client_observation(route, ignore_stopped=True)
 
     def _schedule_client_observation(self, observe: ObservationCallback, *, ignore_stopped: bool = False) -> None:
         try:
@@ -2948,7 +2989,6 @@ class SessionDriver:
         store: SessionStore | None = None,
         handler_version: str | None = None,
     ) -> Runtime:
-
         llm, resolved = resolve_run_model(agent=agent, run_config=config)
         metadata = dict(agent.metadata) | config.metadata
         settings = config.model_provider.default_settings(resolved) if config.model_provider else agent.model_settings

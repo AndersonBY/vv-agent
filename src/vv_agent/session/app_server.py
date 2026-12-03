@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any, cast
@@ -40,8 +40,8 @@ from .records import InboxItem, digest
 from .reducer import ExecutionState
 from .result import project_result
 from .runtime import static_model_selection_requirements, static_session_requirements, static_worker_supports
-from .store import Conflict, StoredRecord
-from .surfaces import PrincipalInput, SessionDriver, _persisted_principal, _principal_payload, _read_snapshot
+from .store import Conflict, Lease, SessionStore, StoredRecord
+from .surfaces import PrincipalInput, SessionDriver, _LocalTurnBinding, _persisted_principal, _principal_payload, _read_snapshot
 from .timing import Clock, SystemClock
 
 
@@ -207,6 +207,7 @@ class _NotificationPosition:
     warning_at: float = 0.0
     replay_approvals: bool = False
     child_wait_pending: bool = False
+    approval_owner_generation: int = 0
 
 
 class _KernelThreadStore:
@@ -545,7 +546,9 @@ class _KernelRunAdapter(RunAdapter):
         self._notification_positions: dict[str, _NotificationPosition] = {}
         self._scheduled_host_wakes: set[str] = set()
         self._turn_connections: dict[tuple[str, str], str | None] = {}
-        self._observe_with_driver, self._detach_observer = self.kernel._install_client_observer(self._observe_client)
+        self._observe_with_driver, self._detach_observer = self.kernel._install_client_observer(
+            self._observe_client, on_local_turn_bound=self._prepare_local_turn_connection
+        )
         self.kernel._on_close(self.close)
 
     def _hydration(self, thread_id: str, store=None) -> SessionHydration:
@@ -719,7 +722,7 @@ class _KernelRunAdapter(RunAdapter):
         self._warn_worker_support_restore(thread_id, error, reason)
         return True
 
-    def _with_app_server_controls(self, run_config, *, connection_id: str | None, thread_id: str, turn_id: str):
+    def _with_app_server_controls(self, run_config, *, thread_id: str, turn_id: str):
         return replace(
             run_config,
             metadata={
@@ -747,10 +750,10 @@ class _KernelRunAdapter(RunAdapter):
 
         return replace(run_config, stream=stream)
 
-    def _prepare_turn_runtime(self, *, connection_id: str | None, thread_id: str, input_id: str, content):
+    def _prepare_turn_runtime(self, *, thread_id: str, input_id: str, content):
         turn_id = f"{thread_id}/turn/{input_id}"
         _thread, agent, config = self._binding(thread_id, content)
-        config = self._with_app_server_controls(config, connection_id=connection_id, thread_id=thread_id, turn_id=turn_id)
+        config = self._with_app_server_controls(config, thread_id=thread_id, turn_id=turn_id)
         runtime_config = self._turn_runtime_config(config, thread_id=thread_id, turn_id=turn_id)
         return self.kernel.runtime(agent, runtime_config, session_id=thread_id)
 
@@ -870,7 +873,7 @@ class _KernelRunAdapter(RunAdapter):
         released = []
         for key, owner in tuple(self._turn_connections.items()):
             if key[0] == thread_id and owner == connection_id:
-                self._turn_connections[key] = None
+                self._release_turn_connection(key)
                 released.append(key)
         for owned_thread, turn_id in released:
             self._router.cancel_matching_server_requests(thread_id=owned_thread, turn_id=turn_id)
@@ -882,7 +885,7 @@ class _KernelRunAdapter(RunAdapter):
         self._state_manager.unsubscribe_connection(connection_id)
         owned = [key for key, owner in self._turn_connections.items() if owner == connection_id]
         for key in owned:
-            self._turn_connections[key] = None
+            self._release_turn_connection(key)
         for thread_id, turn_id in owned:
             self._router.cancel_matching_server_requests(thread_id=thread_id, turn_id=turn_id)
         for sid in list(self._notification_positions):
@@ -890,13 +893,16 @@ class _KernelRunAdapter(RunAdapter):
                 state, _, _ = self.kernel.store.read_state(sid)
                 self._settle_turn_connections(sid, state, self.kernel.store)
 
+    def _release_turn_connection(self, key: tuple[str, str]) -> None:
+        position = self._notification_positions.get(key[0])
+        if position is not None:
+            position.approval_owner_generation += 1
+        self._turn_connections[key] = None
+
     def _clear_turn_connections(self, thread_id: str) -> None:
         for key in tuple(self._turn_connections):
             if key[0] == thread_id:
                 self._turn_connections.pop(key, None)
-
-    def _subscriber(self, sid):
-        return next((cid for cid in self._state_manager.subscribers(sid) if self._router.is_registered(cid)), None)
 
     def wake(self, thread_id, *, recover_unbound: bool = False):
         if self.kernel._can_drive_client_sessions and not self.kernel._is_closed:
@@ -943,7 +949,7 @@ class _KernelRunAdapter(RunAdapter):
                 return
             tid = self._next_turn_id(sid, store, state)
             _, agent, config = self._binding(sid, store=store, snapshot=(state, records))
-            config = self._with_app_server_controls(config, connection_id=self._subscriber(sid), thread_id=sid, turn_id=tid)
+            config = self._with_app_server_controls(config, thread_id=sid, turn_id=tid)
             config = self._turn_runtime_config(config, thread_id=sid, turn_id=tid)
             runtime = self.kernel.runtime(agent, config, session_id=sid, store=store)
             self._restore_worker_support(sid, state=state, records=records, store=store, runtime=runtime)
@@ -1295,12 +1301,49 @@ class _KernelRunAdapter(RunAdapter):
 
     def _latest_turn_owner(self, thread_id: str, *, exclude: str | None = None) -> str | None:
         owner = None
-        for (candidate_thread, turn_id), candidate in self._turn_connections.items():
+        for (candidate_thread, turn_id), candidate in tuple(self._turn_connections.items()):
             if candidate_thread != thread_id or turn_id == exclude or candidate is None:
                 continue
             if self._router.is_registered(candidate):
                 owner = candidate
         return owner
+
+    def _prepare_local_turn_connection(self, lease: Lease, turn_id: str) -> _LocalTurnBinding | None:
+        sid = lease.session_id
+        key = (sid, turn_id)
+        position = self._notification_positions.get(sid)
+        if position is None or lease.tenant_id != self.kernel.tenant_id:
+            return None
+        generation = position.approval_owner_generation
+
+        def same_subscription() -> bool:
+            return self._notification_positions.get(sid) is position and position.approval_owner_generation == generation
+
+        def route(store: SessionStore, select: bool, observer_active: Callable[[], bool]) -> bool:
+            def publish_owner(connection_id: str) -> bool:
+                if not observer_active() or not same_subscription():
+                    return False
+                current = self._turn_connections.get(key)
+                if current is None or not self._router.is_registered(current):
+                    self._turn_connections[key] = connection_id
+                return True
+
+            existing = self._turn_connections.get(key)
+            if existing is not None and self._router.is_registered(existing):
+                return True
+            # Observation may run after this local epoch has already released.
+            if not select or not same_subscription() or store.lease_status(sid)[1] != lease.epoch:
+                return False
+            preferred = self._latest_turn_owner(sid, exclude=turn_id)
+            for owner in sorted(self._state_manager.subscribers(sid), key=lambda cid: (cid != preferred, cid)):
+                if self._router.is_registered(owner) and self._state_manager._bind_subscriber(
+                    sid, owner, lambda owner=owner: publish_owner(owner)
+                ):
+                    self._request_approval_replay(sid)
+                    return True
+            return False
+
+        return route
 
     def _claim_disconnected_turn_owner(
         self,
@@ -1538,6 +1581,7 @@ class _KernelRunAdapter(RunAdapter):
         return delivery
 
     def close(self):
+        self._detach_observer()
         thread_ids = {key[0] for key in self._turn_connections} | set(self._notification_positions)
         subscribed = {connection_id for thread_id in thread_ids for connection_id in self._state_manager.subscribers(thread_id)}
         for thread_id, turn_id in tuple(self._turn_connections):
@@ -1550,7 +1594,6 @@ class _KernelRunAdapter(RunAdapter):
         self._notification_positions.clear()
         self._scheduled_host_wakes.clear()
         self._turn_connections.clear()
-        self._detach_observer()
 
     def _binding(self, thread_id, content=None, *, turn_id=None, store=None, snapshot=None):
         active = self.kernel.store if store is None else store
@@ -1747,7 +1790,6 @@ class _KernelRunAdapter(RunAdapter):
         if self.kernel._can_drive_client_sessions:
             try:
                 start_runtime = self._prepare_turn_runtime(
-                    connection_id=connection_id,
                     thread_id=thread_id,
                     input_id=input_id,
                     content=content,
@@ -1834,8 +1876,6 @@ class _KernelRunAdapter(RunAdapter):
         subscribe = connection_id is not None and self._router.is_registered(connection_id)
         if subscribe:
             self.subscribe(thread_id, connection_id)
-        else:
-            connection_id = self._subscriber(thread_id)
         state, _records, _ = self.kernel.store.read_state(thread_id)
         tid = self._next_turn_id(
             thread_id,
@@ -1861,7 +1901,6 @@ class _KernelRunAdapter(RunAdapter):
             _thread, agent, config = self._binding(thread_id, content)
             config = self._with_app_server_controls(
                 config,
-                connection_id=connection_id,
                 thread_id=thread_id,
                 turn_id=tid,
             )

@@ -270,11 +270,17 @@ class _Driver(CoreDriver):
     def bind_turn(self) -> None:
         state = self.fold.state if self._logical_dirty else self.state
         tid = state.active_turn_id
-        if tid != self.active_tid:
+        changed = tid != self.active_tid
+        if changed:
             self.active_since = self.clock.monotonic_ns()
             self.active_tid = tid
         generation = state.turns[tid].start._payload["generation"] if tid else None
         self.scope.bind_turn(tid, generation, state.applied_inputs)
+        observer = self.runtime._on_local_turn_bound
+        if changed and tid is not None and observer is not None and not self.scope.lost:
+            # A UI routing failure cannot invalidate a committed turn transition.
+            with suppress(Exception):
+                observer(self.scope.lease, tid)
 
     def commit(
         self,

@@ -88,6 +88,10 @@ class ThreadStateManager:
             current = self.load(thread_id).subscribers.get(connection_id)
             return current is not None and (subscription is None or current is subscription)
 
+    def _bind_subscriber(self, thread_id: str, connection_id: str, bind: Callable[[], bool]) -> bool:
+        with self._lock:
+            return connection_id in self.load(thread_id).subscribers and bind()
+
     def set_status(self, thread_id: str, status: str) -> None:
         with self._lock:
             self.load(thread_id).status = status
