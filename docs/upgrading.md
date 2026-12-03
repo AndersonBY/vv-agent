@@ -9,45 +9,53 @@ rest. The temporary file exists only for the driver lifetime. An explicit
 
 ## Session data and upgrades
 
-Python 0.40.0 introduces the S1 store boundary. Released 0.36.0 uses the pre-S1 format. S1 records and inbox
-items use `schema_version: "S1"`. The SQLite schema uses
+Python 0.40.0 introduces the S1 store boundary. Released 0.36.0 uses the
+pre-S1 format. To cross that boundary, follow the
+[pre-S1 cutover](#upgrade-procedure). Give pre-S1 and S1 separate stores
+and worker pools. Keep the old pool on its pinned runtime and dependencies.
+
+S1 records and inbox items use `schema_version: "S1"`. The SQLite schema uses
 `PRAGMA user_version` 4 and `sk_settings.storage_major='S1'`. The initial
-database write level is 1; operations may raise it later to enable additive
-formats. PostgreSQL uses the same storage major and exact table set. Missing,
-stale, unknown or partially initialized schemas are not selected for
-compatibility, and old rows are not rewritten in place. SQLite also compares a
-versioned fingerprint of the tables, columns, constraints and indexes that form
-its read/write contract, so a matching table list cannot hide schema drift.
-The SQLite and PostgreSQL S3 development layouts include the installation
-identity and object binding in their fingerprints. Earlier unreleased S1
-fingerprints require a fresh store for the S1 cutover.
+database write level is 1. PostgreSQL uses the same storage major and exact
+table set. The runtime rejects missing, stale, unknown and partially initialized
+schemas. SQLite also checks a versioned fingerprint of the tables, columns,
+constraints and indexes that form its read/write contract. The SQLite and
+PostgreSQL S3 development layouts include the installation identity and object
+binding in their fingerprints. Use a fresh store when upgrading from an
+incompatible development snapshot.
 
+### Rolling upgrades within S1
+
+This procedure applies when both releases can open the same exact S1 layout.
 Within S1, a release may add optional fields, enum values and record kinds only
-with a higher feature level. The defaults for omitted additions must preserve
-the previous behavior. Unknown fields and kinds remain rejected by the closed
-codec and reducer, and removing or changing an existing field still requires a
-new store major and the full boundary procedure below.
+with a higher feature level. Omitted additions preserve the previous behavior.
+Unknown values remain rejected. Removing or changing an existing field requires
+a new store major.
 
-For a rolling upgrade, install the same S1 schema, start workers configured for
-their maximum supported level, and keep the database `write_level` at its old
-value until every worker that can claim work has been upgraded. Then raise
-`write_level` transactionally. Acquire and claim filter work by the worker's
-supported level, handler versions and capabilities before decoding inbox
-bodies, and turn admission derives and verifies the same routing requirements.
-Lease renewal performs only lease fencing: it checks the owner, epoch, expiry
-and current row, without re-running routing compatibility. An existing holder
-may therefore keep its lease alive while requirements rise, but renewal grants
-no execution authority and an incompatible worker cannot acquire or claim new
-work. The worker support set is a capability gate; it does not replace the
-database write ceiling or the exact schema checks.
+Keep the database `write_level` at its current value while replacing workers.
+Raise it transactionally only after all workers that claim work support the new
+feature and the host is ready to allow its writes. Acquire and claim check the
+declared level, handler versions and capabilities before decoding inbox bodies.
+An existing holder can still renew while requirements rise because renewal
+checks only the owner, epoch and expiry. Renewal grants no execution authority.
 
-A host moving a worker to `SessionDriver` must replace any cached runtime with
-its per-claim `runtime_factory` and rebuild callbacks against that claim's drive
-store. The host must redeclare its worker level, accepted handler versions and
-complete trusted capability set, including configured statically reachable
-sub-agents. Persisted bootstrap and input requirements cannot supplement that
-declaration. See [runtime factory](host-integration.md#runtime-factory) for the
-exact signature and connection obligations.
+Python 0.40.0 accepts worker levels 1, 2 and 4. Level 3 is reserved for W3 and
+is rejected when configuring a worker. Level 4 is an opt-in for retained
+compaction counting on inline SQL content. It requires a worker with the
+matching tokenizer and a write ceiling that permits level 4. W3 execution and
+its provider lookup remain reserved. Keep the write ceiling at the existing
+level if you do not need the new format.
+
+### Worker integration
+
+An S1 cutover requires an S1-compatible worker, tenant and principal routing,
+and a configured content key provider and input-admission mode. Changing the
+host's driving architecture is a separate decision. If you move a host-bound
+worker to `SessionDriver`, use a per-claim `runtime_factory` and rebuild callbacks
+against that claim's drive store. Declare its level, accepted handler versions
+and trusted capabilities, including configured statically reachable sub-agents.
+Persisted bootstrap and input requirements cannot widen those declarations.
+See [runtime factory](host-integration.md#runtime-factory) for the exact signature.
 
 Tenant identity is part of the persisted key. Session, record, inbox, consumer,
 commit, checkpoint, key, content, content-link and tombstone rows carry
@@ -95,9 +103,9 @@ tenant/session framing. For the 0.40.0 cutover, provision a fresh S1 store.
 Development snapshots that predate this framing use incompatible content and wrapped keys.
 
 Authenticity is a separate opt-in boundary. A signed deployment configures the
-ledger signer before opening a SQL connection. It writes one checkpoint for
-each record from `session_created` onward and signs the complete immutable inbox
-envelope, including original sequence, receive time and body digest. Recovery
+ledger signer on each SQL connection before using the store. It writes one
+checkpoint for each record from `session_created` onward and signs the complete
+immutable inbox envelope, including original sequence, receive time and body digest. Recovery
 and append verify those proofs before signing new bytes. Missing or invalid
 proofs, a partial checkpoint set or a signing key that does not match its
 identifier fail closed and roll back the attempted transaction. Historical
@@ -208,14 +216,13 @@ processes. Hard links and moving or replacing a live database or lock file are
 unsupported. The directory must permit SQLite to create those files. SQLite
 releases an interrupted fork's locks when its process or connection exits.
 
-The S1 upgrade boundary remains strict. There are no decoders for pre-S1
-versions, no import tool and no in-place migration on this branch. The new
-runtime rejects old record and inbox envelopes; a store file or PostgreSQL
-schema that fails the exact S1 checks is also rejected. Those rules cover
-finished sessions as well as running ones. Hosts must quiesce and copy the
-product history they need before crossing the boundary, then use a fresh exact
-S1 store. An old runtime cannot read S1 rows, and rollback cannot make those
-rows old-compatible.
+Python 0.40.0 supplies no pre-S1 decoder, importer or in-place migration.
+It rejects old record and inbox envelopes, store files and PostgreSQL schemas
+that fail the exact S1 checks. The boundary covers finished sessions as well as
+running ones. Copy required product history on the pinned old runtime before
+moving admissions to a fresh S1 store. During rollback, route only that old
+pool's authorized pre-S1 sessions back to it. Keep existing S1 sessions on their
+own store and runtime.
 
 This follows from what the session store is for. Its log is the execution
 ledger: it lets a worker resume a turn after a crash, avoid repeating a model
@@ -248,8 +255,8 @@ with open("session.jsonl", "xb") as archive:
     archive.writelines(document.iter_jsonl())
 ```
 
-The default skeleton includes content references. Include decoded content only
-by explicitly choosing `include-content` when building the export. Hosts own
+The default skeleton includes content references. Pass
+`content_mode="include-content"` explicitly to export decoded content. Hosts own
 the shape of any product projection or UI history copy.
 
 ### When a session no longer needs the store
@@ -268,28 +275,43 @@ Nothing in the product should read its kernel rows again.
 
 ## Upgrade procedure
 
-1. Read the version notes for every release between yours and the target.
-   Look for **Store boundary** entries. A release without one can be deployed
-   over existing data.
-2. Stop admitting new work on the old version: no new sessions, turns or
-   inputs.
-3. Let running and parked sessions reach a terminal on the old version, or
-   close them explicitly. Parked sessions wait for people or providers, so
-   decide how long you are willing to wait and close the rest.
-4. Make sure every session you still care about has its product copy. If your
-   projection did not write one before, backfill it now, while the old
-   runtime can still read the rows.
-5. Check that no session is non-quiescent and that every kept session has its
-   copy. Do not switch versions until both checks pass.
-6. Deploy the new release and provision its schema (see the version notes for
-   DDL changes). Old kernel rows can be deleted, or kept for audit and read
-   with the old pinned release.
+Check the [version notes](#version-notes) for store boundaries. For the pre-S1
+to S1 boundary, rehearse the cutoff and verify routing before changing a live pool.
 
-If you cannot drain everything at once, run two worker pools pinned to
-different releases and route each session to the release that created it. To
-do that, store the vv-agent version in the session's attributes or in your own
-session table when you create it. Never let a new-version worker drive an
-old-version session.
+1. Pin the old runtime and store. Stop admitting new sessions, turns and
+   inputs to the old pool. Let already admitted work finish on that pool
+   where possible. Inventory active and parked turns, user and approval waits,
+   child and provider waits, undelivered child results, unconsumed inputs,
+   unresolved operations and consumer lag.
+2. Save product history while the old runtime can read it. Record the original
+   format, tenant, session, operation and attempt identities needed to reconcile
+   late evidence. Verify the product copies and retain the old audit store or
+   backup, including unconsumed inputs and outstanding receipts.
+3. At the cutoff, distinguish quiescent sessions from waits and unresolved
+   work. If you keep draining selected sessions, keep them in the isolated old
+   pool under their original identities. Abandon remaining disposable test
+   sessions only under the agreed cutover plan. Preserve their wait or unknown
+   classification, pending inputs, attempts and duplicate-cost risk.
+   Preserve `Unknown` outcomes and any `RECONCILING` state until trusted evidence
+   settles the original attempt. Closing or abandoning a turn does not settle
+   its effects.
+4. Fence old worker writes and callbacks for any scope that will no longer
+   run. Separate the new admission and callback routes from the old ones.
+   A callback may settle only its original attempt on a still-authorized old
+   route. Reject a stale or abandoned route before any ledger or business
+   mutation. Keep late evidence for reconciliation where required. Never map
+   an old callback to an S1 session or replay unconsumed old inputs in S1.
+5. Provision a fresh S1 store. Configure tenant identity, principal and actor
+   mapping, a content key provider and an explicit admission mode. Install and
+   verify PostgreSQL RLS if the deployment relies on database-enforced tenant
+   isolation. Route new sessions to this pool. Where the product offers a
+   follow-up, seed a new session from approved product history without copying
+   operation handles or unresolved effects into the new ledger.
+6. Verify that the old and new workers and callback routes can access only their
+   assigned stores. Retain the pinned old runtime for any authorized historical
+   reads. If production unexpectedly has pre-S1 kernel sessions that must
+   continue, stop and arrange a migration or a retained old-pool plan before
+   switching.
 
 ## Version notes
 
@@ -307,6 +329,14 @@ fenced forget/purge, checkpoint and input-admission verification, and the
 fail-closed ledger verifier. The development `LocalKeyProvider` is not a
 production key service. Hash-only mode is structural consistency only; it does
 not prove authenticity, and no import or in-place migration is provided.
+
+A fresh `InteractiveAgentClient` on a configured durable S1 store can create new
+sessions. In 0.40.0, recreating an existing session with retained turns in a
+fresh client without its trusted runtime binding can raise `MissingHostBinding`.
+Read retained history through a configured `SessionDriver` or the deployed
+App Server's retained-read path. To resume execution, use the driver's
+[existing-turn recovery path](host-integration.md#runtime-factory) with the
+original trusted agent, runtime configuration and host bindings.
 
 See the [0.40.0 release notes](releases/0.40.0.md) for the verified revision and package.
 
@@ -1055,10 +1085,10 @@ result = Runner.resume(result.raw_result.session_id, result.raw_result.turn_id)
 ```
 
 `Runner.resume` needs the host bindings of the process that started the run.
-To recover in a new process, reopen the same durable store and rebuild the
-interactive client or App Server with the original providers, tools and host
-bindings. User and approval replies continue the original turn. A new prompt
-after the turn ends starts a new turn.
+To recover in a new process, reopen a compatible durable store with the
+original providers, tools and host bindings. For the current interactive
+client's reopen limitation, see [0.40.0](#0400). User and approval replies
+continue the original turn. A new prompt after the turn ends starts a new turn.
 
 ### Persistence and dispatch
 
@@ -1077,16 +1107,27 @@ after the turn ends starts a new turn.
 config = RunConfig(checkpoint_config=CheckpointConfig(store=checkpoint_store),
                    execution_backend=backend)
 
-# After: a local durable interactive session
-from vv_agent import AgentSessionOptions, InteractiveAgentClient, SQLiteStore
+# After: create a new session on a local development S1 store.
+from contextlib import closing
 
-with SQLiteStore.standalone("/tmp/agent-sessions.db") as store:
-    store.install_schema()  # once, on an empty database
-    client = InteractiveAgentClient(options=AgentSessionOptions(
-        model_provider=provider, session_store=store,
-    ))
+from vv_agent import AgentSessionOptions, InteractiveAgentClient, SQLiteStore
+from vv_agent.session.content_runtime import bind_content_key_provider
+from vv_agent.session.content_store import LocalKeyProvider
+
+# Load the same host-provided development master key on subsequent runs.
+with (
+    closing(LocalKeyProvider(development_master_key, state_path="agent-s1-keys.sqlite3")) as keys,
+    SQLiteStore.standalone("agent-s1-sessions.sqlite3") as root,
+):
+    root.install_schema()  # provision an empty database before first use
+    root.configure_input_admission(allow_unsigned=True)  # local hash-only mode
+    bind_content_key_provider(root, keys)
+    client = InteractiveAgentClient(
+        options=AgentSessionOptions(model_provider=provider),
+        store=root.for_tenant("local-dev"),
+    )
     try:
-        session = client.create_session(agent=agent, session_id="thread-001")
+        session = client.create_session(agent=agent)  # new session ID
         result = session.prompt("Continue the work")
     finally:
         client.driver.close()
