@@ -495,6 +495,96 @@ def test_observer_resume_never_claims_live_approval_request_owner(tmp_path):
         assert a.router.pending_server_request_count() == 1
 
 
+def test_seeded_observer_drive_does_not_rebind_live_approval(tmp_path, provider_setup_clock):
+    model_entered, release_model = threading.Event(), threading.Event()
+    calls: list[str] = []
+
+    @function_tool(needs_approval=True)
+    def protected() -> str:
+        calls.append("ran")
+        return "allowed"
+
+    def first_model(_request):
+        model_entered.set()
+        assert release_model.wait(15)
+        return LLMResponse("", [ToolCall("protected", "protected", {})])
+
+    with app_server_replay("observable_approval_peer_drive") as replay, ExitStack() as stack:
+        path = tmp_path / "shared-approval.sqlite"
+        agent = Agent("test", "Use protected.", tools=[protected])
+        a = _distributed_node(
+            stack,
+            path,
+            "A",
+            FixedModelProvider(ScriptedLLM([first_model]), _resolved_model()),
+            agent=agent,
+            clock=provider_setup_clock,
+        )
+        b = _distributed_node(
+            stack,
+            path,
+            "B",
+            FixedModelProvider(ScriptedLLM([LLMResponse("", [ToolCall("second", "protected", {})])]), _resolved_model()),
+            agent=agent,
+            clock=provider_setup_clock,
+        )
+        stack.callback(release_model.set)
+        sid = "thread"
+        assert "result" in request(a, 1, "thread/start", {"inputId": sid})
+        tid = request(a, 2, "turn/start", submission(sid))["result"]["turnId"]
+        assert model_entered.wait(15)
+        assert a.kernel.store.lease_status(sid)[2] > 0
+        assert "result" in request(b, 3, "thread/resume", {"threadId": sid})
+        assert b.kernel._has_armed_client_runtime(sid)
+        assert (sid, tid) not in b.run_adapter._turn_connections
+        replay.record("B subscribed and armed its runtime while A held the drive lease")
+
+        release_model.set()
+        approval, _ = _until(a.transport, lambda message: message.get("method") == "approval/request", timeout=15)
+        parked = next(row for row in a.kernel.store.read_state(sid)[1] if row.record.kind == "op_parked")
+        _eventually(lambda: b.run_adapter._notification_positions[sid].seq >= parked.seq)
+        assert a.router.pending_server_request_count() == 1
+        assert b.router.pending_server_request_count() == 0
+
+        # Keep A's UI owner online while only B's regular scan can take the next claim.
+        worker = a.kernel._worker
+        worker.support = replace(worker.support, _local_drive_roots=lambda: ())
+        before = worker.coordinate_pass
+        worker.wake(sid)
+        assert worker.wait_for_coordinate_pass(before, 5)
+        worker.wait_idle(5)
+        publisher = a if replay.choose("follow-up/publisher", ["A", "B"]) == "A" else b
+        publisher.kernel.push(sid, InboxItem("queued", "follow_up", {"content": "after approval"}))
+
+        _eventually(lambda: "queued" in b.kernel.store.read_state(sid)[0].applied_inputs)
+        b.kernel._worker.wait_idle(5)
+        state, rows, _ = b.kernel.store.read_state(sid)
+        applied = next(row for row in rows if row.record == state.applied_inputs["queued"])
+        assert applied.writer_epoch > parked.writer_epoch
+        assert state.active_turn_id == tid
+        assert any(wait["handle"].get("request_id") == approval["id"] for wait in state.waits.values())
+        replay.record("B consumed the follow-up in a newer lease epoch while the original approval was still parked")
+        assert (sid, tid) not in b.run_adapter._turn_connections
+        assert not any(message.get("method") == "approval/request" for message in _drain(b.transport))
+        assert b.router.pending_server_request_count() == 0
+        assert a.router.pending_server_request_count() == 1
+        assert calls == []
+
+        a.run_adapter.close()
+        a.kernel.close()
+        resumed, messages = _request_with_messages(b, b.transport, 4, "thread/resume", {"threadId": sid})
+        assert "result" in resumed
+        reissued, _ = _until(b.transport, lambda message: message.get("method") == "approval/request", messages=messages)
+        assert reissued["id"] == approval["id"]
+        _send(b, b.transport, {"jsonrpc": "2.0", "id": reissued["id"], "result": {"decision": "allow"}})
+        fresh, _ = _until(b.transport, lambda message: message.get("method") == "approval/request", timeout=15)
+        assert fresh["id"] != approval["id"]
+        assert fresh["params"]["turnId"] == tid
+        assert fresh["params"]["toolCallId"] == "second"
+        assert b.router.pending_server_request_count() == 1 and calls == ["ran"]
+        replay.record("After A closed, B explicitly resumed and received a newly parked approval for the same turn")
+
+
 def test_observer_turn_resume_of_remote_owned_queued_turn_only_observes(tmp_path):
     with ExitStack() as stack:
         a = node(
@@ -840,7 +930,7 @@ def test_seeded_trusted_wake_delivers_approval_to_a_preexisting_subscriber(tmp_p
             _eventually(lambda: (sid, prior) not in server.run_adapter._turn_connections)
             assert server.kernel._has_armed_client_runtime(sid)
             _, detach = server.kernel._install_client_observer(
-                lambda _store: None, on_local_turn_bound=lambda _lease, _turn_id: None
+                lambda _store: None, on_local_turn_bound=lambda _lease, _turn_id, _admitted: None
             )
             stack.callback(detach)
         assert server.kernel.store.read_state(sid)[0].active_turn_id is None

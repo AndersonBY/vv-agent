@@ -1308,11 +1308,12 @@ class _KernelRunAdapter(RunAdapter):
                 owner = candidate
         return owner
 
-    def _prepare_local_turn_connection(self, lease: Lease, turn_id: str) -> _LocalTurnBinding | None:
+    def _prepare_local_turn_connection(self, lease: Lease, turn_id: str, admitted: bool) -> _LocalTurnBinding | None:
         sid = lease.session_id
         key = (sid, turn_id)
         position = self._notification_positions.get(sid)
-        if position is None or lease.tenant_id != self.kernel.tenant_id:
+        # A drive claim can recover a turn whose approval still belongs to a peer.
+        if position is None or lease.tenant_id != self.kernel.tenant_id or (not admitted and key not in self._turn_connections):
             return None
         generation = position.approval_owner_generation
 
@@ -1325,6 +1326,8 @@ class _KernelRunAdapter(RunAdapter):
                     return False
                 current = self._turn_connections.get(key)
                 if current is None or not self._router.is_registered(current):
+                    if not admitted and (current is not None or key not in self._turn_connections):
+                        return False
                     self._turn_connections[key] = connection_id
                 return True
 

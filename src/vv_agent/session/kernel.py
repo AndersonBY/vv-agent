@@ -280,7 +280,9 @@ class _Driver(CoreDriver):
         if changed and tid is not None and observer is not None and not self.scope.lost:
             # A UI routing failure cannot invalidate a committed turn transition.
             with suppress(Exception):
-                observer(self.scope.lease, tid)
+                lease = self.scope.lease
+                started = self._stored_by_id[state.turns[tid].start.record_id]
+                observer(lease, tid, started.writer_epoch == lease.epoch)
 
     def commit(
         self,
