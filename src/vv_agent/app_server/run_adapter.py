@@ -85,7 +85,8 @@ class _RunAdapterFormatting:
         exclude: set[str] | None = None,
     ) -> None:
         excluded = exclude or set()
-        for subscriber in self._state_manager.subscribers(thread_id):
+        # A child wait can change the snapshot without advancing the parent's record cursor.
+        for subscriber in self._state_manager.subscribers(thread_id, publishing=not method.endswith("/delta")):
             if subscriber not in excluded:
                 self._router.send_notification(subscriber, method, params)
 

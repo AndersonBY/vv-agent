@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, cast
 
 import pytest
@@ -12,7 +13,6 @@ from vv_agent import Agent, RunConfig
 from vv_agent.app_server import AppServer, ChannelTransport
 from vv_agent.app_server.host import DefaultAppServerHost
 from vv_agent.app_server.protocol.jsonrpc import JsonValue
-from vv_agent.app_server.thread_state import ThreadStateManager
 from vv_agent.config import EndpointConfig, EndpointOption, ResolvedModelConfig
 from vv_agent.llm import LlmRequest, ScriptedLLM
 from vv_agent.llm.scripted import ScriptStep
@@ -164,32 +164,121 @@ def test_resume_during_active_turn_subscribes_before_later_notifications(surface
     assert len(surface.handles) == handles
 
 
-def test_resume_subscription_is_installed_before_snapshot() -> None:
-    state_manager = ThreadStateManager()
-    state_manager.subscribe("thread_1", "old_connection")
-    state_manager.unsubscribe("thread_1", "old_connection")
+def test_resume_snapshot_allows_worker_completion_before_the_response(monkeypatch, request) -> None:
+    model_started = threading.Event()
+    release_model = threading.Event()
+    snapshot_captured = threading.Event()
+    release_snapshot = threading.Event()
+    request.addfinalizer(release_model.set)
+    request.addfinalizer(release_snapshot.set)
 
-    def snapshot() -> str:
-        assert state_manager.subscribers("thread_1") == {"new_connection"}
-        assert state_manager.load("thread_1").status == "idle"
-        return "snapshot"
+    def model(_request: LlmRequest) -> LLMResponse:
+        model_started.set()
+        assert release_model.wait(10)
+        return _finish_response("done during resume")
 
-    assert state_manager.subscribe_and_snapshot("thread_1", "new_connection", snapshot) == "snapshot"
+    server, owner = _server_with_steps([model])
+    _initialize_and_start_thread(server, owner)
+    _send(
+        owner,
+        server,
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "turn/start",
+            "params": {
+                "inputId": "turn_1",
+                "expectedTurnId": None,
+                "threadId": "thread_1",
+                "input": [{"type": "text", "text": "hello"}],
+            },
+        },
+    )
+    assert model_started.wait(5)
+
+    observer = ChannelTransport(connection_id="observer")
+    server.router.register_transport(observer)
+    _send(
+        observer,
+        server,
+        {"jsonrpc": "2.0", "id": 10, "method": "initialize", "params": {"clientInfo": {"name": "observer"}}},
+    )
+    assert _receive_response(observer, 10).get("result")
+    snapshot = server.processor._snapshot_to_dict
+    read_thread = server.store.read_thread
+    resume_request = threading.local()
+
+    def mark_snapshot(thread_id, **kwargs):
+        resume_request.reading_snapshot = True
+        try:
+            return snapshot(thread_id, **kwargs)
+        finally:
+            resume_request.reading_snapshot = False
+
+    def pause_first_snapshot(thread_id):
+        result = read_thread(thread_id)
+        if getattr(resume_request, "reading_snapshot", False) and not snapshot_captured.is_set():
+            assert result.turns[0].status == "running"
+            snapshot_captured.set()
+            assert release_snapshot.wait(10)
+        return result
+
+    monkeypatch.setattr(server.processor, "_snapshot_to_dict", mark_snapshot)
+    monkeypatch.setattr(server.store, "read_thread", pause_first_snapshot)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        resume = pool.submit(
+            server.processor.process_message,
+            "observer",
+            {"jsonrpc": "2.0", "id": 11, "method": "thread/resume", "params": {"threadId": "thread_1"}},
+        )
+        try:
+            assert snapshot_captured.wait(5)
+            release_model.set()
+            completed = _drain_until(owner, lambda message: message.get("method") == "turn/completed")[-1]
+            assert cast(dict[str, object], completed["params"])["finalOutput"] == "done during resume"
+            assert not resume.done()
+        finally:
+            release_model.set()
+            release_snapshot.set()
+        resume.result(timeout=5)
+
+    messages = _drain_until(observer, lambda message: message.get("id") == 11)
+    result = cast(dict[str, Any], messages[-1]["result"])
+    terminals = [message for message in messages if message.get("method") == "turn/completed"]
+    if result["turns"][0]["status"] != "completed" and not terminals:
+        terminals = _drain_until(observer, lambda message: message.get("method") == "turn/completed")[-1:]
+    if terminals:
+        assert cast(dict[str, object], terminals[-1]["params"])["finalOutput"] == "done during resume"
+    else:
+        assert result["turns"][0]["result"]["finalOutput"] == "done during resume"
+    assert server.state_manager.is_subscribed("thread_1", "observer")
+    server.run_adapter.join()
 
 
-def test_resume_snapshot_runtime_error_rolls_back_new_subscription() -> None:
-    state_manager = ThreadStateManager()
-    state_manager.subscribe("thread_1", "old_connection")
-    state_manager.unsubscribe("thread_1", "old_connection")
+@pytest.mark.parametrize("already_subscribed", [False, True])
+def test_resume_snapshot_runtime_error_preserves_prior_subscriptions(monkeypatch, already_subscribed) -> None:
+    server, owner = _server_with_steps([])
+    _initialize_and_start_thread(server, owner)
+    observer = ChannelTransport(connection_id="observer")
+    server.router.register_transport(observer)
+    _send(
+        observer,
+        server,
+        {"jsonrpc": "2.0", "id": 10, "method": "initialize", "params": {"clientInfo": {"name": "observer"}}},
+    )
+    assert _receive_response(observer, 10).get("result")
+    if already_subscribed:
+        server.state_manager.subscribe("thread_1", "observer")
 
-    def fail_snapshot() -> None:
+    def fail_snapshot(_thread_id, **_kwargs):
         raise RuntimeError("snapshot failed")
 
-    with pytest.raises(RuntimeError, match="snapshot failed"):
-        state_manager.subscribe_and_snapshot("thread_1", "new_connection", fail_snapshot)
-
-    assert state_manager.subscribers("thread_1") == set()
-    assert state_manager.load("thread_1").status == "idle"
+    monkeypatch.setattr(server.processor, "_snapshot_to_dict", fail_snapshot)
+    _send(observer, server, {"jsonrpc": "2.0", "id": 11, "method": "thread/resume", "params": {"threadId": "thread_1"}})
+    response = _receive_response(observer, 11)
+    assert "snapshot failed" in str(response["error"])
+    assert server.state_manager.is_subscribed("thread_1", "conn_1")
+    assert server.state_manager.is_subscribed("thread_1", "observer") is already_subscribed
 
 
 def _server_with_steps(steps: list[ScriptStep]) -> tuple[AppServer, ChannelTransport]:

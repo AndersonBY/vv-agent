@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -822,23 +823,29 @@ class MessageProcessor:
             self._router.send_error(connection_id, request.id, AppServerError.invalid_params("subscribe must be a boolean"))
             return
         try:
-            thread = self._store.read_thread(thread_id).thread
-            if subscribe and thread.status == "closed":
-                self._router.send_error(connection_id, request.id, AppServerError.invalid_params("Thread is closed"))
-                return
-            if subscribe and thread.archived_at is not None:
-                self._router.send_error(connection_id, request.id, AppServerError.thread_archived())
-                return
-            if subscribe:
-                with self._store.kernel.store.atomic():
-                    snapshot = self._state_manager.subscribe_and_snapshot(
-                        thread_id,
-                        connection_id,
-                        lambda: self._snapshot_to_dict(thread_id),
-                    )
-                    self._run_adapter.subscribe(thread_id, connection_id)
-            else:
-                snapshot = self._snapshot_to_dict(thread_id)
+            while True:
+                generation = self._state_manager.notification_generation(thread_id) if subscribe else 0
+                snapshot = self._snapshot_to_dict(thread_id, read_only=subscribe)
+                if not subscribe:
+                    break
+                thread = snapshot["thread"]
+                if thread["status"] == "closed":
+                    self._router.send_error(connection_id, request.id, AppServerError.invalid_params("Thread is closed"))
+                    return
+                if thread["archivedAt"] is not None:
+                    self._router.send_error(connection_id, request.id, AppServerError.thread_archived())
+                    return
+                previous = self._state_manager.is_subscribed(thread_id, connection_id)
+                try:
+                    if self._run_adapter.subscribe(
+                        thread_id, connection_id, resume_position=(snapshot["state"]["projectionWatermark"], generation)
+                    ):
+                        break
+                except BaseException:
+                    if not previous and self._state_manager.is_subscribed(thread_id, connection_id):
+                        with suppress(Exception):
+                            self._run_adapter.unsubscribe(thread_id, connection_id)
+                    raise
         except KeyError:
             self._router.send_error(connection_id, request.id, AppServerError.thread_not_found())
             return
@@ -1192,8 +1199,8 @@ class MessageProcessor:
         params = request.params if isinstance(request.params, dict) else {}
         return str(params.get("threadId") or "")
 
-    def _snapshot_to_dict(self, thread_id: str) -> dict[str, Any]:
-        snapshot = self._store.read_thread(thread_id)
+    def _snapshot_to_dict(self, thread_id: str, *, read_only: bool = False) -> dict[str, Any]:
+        snapshot = self._store.read_resume_snapshot(thread_id) if read_only else self._store.read_thread(thread_id)
         result: dict[str, Any] = {
             "thread": self._thread_record_to_dict(snapshot.thread),
             "turns": [
