@@ -91,10 +91,8 @@ Durable `SessionDriver` and `AppServer` stores must receive an explicit
 temporary development provider, which is removed when the driver closes.
 
 S1 key wrapping, content AAD and content HMAC now include versioned purpose and
-tenant/session framing. Content and wrapped keys created before this W2d framing
-are not accepted by this branch. The branch remains an unreleased S1 cutover, so
-hosts must create a fresh exact S1 store rather than carrying an earlier local S1
-file across this revision.
+tenant/session framing. For the 0.40.0 cutover, provision a fresh S1 store.
+Development snapshots that predate this framing use incompatible content and wrapped keys.
 
 Authenticity is a separate opt-in boundary. A signed deployment configures the
 ledger signer before opening a SQL connection. It writes one checkpoint for
@@ -295,7 +293,7 @@ old-version session.
 
 ## Version notes
 
-### 0.40.0 — Unreleased
+### 0.40.0
 
 **Store boundary**: P2 S1 changes the logical record and inbox envelopes from
 record schema 1 and inbox schema 3 to `schema_version: "S1"`. It changes the
@@ -304,11 +302,13 @@ and makes the principal, actor and content-reference shapes closed. Pre-S1
 stored bytes, IDs, digests and SQL layouts are not compatible with S1, and no
 migration or import tool is provided.
 
-The unreleased S1 branch contains tenant-bound routing, encrypted content,
+The release includes tenant-bound routing, encrypted content,
 fenced forget/purge, checkpoint and input-admission verification, and the
 fail-closed ledger verifier. The development `LocalKeyProvider` is not a
 production key service. Hash-only mode is structural consistency only; it does
 not prove authenticity, and no import or in-place migration is provided.
+
+See the [0.40.0 release notes](releases/0.40.0.md) for the verified revision and package.
 
 ### 0.36.0
 
