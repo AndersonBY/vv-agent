@@ -59,11 +59,6 @@ def test_resume_before_lease_expiry_routes_fresh_takeover_approval(tmp_path, mon
         effects.append("once")
         return "ok"
 
-    def stop_after_turn_start(point, record):
-        if point == "after_commit" and record is not None and record.kind == "turn_started":
-            committed_start.set()
-            assert release_writer.wait(60)
-
     models = ScriptedModelProvider.new(
         "test", "m", [LLMResponse("", [ToolCall("protected-call", "protected", {})]), LLMResponse("done")]
     )
@@ -77,17 +72,28 @@ def test_resume_before_lease_expiry_routes_fresh_takeover_approval(tmp_path, mon
         worker = observer.kernel._worker
         worker.support = replace(worker.support, drive=None, project=None, projection_consumers=())
         stack.callback(release_writer.set)
-        original_runtime = a.kernel.runtime
+        build_claim_runtime = a.kernel._build_runtime_for_claim
 
-        def stalled_runtime(*args, **kwargs):
-            runtime = original_runtime(*args, **kwargs)
+        def stalled_runtime(store, session_id):
+            runtime = build_claim_runtime(store, session_id)
+            original_hook = runtime.hook
+
+            def stop_after_turn_start(point, record):
+                original_hook(point, record)
+                if point == "after_commit" and record is not None and record.kind == "turn_started":
+                    committed_start.set()
+                    assert release_writer.wait(60), "A was not released from the committed turn start"
+
             runtime.hook = stop_after_turn_start
             return runtime
 
-        monkeypatch.setattr(a.kernel, "runtime", stalled_runtime)
-        assert "result" in request(a, 1, "thread/start", {"inputId": sid})
-        tid = request(a, 2, "turn/start", submission(sid))["result"]["turnId"]
-        assert committed_start.wait(15)
+        monkeypatch.setattr(a.kernel, "_build_runtime_for_claim", stalled_runtime)
+        thread = request(a, 1, "thread/start", {"inputId": sid})
+        assert "result" in thread, f"A thread/start failed: {thread}"
+        start = request(a, 2, "turn/start", submission(sid))
+        assert "result" in start, f"A turn/start failed: {start}"
+        tid = start["result"]["turnId"]
+        assert committed_start.wait(15), "A did not reach the durable turn start"
         store = b.kernel.store
         state, rows, _ = store.read_state(sid)
         (started,) = (row for row in rows if row.record.kind == "turn_started")
@@ -98,8 +104,10 @@ def test_resume_before_lease_expiry_routes_fresh_takeover_approval(tmp_path, mon
 
         b_messages = record_output(b, monkeypatch)
         observer_messages = record_output(observer, monkeypatch)
-        assert "result" in request(b, 3, "thread/resume", {"threadId": sid})
-        assert "result" in request(observer, 4, "thread/resume", {"threadId": sid})
+        resumed = request(b, 3, "thread/resume", {"threadId": sid})
+        assert "result" in resumed, f"B thread/resume failed: {resumed}"
+        watching = request(observer, 4, "thread/resume", {"threadId": sid})
+        assert "result" in watching, f"Observer thread/resume failed: {watching}"
         assert b.kernel._has_armed_client_runtime(sid)
         assert (sid, tid) not in b.run_adapter._turn_connections
         assert store.lease_status(sid)[1:] == (old_epoch, remaining)
@@ -122,9 +130,9 @@ def test_resume_before_lease_expiry_routes_fresh_takeover_approval(tmp_path, mon
         eventually(lambda: observer.run_adapter._notification_positions[sid].seq >= parked.seq)
         eventually(lambda: any(msg.get("method") == "approval/requested" for msg in observer_messages))
         eventually(lambda: b.run_adapter._notification_positions[sid].seq >= parked.seq)
-        eventually(
-            lambda: any(msg.get("method") == "turn/completed" and msg["params"]["status"] == "interrupted" for msg in b_messages)
-        )
+        b_worker = b.kernel._worker
+        b_worker.wait_idle(10)
+        assert b_worker.wait_for_coordinate_pass(b_worker.coordinate_pass, 10)
 
         causal = [
             msg
@@ -132,12 +140,13 @@ def test_resume_before_lease_expiry_routes_fresh_takeover_approval(tmp_path, mon
             if msg.get("method") in {"approval/requested", "approval/request", "turn/completed"}
             or (msg.get("method") == "thread/status/changed" and msg["params"]["status"] == "approval_wait")
         ]
-        assert [msg["method"] for msg in causal] == [
+        methods = [msg["method"] for msg in causal]
+        assert methods == [
             "approval/requested",
             "approval/request",
             "thread/status/changed",
             "turn/completed",
-        ]
+        ], f"B missed the new approval delivery for {request_id} at writer epoch {parked.writer_epoch}: {methods}"
         approval = causal[1]
         assert approval["id"] == request_id and approval["params"]["turnId"] == tid
         assert b.router.pending_server_request_count() == 1
