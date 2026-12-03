@@ -495,6 +495,96 @@ def test_observer_resume_never_claims_live_approval_request_owner(tmp_path):
         assert a.router.pending_server_request_count() == 1
 
 
+def test_seeded_observer_drive_does_not_rebind_live_approval(tmp_path, provider_setup_clock):
+    model_entered, release_model = threading.Event(), threading.Event()
+    calls: list[str] = []
+
+    @function_tool(needs_approval=True)
+    def protected() -> str:
+        calls.append("ran")
+        return "allowed"
+
+    def first_model(_request):
+        model_entered.set()
+        assert release_model.wait(15)
+        return LLMResponse("", [ToolCall("protected", "protected", {})])
+
+    with app_server_replay("observable_approval_peer_drive") as replay, ExitStack() as stack:
+        path = tmp_path / "shared-approval.sqlite"
+        agent = Agent("test", "Use protected.", tools=[protected])
+        a = _distributed_node(
+            stack,
+            path,
+            "A",
+            FixedModelProvider(ScriptedLLM([first_model]), _resolved_model()),
+            agent=agent,
+            clock=provider_setup_clock,
+        )
+        b = _distributed_node(
+            stack,
+            path,
+            "B",
+            FixedModelProvider(ScriptedLLM([LLMResponse("", [ToolCall("second", "protected", {})])]), _resolved_model()),
+            agent=agent,
+            clock=provider_setup_clock,
+        )
+        stack.callback(release_model.set)
+        sid = "thread"
+        assert "result" in request(a, 1, "thread/start", {"inputId": sid})
+        tid = request(a, 2, "turn/start", submission(sid))["result"]["turnId"]
+        assert model_entered.wait(15)
+        assert a.kernel.store.lease_status(sid)[2] > 0
+        assert "result" in request(b, 3, "thread/resume", {"threadId": sid})
+        assert b.kernel._has_armed_client_runtime(sid)
+        assert (sid, tid) not in b.run_adapter._turn_connections
+        replay.record("B subscribed and armed its runtime while A held the drive lease")
+
+        release_model.set()
+        approval, _ = _until(a.transport, lambda message: message.get("method") == "approval/request", timeout=15)
+        parked = next(row for row in a.kernel.store.read_state(sid)[1] if row.record.kind == "op_parked")
+        _eventually(lambda: b.run_adapter._notification_positions[sid].seq >= parked.seq)
+        assert a.router.pending_server_request_count() == 1
+        assert b.router.pending_server_request_count() == 0
+
+        # Keep A's UI owner online while only B's regular scan can take the next claim.
+        worker = a.kernel._worker
+        worker.support = replace(worker.support, _local_drive_roots=lambda: ())
+        before = worker.coordinate_pass
+        worker.wake(sid)
+        assert worker.wait_for_coordinate_pass(before, 5)
+        worker.wait_idle(5)
+        publisher = a if replay.choose("follow-up/publisher", ["A", "B"]) == "A" else b
+        publisher.kernel.push(sid, InboxItem("queued", "follow_up", {"content": "after approval"}))
+
+        _eventually(lambda: "queued" in b.kernel.store.read_state(sid)[0].applied_inputs)
+        b.kernel._worker.wait_idle(5)
+        state, rows, _ = b.kernel.store.read_state(sid)
+        applied = next(row for row in rows if row.record == state.applied_inputs["queued"])
+        assert applied.writer_epoch > parked.writer_epoch
+        assert state.active_turn_id == tid
+        assert any(wait["handle"].get("request_id") == approval["id"] for wait in state.waits.values())
+        replay.record("B consumed the follow-up in a newer lease epoch while the original approval was still parked")
+        assert (sid, tid) not in b.run_adapter._turn_connections
+        assert not any(message.get("method") == "approval/request" for message in _drain(b.transport))
+        assert b.router.pending_server_request_count() == 0
+        assert a.router.pending_server_request_count() == 1
+        assert calls == []
+
+        a.run_adapter.close()
+        a.kernel.close()
+        resumed, messages = _request_with_messages(b, b.transport, 4, "thread/resume", {"threadId": sid})
+        assert "result" in resumed
+        reissued, _ = _until(b.transport, lambda message: message.get("method") == "approval/request", messages=messages)
+        assert reissued["id"] == approval["id"]
+        _send(b, b.transport, {"jsonrpc": "2.0", "id": reissued["id"], "result": {"decision": "allow"}})
+        fresh, _ = _until(b.transport, lambda message: message.get("method") == "approval/request", timeout=15)
+        assert fresh["id"] != approval["id"]
+        assert fresh["params"]["turnId"] == tid
+        assert fresh["params"]["toolCallId"] == "second"
+        assert b.router.pending_server_request_count() == 1 and calls == ["ran"]
+        replay.record("After A closed, B explicitly resumed and received a newly parked approval for the same turn")
+
+
 def test_observer_turn_resume_of_remote_owned_queued_turn_only_observes(tmp_path):
     with ExitStack() as stack:
         a = node(
@@ -799,7 +889,7 @@ def test_seeded_scheduled_approval_routes_to_its_local_owner(tmp_path, provider_
         _scheduled_local_approval(tmp_path, provider_setup_clock, replay)
 
 
-def test_seeded_trusted_wake_delivers_approval_to_a_preexisting_subscriber(tmp_path, provider_setup_clock):
+def test_seeded_trusted_wake_delivers_approval_to_a_preexisting_subscriber(tmp_path, provider_setup_clock, monkeypatch):
     count_messages_tokens([{"role": "user", "content": "tokenizer warmup"}], model="test-model")
     calls: list[str] = []
 
@@ -813,6 +903,7 @@ def test_seeded_trusted_wake_delivers_approval_to_a_preexisting_subscriber(tmp_p
     with app_server_replay("presubscribed_wake_approval") as replay, ExitStack() as stack:
         warm = replay.choose("wake/runtime", ["warm-ready", "cold-future"]) == "warm-ready"
         subscription = replay.choose("wake/subscription", ["thread-start", "thread-resume"])
+        delayed_route = replay.choose("wake/route", ["after-publication", "unrestricted"]) == "after-publication"
         provider = FixedModelProvider(
             ScriptedLLM(
                 [
@@ -840,17 +931,32 @@ def test_seeded_trusted_wake_delivers_approval_to_a_preexisting_subscriber(tmp_p
             _eventually(lambda: (sid, prior) not in server.run_adapter._turn_connections)
             assert server.kernel._has_armed_client_runtime(sid)
             _, detach = server.kernel._install_client_observer(
-                lambda _store: None, on_local_turn_bound=lambda _lease, _turn_id: None
+                lambda _store: None, on_local_turn_bound=lambda _lease, _turn_id, _admitted: None
             )
             stack.callback(detach)
         assert server.kernel.store.read_state(sid)[0].active_turn_id is None
         replay.record("authorized local client subscribed before any scheduled turn")
 
+        observer = ChannelTransport(connection_id="observer")
+        server.router.register_transport(observer)
+        _request_with_messages(server, observer, 10, "initialize", {"clientInfo": {"name": "observer"}})
+        _send(server, observer, {"jsonrpc": "2.0", "method": "initialized"})
+        response, _ = _request_with_messages(server, observer, 11, "thread/resume", {"threadId": sid})
+        assert "result" in response
+        worker = server.kernel._worker
+        allow_route = threading.Event()
+        if delayed_route:
+            drain_observations = worker._drain_observations
+            stack.callback(allow_route.set)
+            # Keep accepting commands while the periodic observer publishes the parked record.
+            monkeypatch.setattr(
+                worker, "_drain_observations", lambda store: drain_observations(store) if allow_route.is_set() else None
+            )
+
         available = clock.now_ms() + (0 if warm else 60_000)
         server.kernel.push(sid, InboxItem("later", "user", {"content": "run when due"}, available_ms=available))
         server.wake(sid)
         if not warm:
-            worker = server.kernel._worker
             assert worker.wait_for_coordinate_pass(worker.coordinate_pass, 5)
             assert server.kernel.store.read_state(sid)[0].active_turn_id is None
             clock.release_at(available)
@@ -871,11 +977,32 @@ def test_seeded_trusted_wake_delivers_approval_to_a_preexisting_subscriber(tmp_p
         _eventually(parked_after_publication, timeout=15)
         assert server.run_adapter.public_thread_status(sid)["waitKind"] == "approval"
         replay.record("durable approval parked and its notification page advanced")
-        requests = [message for message in _drain(server.transport) if message.get("method") == "approval/request"]
-        assert requests, "pre-subscribed local client missed the trusted-wake approval request"
-        assert len(requests) == 1 and not calls
-        approval = requests[0]
+        observed = []
+        if delayed_route:
+            assert server.router.pending_server_request_count() == 0
+            _, observed = _until(observer, lambda message: message.get("method") == "approval/requested")
+            allow_route.set()
+            replay.record("allowed recipient routing after the approval record passed the cursor")
+        _, notices = _until(
+            server.transport,
+            lambda message: (
+                message.get("method") == "turn/completed"
+                and message["params"]["turnId"] == tid
+                and message["params"]["status"] == "interrupted"
+            ),
+            timeout=15,
+        )
+        (approval,) = (message for message in notices if message.get("method") == "approval/request")
         assert approval["params"]["turnId"] == tid
+        assert not calls
+        causal_methods = [
+            message["method"]
+            for message in notices
+            if message.get("method") in {"approval/requested", "approval/request", "turn/completed"}
+            or (message.get("method") == "thread/status/changed" and message["params"]["status"] == "approval_wait")
+        ]
+        assert causal_methods == ["approval/requested", "approval/request", "thread/status/changed", "turn/completed"]
+        replay.record("approval recipient received the request and both lifecycle notifications in order")
         _send(server, server.transport, {"jsonrpc": "2.0", "id": approval["id"], "result": {"decision": "allow"}})
         completed, messages = _until(
             server.transport,
@@ -883,7 +1010,20 @@ def test_seeded_trusted_wake_delivers_approval_to_a_preexisting_subscriber(tmp_p
             timeout=15,
         )
         assert completed["params"]["turnId"] == tid and calls == ["ran"]
+        assert [message["params"]["status"] for message in messages if message.get("method") == "turn/completed"] == ["completed"]
         assert all(message.get("method") != "approval/request" for message in messages)
+        _, observed = _until(
+            observer,
+            lambda message: message.get("method") == "turn/completed" and message["params"]["turnId"] == tid,
+            messages=observed,
+        )
+        assert sum(message.get("method") == "approval/requested" for message in observed) == 1
+        assert [message["params"]["status"] for message in observed if message.get("method") == "turn/completed"] == ["completed"]
+        assert not any(
+            message.get("method") == "approval/request"
+            or (message.get("method") == "thread/status/changed" and message["params"]["status"] == "approval_wait")
+            for message in observed
+        )
         replay.record("authorized local approval produced exactly one effect")
 
 

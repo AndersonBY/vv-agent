@@ -186,6 +186,7 @@ class TurnMismatch(ValueError):
 class _ApprovalDelivery(StrEnum):
     BLOCKED = "blocked"
     SENT = "sent"
+    UNROUTED = "unrouted"
 
 
 def _database_now_ms(store) -> int | None:
@@ -206,6 +207,7 @@ class _NotificationPosition:
     delay: float = 0.05
     warning_at: float = 0.0
     replay_approvals: bool = False
+    unrouted_approval_seq: int | None = None
     child_wait_pending: bool = False
     approval_owner_generation: int = 0
 
@@ -1004,6 +1006,7 @@ class _KernelRunAdapter(RunAdapter):
                 )
                 approval_index = next(approval_indices, None)
                 announced_seq = None
+                unrouted_seq = None
                 if approval_index is not None:
                     approval_seq = rows[approval_index].seq
                     progressed = (
@@ -1020,9 +1023,14 @@ class _KernelRunAdapter(RunAdapter):
                         continue
                     if delivery is _ApprovalDelivery.SENT:
                         announced_seq = approval_seq
+                    elif delivery is _ApprovalDelivery.UNROUTED:
+                        unrouted_seq = approval_seq
                     rows = rows[approval_index : next(approval_indices, None)]
                 progressed = (
-                    self._publish_turns(sid, store=store, rows=rows, skip_approval_requested_seq=announced_seq) or progressed
+                    self._publish_turns(
+                        sid, store=store, rows=rows, skip_approval_requested_seq=announced_seq, unrouted_approval_seq=unrouted_seq
+                    )
+                    or progressed
                 )
                 self._reconcile_local_turn(sid, store)
             except Exception as exc:
@@ -1061,6 +1069,18 @@ class _KernelRunAdapter(RunAdapter):
             self.kernel._abandon_handle(active.handle)
         return True
 
+    def _interrupted_turn_notifications(self, sid, turn_id, *, store, runtime, snapshot, approval_request_id=None):
+        status = thread_status(self.kernel, sid, snapshot=snapshot, clock=self.clock, store=store)
+        if approval_request_id is not None:
+            form = status["pendingInteraction"]
+            if status["waitKind"] != "approval" or form is None or form.get("requestId") != approval_request_id:
+                return ()
+        result = project_result(store, sid, turn_id, runtime=runtime, snapshot=snapshot)
+        return (
+            ("thread/status/changed", status),
+            ("turn/completed", {"threadId": sid, "turnId": turn_id, "status": "interrupted", **_result_fields(result)}),
+        )
+
     def _publish_turns(
         self,
         sid,
@@ -1068,6 +1088,7 @@ class _KernelRunAdapter(RunAdapter):
         store,
         rows: tuple[StoredRecord, ...],
         skip_approval_requested_seq: int | None = None,
+        unrouted_approval_seq: int | None = None,
         publish_child_wait: bool = True,
     ):
         """Publish one committed record page exactly once for this node position."""
@@ -1108,24 +1129,17 @@ class _KernelRunAdapter(RunAdapter):
                         or (pending.params or {}).get("turnId") != record.turn_id
                     ):
                         continue
-                status = thread_status(self.kernel, sid, snapshot=snapshot, clock=self.clock, store=store)
                 if pending is not None:
-                    form = status["pendingInteraction"]
-                    if status["waitKind"] != "approval" or form is None or form.get("requestId") != handle["request_id"]:
-                        continue
                     approval_owners[stored.seq] = pending.connection_id
-                result = project_result(store, sid, record.turn_id, runtime=runtime, snapshot=snapshot)
-                notifications.append((stored.seq, "thread/status/changed", status))
-                notifications.append(
-                    (
-                        stored.seq,
-                        "turn/completed",
-                        {
-                            "threadId": sid,
-                            "turnId": record.turn_id,
-                            "status": "interrupted",
-                            **_result_fields(result),
-                        },
+                notifications.extend(
+                    (stored.seq, method, params)
+                    for method, params in self._interrupted_turn_notifications(
+                        sid,
+                        record.turn_id,
+                        store=store,
+                        runtime=runtime,
+                        snapshot=snapshot,
+                        approval_request_id=handle["request_id"] if pending is not None else None,
                     )
                 )
             elif record.kind == "turn_ended":
@@ -1182,6 +1196,9 @@ class _KernelRunAdapter(RunAdapter):
             if self._notification_positions.get(sid) is not position:
                 return False
             position.seq = max(position.seq, rows[-1].seq)
+            if unrouted_approval_seq is not None and not position.implicit_child:
+                # Retain the omitted owner notifications without replaying the record page.
+                position.unrouted_approval_seq = unrouted_approval_seq
             return True
 
         # Joining a subscription cannot change the recipients of an in-flight page.
@@ -1308,11 +1325,12 @@ class _KernelRunAdapter(RunAdapter):
                 owner = candidate
         return owner
 
-    def _prepare_local_turn_connection(self, lease: Lease, turn_id: str) -> _LocalTurnBinding | None:
+    def _prepare_local_turn_connection(self, lease: Lease, turn_id: str, admitted: bool) -> _LocalTurnBinding | None:
         sid = lease.session_id
         key = (sid, turn_id)
         position = self._notification_positions.get(sid)
-        if position is None or lease.tenant_id != self.kernel.tenant_id:
+        # A drive claim can recover a turn whose approval still belongs to a peer.
+        if position is None or lease.tenant_id != self.kernel.tenant_id or (not admitted and key not in self._turn_connections):
             return None
         generation = position.approval_owner_generation
 
@@ -1325,6 +1343,8 @@ class _KernelRunAdapter(RunAdapter):
                     return False
                 current = self._turn_connections.get(key)
                 if current is None or not self._router.is_registered(current):
+                    if not admitted and (current is not None or key not in self._turn_connections):
+                        return False
                     self._turn_connections[key] = connection_id
                 return True
 
@@ -1512,6 +1532,8 @@ class _KernelRunAdapter(RunAdapter):
         if self.kernel._uses_host_approval_provider(sid):
             return None
         state, records, inbox_seq = store.read_state(sid)
+        position = self._notification_positions.get(sid) if replay_approvals else None
+        snapshot = (state, records, inbox_seq)
         events = {
             event.request_id: event
             for event in project_records(records, hydration=self._hydration(sid, store))
@@ -1521,7 +1543,7 @@ class _KernelRunAdapter(RunAdapter):
             (wait.get("turn_id"), wait.get("request_id")): wait
             for wait_sid, _, wait in self.kernel.waits(
                 sid,
-                snapshot=(state, records, inbox_seq),
+                snapshot=snapshot,
                 store=store,
             )
             if wait_sid == sid and wait.get("kind") == "approval"
@@ -1549,6 +1571,8 @@ class _KernelRunAdapter(RunAdapter):
                 self._ensure_turn_connection(sid, turn_id, store=store)
                 owner = self._turn_connections.get((sid, turn_id))
             if owner is None or not self._router.is_registered(owner):
+                if delivery is None:
+                    delivery = _ApprovalDelivery.UNROUTED
                 continue
             if self._router.get_pending_server_request(RequestId(request_id)) is not None:
                 continue
@@ -1566,6 +1590,22 @@ class _KernelRunAdapter(RunAdapter):
             ).to_dict()
             if not replay_approvals and getattr(self, "_state_manager", None) is not None:
                 self._notify_subscribers(sid, "approval/requested", request_params)
+            late_notifications = ()
+            subscription = None
+            if position is not None and position.unrouted_approval_seq == event_seq:
+                late_notifications = self._interrupted_turn_notifications(
+                    sid,
+                    turn_id,
+                    store=store,
+                    runtime=self._store._runtime_view(sid, store=store),
+                    snapshot=snapshot,
+                    approval_request_id=request_id,
+                )
+                if late_notifications:
+                    subscribers = self._state_manager.reserve_notification_batch(
+                        sid, lambda: self._notification_positions.get(sid) is position
+                    )
+                    subscription = subscribers.get(owner) if subscribers is not None else None
             try:
                 self._router.send_server_request(
                     owner,
@@ -1576,6 +1616,12 @@ class _KernelRunAdapter(RunAdapter):
             except ValueError as exc:
                 if not str(exc).startswith("Duplicate server request id:"):
                     raise
+            else:
+                if position is not None and late_notifications:
+                    position.unrouted_approval_seq = None
+                    for method, params in late_notifications:
+                        if subscription is not None and self._state_manager.is_subscribed(sid, owner, subscription=subscription):
+                            self._router.send_notification(owner, method, params)
             delivery = _ApprovalDelivery.SENT
             self.kernel._signal_client_input(sid)
         return delivery
