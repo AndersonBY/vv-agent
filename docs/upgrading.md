@@ -49,6 +49,14 @@ sub-agents. Persisted bootstrap and input requirements cannot supplement that
 declaration. See [runtime factory](host-integration.md#runtime-factory) for the
 exact signature and connection obligations.
 
+During a rolling upgrade, a host with a complete worker inventory can monitor
+the number of unmatched runnable sessions and how long the oldest has waited
+since first observation. Keep each worker's profile intact when reporting the deployment.
+For managed PostgreSQL object storage, preserve the host's trusted root bindings
+across worker replacement. The replacement scans its registered sessions and
+can skip a locked root to claim another. See
+[observing unmatched work](host-integration.md#observing-work-with-no-compatible-worker).
+
 Tenant identity is part of the persisted key. Session, record, inbox, consumer,
 commit, checkpoint, key, content, content-link and tombstone rows carry
 `tenant_id`, with composite tenant/session keys and foreign keys. A

@@ -39,6 +39,13 @@ The `SessionDriver` owns a `LocalWorker`: one coordinator thread scans,
 projects, observes and accepts wake hints, while a single-slot executor opens a
 fresh drive store and runs at most one claimed drive at a time.
 
+The App Server reads a resume snapshot before taking the subscriber lock.
+It compares the durable cursor and notification generation when attaching the
+subscriber and reads a fresh snapshot if publication advanced. Existing
+subscribers can receive a completion while another client reads its snapshot.
+Interactive state reads similarly release the lifecycle lock before hydrating
+messages and shared state.
+
 Runner/RunHandle, Interactive and App Server use the same declared-wait path as
 other W4 workers. A provider acceptance or foreground child wait declared with
 `yield_on_steer=True` can yield to a steer only when every remaining observation
