@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from queue import Empty, Queue
 from threading import Condition, Event, Thread, current_thread
@@ -83,6 +83,7 @@ class WorkerSupport:
     capabilities: tuple[str, ...] = ()
     all_tenants: bool = False
     _named_object_sessions: Callable[[SessionStore], tuple[str, ...]] | None = None
+    _local_drive_roots: Callable[[], tuple[str, ...]] | None = None
 
     def __post_init__(self) -> None:
         if type(self.level) is not int or self.level < 1:
@@ -477,19 +478,26 @@ class LocalWorker:
                         dispatch_claimed(sid, lease)
                         break
                 return error
-            _tick(
-                store,
-                dispatch_claimed=dispatch_claimed,
-                project=project,
-                project_claimed=project_claimed,
-                page_size=support.page_size,
-                failure_backoff_ms=support.failure_backoff_ms,
-                claim_owner=self._owner,
-                claim_ttl_ms=support.lease_ttl_ms,
-                work_kinds=tuple(kinds),
-                projection_consumers=support.projection_consumers,
-                stop_after_claimed_drive=True,
-            )
+            roots = support._local_drive_roots
+            scope = nullcontext()
+            if roots is not None and "drive" in kinds:
+                scope_claims = getattr(store, "_local_drive_claim_scope", None)
+                if callable(scope_claims):
+                    scope = scope_claims(roots())
+            with scope:
+                _tick(
+                    store,
+                    dispatch_claimed=dispatch_claimed,
+                    project=project,
+                    project_claimed=project_claimed,
+                    page_size=support.page_size,
+                    failure_backoff_ms=support.failure_backoff_ms,
+                    claim_owner=self._owner,
+                    claim_ttl_ms=support.lease_ttl_ms,
+                    work_kinds=tuple(kinds),
+                    projection_consumers=support.projection_consumers,
+                    stop_after_claimed_drive=True,
+                )
         except Exception as exc:
             error = self._combine_errors(error, exc)
         return error
