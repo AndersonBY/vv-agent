@@ -314,9 +314,12 @@ The query uses only routing and scheduling metadata from the tenant's shared SQL
 drive queue. Future work, work under an unexpired lease and deferred work are
 excluded. A transient row lock or a busy compatible worker does not change
 profile compatibility. The warning and callback carry only aggregate values.
-This observation neither verifies a claim nor changes execution state. Only
-install it for shared-queue profiles in scope. In a managed named-object-only
-deployment, the shared queue is insufficient to establish per-session coverage.
+This observation neither verifies a claim nor changes execution state. Install
+it for shared-queue profiles in scope. On a PostgreSQL primary provisioned for
+managed object storage, the observer publishes `(None, None)`, including over a
+separate tenant connection without an object binding. These workers scan named
+sessions from their local runtime registrations and discovered children. A
+tenant-wide list of worker profiles lacks that per-session coverage.
 
 ### Readiness and failure backoff
 

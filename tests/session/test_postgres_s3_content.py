@@ -78,6 +78,7 @@ from vv_agent.session.records import InboxItem, digest
 from vv_agent.session.s3_content import CiphertextTemporarilyUnavailable, S3ProcessTransport
 from vv_agent.session.sqlite import SQLiteContentStore, SQLiteStore
 from vv_agent.session.surfaces import SessionDriver
+from vv_agent.session.worker import LocalWorker, UnmatchedWorkObserver, WorkerSupport, WorkerSupports
 from vv_agent.tools.function import function_tool
 from vv_agent.types import LLMResponse, ToolCall
 
@@ -551,6 +552,41 @@ def test_postgres_s3_activation_rejects_provider_snapshot_with_current_signed_he
 def _pending_publication(path):
     with closing(sqlite3.connect(path)) as authority:
         return authority.execute("SELECT pending FROM restore_generation").fetchone()[0]
+
+
+@pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
+def test_unmatched_work_observer_reports_unknown_for_named_postgres_object_queue(object_primary):
+    _, dsn, _, provider, objects, _, _, _ = object_primary
+    signer = Ed25519LedgerSigner("named-work-observer", Ed25519PrivateKey.generate())
+
+    def sample(open_store):
+        samples = []
+        observer = UnmatchedWorkObserver(
+            lambda: (1, (WorkerSupports(),)),
+            lambda count, age: samples.append((count, age)),
+            interval_seconds=1,
+            alert_after_seconds=10,
+        )
+        LocalWorker(WorkerSupport(open_store=open_store, observe=observer))._scan()
+        return samples
+
+    with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
+        store.configure_input_admission(signer)
+        with closing(SessionDriver(store=store)) as driver:
+            driver.create("root", "/fixture")
+            driver.push("root", InboxItem("start", "user", {"content": "pending work"}))
+            assert store.is_runnable("root")
+            scoped = driver.store
+            assert isinstance(scoped, _ContentSessionStoreAdapter)
+            assert driver._named_postgres_sessions(scoped) == ()
+
+            assert sample(scoped.drive_store_factory()) == [(None, None)]
+            with PostgresStore.tenant_standalone(dsn, tenant_id=TENANT) as reader:
+                reader.configure_input_admission(signer)
+                assert sample(reader.drive_store_factory()) == [(None, None)]
+
+            pending = store.read_input("root", "start")
+            assert pending is not None and pending.consumed_seq is None
 
 
 @pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)

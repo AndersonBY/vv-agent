@@ -20,7 +20,7 @@ from vv_agent.kernel._content_sql import _CONTENT_COLUMNS, CoreSQLContentStore
 from vv_agent.kernel._content_store import ContentCipher
 from vv_agent.kernel._reducer import Fold
 from vv_agent.kernel._sql import SQLSessionTx, SQLStore, _TenantSQLStore
-from vv_agent.kernel._store import Conflict, Lease, SessionStore
+from vv_agent.kernel._store import Conflict, Lease, SessionStore, WorkerSupports
 
 if TYPE_CHECKING:
     from psycopg import Connection
@@ -713,6 +713,11 @@ class PostgresStore(SQLStore):
 
     def _runnable_lock_clause(self) -> str:
         return " FOR NO KEY UPDATE OF s SKIP LOCKED" if self.runtime_mode == "worker" else ""
+
+    def _unmatched_runnable(self, profiles: tuple[WorkerSupports, ...]) -> list[tuple[Any, ...]]:
+        if self._object_content_pinned:
+            raise ContentUnavailable("PostgreSQL object work requires per-session worker coverage")
+        return super()._unmatched_runnable(profiles)
 
     def _require_claim_capable(self, *, direct: bool = False) -> None:
         # A tenant login may drive a named session within its credential scope.
