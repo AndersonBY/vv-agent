@@ -304,15 +304,17 @@ that the worker is currently online. Use separate availability monitoring for
 that condition.
 
 On a PostgreSQL primary provisioned for managed object storage, supply
-`(deployment_generation, {root_session_id: (profile, ...)})` for the named roots
-whose bindings the host tracks. For each included root, supply the complete
-nonempty set of profiles for workers registered to scan that root. Update the
-mapping when those bindings change. A flat tenant inventory, empty mapping, or
-reference to a missing, non-live or child session produces an unknown sample.
-The named aggregate covers those roots only. Use it to interpret root routing
-health. Descendants retain their separate scheduling scope. Registration and
-child discovery stay with the workers. A separate tenant observer can query
-the root aggregate without opening the object store.
+`(deployment_generation, {session_id: (profile, ...)})` for the named sessions
+whose bindings the host tracks. For each included session, supply the complete
+nonempty set of profiles for workers known to scan that session. For a native
+child, list it explicitly with its own profiles and include its bound root in
+the same scope. The observer verifies its original signed parent admission back
+to that root. A root-only mapping measures root coverage. Update the mapping
+when bindings change. A flat tenant inventory, empty mapping, missing session,
+or unavailable signed admission evidence produces an unknown sample.
+Registration and child discovery stay with the workers. A separate authenticated
+tenant observer with the ledger verifier can sample without opening the object
+store.
 
 The local coordinator rotates the named scan after its last successful claim.
 It skips a row locked by an unrelated transaction when the tenant publication

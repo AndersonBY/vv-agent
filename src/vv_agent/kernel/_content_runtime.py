@@ -63,7 +63,6 @@ from ._postgres import CorePostgresContentStore, PostgresStore, _ObjectPublicati
 from ._records import Record, SessionSpec
 from ._sql import SQLSessionTx, _TenantSQLStore
 from ._sqlite import CoreSQLiteContentStore, SQLiteStore
-from ._state import _child_admission_plan_id
 from ._store import (
     CommitReceipt,
     ConsumerBatch,
@@ -1356,19 +1355,7 @@ class _ContentSessionStoreAdapter:
         if not isinstance(objects, _PostgresObjectContent) or not objects.supports_child_turns:
             root._require_object_root_session(sid)
             return
-        seen: set[str] = set()
-        while sid not in seen:
-            seen.add(sid)
-            created = root.read(sid, limit=1).records[0].record
-            parent_id = created._payload["parent_session_id"]
-            if parent_id is None:
-                return
-            parent_state, _, _ = root.read_state(parent_id)
-            plan_id = _child_admission_plan_id(parent_state, sid, created._payload["parent_operation_id"])
-            if plan_id is None or created.feature_level > 2:
-                raise ContentUnavailable("PostgreSQL object child requires its exact signed parent admission")
-            sid = parent_id
-        raise ContentUnavailable("PostgreSQL object child ancestry contains a cycle")
+        root._verified_object_execution_root(sid)
 
     def _claim_object_root(self, sid: str, *, owner: str, ttl_ms: int) -> Lease | None:
         if not _supports_postgres_root_turns(self):
