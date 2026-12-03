@@ -9,10 +9,11 @@ from test_app_server_review_regressions import record_output
 
 from vv_agent import Agent, RunConfig, ScriptedModelProvider, function_tool
 from vv_agent.app_server import DefaultAppServerHost, RequestId
+from vv_agent.app_server.thread_state import ThreadStateManager
 from vv_agent.types import LLMResponse, ToolCall
 
 
-@pytest.mark.parametrize("access", ["denied", "revoked", "allowed"])
+@pytest.mark.parametrize("access", ["denied", "revoked", "allowed", "unsubscribed"])
 def test_implicit_child_approval_requires_host_read_access(tmp_path, monkeypatch, access):
     child_model_entered, release_model = Event(), Event()
     sid, connection = "thread", "owner"
@@ -60,10 +61,17 @@ def test_implicit_child_approval_requires_host_read_access(tmp_path, monkeypatch
         read_request = (connection, {"threadId": child_sid})
         assert server.state_manager.is_subscribed(sid, connection)
 
-        if access == "revoked":
+        if access in {"revoked", "unsubscribed"}:
             eventually(lambda: server.state_manager.is_subscribed(child_sid, connection))
             assert (*read_request, True) in child_reads
+        if access == "revoked":
             host.child_read_allowed = False
+        if access == "unsubscribed":
+            response = request(server, "unsubscribe", "thread/unsubscribe", {"threadId": sid})
+            assert response["result"] == {"threadId": sid, "subscribed": False}
+            assert not server.state_manager.is_subscribed(sid, connection)
+            assert not server.state_manager.is_subscribed(child_sid, connection)
+            assert server.router.is_registered(connection)
         release_model.set()
 
         def approval_parks():
@@ -102,6 +110,30 @@ def test_implicit_child_approval_requires_host_read_access(tmp_path, monkeypatch
             assert delivery[1]["id"] == request_id
             assert delivery[1]["params"]["arguments"] == {"value": "synthetic-child-value"}
             assert pending is not None and pending.connection_id == connection
-        else:
+        elif access in {"denied", "revoked"}:
             assert delivery == [] and pending is None
             assert (*read_request, False) in child_reads
+        else:
+            assert delivery == [] and pending is None
+            status = request(server, "status", "thread/status", {"threadId": sid})["result"]
+            assert status["pendingInteraction"] == {
+                "kind": "approval",
+                "sessionId": child_sid,
+                "turnId": parked.record.turn_id,
+                "requestId": request_id,
+            }
+
+
+def test_parent_unsubscribe_preserves_independent_child_subscriptions():
+    state = ThreadStateManager()
+    state.subscribe("root", "owner")
+    for child_id, parent_id in (("child", "root"), ("grandchild", "child"), ("explicit", "root")):
+        assert state.subscribe_at_snapshot(child_id, "owner", 0, lambda: True, implicit_parent=parent_id)
+    state.subscribe("child", "observer")
+    assert state.subscribe_at_snapshot("explicit", "owner", 0, lambda: True)
+
+    assert state.unsubscribe("root", "owner") == {"root", "child", "grandchild"}
+    assert state.subscribers("child") == {"observer"}
+    assert state.subscribers("explicit") == {"owner"}
+    assert not state.is_subscribed("grandchild", "owner")
+    assert not state.subscribe_at_snapshot("late", "owner", 0, lambda: True, implicit_parent="root")

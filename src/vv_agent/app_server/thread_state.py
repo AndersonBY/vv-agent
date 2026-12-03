@@ -27,6 +27,7 @@ class ThreadState:
 class ThreadStateManager:
     def __init__(self) -> None:
         self._states: dict[str, ThreadState] = {}
+        self._implicit_parents: dict[str, dict[str, str]] = {}
         self._lock = RLock()
 
     def load(self, thread_id: str) -> ThreadState:
@@ -40,6 +41,11 @@ class ThreadStateManager:
     def subscribe(self, thread_id: str, connection_id: str) -> None:
         with self._lock:
             self.load(thread_id).subscribers.setdefault(connection_id, object())
+            parents = self._implicit_parents.get(connection_id)
+            if parents is not None:
+                parents.pop(thread_id, None)
+                if not parents:
+                    self._implicit_parents.pop(connection_id)
 
     def notification_generation(self, thread_id: str) -> int:
         with self._lock:
@@ -51,12 +57,22 @@ class ThreadStateManager:
         connection_id: str,
         generation: int,
         attach_cursor: Callable[[], bool],
+        *,
+        implicit_parent: str | None = None,
     ) -> bool:
         with self._lock:
             state = self.load(thread_id)
-            if generation != state.listener_generation or not attach_cursor():
+            if generation != state.listener_generation or (
+                implicit_parent is not None and not self.is_subscribed(implicit_parent, connection_id)
+            ):
                 return False
-            state.subscribers.setdefault(connection_id, object())
+            if not attach_cursor():
+                return False
+            if implicit_parent is None:
+                self.subscribe(thread_id, connection_id)
+            elif connection_id not in state.subscribers:
+                state.subscribers[connection_id] = object()
+                self._implicit_parents.setdefault(connection_id, {})[thread_id] = implicit_parent
             return True
 
     def reserve_notification_batch(self, thread_id: str, advance_cursor: Callable[[], bool]) -> dict[str, object] | None:
@@ -67,14 +83,26 @@ class ThreadStateManager:
             state.listener_generation += 1
             return state.subscribers.copy()
 
-    def unsubscribe(self, thread_id: str, connection_id: str) -> None:
+    def unsubscribe(self, thread_id: str, connection_id: str) -> set[str]:
         with self._lock:
-            state = self.load(thread_id)
-            if state.subscribers.pop(connection_id, None) is not None:
-                state.listener_generation += 1
+            parents = self._implicit_parents.get(connection_id, {})
+            removed = set()
+            pending = [thread_id]
+            while pending:
+                sid = pending.pop()
+                state = self.load(sid)
+                if state.subscribers.pop(connection_id, None) is not None:
+                    state.listener_generation += 1
+                    removed.add(sid)
+                    parents.pop(sid, None)
+                    pending.extend(child for child, parent in parents.items() if parent == sid)
+            if not parents:
+                self._implicit_parents.pop(connection_id, None)
+            return removed
 
     def unsubscribe_connection(self, connection_id: str) -> None:
         with self._lock:
+            self._implicit_parents.pop(connection_id, None)
             for state in self._states.values():
                 state.subscribers.pop(connection_id, None)
 

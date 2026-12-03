@@ -857,7 +857,7 @@ class _KernelRunAdapter(RunAdapter):
                 for child_id, _, wait in self.kernel.waits(thread_id, snapshot=(state, records, 0)):
                     if child_id != thread_id and wait.get("kind") == "approval":
                         self._ensure_child_observation(
-                            child_id, self.kernel.store, owner=connection_id, expected_turn=wait["turn_id"]
+                            child_id, self.kernel.store, parent_id=thread_id, owner=connection_id, expected_turn=wait["turn_id"]
                         )
         # Observe durable state without a local runtime, but leave worker scans
         # to the admission/recovery path when there is runnable turn work.
@@ -876,14 +876,17 @@ class _KernelRunAdapter(RunAdapter):
         return self._state_manager.discard_unsubscribed_cursor(thread_id, discard)
 
     def unsubscribe(self, thread_id, connection_id):
-        self._state_manager.unsubscribe(thread_id, connection_id)
+        unsubscribed = self._state_manager.unsubscribe(thread_id, connection_id) | {thread_id}
         released = []
         for key, owner in tuple(self._turn_connections.items()):
-            if key[0] == thread_id and owner == connection_id:
+            if key[0] in unsubscribed and owner == connection_id and not self._state_manager.is_subscribed(key[0], connection_id):
                 self._release_turn_connection(key)
                 released.append(key)
         for owned_thread, turn_id in released:
             self._router.cancel_matching_server_requests(thread_id=owned_thread, turn_id=turn_id)
+        for child_id in unsubscribed - {thread_id}:
+            if self._discard_unsubscribed_cursor(child_id):
+                self._clear_turn_connections(child_id)
         if self._discard_unsubscribed_cursor(thread_id):
             state, _, _ = self.kernel.store.read_state(thread_id)
             self._settle_turn_connections(thread_id, state, self.kernel.store)
@@ -928,7 +931,7 @@ class _KernelRunAdapter(RunAdapter):
             self._recover_scheduled_host_wake(store, sid)
         for parent_id in tuple(self._notification_positions):
             for child_id in self.kernel._discover_child_runtimes(store, parent_id):
-                self._ensure_child_observation(child_id, store)
+                self._ensure_child_observation(child_id, store, parent_id=parent_id)
         self._observe(store)
         active_threads = {
             active.thread_id
@@ -1361,7 +1364,7 @@ class _KernelRunAdapter(RunAdapter):
                     if not admitted and (current is not None or route_key not in self._turn_connections):
                         return False
                     if child_wait is not None:
-                        return self._open_implicit_child(*route_key, connection_id, 0)
+                        return self._open_implicit_child(*route_key, connection_id, 0, parent_id=sid)
                     self._turn_connections[route_key] = connection_id
                 return True
 
@@ -1437,10 +1440,13 @@ class _KernelRunAdapter(RunAdapter):
 
     def _ensure_turn_connection(self, thread_id: str, turn_id: str, *, store=None) -> None:
         key = (thread_id, turn_id)
-        if key in self._turn_connections:
-            return
+        if key not in self._turn_connections:
+            owner = self._inherited_turn_owner(thread_id, turn_id, store or self.kernel.store)
+            if owner is not None:
+                self._turn_connections[key] = owner
+
+    def _inherited_turn_owner(self, thread_id: str, turn_id: str, store) -> str | None:
         owner = None
-        store = store or self.kernel.store
         current = thread_id
         seen: set[str] = set()
         while owner is None and current not in seen:
@@ -1463,13 +1469,14 @@ class _KernelRunAdapter(RunAdapter):
                 and isinstance(operation, str)
                 and not self._can_inherit_child_route(store, parent, operation, current)
             ):
-                return
+                return None
             position = self._notification_positions.get(thread_id) if current == thread_id else None
             if parent and position is not None and not position.implicit_child:
-                return
+                return None
             current = parent if isinstance(parent, str) and parent else ""
         if owner is not None and (current == thread_id or self._can_read_child(owner, thread_id)):
-            self._turn_connections[key] = owner
+            return owner
+        return None
 
     def _can_inherit_child_route(self, store, parent_id: str, operation: str, child_id: str) -> bool:
         state, records, _ = store.read_state(parent_id)
@@ -1493,7 +1500,9 @@ class _KernelRunAdapter(RunAdapter):
         except Exception:
             return False
 
-    def _open_implicit_child(self, child_id: str, turn_id: str, owner: str, seq: int, *, reopening: bool = False) -> bool:
+    def _open_implicit_child(
+        self, child_id: str, turn_id: str, owner: str, seq: int, *, parent_id: str, reopening: bool = False
+    ) -> bool:
         generation = self._state_manager.notification_generation(child_id)
         if generation and not reopening:
             return False
@@ -1505,10 +1514,10 @@ class _KernelRunAdapter(RunAdapter):
             self._notification_positions[child_id] = _NotificationPosition(seq, implicit_child=True)
             return True
 
-        return self._state_manager.subscribe_at_snapshot(child_id, owner, generation, attach)
+        return self._state_manager.subscribe_at_snapshot(child_id, owner, generation, attach, implicit_parent=parent_id)
 
     def _ensure_child_observation(
-        self, child_id: str, store, *, owner: str | None = None, expected_turn: str | None = None
+        self, child_id: str, store, *, parent_id: str, owner: str | None = None, expected_turn: str | None = None
     ) -> None:
         if child_id in self._notification_positions:
             return
@@ -1521,11 +1530,15 @@ class _KernelRunAdapter(RunAdapter):
         if turn_id is None or (expected_turn is not None and state.active_turn_id != expected_turn):
             return
         if owner is None:
-            self._ensure_turn_connection(child_id, turn_id, store=store)
-            owner = self._turn_connections.get((child_id, turn_id))
+            route_key = (child_id, turn_id)
+            owner = (
+                self._turn_connections[route_key]
+                if route_key in self._turn_connections
+                else self._inherited_turn_owner(child_id, turn_id, store)
+            )
         if owner is None or not self._router.is_registered(owner) or not self._can_read_child(owner, child_id):
             return
-        self._open_implicit_child(child_id, turn_id, owner, position, reopening=expected_turn is not None)
+        self._open_implicit_child(child_id, turn_id, owner, position, parent_id=parent_id, reopening=expected_turn is not None)
 
     def _settle_turn_connections(self, thread_id: str, state, store) -> None:
         active = state.active_turn_id
@@ -1701,7 +1714,11 @@ class _KernelRunAdapter(RunAdapter):
                     snapshot=snapshot,
                     approval_request_id=request_id,
                 )
-            if is_child and not self._can_read_child(owner, sid):
+            if is_child and (
+                not self._can_read_child(owner, sid)
+                or not self._state_manager.is_subscribed(sid, owner)
+                or self._turn_connections.get((sid, turn_id)) != owner
+            ):
                 continue
             try:
                 self._router.send_server_request(
