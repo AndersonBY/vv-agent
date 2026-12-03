@@ -10,7 +10,7 @@ from functools import partial
 from hashlib import sha256
 from multiprocessing import get_context
 from queue import Empty
-from threading import Event
+from threading import Event, Lock
 from time import monotonic_ns
 from unittest.mock import Mock
 from uuid import uuid4
@@ -702,10 +702,12 @@ def test_postgres_s3_named_scan_rotates_after_tenant_publication_busy(object_pri
     agent = Agent("fixture", "Answer.", model="m")
     model = ScriptedModelProvider.new("scripted", "m", [LLMResponse("a1"), LLMResponse("b"), LLMResponse("a2")])
     config = RunConfig(model_provider=model)
+    # Independent process-local slots make the stores contend at the PostgreSQL publication fence.
+    publisher_objects = replace(objects, _publication_lock=Lock())
 
     with (
         PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store,
-        PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as publisher,
+        PostgresStore.s3_tenant_standalone(dsn, objects=publisher_objects, key_provider=provider) as publisher,
     ):
         store.configure_input_admission(signer)
         publisher.configure_input_admission(signer)
