@@ -222,7 +222,7 @@ def test_external_scope_is_explicit_and_not_guessed_from_prose(repository):
     assert check_repository(repository) == []
 
 
-@pytest.mark.parametrize("adapter", ["session/app_server.py", "runner.py"])
+@pytest.mark.parametrize("adapter", ["runner.py", "interactive.py", "cli.py", "app_server/processor.py", "session/app_server.py"])
 def test_client_adapter_keeps_worker_and_content_publication_in_driver(adapter):
     path = SCRIPT.parents[1] / "src" / "vv_agent" / adapter
     tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -233,7 +233,6 @@ def test_client_adapter_keeps_worker_and_content_publication_in_driver(adapter):
         "_observer_cursors",
         "_errors",
         "_input_admission_writer",
-        "_push_in_transaction",
     }
     content_internals = {
         "vv_agent.kernel._content_publication",
@@ -241,7 +240,10 @@ def test_client_adapter_keeps_worker_and_content_publication_in_driver(adapter):
     }
 
     for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Attribute) and node.value.attr == "kernel":
-            assert node.attr not in driver_internals
+        if isinstance(node, ast.Attribute):
+            assert node.attr not in {"claim_runnable", "_drive_worker_session", "_push_in_transaction"}, (adapter, node.lineno)
+            match node.value:
+                case ast.Attribute(attr=name) | ast.Name(id=name) if name in {"driver", "_driver", "kernel", "_kernel"}:
+                    assert node.attr not in driver_internals, (adapter, node.lineno)
         if isinstance(node, ast.ImportFrom):
             assert node.module not in content_internals
