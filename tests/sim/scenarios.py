@@ -21,7 +21,7 @@ from vv_agent.kernel._requirements import (
     definition_requirements,
 )
 from vv_agent.kernel._sql import LedgerIntegrityError
-from vv_agent.kernel._store import Conflict, LeaseLost
+from vv_agent.kernel._store import Conflict, LeaseLost, WorkerSupports
 from vv_agent.kernel._tool_values import ToolExecutionResult
 
 if TYPE_CHECKING:
@@ -868,6 +868,9 @@ def worker_compatibility(w):
         "I11",
         "unmatched input no longer has host-visible runnable evidence",
     )
+    profiles = tuple(WorkerSupports("S1", level, handlers, capabilities) for _, level, handlers, capabilities, _ in mismatched)
+    observed = creator._unmatched_runnable((*profiles, exact.worker_supports))
+    require({row[0] for row in observed} == {unmatched_id}, "I11", "host did not isolate the incompatible runnable work")
 
     route_capability = "deployment:worker-cross-tenant"
     cross_requirements = SessionRequirements.normalized(
