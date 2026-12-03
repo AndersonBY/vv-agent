@@ -799,7 +799,7 @@ def test_seeded_scheduled_approval_routes_to_its_local_owner(tmp_path, provider_
         _scheduled_local_approval(tmp_path, provider_setup_clock, replay)
 
 
-def test_seeded_trusted_wake_delivers_approval_to_a_preexisting_subscriber(tmp_path, provider_setup_clock):
+def test_seeded_trusted_wake_delivers_approval_to_a_preexisting_subscriber(tmp_path, provider_setup_clock, monkeypatch):
     count_messages_tokens([{"role": "user", "content": "tokenizer warmup"}], model="test-model")
     calls: list[str] = []
 
@@ -813,6 +813,7 @@ def test_seeded_trusted_wake_delivers_approval_to_a_preexisting_subscriber(tmp_p
     with app_server_replay("presubscribed_wake_approval") as replay, ExitStack() as stack:
         warm = replay.choose("wake/runtime", ["warm-ready", "cold-future"]) == "warm-ready"
         subscription = replay.choose("wake/subscription", ["thread-start", "thread-resume"])
+        delayed_route = replay.choose("wake/route", ["after-publication", "unrestricted"]) == "after-publication"
         provider = FixedModelProvider(
             ScriptedLLM(
                 [
@@ -846,11 +847,26 @@ def test_seeded_trusted_wake_delivers_approval_to_a_preexisting_subscriber(tmp_p
         assert server.kernel.store.read_state(sid)[0].active_turn_id is None
         replay.record("authorized local client subscribed before any scheduled turn")
 
+        observer = ChannelTransport(connection_id="observer")
+        server.router.register_transport(observer)
+        _request_with_messages(server, observer, 10, "initialize", {"clientInfo": {"name": "observer"}})
+        _send(server, observer, {"jsonrpc": "2.0", "method": "initialized"})
+        response, _ = _request_with_messages(server, observer, 11, "thread/resume", {"threadId": sid})
+        assert "result" in response
+        worker = server.kernel._worker
+        allow_route = threading.Event()
+        if delayed_route:
+            drain_observations = worker._drain_observations
+            stack.callback(allow_route.set)
+            # Keep accepting commands while the periodic observer publishes the parked record.
+            monkeypatch.setattr(
+                worker, "_drain_observations", lambda store: drain_observations(store) if allow_route.is_set() else None
+            )
+
         available = clock.now_ms() + (0 if warm else 60_000)
         server.kernel.push(sid, InboxItem("later", "user", {"content": "run when due"}, available_ms=available))
         server.wake(sid)
         if not warm:
-            worker = server.kernel._worker
             assert worker.wait_for_coordinate_pass(worker.coordinate_pass, 5)
             assert server.kernel.store.read_state(sid)[0].active_turn_id is None
             clock.release_at(available)
@@ -871,11 +887,32 @@ def test_seeded_trusted_wake_delivers_approval_to_a_preexisting_subscriber(tmp_p
         _eventually(parked_after_publication, timeout=15)
         assert server.run_adapter.public_thread_status(sid)["waitKind"] == "approval"
         replay.record("durable approval parked and its notification page advanced")
-        requests = [message for message in _drain(server.transport) if message.get("method") == "approval/request"]
-        assert requests, "pre-subscribed local client missed the trusted-wake approval request"
-        assert len(requests) == 1 and not calls
-        approval = requests[0]
+        observed = []
+        if delayed_route:
+            assert server.router.pending_server_request_count() == 0
+            _, observed = _until(observer, lambda message: message.get("method") == "approval/requested")
+            allow_route.set()
+            replay.record("allowed recipient routing after the approval record passed the cursor")
+        _, notices = _until(
+            server.transport,
+            lambda message: (
+                message.get("method") == "turn/completed"
+                and message["params"]["turnId"] == tid
+                and message["params"]["status"] == "interrupted"
+            ),
+            timeout=15,
+        )
+        (approval,) = (message for message in notices if message.get("method") == "approval/request")
         assert approval["params"]["turnId"] == tid
+        assert not calls
+        causal_methods = [
+            message["method"]
+            for message in notices
+            if message.get("method") in {"approval/requested", "approval/request", "turn/completed"}
+            or (message.get("method") == "thread/status/changed" and message["params"]["status"] == "approval_wait")
+        ]
+        assert causal_methods == ["approval/requested", "approval/request", "thread/status/changed", "turn/completed"]
+        replay.record("approval recipient received the request and both lifecycle notifications in order")
         _send(server, server.transport, {"jsonrpc": "2.0", "id": approval["id"], "result": {"decision": "allow"}})
         completed, messages = _until(
             server.transport,
@@ -883,7 +920,20 @@ def test_seeded_trusted_wake_delivers_approval_to_a_preexisting_subscriber(tmp_p
             timeout=15,
         )
         assert completed["params"]["turnId"] == tid and calls == ["ran"]
+        assert [message["params"]["status"] for message in messages if message.get("method") == "turn/completed"] == ["completed"]
         assert all(message.get("method") != "approval/request" for message in messages)
+        _, observed = _until(
+            observer,
+            lambda message: message.get("method") == "turn/completed" and message["params"]["turnId"] == tid,
+            messages=observed,
+        )
+        assert sum(message.get("method") == "approval/requested" for message in observed) == 1
+        assert [message["params"]["status"] for message in observed if message.get("method") == "turn/completed"] == ["completed"]
+        assert not any(
+            message.get("method") == "approval/request"
+            or (message.get("method") == "thread/status/changed" and message["params"]["status"] == "approval_wait")
+            for message in observed
+        )
         replay.record("authorized local approval produced exactly one effect")
 
 
