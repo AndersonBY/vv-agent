@@ -205,7 +205,7 @@ def test_turn_start_and_completion_emit_thread_status_changes() -> None:
     assert "hello" in [message.get("content") for message in hydrated["request"]["messages"]]
 
 
-def test_turn_steer_injects_context_into_active_turn_next_cycle() -> None:
+def test_turn_steer_injects_context_into_active_turn_next_cycle(monkeypatch) -> None:
     first_step_ready = threading.Event()
     first_step_can_finish = threading.Event()
     seen_user_messages: list[list[str]] = []
@@ -248,22 +248,48 @@ def test_turn_steer_injects_context_into_active_turn_next_cycle() -> None:
     )
     assert first_step_ready.wait(timeout=TURN_TIMEOUT)
 
-    _send(
-        transport,
-        server,
-        {
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "turn/steer",
-            "params": {
-                "inputId": "steer_1",
-                "threadId": "thread_1",
-                "expectedTurnId": _active_turn_id(server),
-                "input": [{"type": "text", "text": "queued from app server"}],
-            },
-        },
-    )
-    first_step_can_finish.set()
+    reply_ids: list[int] = []
+    wakes: list[tuple[str, int | None, list[int]]] = []
+    write_outbound = transport.write_outbound
+    wake = server.run_adapter.wake
+
+    def write(payload: dict[str, Any]) -> None:
+        write_outbound(payload)
+        if payload.get("id") in {3, 4, 5}:
+            reply_ids.append(payload["id"])
+
+    def observe_wake(thread_id: str) -> None:
+        # A separate SQL connection cannot see an uncommitted inbox item.
+        with server.kernel._open_default_drive_store() as reader:
+            stored = reader.read_input(thread_id, "steer_1")
+        wakes.append((thread_id, stored.input_seq if stored else None, list(reply_ids)))
+        wake(thread_id)
+
+    monkeypatch.setattr(transport, "write_outbound", write)
+    monkeypatch.setattr(server.run_adapter, "wake", observe_wake)
+    params = {
+        "inputId": "steer_1",
+        "threadId": "thread_1",
+        "expectedTurnId": _active_turn_id(server),
+        "input": [{"type": "text", "text": "queued from app server"}],
+    }
+    envelope = {"jsonrpc": "2.0", "method": "turn/steer"}
+    try:
+        _send(transport, server, envelope | {"id": 3, "params": params | {"expectedTurnId": "wrong"}})
+        assert _receive_response(transport, 3)["error"] == {"code": -32025, "message": "turn_mismatch"}
+        assert server.kernel.store.read_input("thread_1", "steer_1") is None
+        assert wakes == []
+
+        _send(transport, server, envelope | {"id": 4, "params": params})
+        accepted = cast(dict[str, object], _receive_response(transport, 4)["result"])
+        assert accepted["accepted"] and not accepted["replayed"]
+        assert wakes == [("thread_1", accepted["inputSeq"], [3, 4])]
+
+        _send(transport, server, envelope | {"id": 5, "params": params})
+        assert _receive_response(transport, 5)["result"] == accepted | {"replayed": True}
+        assert wakes == [("thread_1", accepted["inputSeq"], [3, 4])]
+    finally:
+        first_step_can_finish.set()
     _drain_until_turn_completed(transport)
 
     assert seen_user_messages == [

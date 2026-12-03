@@ -1067,6 +1067,10 @@ class MessageProcessor:
         self._router.send_response(connection_id, request.id, payload)
         if kind == "follow_up":
             self._run_adapter.recover(connection_id, params["threadId"])
+        elif not payload["replayed"]:
+            # The response reflects the commit even if this wake hint is lost.
+            with suppress(RuntimeError):
+                self._run_adapter.wake(params["threadId"])
 
     def _handle_turn_interrupt(
         self,

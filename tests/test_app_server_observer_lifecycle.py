@@ -468,9 +468,24 @@ def test_observer_resume_never_claims_live_approval_request_owner(tmp_path):
         )
         assert resume["result"]["status"] == "interrupted"
         observer_messages.extend(resumed_messages)
-        b.run_adapter.wake("thread")
+        reply, steer_messages = _request_with_messages(
+            b,
+            b.transport,
+            "steer-active",
+            "turn/steer",
+            {
+                "threadId": "thread",
+                "inputId": "observer-steer",
+                "expectedTurnId": tid,
+                "input": [{"type": "text", "text": "context from the observer"}],
+            },
+        )
+        assert reply["result"]["accepted"]
+        observer_messages.extend(steer_messages)
         b.kernel._worker.wait_idle()
         observer_messages.extend(_drain(b.transport, timeout=0.2))
+        assert b.kernel.store.read_input("thread", "observer-steer") is not None
+        assert b.kernel._worker._drive_thread_ident is None
         assert not any(message.get("method") == "approval/request" for message in observer_messages)
         assert ("thread", tid) not in b.run_adapter._turn_connections
         assert b.router.pending_server_request_count() == 0
