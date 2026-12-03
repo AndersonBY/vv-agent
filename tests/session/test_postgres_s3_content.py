@@ -53,6 +53,7 @@ from vv_agent.kernel._requirements import SessionRequirements
 from vv_agent.kernel._sql import SQLSessionTx, SQLStore
 from vv_agent.kernel._store import Conflict, Lease, LeaseLost
 from vv_agent.model import ScriptedModelProvider
+from vv_agent.run_handle import RunHandle
 from vv_agent.session import _postgres_allocation_journal
 from vv_agent.session._drive_phase import _lease_anchor_now_ms
 from vv_agent.session._driver_dispatch import _DispatchHost
@@ -786,23 +787,40 @@ def test_postgres_s3_named_scan_rotates_after_tenant_publication_busy(object_pri
             a1 = driver.start("a-hot", agent, config, "first", input_id="a1")
             b = driver.start("b-waiting", agent, config, "waiting", input_id="b")
 
+            def complete_one_scan(handle: RunHandle, output: str, *, untouched: str) -> None:
+                untouched_before = store.lease_status(untouched)
+                driver._worker._scan()
+                assert store.lease_status(untouched) == untouched_before
+                assert store._one(
+                    "SELECT lease_owner,lease_until_ms FROM sk_session WHERE tenant_id=%s AND session_id=%s",
+                    (TENANT, handle.session_id),
+                ) == (None, None)
+                assert [
+                    row.record._payload["status"]
+                    for row in store.read(handle.session_id, limit=128).records
+                    if row.record.kind == "turn_ended" and row.record.turn_id == handle.run_id
+                ] == ["completed"]
+
+                # The next coordinator pass observes this commit before attempting another claim.
+                observe = driver._worker.support.observe
+                assert observe is not None
+                with driver._worker._open_coordinator_store() as observation_store:
+                    observe(observation_store)
+                assert handle.result(timeout=0).final_output == output
+
             before = {sid: store.lease_status(sid) for sid in ("a-hot", "b-waiting")}
+            assert all(store.is_runnable(sid) for sid in before)
             with _root_content_publication(other.store, ("session/lease-acquire", "a-hot", "host-publisher")):
                 driver._worker._scan()
                 assert {sid: store.lease_status(sid) for sid in before} == before
             assert not driver._worker.active_wake_sessions
 
-            driver._worker._scan()
-            assert a1.result(timeout=0).final_output == "a1"
-            assert not b.done()
+            complete_one_scan(a1, "a1", untouched="b-waiting")
 
             a2 = driver.start("a-hot", agent, config, "second", input_id="a2")
-            driver._worker._scan()
-            assert b.result(timeout=0).final_output == "b"
-            assert not a2.done()
-
-            driver._worker._scan()
-            assert a2.result(timeout=0).final_output == "a2"
+            assert all(store.is_runnable(sid) for sid in before)
+            complete_one_scan(b, "b", untouched="a-hot")
+            complete_one_scan(a2, "a2", untouched="b-waiting")
             assert _pending_publication(publication_authority["path"]) is None
 
 
