@@ -370,7 +370,7 @@ def test_host_input_and_business_row_commit_before_public_worker_claims(store, d
         worker.wake("s")
         assert finished.wait(10), worker.last_error
 
-    (session_id, lease, observed) = claims
+    [(session_id, lease, observed)] = claims
     assert session_id == lease.session_id == "s"
     assert lease.owner.startswith("local-worker/") and lease.epoch == 1
     assert observed == (["committed"], ["committed"])
