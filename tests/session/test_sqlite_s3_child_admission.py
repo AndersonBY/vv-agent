@@ -4,12 +4,13 @@ import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import closing
-from threading import Event
+from threading import Event, local
 from time import monotonic_ns
 
 import pytest
 
 from vv_agent import Agent, RunConfig, ScriptedModelProvider
+from vv_agent.app_server import AppServer, ChannelTransport, DefaultAppServerHost
 from vv_agent.kernel._child_store import ChildSession, create_child
 from vv_agent.kernel._content import ContentCleanupUnavailable, ContentRef, ContentUnavailable, KeyUnavailable, Principal
 from vv_agent.kernel._content_runtime import ContentRuntimeUnavailable, content_runtime_binding_for
@@ -24,10 +25,12 @@ from vv_agent.session.kernel import drive
 from vv_agent.session.records import InboxItem
 from vv_agent.session.s3_content import S3CiphertextStore
 from vv_agent.session.sqlite import SQLiteContentStore
+from vv_agent.session.surfaces import _tenant_bound_sql_store
 from vv_agent.tools.function import function_tool
 from vv_agent.types import AgentStatus, LLMResponse, ToolCall
 
 from .helpers import fixture_child_spec
+from .test_app_server_fork import send
 from .test_sqlite_s3_allocation_policy import enrolled_bucket as enrolled_bucket
 from .test_sqlite_s3_subtree_deletion import _resume_erasure
 
@@ -105,6 +108,112 @@ def test_registered_rustfs_public_child_uses_the_signed_parent_admission(enrolle
             if record._payload["input"]["kind"] == "child_result" and record._payload["disposition"] == "applied"
         ]
         assert ContentRef.from_dict(delivery["payload"]["result"]).key_id == key_ids[parent_id]
+
+
+def test_registered_rustfs_app_server_foreground_child_wait_keeps_notification_pair(enrolled_bucket, monkeypatch):
+    open_store, _, _, _ = enrolled_bucket
+    child = Agent("worker", "Ask the user.", model="m")
+    parent = Agent("parent", "Delegate to the worker.", model="m", tools=[child.as_tool()])
+    question = "Foreground child question"
+    model = ScriptedModelProvider.from_steps(
+        "scripted",
+        "m",
+        [
+            LLMResponse("", [ToolCall("delegate", "worker", {"task_description": "Ask once"})]),
+            LLMResponse("", [ToolCall("ask", "ask_user", {"question": question})]),
+        ],
+    )
+    first_status, release_status, published = Event(), Event(), Event()
+    observation = local()
+    notifications = []
+    gets = []
+
+    with open_store(provision=True) as (store, _, _, _):
+        with store.atomic():
+            store._rows("UPDATE sk_settings SET write_level=2 WHERE singleton=1")
+        server = AppServer(
+            transport=ChannelTransport(connection_id="test", outbound_capacity=1000),
+            host=DefaultAppServerHost(agent=parent, run_config=RunConfig(model_provider=model)),
+            store=store,
+        )
+        observer = ChannelTransport(connection_id="observer")
+        server.router.register_transport(observer)
+
+        def observer_rpc(identity, method, params):
+            server.processor.process_message(
+                observer.connection_id, {"jsonrpc": "2.0", "id": identity, "method": method, "params": params}
+            )
+            response = observer.receive_outbound(timeout=10)
+            assert response.get("id") == identity and "result" in response, response
+            return response["result"]
+
+        publish = server.run_adapter._publish_child_wait
+        notify = server.router.send_notification
+        binding = content_runtime_binding_for(store)
+        assert binding is not None and binding._object_content is not None
+        objects = binding._object_content.objects
+        assert isinstance(objects, S3CiphertextStore)
+        transport = objects._transport
+        execute = transport.execute
+
+        def track_publish(session_id, read_store, position):
+            observation.store = _tenant_bound_sql_store(read_store)
+            try:
+                result = publish(session_id, read_store, position)
+                if result:
+                    published.set()
+                return result
+            finally:
+                observation.store = None
+
+        def track_get(request, **kwargs):
+            active = getattr(observation, "store", None)
+            if active is not None and request.operation == "get_object":
+                assert not active.connection.in_transaction
+                gets.append(request.key)
+            return execute(request, **kwargs)
+
+        def pause_between_notifications(connection_id, method, params):
+            notify(connection_id, method, params)
+            if getattr(observation, "store", None) is not None:
+                notifications.append((connection_id, method, params))
+                if connection_id == "test" and method == "thread/status/changed":
+                    first_status.set()
+                    assert release_status.wait(30)
+
+        monkeypatch.setattr(server.run_adapter, "_publish_child_wait", track_publish)
+        monkeypatch.setattr(transport, "execute", track_get)
+        monkeypatch.setattr(server.router, "send_notification", pause_between_notifications)
+        with closing(server.kernel):
+            send(server, "init", "initialize", {"clientInfo": {"name": "owner"}})
+            server.processor.process_message("test", {"jsonrpc": "2.0", "method": "initialized"})
+            observer_rpc("init", "initialize", {"clientInfo": {"name": "observer"}})
+            server.processor.process_message(observer.connection_id, {"jsonrpc": "2.0", "method": "initialized"})
+            send(server, "thread", "thread/start", {"inputId": "parent"})
+            receipt = send(
+                server,
+                "turn",
+                "turn/start",
+                {"threadId": "parent", "inputId": "ask", "expectedTurnId": None, "input": [{"type": "text", "text": "Ask"}]},
+            )
+            try:
+                assert first_status.wait(60)
+                resumed = observer_rpc("resume", "thread/resume", {"threadId": "parent"})
+                assert server.state_manager.is_subscribed("parent", observer.connection_id)
+                status = notifications[0][2]
+                form = resumed["state"]["pendingInteraction"]
+                assert form == status["pendingInteraction"]
+                assert form["sessionId"] != "parent" and form["prompt"] == question
+            finally:
+                release_status.set()
+            assert published.wait(10)
+            assert gets
+            assert [(connection, method) for connection, method, _ in notifications] == [
+                ("test", "thread/status/changed"),
+                ("test", "turn/completed"),
+            ]
+            completion = notifications[-1][2]
+            assert completion["turnId"] == receipt["turnId"] and completion["status"] == "interrupted"
 
 
 @pytest.mark.parametrize(

@@ -1200,18 +1200,27 @@ class _KernelRunAdapter(RunAdapter):
             _, quiescent, error = self.kernel._snapshot_status(store, sid, state, turn_id, captured_head=position.seq)
             if error is not None or not quiescent:
                 return False
-            status = thread_status(self.kernel, sid, snapshot=snapshot, clock=self.clock, store=store)
-            if status["waitKind"] != "child" or status["pendingInteraction"] is None:
+        # Retained form and result reads perform external I/O outside the ledger snapshot.
+        status = thread_status(self.kernel, sid, snapshot=snapshot, clock=self.clock, store=store, pending=False)
+        if status["waitKind"] != "child" or status["pendingInteraction"] is None:
+            return False
+        runtime = self._store._runtime_view(sid, store=store)
+        result = project_result(store, sid, turn_id, runtime=runtime, snapshot=snapshot)
+
+        def clear_pending() -> bool:
+            if self._notification_positions.get(sid) is not position or not position.child_wait_pending:
                 return False
-            runtime = self._store._runtime_view(sid, store=store)
-            result = project_result(store, sid, turn_id, runtime=runtime, snapshot=snapshot)
-        position.child_wait_pending = False
-        self._notify_subscribers(sid, "thread/status/changed", status)
-        self._notify_subscribers(
-            sid,
-            "turn/completed",
-            {"threadId": sid, "turnId": turn_id, "status": "interrupted", **_result_fields(result)},
-        )
+            position.child_wait_pending = False
+            return True
+
+        subscribers = self._state_manager.reserve_notification_batch(sid, clear_pending)
+        if subscribers is None:
+            return False
+        completed = {"threadId": sid, "turnId": turn_id, "status": "interrupted", **_result_fields(result)}
+        for method, params in (("thread/status/changed", status), ("turn/completed", completed)):
+            for connection_id, subscription in subscribers.items():
+                if self._state_manager.is_subscribed(sid, connection_id, subscription=subscription):
+                    self._router.send_notification(connection_id, method, params)
         return True
 
     def _notify_ancestor_wait_status(self, sid: str, parent_id: str | None, store) -> None:
