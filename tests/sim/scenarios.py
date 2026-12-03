@@ -23,6 +23,7 @@ from vv_agent.kernel._requirements import (
 from vv_agent.kernel._sql import LedgerIntegrityError
 from vv_agent.kernel._store import Conflict, LeaseLost, WorkerSupports
 from vv_agent.kernel._tool_values import ToolExecutionResult
+from vv_agent.kernel._worker_observation import _UnmatchedWorkObserver
 
 if TYPE_CHECKING:
     from .world import SimWorld
@@ -678,6 +679,29 @@ def _close_probe_connection(world, participant):
     world.connections.pop(participant)
 
 
+def _observe_unmatched_work(world, store, session_id, profiles):
+    samples = []
+    warnings = []
+    now = 0
+    observer = _UnmatchedWorkObserver(
+        lambda: (1, profiles),
+        lambda count, age: samples.append((count, age)),
+        interval_seconds=1,
+        alert_after_seconds=2,
+        monotonic=lambda: now,
+        warn=lambda count, age: warnings.append((count, age)),
+    )
+    lease_status = store.lease_status(session_id)
+    decrypts = world.content_cipher.decrypts
+    for now in range(4):
+        observer(store)
+        require(warnings == ([(1, 2)] if now >= 2 else []), "I11", "unmatched warning did not fire once at threshold")
+    require(samples == [(1, 0), (1, 1), (1, 2), (1, 3)], "I11", "host did not publish unmatched count and age")
+    require(store.lease_status(session_id) == lease_status, "I11", "unmatched observation changed the lease")
+    require(world.content_cipher.decrypts == decrypts, "I11", "unmatched observation decrypted content")
+    world.events.append({"unmatched_work_observation": {"samples": samples, "warnings": warnings}})
+
+
 def worker_compatibility(w):
     """Exercise worker support filtering through real SQL claims and core execution."""
 
@@ -852,8 +876,15 @@ def worker_compatibility(w):
         capabilities=extra_capabilities,
     )
     _observe_worker_claim(w, extra, "unmatched/extra-capability", unmatched_id, expected=False)
+    extra_profile = extra.worker_supports
     _close_probe_connection(w, "worker/extra-capability")
     _observe_worker_claim(w, exact, "unmatched/compatible", unmatched_id, expected=False)
+
+    profiles = tuple(
+        WorkerSupports(max_level=level, handler_versions=handlers, capabilities=capabilities)
+        for _, level, handlers, capabilities, _ in mismatched
+    )
+    _observe_unmatched_work(w, creator, unmatched_id, (*profiles, extra_profile, exact.worker_supports))
 
     pending = creator.read_input(unmatched_id, "start")
     require(pending is not None and pending.consumed_seq is None, "I11", "unmatched input was consumed")
@@ -868,10 +899,6 @@ def worker_compatibility(w):
         "I11",
         "unmatched input no longer has host-visible runnable evidence",
     )
-    profiles = tuple(WorkerSupports("S1", level, handlers, capabilities) for _, level, handlers, capabilities, _ in mismatched)
-    observed = creator._unmatched_runnable((*profiles, exact.worker_supports))
-    require({row[0] for row in observed} == {unmatched_id}, "I11", "host did not isolate the incompatible runnable work")
-
     route_capability = "deployment:worker-cross-tenant"
     cross_requirements = SessionRequirements.normalized(
         level=requirements.level,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from logging import WARNING
 from pathlib import Path
 
 import pytest
@@ -21,6 +22,9 @@ def _assert_worker_compatibility_evidence(world, summary):
     assert summary["pending"] == {}
     assert "I11" in summary["covered"]
     assert summary["calls"] and all(call[3] == "model" for call in summary["calls"])
+    assert [event["unmatched_work_observation"] for event in summary["events"] if "unmatched_work_observation" in event] == [
+        {"samples": [(1, 0), (1, 1), (1, 2), (1, 3)], "warnings": [(1, 2)]}
+    ]
 
     incompatible = {"level-1", "handler-other", "capability-missing", "tool-schema-other", "tool-metadata-other", "model-other"}
     claims = {item["owner"]: item for item in summary["worker_claims"] if item.get("owner") in incompatible}
@@ -134,7 +138,11 @@ def test_worker_compatibility_reports_only_aged_unmatched_work(sim_database, cap
             assert samples[-1] == expected
 
         def warnings():
-            return [record.message for record in caplog.records if record.name == "vv_agent.session.worker"]
+            return [
+                record.message
+                for record in caplog.records
+                if record.name == "vv_agent.session.worker" and record.levelno == WARNING
+            ]
 
         initial_lease = store.lease_status(sid)
         initial_decrypts = world.content_cipher.decrypts
