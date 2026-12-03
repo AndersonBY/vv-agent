@@ -14,6 +14,7 @@ from support import FixedModelProvider
 from vv_agent import Agent, RunConfig, ScriptedModelProvider, function_tool
 from vv_agent.app_server import AppServer, ChannelTransport, MessageProcessor, OutgoingRouter, RequestId
 from vv_agent.app_server.host import DefaultAppServerHost
+from vv_agent.app_server.thread_state import ThreadStateManager
 from vv_agent.approval import ApprovalDecision
 from vv_agent.config import EndpointConfig, EndpointOption, ResolvedModelConfig
 from vv_agent.events import ApprovalRequestedEvent
@@ -505,7 +506,8 @@ def test_committed_record_progress_immediately_resets_observation_backoff(record
     adapter = object.__new__(_KernelRunAdapter)
     adapter.clock = Clock()
     adapter._notification_positions = {"thread_1": position}
-    adapter._state_manager = SimpleNamespace(subscribers=lambda _sid: {"conn_1"})
+    adapter._state_manager = ThreadStateManager()
+    adapter._state_manager.subscribe("thread_1", "conn_1")
     adapter._publish_operational_error = lambda _sid, _store: False
 
     def send_pending_approvals(*_args, **_kwargs):

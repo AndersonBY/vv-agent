@@ -386,6 +386,10 @@ class _KernelThreadStore:
     def _input_content(self, thread_id: str, item: InboxItem) -> Any:
         return hydrate_input(item, self._hydration(thread_id)).payload.get("content")
 
+    def read_resume_snapshot(self, thread_id: str) -> ThreadSnapshot:
+        with _read_snapshot(self.kernel.store):
+            return self.read_thread(thread_id)
+
     def read_thread(self, thread_id):
         try:
             state, records, _ = self.kernel.store.read_state(thread_id)
@@ -792,13 +796,34 @@ class _KernelRunAdapter(RunAdapter):
             "replayed": True,
         }
 
-    def subscribe(self, thread_id, connection_id, *, restore_errors_as_warning: bool = False):
+    def subscribe(
+        self,
+        thread_id,
+        connection_id,
+        *,
+        restore_errors_as_warning: bool = False,
+        resume_position: tuple[int, int] | None = None,
+    ) -> bool:
         state, records, _ = self.kernel.store.read_state(thread_id)
         start = state.turns[state.active_turn_id].start if state.active_turn_id else None
         position = next(r.seq for r in records if r.record == start) - 1 if start else records[-1].seq
         if not self._router.is_registered(connection_id):
-            return
-        self._notification_positions.setdefault(thread_id, _NotificationPosition(position, due=0.0))
+            return True
+        if resume_position is None:
+            self._notification_positions.setdefault(thread_id, _NotificationPosition(position, due=0.0))
+        else:
+            snapshot_head, generation = resume_position
+
+            def cursor_covers_snapshot() -> bool:
+                cursor = self._notification_positions.get(thread_id)
+                if cursor is not None and cursor.seq > snapshot_head:
+                    return False
+                self._notification_positions.setdefault(thread_id, _NotificationPosition(min(position, snapshot_head), due=0.0))
+                return True
+
+            # The publisher advances its cursor before reading the subscriber set.
+            if not self._state_manager.subscribe_at_snapshot(thread_id, connection_id, generation, cursor_covers_snapshot):
+                return False
         local = self._state_manager.active_turn(thread_id)
         if state.active_turn_id is not None and local is not None and local.turn_id == state.active_turn_id:
             owner_key = (thread_id, state.active_turn_id)
@@ -811,7 +836,8 @@ class _KernelRunAdapter(RunAdapter):
             # subscription may install it, but the lease check still blocks
             # takeover while another node is driving the turn.
             self._claim_disconnected_turn_owner(connection_id, thread_id, state, allow_missing=True)
-        self._state_manager.subscribe(thread_id, connection_id)
+        if resume_position is None:
+            self._state_manager.subscribe(thread_id, connection_id)
         if self.kernel._can_drive_client_sessions:
             try:
                 self._restore_worker_support(thread_id, state=state, records=records)
@@ -831,8 +857,15 @@ class _KernelRunAdapter(RunAdapter):
             (pending_start and self._state_manager.active_turn(thread_id) is None)
             or (state.active_turn_id is not None and registration is None)
         ):
-            return
+            return True
         self.kernel._schedule_client_observation(self._observe_with_driver)
+        return True
+
+    def _discard_unsubscribed_cursor(self, thread_id: str) -> bool:
+        def discard() -> None:
+            self._notification_positions.pop(thread_id, None)
+
+        return self._state_manager.discard_unsubscribed_cursor(thread_id, discard)
 
     def unsubscribe(self, thread_id, connection_id):
         self._state_manager.unsubscribe(thread_id, connection_id)
@@ -843,8 +876,7 @@ class _KernelRunAdapter(RunAdapter):
                 released.append(key)
         for owned_thread, turn_id in released:
             self._router.cancel_matching_server_requests(thread_id=owned_thread, turn_id=turn_id)
-        if not self._state_manager.subscribers(thread_id):
-            self._notification_positions.pop(thread_id, None)
+        if self._discard_unsubscribed_cursor(thread_id):
             state, _, _ = self.kernel.store.read_state(thread_id)
             self._settle_turn_connections(thread_id, state, self.kernel.store)
 
@@ -856,8 +888,7 @@ class _KernelRunAdapter(RunAdapter):
         for thread_id, turn_id in owned:
             self._router.cancel_matching_server_requests(thread_id=thread_id, turn_id=turn_id)
         for sid in list(self._notification_positions):
-            if not self._state_manager.subscribers(sid):
-                del self._notification_positions[sid]
+            if self._discard_unsubscribed_cursor(sid):
                 state, _, _ = self.kernel.store.read_state(sid)
                 self._settle_turn_connections(sid, state, self.kernel.store)
 
@@ -899,8 +930,7 @@ class _KernelRunAdapter(RunAdapter):
             position = self._notification_positions.get(sid)
             if position is None:
                 continue
-            if not self._state_manager.subscribers(sid):
-                self._notification_positions.pop(sid, None)
+            if self._discard_unsubscribed_cursor(sid):
                 state, _, _ = store.read_state(sid)
                 self._settle_turn_connections(sid, state, store)
                 continue

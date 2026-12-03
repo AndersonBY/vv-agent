@@ -3,9 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from threading import RLock
-from typing import Any, TypeVar
-
-T = TypeVar("T")
+from typing import Any
 
 
 @dataclass(slots=True)
@@ -41,8 +39,25 @@ class ThreadStateManager:
 
     def subscribe(self, thread_id: str, connection_id: str) -> None:
         with self._lock:
+            self.load(thread_id).subscribers.add(connection_id)
+
+    def notification_generation(self, thread_id: str) -> int:
+        with self._lock:
+            return self.load(thread_id).listener_generation
+
+    def subscribe_at_snapshot(
+        self,
+        thread_id: str,
+        connection_id: str,
+        generation: int,
+        attach_cursor: Callable[[], bool],
+    ) -> bool:
+        with self._lock:
             state = self.load(thread_id)
+            if generation != state.listener_generation or not attach_cursor():
+                return False
             state.subscribers.add(connection_id)
+            return True
 
     def unsubscribe(self, thread_id: str, connection_id: str) -> None:
         with self._lock:
@@ -53,9 +68,12 @@ class ThreadStateManager:
             for state in self._states.values():
                 state.subscribers.discard(connection_id)
 
-    def subscribers(self, thread_id: str) -> set[str]:
+    def subscribers(self, thread_id: str, *, publishing: bool = False) -> set[str]:
         with self._lock:
-            return set(self.load(thread_id).subscribers)
+            state = self.load(thread_id)
+            if publishing:
+                state.listener_generation += 1
+            return set(state.subscribers)
 
     def is_subscribed(self, thread_id: str, connection_id: str) -> bool:
         with self._lock:
@@ -65,19 +83,12 @@ class ThreadStateManager:
         with self._lock:
             self.load(thread_id).status = status
 
-    def subscribe_and_snapshot(self, thread_id: str, connection_id: str, snapshot_fn: Callable[[], T]) -> T:
+    def discard_unsubscribed_cursor(self, thread_id: str, discard: Callable[[], None]) -> bool:
         with self._lock:
-            state = self.load(thread_id)
-            previous_status = state.status
-            inserted = connection_id not in state.subscribers
-            state.subscribers.add(connection_id)
-            try:
-                return snapshot_fn()
-            except BaseException:
-                if inserted:
-                    state.subscribers.discard(connection_id)
-                state.status = previous_status
-                raise
+            if self.load(thread_id).subscribers:
+                return False
+            discard()
+            return True
 
     def set_active_turn(
         self,
