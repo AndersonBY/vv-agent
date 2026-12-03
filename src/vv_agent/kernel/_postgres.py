@@ -19,8 +19,8 @@ from vv_agent.kernel._content import ContentUnavailable, KeyProvider, KeyUnavail
 from vv_agent.kernel._content_sql import _CONTENT_COLUMNS, CoreSQLContentStore
 from vv_agent.kernel._content_store import ContentCipher
 from vv_agent.kernel._reducer import Fold
-from vv_agent.kernel._sql import SQLSessionTx, SQLStore, _TenantSQLStore
-from vv_agent.kernel._store import Conflict, Lease, SessionStore, WorkerSupports
+from vv_agent.kernel._sql import SQLSessionTx, SQLStore, _TenantSQLStore, _WorkerObservationProfiles
+from vv_agent.kernel._store import Conflict, Lease, SessionStore
 
 if TYPE_CHECKING:
     from psycopg import Connection
@@ -714,8 +714,8 @@ class PostgresStore(SQLStore):
     def _runnable_lock_clause(self) -> str:
         return " FOR NO KEY UPDATE OF s SKIP LOCKED"
 
-    def _unmatched_runnable(self, profiles: tuple[WorkerSupports, ...]) -> list[tuple[Any, ...]]:
-        if self._object_content_pinned:
+    def _unmatched_runnable(self, profiles: _WorkerObservationProfiles) -> list[tuple[Any, ...]]:
+        if isinstance(profiles, tuple) and self._object_content_pinned:
             raise ContentUnavailable("PostgreSQL object work requires per-session worker coverage")
         return super()._unmatched_runnable(profiles)
 
