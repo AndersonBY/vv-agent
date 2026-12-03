@@ -19,6 +19,7 @@ from vv_agent.kernel._canonical_json import _stdlib_compatible, canonical_json_b
 from vv_agent.kernel._content import (
     ContentBindingMismatch,
     ContentRef,
+    ContentUnavailable,
     ForgetTombstone,
     KeyUnavailable,
     Principal,
@@ -32,7 +33,13 @@ from vv_agent.kernel._record_schema import ADMISSION_PROOF
 from vv_agent.kernel._records import InboxItem, Record, SessionSpec, _MessageCache, _validate_admission_proof, copy_json
 from vv_agent.kernel._reducer import Fold
 from vv_agent.kernel._requirements import SessionRequirements, normalize_requirements
-from vv_agent.kernel._state import ExecutionState, child_handles, queued_input_starts_turn, queued_turn_inputs
+from vv_agent.kernel._state import (
+    ExecutionState,
+    _child_admission_plan_id,
+    child_handles,
+    queued_input_starts_turn,
+    queued_turn_inputs,
+)
 from vv_agent.kernel._store import (
     DEFAULT_TENANT_ID,
     SESSION_PURGE_DELETE_ORDER,
@@ -3024,8 +3031,36 @@ class SQLStore:
         return [row[:-2] for row in rows if row[-1]]
 
     def _require_named_observation_scope(self, parents: dict[str, str | None]) -> None:
-        if any(parent_id is not None for parent_id in parents.values()):
-            raise Conflict("named worker observation requires root scope")
+        for sid, parent_id in parents.items():
+            # The creation checkpoint is sufficient to distinguish roots even when the active route exceeds the reader level.
+            (row,), _ = self._verified_records(sid, 1)
+            created = self._stored(sid, row).record
+            if created.kind != "session_created" or created._payload["parent_session_id"] != parent_id:
+                raise LedgerIntegrityError("named worker observation does not match retained creation")
+            if parent_id is None:
+                continue
+            root_id = self._verified_execution_root(sid, created)
+            if root_id not in parents or parents[root_id] is not None:
+                raise ContentUnavailable("named child observation requires its covered root")
+
+    def _verified_execution_root(self, sid: str, created: Record, *, max_child_level: int | None = None) -> str:
+        """Resolve a verified creation record through each original signed parent admission."""
+
+        if self._ledger_integrity_mode() != "signed":
+            raise ContentUnavailable("child ancestry requires a signed ledger")
+        seen: set[str] = set()
+        while sid not in seen:
+            seen.add(sid)
+            parent_id = created._payload["parent_session_id"]
+            if parent_id is None:
+                return sid
+            parent_state, parent_records, _ = self.read_state(parent_id)
+            plan_id = _child_admission_plan_id(parent_state, sid, created._payload["parent_operation_id"])
+            if plan_id is None or (max_child_level is not None and created.feature_level > max_child_level):
+                raise ContentUnavailable("child ancestry requires its exact signed parent admission")
+            sid = parent_id
+            created = parent_records[0].record
+        raise ContentUnavailable("signed child ancestry contains a cycle")
 
     def _claim_drive(self, session_id: str, *, owner: str, ttl_ms: int) -> Lease | None:
         _identity(owner)

@@ -303,19 +303,21 @@ matching declared profile can route the work even if the host has no evidence
 that the worker is currently online. Use separate availability monitoring for
 that condition.
 
-For a local SessionDriver with tracked runtime bindings, supply
-`(deployment_generation, {session_id: (profile, ...)})` for the named roots.
+For shared SQLite and inline PostgreSQL, a flat profile tuple covers all live
+sessions in the tenant, including descendants. For a local SessionDriver with
+tracked runtime bindings, supply
+`(deployment_generation, {session_id: (profile, ...)})` for the named sessions.
 For each entry, supply the complete nonempty set of profiles for workers known
 to scan it. Update the mapping when bindings change. A missing or non-live
 session or an empty mapping produces an unknown sample.
 
-On a PostgreSQL primary provisioned for managed object storage, the host can
-include a native child with its own profiles and its bound root in the same
-mapping. The observer verifies the original signed parent admission back to
-that root. A root-only mapping measures root coverage. A flat tenant
-inventory or unavailable signed admission evidence yields an unknown sample
-for managed object storage. A separate authenticated tenant observer with a
-ledger verifier can sample without opening the object store.
+To cover a native child in a named scope, provide its own profiles and include
+its bound root in the same mapping. The observer verifies each original signed
+parent admission back to that root. A root-only mapping measures root coverage.
+A child without verified signed ancestry yields an unknown sample. For
+managed PostgreSQL object storage, an authenticated tenant observer with a
+ledger verifier and a named scope can sample without opening the object
+store. A flat inventory yields an unknown sample on those primaries.
 
 The local coordinator rotates the named scan after its last successful claim.
 It skips a row locked by an unrelated transaction when the tenant publication

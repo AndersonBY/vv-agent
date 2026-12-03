@@ -20,7 +20,6 @@ from vv_agent.kernel._content_sql import _CONTENT_COLUMNS, CoreSQLContentStore
 from vv_agent.kernel._content_store import ContentCipher
 from vv_agent.kernel._reducer import Fold
 from vv_agent.kernel._sql import SQLSessionTx, SQLStore, _TenantSQLStore, _WorkerObservationProfiles
-from vv_agent.kernel._state import _child_admission_plan_id
 from vv_agent.kernel._store import Conflict, Lease, SessionStore
 
 if TYPE_CHECKING:
@@ -1145,22 +1144,8 @@ class PostgresStore(SQLStore):
             raise ContentUnavailable("PostgreSQL object publication requires a root session")
 
     def _verified_object_execution_root(self, sid: str) -> str:
-        """Resolve the retained signed admission of each child back to its root."""
-
         created = self.read(sid, limit=1).records[0].record
-        seen: set[str] = set()
-        while sid not in seen:
-            seen.add(sid)
-            parent_id = created._payload["parent_session_id"]
-            if parent_id is None:
-                return sid
-            parent_state, parent_records, _ = self.read_state(parent_id)
-            plan_id = _child_admission_plan_id(parent_state, sid, created._payload["parent_operation_id"])
-            if plan_id is None or created.feature_level > 2:
-                raise ContentUnavailable("PostgreSQL object child requires its exact signed parent admission")
-            sid = parent_id
-            created = parent_records[0].record
-        raise ContentUnavailable("PostgreSQL object child ancestry contains a cycle")
+        return self._verified_execution_root(sid, created, max_child_level=2)
 
     def _verify_object_journal(self, journal: _PostgresContentJournal, content_digest: str) -> None:
         if self.credential_tenant_id != journal.tenant_id or self.tenant_id != journal.tenant_id:

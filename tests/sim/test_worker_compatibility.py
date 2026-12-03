@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from dataclasses import replace
 from logging import WARNING
 from pathlib import Path
 
 import pytest
 
 from scripts.s1_fixture_values import create_fixture_session, push_fixture_input
+from vv_agent.kernel._child_store import ChildSession
 from vv_agent.kernel._records import InboxItem
 from vv_agent.kernel._requirements import SessionRequirements
 from vv_agent.session.worker import LocalWorker, UnmatchedWorkObserver, WorkerSupport, WorkerSupports
@@ -188,3 +190,62 @@ def test_worker_compatibility_reports_only_aged_unmatched_work(sim_database, cap
         sample(9, (1, 0))
         assert store.read_input(sid, "start").consumed_seq is None
         assert len(warnings()) == 1
+
+
+def test_named_worker_observation_requires_signed_child_scope(sim_database, caplog):
+    with SimWorld(sim_database, seed=43, signed=True) as world:
+        host = world.connection("host")
+        host._rows("UPDATE sk_settings SET write_level=2 WHERE singleton=1")
+        world.create()
+        child_id = "private-observed-child"
+        requirements = SessionRequirements.normalized(level=2, handler_version="private:child-route", capabilities=())
+
+        def admit(_plan):
+            spec = replace(world.child_spec("s", child_id), feature_level=2, bootstrap=requirements)
+            return ChildSession(spec, "child work")
+
+        world.drive(children={"effect": admit})
+        store = world.connection("observer")
+        assert [work.session_id for work in store.list_runnable() if work.kind == "drive"] == [child_id]
+        before = {sid: (store._head(sid), store.lease_status(sid)) for sid in ("s", child_id)}
+        decrypts = world.content_cipher.decrypts
+        root_profiles = (WorkerSupports(max_level=2, handler_versions=("private:child-route",)),)
+        child_profiles = (WorkerSupports(),)
+        scope = child_profiles
+        now = 0
+        samples = []
+        observer = UnmatchedWorkObserver(
+            lambda: (1, scope),
+            lambda count, age: samples.append((count, age)),
+            interval_seconds=1,
+            alert_after_seconds=10,
+            monotonic=lambda: now,
+        )
+
+        def sample(at, profiles, expected, *, scoped_store=store):
+            nonlocal now, scope
+            now, scope = at, profiles
+            LocalWorker(WorkerSupport(open_store=lambda: nullcontext(scoped_store), observe=observer))._scan()
+            assert samples[-1] == expected
+
+        sample(0, child_profiles, (1, 0))
+        sample(1, {"s": root_profiles}, (0, 0))
+        named = {"s": root_profiles, child_id: child_profiles}
+        sample(2, named, (1, 0))
+        sample(12, named, (1, 10))
+        sample(13, {child_id: child_profiles}, (None, None))
+        sample(14, named, (None, None), scoped_store=store.for_tenant("other-tenant"))
+        unsigned = world.connection("unsigned-observer")
+        unsigned.configure_input_admission(allow_unsigned=True)
+        sample(15, named, (None, None), scoped_store=unsigned)
+        head = before["s"][0][0]
+        store._rows(
+            "UPDATE sk_checkpoint SET signature=%s WHERE tenant_id=%s AND session_id=%s AND seq=%s",
+            (b"invalid-signature", store.tenant_id, "s", head),
+        )
+        sample(16, named, (None, None))
+
+        warnings = [record.message for record in caplog.records if record.name == "vv_agent.session.worker"]
+        assert warnings == ["Runnable session work has no compatible declared worker (1 unmatched, oldest 10.0s)"]
+        assert {sid: (store._head(sid), store.lease_status(sid)) for sid in before} == before
+        assert world.content_cipher.decrypts == decrypts

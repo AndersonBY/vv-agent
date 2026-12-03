@@ -16,7 +16,7 @@ from vv_agent.kernel._content_sql import CoreSQLContentStore
 from vv_agent.kernel._content_store import ContentCipher
 from vv_agent.kernel._lease_scope import Clock
 from vv_agent.kernel._reducer import Fold
-from vv_agent.kernel._sql import SQLSessionTx, SQLStore, _TenantSQLStore
+from vv_agent.kernel._sql import SQLSessionTx, SQLStore, _TenantSQLStore, _WorkerObservationProfiles
 from vv_agent.kernel._store import SessionStore
 
 SCHEMA_VERSION = 4
@@ -238,6 +238,16 @@ class SQLiteStore(SQLStore):
     """A serialized connection per instance; BEGIN IMMEDIATE fences local writers."""
 
     clock_sql = "session_now_ms()"
+
+    def _unmatched_runnable(self, profiles: _WorkerObservationProfiles) -> list[tuple[Any, ...]]:
+        if isinstance(profiles, tuple):
+            return super()._unmatched_runnable(profiles)
+        snapshot = _SQLiteContentBackend(self.connection, self._connection_lock)
+        with self._connection_lock:
+            if self.connection.in_transaction:
+                raise ContentUnavailable("named worker observation requires a store-owned SQLite snapshot")
+            with snapshot.read_snapshot():
+                return super()._unmatched_runnable(profiles)
 
     def heartbeat_store(self):
         return self._heartbeat_connection()
