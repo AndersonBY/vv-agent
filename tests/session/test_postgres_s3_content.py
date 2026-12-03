@@ -2671,6 +2671,61 @@ def _object_retention(store, content, driver, storage, journal, clock_ms, inspec
 
 
 @pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
+def test_public_postgres_object_thread_resume_rechecks_retained_content(object_primary, publication_authority, monkeypatch):
+    from psycopg.pq import TransactionStatus
+
+    _, dsn, _, provider, objects, _, _, _ = object_primary
+    upload = objects.objects._transport
+    register, active = publication_authority["generation"]
+    params = {"threadId": "source"}
+    metadata = {"title": "retained resume metadata"}
+    with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
+        store.configure_input_admission(Ed25519LedgerSigner("resume-fixture", Ed25519PrivateKey.generate()))
+        server = AppServer(
+            store=store,
+            host=DefaultAppServerHost(agent=Agent("fixture", "Answer.", model="m")),
+            transport=ChannelTransport(connection_id="test"),
+        )
+        with closing(server.kernel):
+            send(server, "init", "initialize", {"clientInfo": {"name": "test"}})
+            server.processor.process_message("test", {"jsonrpc": "2.0", "method": "initialized"})
+            send(server, "start", "thread/start", {"inputId": "source", "metadata": metadata})
+            send(server, "unsubscribe", "thread/unsubscribe", params)
+            expected = send(server, "read", "thread/read", params)
+            assert expected["thread"]["metadata"] == metadata
+
+            execute = upload.execute
+            reads = []
+            cut_activation = False
+
+            def check_get(request, **kwargs):
+                if request.operation != "get_object":
+                    return execute(request, **kwargs)
+                assert store.connection.info.transaction_status == TransactionStatus.IDLE
+                response = execute(request, **kwargs)
+                assert response.status == 200
+                reads.append(request)
+                if cut_activation:
+                    register.drain(active)
+                return response
+
+            monkeypatch.setattr(upload, "execute", check_get)
+            assert send(server, "resume", "thread/resume", params) == expected
+            assert reads
+            assert server.state_manager.is_subscribed("source", "test")
+            send(server, "unsubscribe-again", "thread/unsubscribe", params)
+
+            reads.clear()
+            cut_activation = True
+            rejected = request(server, "resume-with-revocation", "thread/resume", params)
+            assert len(reads) == 1
+            assert rejected["error"]["code"] == AppServerErrorCode.INTERNAL_ERROR
+            assert "result" not in rejected
+            assert not server.state_manager.is_subscribed("source", "test")
+            assert store.connection.info.transaction_status == TransactionStatus.IDLE
+
+
+@pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
 @pytest.mark.parametrize("erase", ["source", "destination"])
 def test_public_postgres_object_fork_reencrypts_and_retains_either_side(
     object_primary, publication_authority, tmp_path, erase, monkeypatch

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any, cast
@@ -110,15 +111,20 @@ def _content(
     }
 
 
-def thread_status(kernel, thread_id, *, snapshot=None, clock: Clock | None = None, store=None):
+def _pending_thread_inputs(store, thread_id, state, records) -> Iterator[tuple[InboxItem, int]]:
+    for entry in store.peek_inbox(thread_id):
+        if entry.item.kind in {"user", "follow_up"} and entry.item.target_turn_id is None:
+            yield entry.item, entry.received_ms
+    for key, record in state.applied_inputs.items():
+        if key not in state.admitted_inputs and queued_input_starts_turn(record):
+            yield InboxItem(**record._payload["input"]), records[-1].created_ms
+
+
+def thread_status(kernel, thread_id, *, snapshot=None, clock: Clock | None = None, store=None, pending: bool | None = None):
     selected_store = store or kernel.store
     state, records, _ = snapshot or selected_store.read_state(thread_id)
-    pending = any(
-        x.item.kind in {"user", "follow_up"} and x.item.target_turn_id is None for x in selected_store.peek_inbox(thread_id)
-    )
-    pending = pending or any(
-        key not in state.admitted_inputs and queued_input_starts_turn(r) for key, r in state.applied_inputs.items()
-    )
+    if pending is None:
+        pending = next(_pending_thread_inputs(selected_store, thread_id, state, records), None) is not None
     status = project_thread_status(state, pending=pending, now_ms=(clock if clock is not None else SystemClock()).now_ms())
     wait_kind = {
         "provider_running": "provider",
@@ -347,19 +353,11 @@ class _KernelThreadStore:
         )
         return attributes["agent_key"], attributes["cwd"], metadata
 
-    def _thread_metadata(self, thread_id, state, records):
+    def _thread_metadata(self, thread_id, state, records, *, pending=None):
         creation = hydrate_record_payload(records[0], self._hydration(thread_id))
         agent_key, cwd, metadata = self._thread_binding_fields(thread_id, creation)
-        pending = [
-            x.item
-            for x in self.kernel.store.peek_inbox(thread_id)
-            if x.item.kind in {"user", "follow_up"} and x.item.target_turn_id is None
-        ]
-        pending.extend(
-            InboxItem(**r._payload["input"])
-            for key, r in state.applied_inputs.items()
-            if key not in state.admitted_inputs and queued_input_starts_turn(r)
-        )
+        if pending is None:
+            pending = tuple(_pending_thread_inputs(self.kernel.store, thread_id, state, records))
         archived = next(
             (
                 r.created_ms / 1000
@@ -379,7 +377,7 @@ class _KernelThreadStore:
             records[-1].created_ms / 1000,
             archived,
             project_thread_status(state, pending=bool(pending), now_ms=self.clock.now_ms()).value,
-            state.active_turn_id or (f"{thread_id}/turn/{pending[-1].input_id}" if pending else None),
+            state.active_turn_id or (f"{thread_id}/turn/{pending[-1][0].input_id}" if pending else None),
             metadata,
         )
 
@@ -388,14 +386,24 @@ class _KernelThreadStore:
 
     def read_resume_snapshot(self, thread_id: str) -> ThreadSnapshot:
         with _read_snapshot(self.kernel.store):
-            return self.read_thread(thread_id)
+            sources = self._read_thread_sources(thread_id)
+        # Retained object reads open their own authorization snapshots around external I/O.
+        return self._project_thread(thread_id, *sources)
 
     def read_thread(self, thread_id):
+        return self._project_thread(thread_id, *self._read_thread_sources(thread_id))
+
+    def _read_thread_sources(self, thread_id):
         try:
-            state, records, _ = self.kernel.store.read_state(thread_id)
+            snapshot = self.kernel.store.read_state(thread_id)
         except KeyError:
             raise KeyError(thread_id) from None
-        thread = self._thread_metadata(thread_id, state, records)
+        state, records, _ = snapshot
+        return snapshot, tuple(_pending_thread_inputs(self.kernel.store, thread_id, state, records))
+
+    def _project_thread(self, thread_id, snapshot, pending):
+        state, records, _ = snapshot
+        thread = self._thread_metadata(thread_id, state, records, pending=pending)
         hydration = self._hydration(thread_id)
         turns = []
         runtime = self._runtime_view(thread_id)
@@ -412,7 +420,7 @@ class _KernelThreadStore:
                 if terminal
                 else ("interrupted" if state.turns[tid].wait or state.turns[tid].suspended or state.waits else "running")
             )
-            projected = project_result(self.kernel.store, thread_id, tid, runtime=runtime, snapshot=(state, records, 0))
+            projected = project_result(self.kernel.store, thread_id, tid, runtime=runtime, snapshot=snapshot)
             result = _result_fields(projected)
             turns.append(
                 TurnRecord(
@@ -426,13 +434,6 @@ class _KernelThreadStore:
                     result,
                 )
             )
-        pending = []
-        for stored in self.kernel.store.peek_inbox(thread_id):
-            if stored.item.kind in {"user", "follow_up"} and stored.item.target_turn_id is None:
-                pending.append((stored.item, stored.received_ms))
-        for key, r in state.applied_inputs.items():
-            if key not in state.admitted_inputs and queued_input_starts_turn(r):
-                pending.append((InboxItem(**r._payload["input"]), records[-1].created_ms))
         for item, received in pending:
             tid = f"{thread_id}/turn/{item.input_id}"
             content = self._input_content(thread_id, item)
@@ -453,9 +454,8 @@ class _KernelThreadStore:
             )
             if projection.item:
                 items.append(projection.item)
-        return ThreadSnapshot(
-            thread, turns, items, thread_status(self.kernel, thread_id, snapshot=(state, records, 0), clock=self.clock)
-        )
+        status = thread_status(self.kernel, thread_id, snapshot=snapshot, clock=self.clock, pending=bool(pending))
+        return ThreadSnapshot(thread, turns, items, status)
 
     def list_threads(self, *, include_archived=False, authorize=None, archived=None, offset=0, limit=None):
         candidates = []
