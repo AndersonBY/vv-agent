@@ -2,7 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from functools import partial
 from hashlib import sha256
-from threading import Barrier
+from threading import Barrier, Event
 from time import sleep
 
 import pytest
@@ -12,6 +12,7 @@ from vv_agent.session.postgres import join_transaction
 from vv_agent.session.records import SessionSpec, digest
 from vv_agent.session.reducer import TransitionError, fold
 from vv_agent.session.store import Conflict, LeaseLost, SequenceConflict
+from vv_agent.session.worker import LocalWorker, WorkerSupport
 
 from .conftest import open_store
 from .helpers import content_ref, principal, record
@@ -320,6 +321,59 @@ def test_host_push_rollback_and_illegal_append_no_writes_even_if_caught(store):
             tx.append("s", lease=lease, expected_seq=1, commit_id="bad", records=(record("turn_started"), record("op_started")))
         assert counts(store) == before
     assert store.read("s").inbox_seq == 0
+
+
+@pytest.mark.postgres
+def test_host_input_and_business_row_commit_before_public_worker_claims(store, database: str) -> None:
+    create(store)
+    connection = store.connection
+    connection.execute("CREATE TABLE host_input (input_id text PRIMARY KEY)")
+
+    def visible(reader):
+        business = reader.connection.execute("SELECT input_id FROM host_input ORDER BY input_id").fetchall()
+        return [row[0] for row in business], [entry.item.input_id for entry in reader.peek_inbox("s")]
+
+    def submit(input_id: str) -> None:
+        connection.execute("INSERT INTO host_input VALUES (%s)", (input_id,))
+        tx = join_transaction(connection)
+        tx.store.configure_input_admission(allow_unsigned=True)
+        receipt = tx.push("s", item(input_id))
+        assert (receipt.input_id, receipt.input_seq, receipt.replayed) == (input_id, 1, False)
+        assert visible(store) == ([input_id], [input_id])
+
+    with open_store(database) as observer:
+        with pytest.raises(RuntimeError, match="host rolled back"), connection.transaction():
+            submit("rolled-back")
+            assert visible(observer) == ([], [])
+            assert observer.list_runnable(work_kinds=("drive",)) == ()
+            raise RuntimeError("host rolled back")
+        assert visible(observer) == ([], [])
+        assert observer.read_input("s", "rolled-back") is None
+
+        with connection.transaction():
+            submit("committed")
+            assert visible(observer) == ([], [])
+            assert observer.list_runnable(work_kinds=("drive",)) == ()
+        assert visible(observer) == (["committed"], ["committed"])
+        assert [work.session_id for work in observer.list_runnable(work_kinds=("drive",))] == ["s"]
+
+    finished = Event()
+    claims = []
+
+    def drive(worker_store, session_id, *, lease):
+        claims.append((session_id, lease, visible(worker_store)))
+        worker_store.defer_drive(lease, retry_after_ms=60_000)
+        assert worker_store.release(lease)
+        finished.set()
+
+    with LocalWorker(WorkerSupport(open_store=partial(open_store, database), drive=drive)) as worker:
+        worker.wake("s")
+        assert finished.wait(10), worker.last_error
+
+    (session_id, lease, observed) = claims
+    assert session_id == lease.session_id == "s"
+    assert lease.owner.startswith("local-worker/") and lease.epoch == 1
+    assert observed == (["committed"], ["committed"])
 
 
 def test_suspended_and_terminal_schedule(store):
