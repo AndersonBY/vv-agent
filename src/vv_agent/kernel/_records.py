@@ -30,7 +30,6 @@ from vv_agent.kernel._record_schema import (
     PRINCIPAL,
     PROVIDER_EVIDENCE_LEVEL_3,
     PROVIDER_LOOKUP_RESULT,
-    RECORD_ITEM_SCHEMA,
     RECORD_SCHEMA,
     RECORD_SCHEMA_LEVEL_2,
     RECORD_SCHEMA_LEVEL_3,
@@ -47,6 +46,7 @@ from vv_agent.kernel._requirements import (
 
 _CONTENT_REF_FIELDS = frozenset({"content_id", "mac", "size", "key_id", "labels"})
 _CONTENT_SOURCE_ORDER = {"system": 0, "user": 1, "internal": 2, "untrusted": 3}
+_RECORD_LEVEL_SCHEMAS = {1: RECORD_SCHEMA, 2: RECORD_SCHEMA_LEVEL_2, 3: RECORD_SCHEMA_LEVEL_3, 4: RECORD_SCHEMA_LEVEL_4}
 
 
 def _validate_content_refs(value: Any) -> None:
@@ -625,12 +625,14 @@ class Record:
         object.__setattr__(self, "_message_cache_id", id(messages))
 
     def _validate(self, value: dict[str, Any], messages: _MessageCache | None = None) -> dict[str, bytes]:
-        level_schemas = {1: RECORD_SCHEMA, 2: RECORD_SCHEMA_LEVEL_2, 3: RECORD_SCHEMA_LEVEL_3, 4: RECORD_SCHEMA_LEVEL_4}
         try:
-            level_schema = level_schemas[self.feature_level]
+            level_schema = _RECORD_LEVEL_SCHEMAS[self.feature_level]
         except KeyError as exc:
             raise RecordError("unsupported record feature level") from exc
         validate(value, level_schema, canonical=False)
+        return self._validate_payload(value)
+
+    def _validate_payload(self, value: dict[str, Any]) -> dict[str, bytes]:
         if self.feature_level == 2:
             payload_schema = SESSION_CREATED_LEVEL_2
         elif self.feature_level == 3:
@@ -744,12 +746,17 @@ class Record:
     @classmethod
     def _parse(cls, body: bytes, messages: _MessageCache | None = None) -> Record:
         value = _load(body)
-        validate(value, RECORD_ITEM_SCHEMA, canonical=False)
+        # The envelope alternatives are disjoint on the required exact integer level.
+        level = value.get("feature_level")
+        schema = _RECORD_LEVEL_SCHEMAS.get(level) if type(level) is int else None
+        if schema is None:
+            raise RecordError("invalid session schema")
+        validate(value, schema, canonical=False)
         try:
             record = cls(**value)
         except TypeError as exc:
             raise RecordError(str(exc)) from exc
-        encoded_fields = record._validate(value, messages)
+        encoded_fields = record._validate_payload(value) if cls is Record else record._validate(value, messages)
         try:
             canonical = _record_bytes(value, encoded_fields)
             if canonical == body:

@@ -112,6 +112,60 @@ def test_schema_rejection_never_contains_customer_or_schema_details(parse):
         parse(json.dumps(value).encode())
 
 
+@pytest.mark.parametrize(
+    "envelope", schemas.RECORD_ITEM_SCHEMA["oneOf"], ids=lambda schema: schema["properties"]["feature_level"]["const"]
+)
+def test_record_parser_checks_the_selected_closed_envelope_once(envelope, monkeypatch):
+    level = envelope["properties"]["feature_level"]["const"]
+    wire = {
+        "schema_version": "S1",
+        "feature_level": level,
+        "kind": envelope["properties"]["kind"]["enum"][0],
+        "record_id": "record",
+        "session_id": "session",
+        "turn_id": None,
+        "operation_id": None,
+        "attempt": None,
+        "payload": {},
+    }
+    checked = []
+
+    def track_validation(value, schema, *, canonical):
+        checked.append(schema)
+        return codec.validate(value, schema, canonical=canonical)
+
+    monkeypatch.setattr(core_records, "validate", track_validation)
+
+    def rejects_schema(value):
+        with pytest.raises(codec.RecordError, match=r"^invalid session schema$") as error:
+            records.Record.parse(json.dumps(value).encode())
+        assert error.value.__cause__ is None
+
+    # The envelope accepts this body, so only the payload check should reject it.
+    codec.validate(wire, schemas.RECORD_ITEM_SCHEMA, canonical=False)
+    rejects_schema(wire)
+    assert checked[0] is envelope
+    assert len(checked) == 2
+
+    wrong_kind = "unknown_kind" if level == 1 else "usage_observed"
+    invalid = [
+        *({key: value for key, value in wire.items() if key != field} for field in wire),
+        *(wire | {"feature_level": value} for value in (None, True, False, float(level), str(level), [], {}, 0, 5)),
+        wire | {"schema_version": "S0"},
+        wire | {"kind": wrong_kind},
+        wire | {"unexpected": None},
+        wire | {"payload": []},
+    ]
+    for value in invalid:
+        checked.clear()
+        with pytest.raises(codec.RecordError, match=r"^invalid session schema$"):
+            codec.validate(value, schemas.RECORD_ITEM_SCHEMA, canonical=False)
+        rejects_schema(value)
+        assert len(checked) <= 1, value
+        if checked:
+            assert checked[0] is envelope
+
+
 def test_record_replacement_keeps_retained_payload_detached():
     source = records.SessionSpec("s", principal(), ref("workspace"), attributes=ref("attributes")).record()
     body = source.encode()
