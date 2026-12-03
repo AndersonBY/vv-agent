@@ -5,6 +5,7 @@ from contextlib import closing, suppress
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from socket import SO_RCVBUF, SOL_SOCKET
 from threading import Event, Thread
 from time import monotonic_ns, sleep
 from typing import Any
@@ -22,7 +23,7 @@ _PAYLOAD = b"0123456789abcdefghijklmnopqrstuv"
 _LARGE_SIZE = 65 * 1024 * 1024
 
 
-def _client(endpoint_url: str) -> Any:
+def _client(endpoint_url: str, *, socket_timeout: float = 1) -> Any:
     boto3 = pytest.importorskip("boto3")
     config = pytest.importorskip("botocore.config")
 
@@ -33,8 +34,8 @@ def _client(endpoint_url: str) -> Any:
         aws_access_key_id="fixture-access",
         aws_secret_access_key="fixture-secret",
         config=config.Config(
-            connect_timeout=1,
-            read_timeout=1,
+            connect_timeout=socket_timeout,
+            read_timeout=socket_timeout,
             proxies={},
             retries={"total_max_attempts": 1, "mode": "standard"},
             s3={"addressing_style": "path"},
@@ -47,11 +48,18 @@ class _Server:
         self.mode = mode
         self.calls: list[str] = []
         self.release = Event()
+        self.upload_prefix = b""
+        self.upload_observed = Event()
 
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+
+            def setup(self) -> None:
+                if owner.mode == "stop-reading":
+                    self.request.setsockopt(SOL_SOCKET, SO_RCVBUF, 4096)
+                super().setup()
 
             def log_message(self, format: str, *args: Any) -> None:
                 pass
@@ -92,6 +100,8 @@ class _Server:
             def do_PUT(self) -> None:
                 owner.calls.append("PUT")
                 if owner.mode == "stop-reading":
+                    owner.upload_prefix = self.rfile.read(1)
+                    owner.upload_observed.set()
                     owner.release.wait(2)
                     self.close_connection = True
                     return
@@ -128,6 +138,8 @@ class _Server:
                 self.wfile.write(body)
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        if mode == "stop-reading":
+            self.server.daemon_threads = False
         self.thread = Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
 
     @property
@@ -145,9 +157,11 @@ class _Server:
         self.server.server_close()
 
 
-def _transport(server: _Server) -> _S3ProcessTransport:
+def _transport(server: _Server, *, socket_timeout: float = 1) -> _S3ProcessTransport:
     pytest.importorskip("boto3")
-    return _S3ProcessTransport(partial(_client, server.endpoint_url), endpoint_url=server.endpoint_url)
+    return _S3ProcessTransport(
+        partial(_client, server.endpoint_url, socket_timeout=socket_timeout), endpoint_url=server.endpoint_url
+    )
 
 
 def _put(body: bytes = b"marker") -> _S3Request:
@@ -207,17 +221,29 @@ def test_cumulative_deadline_rejects_stalled_or_trickled_response(mode: str, met
         assert server.calls == [method]
 
 
-def test_upload_deadline_rejects_server_that_never_reads_and_invalidates_slot() -> None:
+@pytest.mark.parametrize(
+    "seconds,require_upload",
+    [pytest.param(0.35, False, id="tight-budget"), pytest.param(2, True, id="blocked-write")],
+)
+def test_upload_deadline_rejects_server_that_never_reads_and_invalidates_slot(seconds: float, require_upload: bool) -> None:
     request = _put(b"x" * (16 * 1024 * 1024))
-    with _Server("stop-reading") as server, _transport(server) as transport:
-        deadline_ns = _deadline(0.35)
+    with _Server("stop-reading") as server, _transport(server, socket_timeout=3) as transport:
+        deadline_ns = _deadline(seconds)
         with pytest.raises(_S3TransportTimeout) as raised:
             transport.execute(request, deadline_ns=deadline_ns)
-        assert raised.value.may_have_dispatched is True
-        assert monotonic_ns() < deadline_ns + 250_000_000
+        assert deadline_ns <= monotonic_ns() < deadline_ns + 250_000_000
         with pytest.raises(_S3TransportError, match="slot is unavailable"):
             transport.execute(_put(), deadline_ns=_deadline())
+        if require_upload:
+            assert raised.value.may_have_dispatched is True
+            assert server.upload_observed.wait(2)
+            assert server.upload_prefix == b"x"
+    if require_upload:
         assert server.calls == ["PUT"]
+    elif raised.value.may_have_dispatched:
+        assert server.calls in ([], ["PUT"])
+    else:
+        assert server.calls == []
 
 
 def test_one_send_per_request_after_success() -> None:
