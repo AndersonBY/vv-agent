@@ -811,32 +811,7 @@ class _KernelRunAdapter(RunAdapter):
             return True
         if resume_position is None:
             self._notification_positions.setdefault(thread_id, _NotificationPosition(position, due=0.0))
-        else:
-            snapshot_head, generation = resume_position
-
-            def cursor_covers_snapshot() -> bool:
-                cursor = self._notification_positions.get(thread_id)
-                if cursor is not None and cursor.seq > snapshot_head:
-                    return False
-                self._notification_positions.setdefault(thread_id, _NotificationPosition(min(position, snapshot_head), due=0.0))
-                return True
-
-            # The publisher advances its cursor before reading the subscriber set.
-            if not self._state_manager.subscribe_at_snapshot(thread_id, connection_id, generation, cursor_covers_snapshot):
-                return False
-        local = self._state_manager.active_turn(thread_id)
-        if state.active_turn_id is not None and local is not None and local.turn_id == state.active_turn_id:
-            owner_key = (thread_id, state.active_turn_id)
-            owner = self._turn_connections.get(owner_key)
-            if owner_key not in self._turn_connections or owner is None or not self._router.is_registered(owner):
-                self._turn_connections[owner_key] = connection_id
-                self._request_approval_replay(thread_id)
-        elif state.active_turn_id is not None:
-            # A fresh observer process has no local owner map. An explicit
-            # subscription may install it, but the lease check still blocks
-            # takeover while another node is driving the turn.
-            self._claim_disconnected_turn_owner(connection_id, thread_id, state, allow_missing=True)
-        if resume_position is None:
+            self._bind_subscription_owner(thread_id, connection_id, state)
             self._state_manager.subscribe(thread_id, connection_id)
         if self.kernel._can_drive_client_sessions:
             try:
@@ -851,6 +826,21 @@ class _KernelRunAdapter(RunAdapter):
                     raise
         registration = self.kernel._registration_for_cursor(thread_id)
         pending_start = self._has_pending_start_input(thread_id, self.kernel.store, state)
+        if resume_position is not None:
+            if not self._router.is_registered(connection_id):
+                return True
+            snapshot_head, generation = resume_position
+
+            def cursor_covers_snapshot() -> bool:
+                cursor = self._notification_positions.get(thread_id)
+                if cursor is not None and cursor.seq > snapshot_head:
+                    return False
+                self._notification_positions.setdefault(thread_id, _NotificationPosition(min(position, snapshot_head), due=0.0))
+                return True
+
+            if not self._state_manager.subscribe_at_snapshot(thread_id, connection_id, generation, cursor_covers_snapshot):
+                return False
+            self._bind_subscription_owner(thread_id, connection_id, state)
         # Observe durable state without a local runtime, but leave worker scans
         # to the admission/recovery path when there is runnable turn work.
         if self.kernel._can_drive_client_sessions and (
@@ -860,6 +850,20 @@ class _KernelRunAdapter(RunAdapter):
             return True
         self.kernel._schedule_client_observation(self._observe_with_driver)
         return True
+
+    def _bind_subscription_owner(self, thread_id: str, connection_id: str, state: ExecutionState) -> None:
+        local = self._state_manager.active_turn(thread_id)
+        if state.active_turn_id is not None and local is not None and local.turn_id == state.active_turn_id:
+            owner_key = (thread_id, state.active_turn_id)
+            owner = self._turn_connections.get(owner_key)
+            if owner_key not in self._turn_connections or owner is None or not self._router.is_registered(owner):
+                self._turn_connections[owner_key] = connection_id
+                self._request_approval_replay(thread_id)
+        elif state.active_turn_id is not None:
+            # A fresh observer process has no local owner map. An explicit
+            # subscription may install it, but the lease check still blocks
+            # takeover while another node is driving the turn.
+            self._claim_disconnected_turn_owner(connection_id, thread_id, state, allow_missing=True)
 
     def _discard_unsubscribed_cursor(self, thread_id: str) -> bool:
         def discard() -> None:
@@ -1140,15 +1144,25 @@ class _KernelRunAdapter(RunAdapter):
                 if method.startswith(("approval/", "contextCompaction/"))
                 and not (method == "approval/requested" and event.metadata["session_seq"] == skip_approval_requested_seq)
             )
-        position.seq = max(position.seq, rows[-1].seq)
+
+        def advance_cursor() -> bool:
+            if self._notification_positions.get(sid) is not position:
+                return False
+            position.seq = max(position.seq, rows[-1].seq)
+            return True
+
+        # Joining a subscription cannot change the recipients of an in-flight page.
+        subscribers = self._state_manager.reserve_notification_batch(sid, advance_cursor)
+        if subscribers is None:
+            return False
         rank = {"turn/started": 0, "turn/completed": 2}
         for seq, method, params in sorted(notifications, key=lambda entry: (entry[0], rank.get(entry[1], 1))):
             owner = approval_owners.get(seq)
-            if owner is not None and method in {"thread/status/changed", "turn/completed"}:
-                if self._state_manager.is_subscribed(sid, owner):
-                    self._router.send_notification(owner, method, params)
-            else:
-                self._notify_subscribers(sid, method, params)
+            recipients = (owner,) if owner is not None and method in {"thread/status/changed", "turn/completed"} else subscribers
+            for connection_id in recipients:
+                subscription = subscribers.get(connection_id)
+                if subscription is not None and self._state_manager.is_subscribed(sid, connection_id, subscription=subscription):
+                    self._router.send_notification(connection_id, method, params)
         if user_wait:
             self._notify_ancestor_wait_status(sid, all_records[0].record._payload.get("parent_session_id"), store)
         for turn_id in {row.record.turn_id for row in rows if row.record.kind == "turn_ended"}:

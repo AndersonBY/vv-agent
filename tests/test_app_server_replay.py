@@ -281,6 +281,103 @@ def test_resume_snapshot_runtime_error_preserves_prior_subscriptions(monkeypatch
     assert server.state_manager.is_subscribed("thread_1", "observer") is already_subscribed
 
 
+def test_resume_during_terminal_page_gets_snapshot_and_next_turn(monkeypatch) -> None:
+    release_model = threading.Event()
+    terminal_page_started = threading.Event()
+    release_page = threading.Event()
+
+    def model(_request: LlmRequest) -> LLMResponse:
+        assert release_model.wait(10)
+        return _finish_response("first")
+
+    server, owner = _server_with_steps([model, _finish_response("second")])
+    _initialize_and_start_thread(server, owner)
+    observer = ChannelTransport(connection_id="observer")
+    server.router.register_transport(observer)
+    _send(observer, server, {"jsonrpc": "2.0", "id": 10, "method": "initialize", "params": {"clientInfo": {"name": "observer"}}})
+    _receive_response(observer, 10)
+    write_outbound = owner.write_outbound
+
+    def pause_terminal_page(message):
+        if message.get("method") == "thread/status/changed" and message["params"]["status"] == "terminal":
+            terminal_page_started.set()
+            assert release_page.wait(10)
+        write_outbound(message)
+
+    monkeypatch.setattr(owner, "write_outbound", pause_terminal_page)
+    try:
+        _start_turn(server, owner, text="hello")
+        release_model.set()
+        assert terminal_page_started.wait(5)
+        _send(observer, server, {"jsonrpc": "2.0", "id": 11, "method": "thread/resume", "params": {"threadId": "thread_1"}})
+        result = cast(dict[str, Any], _receive_response(observer, 11)["result"])
+        assert result["state"]["status"] == "terminal"
+        assert result["turns"][0]["result"]["finalOutput"] == "first"
+    finally:
+        release_model.set()
+        release_page.set()
+
+    _drain_until(owner, lambda message: message.get("method") == "turn/completed")
+    _start_turn_and_drain(server, owner, text="second")
+    live = _drain_until(
+        observer,
+        lambda message: (
+            message.get("method") == "turn/completed" and cast(dict[str, Any], message["params"])["finalOutput"] == "second"
+        ),
+    )
+    assert [
+        cast(dict[str, Any], message["params"])["finalOutput"] for message in live if message.get("method") == "turn/completed"
+    ] == ["second"]
+    server.run_adapter.join()
+
+
+def test_failed_resume_worker_support_does_not_deliver_live_items(monkeypatch) -> None:
+    release_model = threading.Event()
+    restore_entered = threading.Event()
+    release_restore = threading.Event()
+
+    def model(_request: LlmRequest) -> LLMResponse:
+        assert release_model.wait(10)
+        return _finish_response("first")
+
+    server, owner = _server_with_steps([model])
+    _initialize_and_start_thread(server, owner)
+    observer = ChannelTransport(connection_id="observer")
+    server.router.register_transport(observer)
+    _send(observer, server, {"jsonrpc": "2.0", "id": 10, "method": "initialize", "params": {"clientInfo": {"name": "observer"}}})
+    _receive_response(observer, 10)
+
+    def fail_restore(_thread_id, **_kwargs):
+        restore_entered.set()
+        assert release_restore.wait(10)
+        raise RuntimeError("worker support restore failed")
+
+    try:
+        _start_turn(server, owner, text="hello")
+        monkeypatch.setattr(server.run_adapter, "_restore_worker_support", fail_restore)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            resume = pool.submit(
+                server.processor.process_message,
+                "observer",
+                {"jsonrpc": "2.0", "id": 11, "method": "thread/resume", "params": {"threadId": "thread_1"}},
+            )
+            try:
+                assert restore_entered.wait(5)
+                _drain_until(owner, lambda message: message.get("method") == "turn/started")
+                release_model.set()
+                _drain_until(owner, lambda message: message.get("method") == "turn/completed")
+            finally:
+                release_restore.set()
+            resume.result(timeout=5)
+    finally:
+        release_model.set()
+
+    messages = _drain_until(observer, lambda message: message.get("id") == 11)
+    assert len(messages) == 1
+    assert "worker support restore failed" in str(messages[0]["error"])
+    server.run_adapter.join()
+
+
 def _server_with_steps(steps: list[ScriptStep]) -> tuple[AppServer, ChannelTransport]:
     llm = ScriptedLLM(steps=steps)
 
@@ -305,7 +402,7 @@ def _initialize_and_start_thread(server: AppServer, transport: ChannelTransport)
     )
 
 
-def _start_turn_and_drain(server: AppServer, transport: ChannelTransport, *, text: str) -> list[dict[str, object]]:
+def _start_turn(server: AppServer, transport: ChannelTransport, *, text: str) -> None:
     state = server.kernel.store.read_state("thread_1")[0]
     expected = next(reversed(state.turns), None)
     identity = "turn_1" if expected is None else "turn_2"
@@ -324,6 +421,10 @@ def _start_turn_and_drain(server: AppServer, transport: ChannelTransport, *, tex
             },
         },
     )
+
+
+def _start_turn_and_drain(server: AppServer, transport: ChannelTransport, *, text: str) -> list[dict[str, object]]:
+    _start_turn(server, transport, text=text)
     return _drain_until(transport, lambda message: message.get("method") == "turn/completed")
 
 
