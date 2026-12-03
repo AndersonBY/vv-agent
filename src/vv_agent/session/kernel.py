@@ -360,11 +360,7 @@ class _Driver(CoreDriver):
             and row.record._payload["handle"]["kind"] == "approval"
         }
         if parked:
-            pending = {
-                key
-                for key, wait in state.waits.items()
-                if state.operations[key[0]].turn_id == tid and wait["handle"]["kind"] == "approval"
-            }
+            pending = {key for key, wait in state._pending_turn_waits(tid) if wait["handle"]["kind"] == "approval"}
             # The route covers the turn and cannot adopt an earlier pending request.
             if pending and pending <= parked:
                 observer(lease, tid, True)

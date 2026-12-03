@@ -163,3 +163,6 @@ def test_takeover_routes_sibling_approval_after_answered_summary_prerequisite(tm
         )
         assert delivered[0]["params"]["turnId"] == tid
         assert delivered[0]["params"]["toolCallId"] == "second-call"
+        status = request(b, 6, "thread/status", {"threadId": sid})["result"]
+        assert status["status"] == "approval_wait"
+        assert status["pendingInteraction"]["requestId"] == second_request_id

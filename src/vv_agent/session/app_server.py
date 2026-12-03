@@ -71,7 +71,7 @@ def project_thread_status(state: ExecutionState, *, pending: bool = False, now_m
         return ThreadStatus.RUNNING if pending else ThreadStatus.TERMINAL if state.turns else ThreadStatus.IDLE
     if state.turns[tid].suspended:
         return ThreadStatus.SUSPENDED
-    kinds = {w["handle"]["kind"] for (oid, _), w in state.waits.items() if state.operations[oid].turn_id == tid}
+    kinds = {wait["handle"]["kind"] for _, wait in state._pending_turn_waits(tid)}
     for kind, status in (
         ("approval", ThreadStatus.APPROVAL_WAIT),
         ("user", ThreadStatus.USER_WAIT),

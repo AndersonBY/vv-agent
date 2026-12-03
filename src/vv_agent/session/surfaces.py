@@ -3771,9 +3771,7 @@ class SessionDriver:
                     },
                 )
             )
-        for (oid, number), wait in state.waits.items():
-            if state.operations[oid].turn_id != tid:
-                continue
+        for (oid, number), wait in state._pending_turn_waits(tid):
             handle = wait["handle"]
             if handle["kind"] == "child":
                 for child in child_handles(handle):

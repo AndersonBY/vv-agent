@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
@@ -108,6 +109,16 @@ class ExecutionState:
             for number, attempt in op.attempts.items()
             if attempt.state == "parked" and attempt.wait is not None
         }
+
+    def _pending_turn_waits(self, turn_id: str) -> Iterator[tuple[tuple[str, int], dict[str, Any]]]:
+        for key, wait in self.waits.items():
+            operation = self.operations[key[0]]
+            if operation.turn_id != turn_id:
+                continue
+            # A tool awaiting its child summary can stay parked after its approval was answered.
+            if wait["handle"]["kind"] == "approval" and operation.attempts[key[1]].approval is not None:
+                continue
+            yield key, wait
 
 
 def child_handles(handle: dict[str, Any]) -> list[dict[str, Any]]:
