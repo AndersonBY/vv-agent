@@ -218,14 +218,14 @@ def test_unmatched_workers_leave_session_for_upgraded_worker(store) -> None:
 
 
 @pytest.mark.parametrize(
-    ("binding", "expected"),
+    "binding",
     [
-        (RuntimeBinding("worker"), " FOR NO KEY UPDATE OF s SKIP LOCKED"),
-        (RuntimeBinding("tenant", "tenant-a"), ""),
-        (RuntimeBinding("shared-gateway"), ""),
+        RuntimeBinding("worker"),
+        RuntimeBinding("tenant", "tenant-a"),
+        RuntimeBinding("shared-gateway"),
     ],
 )
-def test_runnable_candidates_are_unlocked_and_claim_lock_is_worker_only(binding: RuntimeBinding, expected: str) -> None:
+def test_runnable_candidates_are_unlocked_and_shared_claim_requires_worker(binding: RuntimeBinding) -> None:
     store = object.__new__(CorePostgresStore)
     store._runtime_binding = binding
     store._root_store = None
@@ -248,12 +248,14 @@ def test_runnable_candidates_are_unlocked_and_claim_lock_is_worker_only(binding:
         )
         == ()
     )
-    assert store._runnable_lock_clause() == expected
-    assert " FOR NO KEY UPDATE OF s SKIP LOCKED" not in queries[0]
+    assert len(queries) == 1
+    assert "FOR NO KEY UPDATE" not in queries[0]
+    assert "FOR UPDATE" not in queries[0]
     assert store.lock_clause == " FOR NO KEY UPDATE"
     if binding.mode != "worker":
         with pytest.raises(PermissionError, match="worker binding"):
             store.claim_runnable(owner="forbidden", ttl_ms=10_000)
+        assert len(queries) == 1
 
 
 def test_claim_drive_locks_only_the_selected_session() -> None:
