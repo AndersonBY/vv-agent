@@ -6,6 +6,7 @@ import argparse
 import base64
 import json
 import sys
+from collections import defaultdict
 from hashlib import sha256
 from importlib import import_module
 from pathlib import Path
@@ -31,14 +32,15 @@ from tests.session.test_model_http_observation import local_vendor_transport
 from tests.session.test_model_rejection import adapter_error, context_http_error, fail, http_error
 from tests.session.test_model_rejection_retry_policy import retry_transport
 from tests.session.test_model_response_completion import local_response_transport
-from tests.session.test_recovery_matrix import records_of, runtime
+from tests.session.test_recovery_matrix import runtime
 from vv_agent.kernel._canonical_json import canonical_json_bytes
 from vv_agent.llm.errors import ModelRequestRejected, ModelStreamInterrupted
 from vv_agent.llm.vv_llm_client import EndpointTarget, VvLlmClient
 from vv_agent.output_validation import OutputValidationResult
 from vv_agent.session.kernel import drive, read_state
-from vv_agent.session.projection import hydrate_record_payload, hydration_for_session_store, project_records
-from vv_agent.session.records import InboxItem
+from vv_agent.session.projection import fold_hydrated_records, hydrate_records, hydration_for_session_store, project_records
+from vv_agent.session.records import InboxItem, Record
+from vv_agent.session.reducer import _fold_factory_for
 from vv_agent.session.sqlite import SQLiteStore
 from vv_agent.types import LLMResponse
 
@@ -256,42 +258,40 @@ def produce() -> dict:
             else:
                 drive(store, "s", runtime=rt)
             stored_records = read_state(store, "s")[1]
-            terminal_record = next(row for row in reversed(stored_records) if row.record.kind == "turn_ended")
-            hydrated_payloads = {
-                row.record.record_id: hydrate_record_payload(
-                    row,
-                    hydration_for_session_store(store, "s"),
-                )
-                for row in stored_records
-            }
+            hydration = hydration_for_session_store(store, "s")
+            hydrated_records = hydrate_records(stored_records, hydration)
+            # Validate the logical fold once for the same prefix used to produce the evidence.
+            fold_hydrated_records(hydrated_records, stored_records, _fold_factory_for(store), hydration)
+            terminal_record = next(row for row in reversed(hydrated_records) if row.record.kind == "turn_ended")
+            by_kind: dict[str, list[Record]] = defaultdict(list)
+            for row in hydrated_records:
+                by_kind[row.record.kind].append(row.record)
+            receipts: list[dict[str, Any]] = [
+                {
+                    "attempt": r.attempt,
+                    "result": r._payload["result"],
+                    "execution_started": r._payload["execution_started"],
+                }
+                for r in by_kind["op_completed"]
+            ]
             wire: dict[str, Any] = {
                 "id": name,
                 "rejected_calls": len(calls),
                 "plans": [
                     {
                         "attempt": r.attempt,
-                        "purpose": hydrated_payloads[r.record_id]["purpose"],
-                        "not_before_ms": hydrated_payloads[r.record_id]["not_before_ms"],
+                        "purpose": r._payload["purpose"],
+                        "not_before_ms": r._payload["not_before_ms"],
                     }
-                    for r in records_of(store, "op_planned")
+                    for r in by_kind["op_planned"]
                 ],
-                "receipts": [
-                    {
-                        "attempt": r.attempt,
-                        "result": hydrated_payloads[r.record_id]["result"],
-                        "execution_started": hydrated_payloads[r.record_id]["execution_started"],
-                    }
-                    for r in records_of(store, "op_completed")
-                ],
-                "unknowns": [hydrated_payloads[r.record_id] for r in records_of(store, "op_unknown")],
-                "terminal": hydrated_payloads[terminal_record.record.record_id],
-                "context_compacted": len(records_of(store, "context_compacted")),
+                "receipts": receipts,
+                "unknowns": [r._payload for r in by_kind["op_unknown"]],
+                "terminal": terminal_record.record._payload,
+                "context_compacted": len(by_kind["context_compacted"]),
                 "events": [
                     {k: v for k, v in e.to_dict().items() if k in {"type", "error", "error_code", "outcome", "metadata"}}
-                    for e in project_records(
-                        stored_records,
-                        hydration=hydration_for_session_store(store, "s"),
-                    )
+                    for e in project_records(stored_records, hydration=hydration)
                     if e.type in {"model_call_failed", "model_retry_duplicate_risk", "run_failed"}
                 ],
             }
@@ -306,7 +306,6 @@ def produce() -> dict:
                 wire |= {"endpoint_order": routes[name], "endpoint_calls": endpoint_calls}
             if name in quota_expected:
                 status, too_long = quota_expected[name]
-                receipts = wire["receipts"]
                 if too_long:
                     assert receipts[0]["result"]["error_code"] == "prompt_too_long"
                     assert wire["context_compacted"] == 1
