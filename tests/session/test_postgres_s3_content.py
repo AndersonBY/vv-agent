@@ -49,6 +49,7 @@ from vv_agent.kernel._content_runtime import (
 from vv_agent.kernel._driver_dispatch import AdmitChildren
 from vv_agent.kernel._external_content import _child_admission_id, _SQLiteObjectContent
 from vv_agent.kernel._hydration import MissingContent
+from vv_agent.kernel._requirements import SessionRequirements
 from vv_agent.kernel._sql import SQLSessionTx, SQLStore
 from vv_agent.kernel._store import Conflict, Lease, LeaseLost
 from vv_agent.model import ScriptedModelProvider
@@ -587,6 +588,68 @@ def test_unmatched_work_observer_reports_unknown_for_named_postgres_object_queue
 
             pending = store.read_input("root", "start")
             assert pending is not None and pending.consumed_seq is None
+
+
+@pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
+def test_unmatched_work_observer_reports_only_bound_postgres_object_roots(object_primary, caplog):
+    owner, dsn, _, provider, objects, _, _, _ = object_primary
+    owner._rows("UPDATE sk_settings SET write_level=2 WHERE singleton=1")
+    signer = Ed25519LedgerSigner("named-observer-scope", Ed25519PrivateKey.generate())
+    capability = "fixture:required"
+    requirements = SessionRequirements.normalized(level=2, handler_version="1", capabilities=(capability,))
+    item = InboxItem("start", "user", {"content": "pending"}, feature_level=2, requirements=requirements)
+    agent = Agent("fixture", "Answer.", model="m")
+    config = RunConfig(model_provider=ScriptedModelProvider.new("scripted", "m", []))
+
+    with (
+        PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as first,
+        PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as second,
+        PostgresStore.tenant_standalone(dsn, tenant_id=TENANT) as reader,
+    ):
+        for store in (first, second, reader):
+            store.configure_input_admission(signer)
+        with (
+            closing(SessionDriver(store=first, worker_level=2)) as incompatible,
+            closing(SessionDriver(store=second, worker_level=2, capabilities=(capability,))) as compatible,
+        ):
+            for driver, sid in ((incompatible, "a-bound"), (compatible, "b-bound")):
+                driver.create(sid, "/fixture")
+                driver._register_runtime(sid, driver.runtime(agent, config, session_id=sid), armed=True)
+                driver.push(sid, item)
+            incompatible.create("outside-scope", "/fixture")
+            incompatible.push("outside-scope", item)
+            lease_status = {sid: reader.lease_status(sid) for sid in ("a-bound", "b-bound", "outside-scope")}
+
+            named = {"a-bound": (first.worker_supports,), "b-bound": (second.worker_supports,)}
+            scope = named
+            samples = []
+            now = 0
+            observer = UnmatchedWorkObserver(
+                lambda: (1, scope),
+                lambda count, age: samples.append((count, age)),
+                interval_seconds=1,
+                alert_after_seconds=10,
+                monotonic=lambda: now,
+            )
+            worker = LocalWorker(WorkerSupport(open_store=reader.drive_store_factory(), observe=observer))
+            worker._scan()
+            scope = {"a-bound": named["a-bound"]}
+            now = 5
+            worker._scan()
+            scope = named
+            now = 10
+            worker._scan()
+            scope = {"b-bound": named["b-bound"]}
+            now = 11
+            worker._scan()
+            scope = {**named, "missing": named["a-bound"]}
+            now = 12
+            worker._scan()
+
+            assert samples == [(1, 0), (1, 5), (1, 10), (0, 0), (None, None)]
+            warnings = [record.message for record in caplog.records if record.name == "vv_agent.session.worker"]
+            assert warnings == ["Runnable session work has no compatible declared worker (1 unmatched, oldest 10.0s)"]
+            assert {sid: reader.lease_status(sid) for sid in lease_status} == lease_status
 
 
 @pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)

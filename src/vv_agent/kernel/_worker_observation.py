@@ -4,18 +4,18 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from math import isfinite
-from typing import Any
+from typing import Any, cast
 
-from vv_agent.kernel._sql import _supports_worker_level
+from vv_agent.kernel._sql import _supports_worker_level, _WorkerObservationProfiles
 from vv_agent.kernel._store import SessionStore, WorkerSupports
 
 
 class _UnmatchedWorkObserver:
-    """Sample one tenant's SQL drive queue using the host's complete execution profiles."""
+    """Sample shared SQL work or a host-specified set of named roots."""
 
     def __init__(
         self,
-        profiles: Callable[[], tuple[int, tuple[WorkerSupports, ...]] | None],
+        profiles: Callable[[], tuple[int, _WorkerObservationProfiles] | None],
         publish: Callable[[int | None, float | None], None],
         *,
         interval_seconds: float,
@@ -33,7 +33,7 @@ class _UnmatchedWorkObserver:
         self._monotonic = monotonic
         self._warn = warn
         self._next_sample = float("-inf")
-        self._scope: tuple[str, int, frozenset[WorkerSupports]] | None = None
+        self._scope: tuple[str, int, frozenset[WorkerSupports] | None] | None = None
         self._first_seen: dict[str, tuple[tuple[Any, ...], float]] = {}
         self._alerted = False
 
@@ -44,16 +44,23 @@ class _UnmatchedWorkObserver:
         self._next_sample = now + self._interval
         scope = None
         rows = None
+        named_profiles = None
         try:
             snapshot = self._profiles()
             read = getattr(store, "_unmatched_runnable", None)
             tenant_id = getattr(store, "tenant_id", None)
             if snapshot and callable(read) and isinstance(tenant_id, str):
                 generation, declared = snapshot
-                profiles = tuple(dict.fromkeys(declared))
-                if profiles and all(_supports_worker_level(profile.max_level) for profile in profiles):
-                    scope = (tenant_id, generation, frozenset(profiles))
-                    rows = read(profiles)
+                if isinstance(declared, tuple):
+                    profiles = tuple(dict.fromkeys(cast(tuple[WorkerSupports, ...], declared)))
+                    if self._valid_profiles(profiles):
+                        scope = (tenant_id, generation, frozenset(profiles))
+                        rows = read(profiles)
+                else:
+                    named_profiles = {sid: tuple(dict.fromkeys(group)) for sid, group in declared.items()}
+                    if named_profiles and all(self._valid_profiles(group) for group in named_profiles.values()):
+                        scope = (tenant_id, generation, None)
+                        rows = read(named_profiles)
         except Exception:
             rows = None
         if scope is None or rows is None:
@@ -66,6 +73,8 @@ class _UnmatchedWorkObserver:
             self._scope = scope
         observed = {}
         for session_id, *values in rows:
+            if named_profiles is not None:
+                values.append(frozenset(named_profiles[session_id]))
             watermark = tuple(values)
             previous_watermark, since = self._first_seen.get(session_id, (watermark, now))
             observed[session_id] = (watermark, since if previous_watermark == watermark else now)
@@ -76,6 +85,10 @@ class _UnmatchedWorkObserver:
             self._warn(len(observed), age)
         self._alerted = alerted
         self._publish(len(observed), age)
+
+    @staticmethod
+    def _valid_profiles(profiles: tuple[WorkerSupports, ...]) -> bool:
+        return bool(profiles) and all(_supports_worker_level(profile.max_level) for profile in profiles)
 
     def _unknown(self) -> None:
         self._scope = None

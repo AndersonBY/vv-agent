@@ -7,7 +7,7 @@ import hmac
 import json
 import re
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, suppress
 from copy import copy
 from dataclasses import dataclass, field, replace
@@ -61,6 +61,8 @@ if TYPE_CHECKING:
     from threading import RLock
 
     from ._content_runtime import SessionContentWriter
+
+type _WorkerObservationProfiles = tuple[WorkerSupports, ...] | Mapping[str, tuple[WorkerSupports, ...]]
 
 _DRIVE_RUNNABLE_SQL = """
     (s.lease_until_ms IS NULL OR s.lease_until_ms<=t.ms)
@@ -2938,26 +2940,54 @@ class SQLStore:
             projection_consumers=projection_consumers,
         )
 
-    def _unmatched_runnable(self, profiles: tuple[WorkerSupports, ...]) -> list[tuple[Any, ...]]:
-        """Observe one tenant's due work against complete profiles without locking or hydrating."""
+    def _unmatched_runnable(self, profiles: _WorkerObservationProfiles) -> list[tuple[Any, ...]]:
+        """Observe one tenant's due work against shared or root-specific profiles."""
 
         self._require_configured_ledger("unmatched work observation")
-        predicates, parameters = zip(*(self._worker_candidate_predicate(profile) for profile in profiles), strict=True)
-        matches = " OR ".join(f"({predicate})" for predicate in predicates)
-        return self._rows(
+        groups: Iterable[tuple[str | None, tuple[WorkerSupports, ...]]]
+        named_roots: tuple[str, ...] = ()
+        named_filter = ""
+        if isinstance(profiles, tuple):
+            groups = ((None, cast(tuple[WorkerSupports, ...], profiles)),)
+        else:
+            if not profiles:
+                raise ValueError("named worker observation requires covered roots")
+            named_roots = tuple(profiles)
+            for sid in named_roots:
+                _identity(sid)
+            groups = profiles.items()
+            placeholders = ",".join("%s" for _ in named_roots)
+            named_filter = f"AND s.parent_session_id IS NULL AND s.session_id IN ({placeholders})"
+
+        matches = []
+        params: list[Any] = []
+        for sid, candidates in groups:
+            predicates, parameters = zip(*(self._worker_candidate_predicate(profile) for profile in candidates), strict=True)
+            accepts = " OR ".join(f"({predicate})" for predicate in predicates)
+            if sid is not None:
+                accepts = f"s.session_id=%s AND ({accepts})"
+                params.append(sid)
+            matches.append(f"({accepts})")
+            params.extend(value for clause in parameters for value in clause)
+
+        rows = self._rows(
             f"""
-            WITH clock AS MATERIALIZED (SELECT {self.clock_sql} AS ms)
-            SELECT s.session_id,s.head_seq,s.inbox_seq,s.lease_epoch,s.lease_until_ms,s.next_drive_ms,s.drive_retry_at_ms,
-                   s.level,s.handler_version,s.required_capabilities,s.active_turn_id,
-                   (SELECT COUNT(*) FROM sk_inbox ready
-                    WHERE ready.tenant_id=s.tenant_id AND ready.session_id=s.session_id
-                      AND ready.consumed_seq IS NULL AND ready.available_ms<=t.ms)
-            FROM sk_session s CROSS JOIN clock t
-            WHERE s.tenant_id=%s AND s.schema_version='S1' AND s.deletion_state='live'
-              AND {_DRIVE_RUNNABLE_SQL} AND NOT ({matches})
+            WITH clock AS MATERIALIZED (SELECT {self.clock_sql} AS ms), observed AS (
+                SELECT s.session_id,s.head_seq,s.inbox_seq,s.lease_epoch,s.lease_until_ms,s.next_drive_ms,s.drive_retry_at_ms,
+                       s.level,s.handler_version,s.required_capabilities,s.active_turn_id,
+                       (SELECT COUNT(*) FROM sk_inbox ready
+                        WHERE ready.tenant_id=s.tenant_id AND ready.session_id=s.session_id
+                          AND ready.consumed_seq IS NULL AND ready.available_ms<=t.ms),
+                       ({_DRIVE_RUNNABLE_SQL} AND NOT ({" OR ".join(matches)})) AS unmatched
+                FROM sk_session s CROSS JOIN clock t
+                WHERE s.tenant_id=%s AND s.schema_version='S1' AND s.deletion_state='live' {named_filter}
+            ) SELECT * FROM observed {"" if named_roots else "WHERE unmatched"}
             """,
-            (self.tenant_id, *(value for clause_parameters in parameters for value in clause_parameters)),
+            (*params, self.tenant_id, *named_roots),
         )
+        if named_roots and len(rows) != len(named_roots):
+            raise Conflict("named worker observation requires live roots in the observed tenant")
+        return [row[:-1] for row in rows if row[-1]]
 
     def _claim_drive(self, session_id: str, *, owner: str, ttl_ms: int) -> Lease | None:
         _identity(owner)

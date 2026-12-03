@@ -303,23 +303,29 @@ matching declared profile can route the work even if the host has no evidence
 that the worker is currently online. Use separate availability monitoring for
 that condition.
 
-`publish_unmatched(count, oldest_age_seconds)` receives a tenant aggregate, or
+On a PostgreSQL primary provisioned for managed object storage, supply
+`(deployment_generation, {root_session_id: (profile, ...)})` for the named roots
+whose bindings the host tracks. For each included root, supply the complete
+nonempty set of profiles for workers registered to scan that root. Update the
+mapping when those bindings change. A flat tenant inventory, empty mapping, or
+reference to a missing, non-live or child session produces an unknown sample.
+The named aggregate covers those roots only. Registration and child discovery
+stay with the workers. A separate tenant observer can query the aggregate
+without opening the object store.
+
+`publish_unmatched(count, oldest_age_seconds)` receives an aggregate, or
 two `None` values when the sample is unknown. The age starts on first
-observation and resets on changes to the deployment generation or the
-session's scheduling and routing metadata. The worker logger warns once when
+observation and resets on changes to the deployment generation, the session's
+profiles, or its scheduling and routing metadata. The worker logger warns once when
 the oldest sample crosses the configured threshold, and can warn again after
 the condition clears. Expire the last sample if the observing worker stops.
 
-The query uses only routing and scheduling metadata from the tenant's shared SQL
-drive queue. Future work, work under an unexpired lease and deferred work are
+The query uses only routing and scheduling metadata from the tenant's SQL drive
+queue. Future work, work under an unexpired lease and deferred work are
 excluded. A transient row lock or a busy compatible worker does not change
 profile compatibility. The warning and callback carry only aggregate values.
-This observation neither verifies a claim nor changes execution state. Install
-it for shared-queue profiles in scope. On a PostgreSQL primary provisioned for
-managed object storage, the observer publishes `(None, None)`, including over a
-separate tenant connection without an object binding. These workers scan named
-sessions from their local runtime registrations and discovered children. A
-tenant-wide list of worker profiles lacks that per-session coverage.
+The observation uses the claim's SQL compatibility filter. The claim itself
+validates the route and lease under the row lock.
 
 ### Readiness and failure backoff
 

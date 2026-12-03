@@ -13,7 +13,12 @@ from time import monotonic
 from typing import Any, Protocol, cast
 from uuid import uuid4
 
-from vv_agent.kernel._sql import MAX_WORKER_FEATURE_LEVEL, UnsupportedFeatureLevel, _supports_worker_level
+from vv_agent.kernel._sql import (
+    MAX_WORKER_FEATURE_LEVEL,
+    UnsupportedFeatureLevel,
+    _supports_worker_level,
+    _WorkerObservationProfiles,
+)
 from vv_agent.kernel._store import ProjectionConsumers, WorkerSupports, WorkKind
 from vv_agent.kernel._worker_observation import _UnmatchedWorkObserver
 
@@ -31,11 +36,11 @@ logger = logging.getLogger(__name__)
 
 
 class UnmatchedWorkObserver(_UnmatchedWorkObserver):
-    """Sample one tenant's SQL drive queue using the host's complete execution profiles."""
+    """Sample shared SQL work or a host-specified set of named roots."""
 
     def __init__(
         self,
-        profiles: Callable[[], tuple[int, tuple[WorkerSupports, ...]] | None],
+        profiles: Callable[[], tuple[int, _WorkerObservationProfiles] | None],
         publish: Callable[[int | None, float | None], None],
         *,
         interval_seconds: float,
