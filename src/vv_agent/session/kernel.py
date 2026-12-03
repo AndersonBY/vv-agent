@@ -42,6 +42,7 @@ from vv_agent.kernel._reducer import Fold as CoreFold
 from vv_agent.kernel._reducer import logical_operation_payloads
 from vv_agent.kernel._requirements import normalize_requirements
 from vv_agent.kernel._sql import MAX_WORKER_FEATURE_LEVEL, UnsupportedFeatureLevel
+from vv_agent.kernel._state import child_handles
 from vv_agent.kernel._summary_requests import compaction_request
 from vv_agent.kernel._tool_values import ToolExecutionResult
 from vv_agent.tools.base import ToolContext
@@ -67,7 +68,7 @@ from .providers import (
 )
 from .records import InboxItem, Record, copy_json
 from .reducer import Attempt, ExecutionState, Operation, _fold_factory_for
-from .runtime import Runtime
+from .runtime import Runtime, _LocalTurnObserver
 from .runtime import RuntimeNotReady as RuntimeNotReady
 from .store import Lease, SessionStore, StoredRecord
 from .timing import Clock, LeaseKeeper
@@ -282,7 +283,7 @@ class _Driver(CoreDriver):
             with suppress(Exception):
                 lease = self.scope.lease
                 started = self._stored_by_id[state.turns[tid].start.record_id]
-                observer(lease, tid, started.writer_epoch == lease.epoch)
+                observer(lease, tid, started.writer_epoch == lease.epoch, None)
 
     def commit(
         self,
@@ -337,33 +338,41 @@ class _Driver(CoreDriver):
         if (
             observer is not None
             and not self.scope.lost
-            and any(record.kind == "op_parked" and record._payload["handle"]["kind"] == "approval" for record in records)
+            and (
+                child_admission
+                or any(record.kind == "op_parked" and record._payload["handle"]["kind"] == "approval" for record in records)
+            )
         ):
             with suppress(Exception):
-                self._bind_committed_approval(observer, self.records[record_count:])
+                self._bind_committed_wait(observer, self.records[record_count:], child_admission)
 
-    def _bind_committed_approval(self, observer: Callable[[Lease, str, bool], None], rows: tuple[StoredRecord, ...]) -> None:
+    def _bind_committed_wait(self, observer: _LocalTurnObserver, rows: tuple[StoredRecord, ...], child_admission: bool) -> None:
         state = self.fold.state
         tid = state.active_turn_id
         if not rows or tid is None:
             return
         lease = self.scope.lease
-        started = self._stored_by_id[state.turns[tid].start.record_id]
-        if started.writer_epoch == lease.epoch:
+        if self._stored_by_id[state.turns[tid].start.record_id].writer_epoch == lease.epoch:
             return
-        parked = {
-            (row.record.operation_id, row.record.attempt)
+        parks = tuple(
+            row.record
             for row in rows
-            if row.writer_epoch == lease.epoch
-            and row.record.turn_id == tid
-            and row.record.kind == "op_parked"
-            and row.record._payload["handle"]["kind"] == "approval"
-        }
+            if row.writer_epoch == lease.epoch and row.record.turn_id == tid and row.record.kind == "op_parked"
+        )
+        if child_admission:
+            # A takeover can open a new child wait without owning the parent turn's callback route.
+            for record in parks:
+                handle = record._payload["handle"]
+                if handle["kind"] == "child" and not handle["background"]:
+                    for child in child_handles(handle):
+                        observer(lease, tid, True, (record, (child["session_id"], child["turn_id"])))
+            return
+        parked = {(record.operation_id, record.attempt) for record in parks if record._payload["handle"]["kind"] == "approval"}
         if parked:
             pending = {key for key, wait in state._pending_turn_waits(tid) if wait["handle"]["kind"] == "approval"}
             # The route covers the turn and cannot adopt an earlier pending request.
             if pending and pending <= parked:
-                observer(lease, tid, True)
+                observer(lease, tid, True, None)
 
     @property
     def state(self) -> ExecutionState:

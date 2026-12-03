@@ -113,6 +113,7 @@ from .reducer import ExecutionState, _fold_factory_for
 from .result import project_result
 from .runtime import (
     Runtime,
+    _ChildWaitTarget,
     _resolve_static_model_config,
     _resolved_model_binding,
     static_model_selection_requirements,
@@ -832,7 +833,9 @@ class SessionDriver:
         # starts are arbitrated by the SQL admission lock before this map is
         # replaced with the winning armed registration.
         self._runtimes: dict[str, _RuntimeRegistration] = {}
-        self._local_turn_bindings: Callable[[Lease, str, bool], tuple[Callable[[SessionStore, bool], bool], ...]] | None = None
+        self._local_turn_bindings: (
+            Callable[[Lease, str, bool, _ChildWaitTarget | None], tuple[Callable[[SessionStore, bool], bool], ...]] | None
+        ) = None
         self._observer_cursors: dict[str, int] = {}
         # Local callback completion can lag the durable ACK read by other owners.
         self._trace_cursors: dict[str, int] = {}
@@ -1281,7 +1284,13 @@ class SessionDriver:
                 event,
             ),
         )
-        runtime._on_local_turn_bound = self._queue_client_turn_binding if not child_chain and self._local_turn_bindings else None
+        if self._local_turn_bindings:
+
+            def bind_turn(lease: Lease, turn_id: str, admitted: bool, child: _ChildWaitTarget | None) -> None:
+                if not child_chain or child is not None:
+                    self._queue_client_turn_binding(lease, turn_id, admitted, child)
+
+            runtime._on_local_turn_bound = bind_turn
         runtime.hook = hook
         runtime.wake = self._wake_session
         return runtime
@@ -1420,7 +1429,7 @@ class SessionDriver:
         self,
         observe: ObservationCallback,
         *,
-        on_local_turn_bound: Callable[[Lease, str, bool], _LocalTurnBinding | None] | None = None,
+        on_local_turn_bound: Callable[[Lease, str, bool, _ChildWaitTarget | None], _LocalTurnBinding | None] | None = None,
     ) -> tuple[ObservationCallback, Callable[[], None]]:
         support = self._worker.support
         previous_bindings = self._local_turn_bindings
@@ -1435,9 +1444,15 @@ class SessionDriver:
             if attached:
                 observe(store)
 
-        def local_turn_bindings(lease: Lease, turn_id: str, admitted: bool) -> tuple[Callable[[SessionStore, bool], bool], ...]:
-            prior = previous_bindings(lease, turn_id, admitted) if previous_bindings is not None else ()
-            if not attached or on_local_turn_bound is None or (bind := on_local_turn_bound(lease, turn_id, admitted)) is None:
+        def local_turn_bindings(
+            lease: Lease, turn_id: str, admitted: bool, child: _ChildWaitTarget | None
+        ) -> tuple[Callable[[SessionStore, bool], bool], ...]:
+            prior = previous_bindings(lease, turn_id, admitted, child) if previous_bindings is not None else ()
+            if (
+                not attached
+                or on_local_turn_bound is None
+                or (bind := on_local_turn_bound(lease, turn_id, admitted, child)) is None
+            ):
                 return prior
 
             def bind_if_attached(store: SessionStore, select: bool) -> bool:
@@ -1468,9 +1483,9 @@ class SessionDriver:
         )
         return with_driver, detach
 
-    def _queue_client_turn_binding(self, lease: Lease, turn_id: str, admitted: bool) -> None:
+    def _queue_client_turn_binding(self, lease: Lease, turn_id: str, admitted: bool, child: _ChildWaitTarget | None) -> None:
         prepare = self._local_turn_bindings
-        if self._closed or prepare is None or not (bindings := prepare(lease, turn_id, admitted)):
+        if self._closed or prepare is None or not (bindings := prepare(lease, turn_id, admitted, child)):
             return
 
         def route(store: SessionStore) -> None:

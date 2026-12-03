@@ -23,7 +23,7 @@ from vv_agent.kernel._postgres import _ObjectPublicationBusy
 from vv_agent.kernel._provider_outcomes import ProviderResultInvalid
 from vv_agent.kernel._requirements import SessionRequirements, normalize_requirements
 from vv_agent.kernel._sql import MAX_WORKER_FEATURE_LEVEL, UnsupportedFeatureLevel
-from vv_agent.kernel._state import queued_input_starts_turn
+from vv_agent.kernel._state import child_handles, queued_input_starts_turn
 from vv_agent.model import ModelError
 from vv_agent.types import AgentStatus, Message
 
@@ -39,7 +39,7 @@ from .projection import (
 from .records import InboxItem, digest
 from .reducer import ExecutionState
 from .result import project_result
-from .runtime import static_model_selection_requirements, static_session_requirements, static_worker_supports
+from .runtime import _ChildWaitTarget, static_model_selection_requirements, static_session_requirements, static_worker_supports
 from .store import Conflict, Lease, SessionStore, StoredRecord
 from .surfaces import PrincipalInput, SessionDriver, _LocalTurnBinding, _persisted_principal, _principal_payload, _read_snapshot
 from .timing import Clock, SystemClock
@@ -853,7 +853,12 @@ class _KernelRunAdapter(RunAdapter):
 
             if not self._state_manager.subscribe_at_snapshot(thread_id, connection_id, generation, cursor_covers_snapshot):
                 return False
-            self._claim_disconnected_turn_owner(connection_id, thread_id, state, allow_missing=True)
+            if self._claim_disconnected_turn_owner(connection_id, thread_id, state, allow_missing=True):
+                for child_id, _, wait in self.kernel.waits(thread_id, snapshot=(state, records, 0)):
+                    if child_id != thread_id and wait.get("kind") == "approval":
+                        self._ensure_child_observation(
+                            child_id, self.kernel.store, owner=connection_id, expected_turn=wait["turn_id"]
+                        )
         # Observe durable state without a local runtime, but leave worker scans
         # to the admission/recovery path when there is runnable turn work.
         if self.kernel._can_drive_client_sessions and (
@@ -1100,6 +1105,7 @@ class _KernelRunAdapter(RunAdapter):
             return publish_child_wait and self._publish_child_wait(sid, store, position)
         notifications: list[tuple[int, str, dict[str, Any]]] = []
         approval_owners: dict[int, str] = {}
+        child_approvals: set[int] = set()
         user_wait = False
         state, all_records, _ = store.read_state(sid)
         snapshot = (state, all_records, 0)
@@ -1110,6 +1116,8 @@ class _KernelRunAdapter(RunAdapter):
             kind = handle.get("kind")
             if kind == "child" and not handle["background"]:
                 position.child_wait_pending = True
+            if kind == "approval" and all_records[0].record._payload.get("parent_session_id"):
+                child_approvals.add(stored.seq)
             parked_for_user = record.kind == "turn_parked" or kind == "user"
             user_wait |= parked_for_user
             if position.implicit_child or record.turn_id is None:
@@ -1211,6 +1219,8 @@ class _KernelRunAdapter(RunAdapter):
             recipients = (owner,) if owner is not None and method in {"thread/status/changed", "turn/completed"} else subscribers
             for connection_id in recipients:
                 subscription = subscribers.get(connection_id)
+                if seq in child_approvals and not self._can_read_child(connection_id, sid):
+                    continue
                 if subscription is not None and self._state_manager.is_subscribed(sid, connection_id, subscription=subscription):
                     self._router.send_notification(connection_id, method, params)
         if user_wait:
@@ -1325,7 +1335,9 @@ class _KernelRunAdapter(RunAdapter):
                 owner = candidate
         return owner
 
-    def _prepare_local_turn_connection(self, lease: Lease, turn_id: str, admitted: bool) -> _LocalTurnBinding | None:
+    def _prepare_local_turn_connection(
+        self, lease: Lease, turn_id: str, admitted: bool, child: _ChildWaitTarget | None
+    ) -> _LocalTurnBinding | None:
         sid = lease.session_id
         key = (sid, turn_id)
         position = self._notification_positions.get(sid)
@@ -1333,6 +1345,7 @@ class _KernelRunAdapter(RunAdapter):
         if position is None or lease.tenant_id != self.kernel.tenant_id or (not admitted and key not in self._turn_connections):
             return None
         generation = position.approval_owner_generation
+        child_wait, route_key = child if child is not None else (None, key)
 
         def same_subscription() -> bool:
             return self._notification_positions.get(sid) is position and position.approval_owner_generation == generation
@@ -1341,25 +1354,48 @@ class _KernelRunAdapter(RunAdapter):
             def publish_owner(connection_id: str) -> bool:
                 if not observer_active() or not same_subscription():
                     return False
-                current = self._turn_connections.get(key)
+                current = self._turn_connections.get(route_key)
                 if current is None or not self._router.is_registered(current):
-                    if not admitted and (current is not None or key not in self._turn_connections):
+                    if child_wait is not None and route_key in self._turn_connections:
                         return False
-                    self._turn_connections[key] = connection_id
+                    if not admitted and (current is not None or route_key not in self._turn_connections):
+                        return False
+                    if child_wait is not None:
+                        return self._open_implicit_child(*route_key, connection_id, 0)
+                    self._turn_connections[route_key] = connection_id
                 return True
 
-            existing = self._turn_connections.get(key)
+            existing = self._turn_connections.get(route_key)
             if existing is not None and self._router.is_registered(existing):
                 return True
             # Observation may run after this local epoch has already released.
-            if not select or not same_subscription() or store.lease_status(sid)[1] != lease.epoch:
+            if not select or not same_subscription():
                 return False
-            preferred = self._latest_turn_owner(sid, exclude=turn_id)
+            if child_wait is not None:
+                handle_target = child_wait._payload["handle"]["delivery_target"]
+                state, _, _ = store.read_state(sid)
+                if (
+                    state.active_turn_id != turn_id
+                    or state.waits.get((handle_target["operation_id"], handle_target["attempt"])) != child_wait._payload
+                ):
+                    return False
+                child_id, child_turn_id = route_key
+                child_state, _, _ = store.read_state(child_id)
+                child_turn = child_state.turns.get(child_turn_id)
+                if child_state.active_turn_id not in {None, child_turn_id} or (child_turn is not None and child_turn.ended):
+                    return False
+            if store.lease_status(sid)[1] != lease.epoch:
+                return False
+            preferred = (
+                self._turn_connections.get(key) if child_wait is not None else self._latest_turn_owner(sid, exclude=turn_id)
+            )
             for owner in sorted(self._state_manager.subscribers(sid), key=lambda cid: (cid != preferred, cid)):
+                if child_wait is not None and not self._can_read_child(owner, route_key[0]):
+                    continue
                 if self._router.is_registered(owner) and self._state_manager._bind_subscriber(
                     sid, owner, lambda owner=owner: publish_owner(owner)
                 ):
-                    self._request_approval_replay(sid)
+                    self._request_approval_replay(route_key[0])
                     return True
             return False
 
@@ -1404,6 +1440,7 @@ class _KernelRunAdapter(RunAdapter):
         if key in self._turn_connections:
             return
         owner = None
+        store = store or self.kernel.store
         current = thread_id
         seen: set[str] = set()
         while owner is None and current not in seen:
@@ -1412,31 +1449,83 @@ class _KernelRunAdapter(RunAdapter):
             if owner is not None:
                 break
             try:
-                page = (store or self.kernel.store).read(current, limit=1)
+                page = store.read(current, limit=1)
             except (Conflict, KeyError):
                 break
             if not page.records:
                 break
-            parent = page.records[0].record._payload.get("parent_session_id")
+            creation = page.records[0].record._payload
+            parent = creation.get("parent_session_id")
+            operation = creation.get("parent_operation_id")
+            if (
+                isinstance(parent, str)
+                and parent
+                and isinstance(operation, str)
+                and not self._can_inherit_child_route(store, parent, operation, current)
+            ):
+                return
+            position = self._notification_positions.get(thread_id) if current == thread_id else None
+            if parent and position is not None and not position.implicit_child:
+                return
             current = parent if isinstance(parent, str) and parent else ""
-        if owner is not None:
+        if owner is not None and (current == thread_id or self._can_read_child(owner, thread_id)):
             self._turn_connections[key] = owner
 
-    def _ensure_child_observation(self, child_id: str, store) -> None:
+    def _can_inherit_child_route(self, store, parent_id: str, operation: str, child_id: str) -> bool:
+        state, records, _ = store.read_state(parent_id)
+        for row in reversed(records):
+            park = row.record
+            if park.kind != "op_parked" or park.operation_id != operation or park.turn_id is None:
+                continue
+            handle = park._payload["handle"]
+            if handle["kind"] != "child" or not any(child["session_id"] == child_id for child in child_handles(handle)):
+                continue
+            start_id = state.turns[park.turn_id].start.record_id
+            # A foreground child admitted on takeover must use the admitting node's local route.
+            return handle["background"] or any(
+                start.record.record_id == start_id and start.writer_epoch == row.writer_epoch for start in reversed(records)
+            )
+        return False
+
+    def _can_read_child(self, owner: str, child_id: str) -> bool:
+        try:
+            return self._host.authorize(owner, "thread/read", {"threadId": child_id})
+        except Exception:
+            return False
+
+    def _open_implicit_child(self, child_id: str, turn_id: str, owner: str, seq: int, *, reopening: bool = False) -> bool:
+        generation = self._state_manager.notification_generation(child_id)
+        if generation and not reopening:
+            return False
+
+        def attach() -> bool:
+            if child_id in self._notification_positions:
+                return False
+            self._turn_connections[(child_id, turn_id)] = owner
+            self._notification_positions[child_id] = _NotificationPosition(seq, implicit_child=True)
+            return True
+
+        return self._state_manager.subscribe_at_snapshot(child_id, owner, generation, attach)
+
+    def _ensure_child_observation(
+        self, child_id: str, store, *, owner: str | None = None, expected_turn: str | None = None
+    ) -> None:
         if child_id in self._notification_positions:
+            return
+        if expected_turn is None and self._state_manager.notification_generation(child_id):
             return
         state, records, _ = store.read_state(child_id)
         start = state.turns[state.active_turn_id].start if state.active_turn_id else None
         position = next((row.seq for row in records if row.record == start), records[-1].seq) - 1 if start else records[-1].seq
         turn_id = state.active_turn_id or (next(reversed(state.turns), None) if state.turns else None)
-        if turn_id is None:
+        if turn_id is None or (expected_turn is not None and state.active_turn_id != expected_turn):
             return
-        self._ensure_turn_connection(child_id, turn_id, store=store)
-        owner = self._turn_connections.get((child_id, turn_id))
-        if owner is None or not self._router.is_registered(owner):
+        if owner is None:
+            self._ensure_turn_connection(child_id, turn_id, store=store)
+            owner = self._turn_connections.get((child_id, turn_id))
+        if owner is None or not self._router.is_registered(owner) or not self._can_read_child(owner, child_id):
             return
-        self._notification_positions[child_id] = _NotificationPosition(position, implicit_child=True, due=0.0)
-        self._state_manager.subscribe(child_id, owner)
+        self._open_implicit_child(child_id, turn_id, owner, position, reopening=expected_turn is not None)
 
     def _settle_turn_connections(self, thread_id: str, state, store) -> None:
         active = state.active_turn_id
@@ -1532,6 +1621,7 @@ class _KernelRunAdapter(RunAdapter):
         if self.kernel._uses_host_approval_provider(sid):
             return None
         state, records, inbox_seq = store.read_state(sid)
+        is_child = bool(records and records[0].record._payload.get("parent_session_id"))
         position = self._notification_positions.get(sid) if replay_approvals else None
         snapshot = (state, records, inbox_seq)
         events = {
@@ -1576,6 +1666,8 @@ class _KernelRunAdapter(RunAdapter):
                 continue
             if self._router.get_pending_server_request(RequestId(request_id)) is not None:
                 continue
+            if is_child and not self._can_read_child(owner, sid):
+                continue
             if store.lease_status(sid)[2] > 0:
                 return _ApprovalDelivery.BLOCKED
             arguments = self._approval_arguments(sid, store, state, records, event, wait)
@@ -1589,7 +1681,12 @@ class _KernelRunAdapter(RunAdapter):
                 arguments=arguments,
             ).to_dict()
             if not replay_approvals and getattr(self, "_state_manager", None) is not None:
-                self._notify_subscribers(sid, "approval/requested", request_params)
+                if is_child:
+                    for connection in self._state_manager.subscribers(sid, publishing=True):
+                        if self._can_read_child(connection, sid) and self._state_manager.is_subscribed(sid, connection):
+                            self._router.send_notification(connection, "approval/requested", request_params)
+                else:
+                    self._notify_subscribers(sid, "approval/requested", request_params)
             unrouted = position.unrouted_approval if position is not None else None
             if unrouted is not None and unrouted[0] != event_seq:
                 unrouted = None
@@ -1604,6 +1701,8 @@ class _KernelRunAdapter(RunAdapter):
                     snapshot=snapshot,
                     approval_request_id=request_id,
                 )
+            if is_child and not self._can_read_child(owner, sid):
+                continue
             try:
                 self._router.send_server_request(
                     owner,
