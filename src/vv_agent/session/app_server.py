@@ -876,17 +876,21 @@ class _KernelRunAdapter(RunAdapter):
         return self._state_manager.discard_unsubscribed_cursor(thread_id, discard)
 
     def unsubscribe(self, thread_id, connection_id):
-        unsubscribed = self._state_manager.unsubscribe(thread_id, connection_id) | {thread_id}
         released = []
-        for key, owner in tuple(self._turn_connections.items()):
-            if key[0] in unsubscribed and owner == connection_id and not self._state_manager.is_subscribed(key[0], connection_id):
-                self._release_turn_connection(key)
-                released.append(key)
+
+        def release_routes(unsubscribed: set[str]) -> None:
+            affected = unsubscribed | {thread_id}
+            for key, owner in tuple(self._turn_connections.items()):
+                if key[0] in affected and owner == connection_id:
+                    self._release_turn_connection(key)
+                    released.append(key)
+            for child_id in unsubscribed - {thread_id}:
+                if self._discard_unsubscribed_cursor(child_id):
+                    self._clear_turn_connections(child_id)
+
+        self._state_manager.unsubscribe(thread_id, connection_id, on_unsubscribe=release_routes)
         for owned_thread, turn_id in released:
-            self._router.cancel_matching_server_requests(thread_id=owned_thread, turn_id=turn_id)
-        for child_id in unsubscribed - {thread_id}:
-            if self._discard_unsubscribed_cursor(child_id):
-                self._clear_turn_connections(child_id)
+            self._router.cancel_matching_server_requests(connection_id=connection_id, thread_id=owned_thread, turn_id=turn_id)
         if self._discard_unsubscribed_cursor(thread_id):
             state, _, _ = self.kernel.store.read_state(thread_id)
             self._settle_turn_connections(thread_id, state, self.kernel.store)

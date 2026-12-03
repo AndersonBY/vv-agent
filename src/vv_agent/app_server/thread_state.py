@@ -83,7 +83,9 @@ class ThreadStateManager:
             state.listener_generation += 1
             return state.subscribers.copy()
 
-    def unsubscribe(self, thread_id: str, connection_id: str) -> set[str]:
+    def unsubscribe(
+        self, thread_id: str, connection_id: str, *, on_unsubscribe: Callable[[set[str]], None] | None = None
+    ) -> set[str]:
         with self._lock:
             parents = self._implicit_parents.get(connection_id, {})
             removed = set()
@@ -98,6 +100,8 @@ class ThreadStateManager:
                     pending.extend(child for child, parent in parents.items() if parent == sid)
             if not parents:
                 self._implicit_parents.pop(connection_id, None)
+            if on_unsubscribe is not None:
+                on_unsubscribe(removed)
             return removed
 
     def unsubscribe_connection(self, connection_id: str) -> None:

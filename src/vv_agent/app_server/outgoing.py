@@ -123,6 +123,7 @@ class OutgoingRouter:
     def cancel_matching_server_requests(
         self,
         *,
+        connection_id: str | None = None,
         method: str | None = None,
         thread_id: str | None = None,
         turn_id: str | None = None,
@@ -132,7 +133,8 @@ class OutgoingRouter:
             request_ids = [
                 request_id
                 for request_id, pending in self._pending.items()
-                if (method is None or pending.method == method)
+                if (connection_id is None or pending.connection_id == connection_id)
+                and (method is None or pending.method == method)
                 and (thread_id is None or (pending.params or {}).get("threadId") == thread_id)
                 and (turn_id is None or (pending.params or {}).get("turnId") == turn_id)
             ]

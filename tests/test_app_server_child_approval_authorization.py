@@ -8,8 +8,9 @@ from test_app_server_distributed import eventually, node, request, submission
 from test_app_server_review_regressions import record_output
 
 from vv_agent import Agent, RunConfig, ScriptedModelProvider, function_tool
-from vv_agent.app_server import DefaultAppServerHost, RequestId
+from vv_agent.app_server import ChannelTransport, DefaultAppServerHost, OutgoingRouter, RequestId
 from vv_agent.app_server.thread_state import ThreadStateManager
+from vv_agent.session.app_server import _KernelRunAdapter
 from vv_agent.types import LLMResponse, ToolCall
 
 
@@ -137,3 +138,34 @@ def test_parent_unsubscribe_preserves_independent_child_subscriptions():
     assert state.subscribers("explicit") == {"owner"}
     assert not state.is_subscribed("grandchild", "owner")
     assert not state.subscribe_at_snapshot("late", "owner", 0, lambda: True, implicit_parent="root")
+
+
+def test_parent_unsubscribe_preserves_replacement_child_callback(monkeypatch):
+    adapter = object.__new__(_KernelRunAdapter)
+    state = adapter._state_manager = ThreadStateManager()
+    router = adapter._router = OutgoingRouter()
+    adapter._notification_positions = {}
+    adapter._turn_connections = {}
+    for connection in ("owner", "replacement"):
+        state.subscribe("root", connection)
+        router.register_transport(ChannelTransport(connection_id=connection))
+    assert adapter._open_implicit_child("child", "turn", "owner", 0, parent_id="root")
+    request_id = RequestId("approval")
+    params = {"threadId": "child", "turnId": "turn"}
+    router.send_server_request("owner", "approval/request", params, request_id=request_id)
+    cancel_matching = router.cancel_matching_server_requests
+
+    def replace_before_cancel(**filters):
+        assert "child" not in adapter._notification_positions
+        assert ("child", "turn") not in adapter._turn_connections
+        assert router.cancel_server_request(request_id)
+        assert adapter._open_implicit_child("child", "turn", "replacement", 0, parent_id="root", reopening=True)
+        router.send_server_request("replacement", "approval/request", params, request_id=request_id)
+        return cancel_matching(**filters)
+
+    monkeypatch.setattr(router, "cancel_matching_server_requests", replace_before_cancel)
+    adapter.unsubscribe("root", "owner")
+
+    assert adapter._turn_connections[("child", "turn")] == "replacement"
+    pending = router.get_pending_server_request(request_id)
+    assert pending is not None and pending.connection_id == "replacement"
