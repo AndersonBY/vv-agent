@@ -983,12 +983,12 @@ class _KernelRunAdapter(RunAdapter):
             if key[0] == thread_id:
                 self._turn_connections.pop(key, None)
 
-    def wake(self, thread_id, *, recover_unbound: bool = False):
+    def wake(self, thread_id, *, recover_unbound: bool = False, expected_turn_id: str | None = None):
         if self.kernel._can_drive_client_sessions and not self.kernel._is_closed:
             if self.kernel._has_armed_client_runtime(thread_id):
                 self.kernel._signal_client_input(thread_id)
             elif recover_unbound:
-                self.recover(None, thread_id, watch_scheduled=True)
+                self.recover(None, thread_id, watch_scheduled=expected_turn_id is None, expected_turn_id=expected_turn_id)
         position = self._notification_positions.get(thread_id)
         if position is not None:
             position.due = 0.0
@@ -2245,16 +2245,24 @@ class _KernelRunAdapter(RunAdapter):
             or self._has_recovery_input(store, thread_id, kinds)
         )
 
-    def recover(self, connection_id, thread_id, *, follow_up_only=False, lease_retry=True, watch_scheduled=False):
+    def recover(
+        self, connection_id, thread_id, *, follow_up_only=False, lease_retry=True, watch_scheduled=False, expected_turn_id=None
+    ):
         if not self.kernel._can_drive_client_sessions:
             self.kernel._schedule_client_observation(self._observe_with_driver)
             return
         try:
             with self._state_manager.turn_lock(thread_id):
-                if self._state_manager.active_turn(thread_id) is not None:
-                    self.kernel._signal_client_input(thread_id)
+                active = self._state_manager.active_turn(thread_id)
+                if active is not None:
+                    if expected_turn_id is None or active.turn_id == expected_turn_id:
+                        self.kernel._signal_client_input(thread_id)
                 else:
                     state, _, _ = self.kernel.store.read_state(thread_id)
+                    if expected_turn_id is not None and (
+                        state.active_turn_id != expected_turn_id or state.closed or state.archived
+                    ):
+                        return
                     kinds = {"follow_up"} if follow_up_only else {"user", "follow_up"}
                     if self._has_recovery_work(state, self.kernel.store, thread_id, kinds):
                         self._start(
@@ -2615,6 +2623,36 @@ class _KernelRunAdapter(RunAdapter):
             self.recover(connection_id, thread_id)
         return {"threadId": thread_id, "turnId": turn_id, "actionId": action_id, "accepted": True, "status": "running"}
 
+    def _child_approval_recovery_root(self, child_id: str) -> tuple[str, str] | None:
+        from .tool_result_read import validate_child_graph
+
+        store = self.kernel.store
+        seen: set[str] = set()
+        root_id = child_id
+        try:
+            while root_id not in seen:
+                seen.add(root_id)
+                page = store.read(root_id, limit=1)
+                if not page.records or page.records[0].record.kind != "session_created":
+                    return None
+                row = page.records[0]
+                ancestor_id = row.record._payload["parent_session_id"]
+                if ancestor_id is not None:
+                    root_id = ancestor_id
+                    continue
+                creation = hydrate_record_payload(row, self._hydration(root_id, store))
+                if "app_server" not in creation["attributes"]:
+                    return None
+                _, root_turn_id = validate_child_graph(store, root_id, child_id)
+                state, _, _ = store.read_state(root_id)
+                if root_turn_id is not None and state.active_turn_id == root_turn_id and not (state.closed or state.archived):
+                    return root_id, root_turn_id
+                return None
+        except Exception:
+            # The committed answer remains replayable if the ancestry cannot be verified.
+            return None
+        return None
+
     def resolve_approval(
         self,
         *,
@@ -2628,13 +2666,15 @@ class _KernelRunAdapter(RunAdapter):
     ):
         from vv_agent.approval import ApprovalDecision
 
-        state, _, _ = self.kernel.store.read_state(thread_id)
+        state, records, _ = self.kernel.store.read_state(thread_id)
         previous = self.kernel._retained_reply(thread_id, f"approval/{request_id}/answer")
         if state.active_turn_id != turn_id and not previous:
             raise TurnResumeError("Turn does not belong to the active thread")
         runtime = self._store._runtime_view(thread_id)
+        target_thread_id = thread_id
 
         def authorize_target(target: str, target_turn: str | None) -> None:
+            nonlocal target_thread_id
             if target == thread_id:
                 return
             params = (
@@ -2651,6 +2691,7 @@ class _KernelRunAdapter(RunAdapter):
                 connection_id, "approval/resolve", {**params, "threadId": target, "turnId": target_turn}
             ):
                 raise PermissionError("permission_denied")
+            target_thread_id = target
 
         try:
             self.kernel._approve(
@@ -2667,10 +2708,25 @@ class _KernelRunAdapter(RunAdapter):
         # The durable answer is authoritative. Release any legacy provider
         # waiter, then wake the sole local worker to consume the inbox answer.
         self._router.cancel_server_request(RequestId(request_id))
+        parent_id = records[0].record._payload["parent_session_id"]
+        expected_turn_id = None
+        if parent_id is not None or target_thread_id != thread_id:
+            if parent_id is not None:
+                self.kernel._signal_client_input(target_thread_id)
+            recovery = self._child_approval_recovery_root(target_thread_id)
+            if recovery is None:
+                return
+            root_id, expected_turn_id = recovery
+            if parent_id is not None:
+                # A child answer can wake the bound root without attaching a subscriber or approval route.
+                self.wake(root_id, recover_unbound=True, expected_turn_id=expected_turn_id)
+                return
+            if root_id != thread_id:
+                return
         self.kernel._signal_client_input(thread_id)
         active = self._state_manager.active_turn(thread_id)
         if active is None or active.handle.done():
-            self.recover(connection_id, thread_id)
+            self.recover(connection_id, thread_id, expected_turn_id=expected_turn_id)
         else:
             self.kernel._schedule_client_observation(self._observe_with_driver)
 

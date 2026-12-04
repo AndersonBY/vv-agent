@@ -1,14 +1,14 @@
-"""Route a foreground child's approval after the parent lease changes hands."""
+"""Route and recover foreground child approvals across App Server nodes."""
 
 from contextlib import ExitStack
 from dataclasses import replace
 from threading import Event
 
-from test_app_server_distributed import eventually, node, request, submission
+from test_app_server_distributed import eventually, node, request, submission, until_method
 from test_app_server_review_regressions import record_output
 
-from vv_agent import Agent, ScriptedModelProvider, function_tool
-from vv_agent.app_server import RequestId
+from vv_agent import Agent, RunConfig, ScriptedModelProvider, function_tool
+from vv_agent.app_server import DefaultAppServerHost, RequestId
 from vv_agent.memory.token_utils import count_messages_tokens
 from vv_agent.session.timing import SystemClock
 from vv_agent.types import LLMResponse, ToolCall
@@ -17,6 +17,7 @@ from vv_agent.types import LLMResponse, ToolCall
 def test_takeover_routes_replyable_foreground_child_approval(tmp_path, monkeypatch):
     count_messages_tokens([{"role": "user", "content": "tokenizer warmup"}], model="m")
     root_started, release_a = Event(), Event()
+    child_continued, release_child = Event(), Event()
     effects = []
     clock = SystemClock()
     now_ms = clock.now_ms()
@@ -29,13 +30,19 @@ def test_takeover_routes_replyable_foreground_child_approval(tmp_path, monkeypat
 
     child = Agent("child", "Call protected.", tools=[protected])
     agent = Agent("parent", "Delegate.", tools=[child.as_tool(name="child")])
-    provider = ScriptedModelProvider.new(
+
+    def finish_child(_request):
+        child_continued.set()
+        assert release_child.wait(30), "child model was not released after approval"
+        return LLMResponse("child done")
+
+    provider = ScriptedModelProvider.from_steps(
         "test",
         "m",
         [
             LLMResponse("", [ToolCall("child-call", "child", {"task_description": "go"})]),
             LLMResponse("", [ToolCall("protected-call", "protected", {})]),
-            LLMResponse("child done"),
+            finish_child,
             LLMResponse("parent done"),
         ],
     )
@@ -47,6 +54,7 @@ def test_takeover_routes_replyable_foreground_child_approval(tmp_path, monkeypat
         observer_worker = observer.kernel._worker
         observer_worker.support = replace(observer_worker.support, drive=None, project=None, projection_consumers=())
         stack.callback(release_a.set)
+        stack.callback(release_child.set)
         build_claim_runtime = a.kernel._build_runtime_for_claim
 
         def stalled_runtime(store, session_id):
@@ -171,6 +179,16 @@ def test_takeover_routes_replyable_foreground_child_approval(tmp_path, monkeypat
         assert store.read_input(child_sid, answer_id) is None and not effects
 
         b.processor.process_message("B", response | {"result": {"decision": "allow"}})
+        assert child_continued.wait(20), "the child did not continue after its approval answer"
+        assert not any(m.get("method") == "error/warning" and m["params"]["code"] == "drive_start" for m in b_messages)
+        assert b.state_manager.is_subscribed(child_sid, "B")
+        unsubscribe = request(b, "unsubscribe", "thread/unsubscribe", {"threadId": sid})
+        assert unsubscribe["result"] == {"threadId": sid, "subscribed": False}
+        assert not b.state_manager.is_subscribed(sid, "B")
+        assert not b.state_manager.is_subscribed(child_sid, "B")
+        assert (child_sid, child_tid) not in b.run_adapter._turn_connections
+        release_child.set()
+
         eventually(lambda: store.read_state(sid)[0].turns[tid].ended, timeout=20)
         receipt = store.read_input(child_sid, answer_id)
         assert receipt is not None and receipt.item.target_turn_id == child_tid and receipt.consumed_seq is not None
@@ -182,3 +200,103 @@ def test_takeover_routes_replyable_foreground_child_approval(tmp_path, monkeypat
         assert answer["input"]["payload"]["decision"] == "approve" and applied.writer_epoch > parked.writer_epoch
         assert b.store.read_thread(sid).turns[0].result["finalOutput"] == "parent done"
         assert effects == ["once"] and b.router.pending_server_request_count() == 0
+
+
+def test_cold_child_approval_answer_recovers_parent_without_subscribing(tmp_path, monkeypatch):
+    effects = []
+    next_started, release_next = Event(), Event()
+    clock = SystemClock()
+    now_ms = clock.now_ms()
+    monkeypatch.setattr(clock, "now_ms", lambda: now_ms)
+    path, sid = tmp_path / "store", "thread"
+
+    @function_tool(needs_approval=True)
+    def protected() -> str:
+        effects.append("once")
+        return "ok"
+
+    child = Agent("child", "Call protected.", tools=[protected])
+    parent = Agent("parent", "Delegate.", tools=[child.as_tool(name="child")])
+
+    def next_turn(_request):
+        next_started.set()
+        assert release_next.wait(30), "the next parent turn was not released after replay"
+        return LLMResponse("next done")
+
+    provider = ScriptedModelProvider.from_steps(
+        "test",
+        "m",
+        [
+            LLMResponse("", [ToolCall("child-call", "child", {"task_description": "go"})]),
+            LLMResponse("", [ToolCall("protected-call", "protected", {})]),
+            LLMResponse("child done"),
+            LLMResponse("parent done"),
+            next_turn,
+        ],
+    )
+
+    class ChildApprover(DefaultAppServerHost):
+        def authorize(self, connection_id, method, params):
+            if params.get("threadId") == sid:
+                return method == "thread/status"
+            return method in {"thread/read", "approval/resolve"}
+
+    host = ChildApprover(agent=parent, run_config=RunConfig(model_provider=provider, approval_timeout_seconds=180))
+    with ExitStack() as stack:
+        a = node(stack, path, "A", provider, agent=parent, clock=clock)
+        assert "result" in request(a, 1, "thread/start", {"inputId": sid})
+        root_turn = request(a, 2, "turn/start", submission(sid))["result"]["turnId"]
+        notice = until_method(a, "approval/request", timeout=20)["params"]
+        a.processor.disconnect_connection("A")
+        a.run_adapter.join()
+        a.kernel._worker.stop()
+        assert a.kernel._worker.join(5), "the original worker did not stop"
+
+        b = node(stack, path, "B", provider, host=host, clock=clock)
+        messages = record_output(b, monkeypatch)
+        store = b.kernel.store
+        pending = request(b, 3, "thread/status", {"threadId": sid})["result"]["pendingInteraction"]
+        child_sid, child_turn, request_id = pending["sessionId"], pending["turnId"], pending["requestId"]
+        assert pending["kind"] == "approval"
+        assert child_sid != sid
+        assert (child_sid, child_turn, request_id) == (notice["threadId"], notice["turnId"], notice["requestId"])
+        assert not b.kernel._armed_runtime_roots()
+        params = {"threadId": child_sid, "turnId": child_turn, "requestId": request_id, "decision": "allow"}
+        parent_params = params | {"threadId": sid, "turnId": root_turn}
+        rejected = request(b, 4, "approval/resolve", parent_params)
+        assert rejected["error"]["code"] == -32027
+        for thread_id in (sid, child_sid):
+            assert request(b, f"resume-{thread_id}", "thread/resume", {"threadId": thread_id})["error"]["code"] == -32027
+        answer_id = f"approval/{request_id}/answer"
+        assert store.read_input(child_sid, answer_id) is None and not effects
+
+        assert request(b, 5, "approval/resolve", params)["result"] == {}
+        eventually(lambda: store.read_state(sid)[0].turns[root_turn].ended, timeout=20)
+        assert b.kernel._armed_runtime_roots() == (sid,)
+        assert not b.state_manager.is_subscribed(sid, "B")
+        assert not b.state_manager.is_subscribed(child_sid, "B")
+        assert not b.run_adapter._turn_connections
+        receipt = store.read_input(child_sid, answer_id)
+        assert receipt is not None and receipt.item.target_turn_id == child_turn and receipt.consumed_seq is not None
+        assert store.read_input(sid, answer_id) is None
+        assert request(b, 6, "approval/resolve", params)["result"] == {}
+        assert request(b, 7, "approval/resolve", params | {"decision": "deny"})["error"]["code"] == -32024
+        assert effects == ["once"]
+        assert not any(m.get("method") == "error/warning" for m in messages)
+        b.run_adapter.join()
+        b.kernel._worker.stop()
+        assert b.kernel._worker.join(5), "the replacement worker did not stop"
+
+        owner = node(stack, path, "owner", provider, agent=parent, clock=clock)
+        replay = node(stack, path, "replay", provider, agent=parent, clock=clock)
+        stack.callback(release_next.set)
+        next_tid = request(owner, 8, "turn/start", submission(sid, identity="next", expected=root_turn))["result"]["turnId"]
+        assert next_started.wait(20), "the next parent turn did not reach its model"
+        assert store.read_state(sid)[0].active_turn_id == next_tid and next_tid != root_turn
+        assert request(replay, 9, "approval/resolve", parent_params)["result"] == {}
+        assert not replay.kernel._armed_runtime_roots()
+        assert not replay.state_manager.is_subscribed(sid, "replay")
+        assert not replay.state_manager.is_subscribed(child_sid, "replay")
+        release_next.set()
+        eventually(lambda: store.read_state(sid)[0].turns[next_tid].ended, timeout=20)
+        assert effects == ["once"]
