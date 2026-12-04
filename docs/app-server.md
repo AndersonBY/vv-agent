@@ -69,6 +69,12 @@ Respond takes a typed `target` and `answer`; see [user interactions](app-server-
 stable inbox command from threadId, turnId and actionId. Retried actions do not
 repeat side effects. Replies keep their retained interaction target.
 
+`turn/action`, `turn/interrupt` and `approval/resolve` preserve the sender's
+existing subscriptions. To follow the turn's progress, a client with read
+access can subscribe with `thread/resume` or request a snapshot with
+`thread/read`. Replaying an answer through a parent thread requires current
+authorization for the child that owns the answer.
+
 ```jsonl
 {"jsonrpc":"2.0","id":6,"method":"turn/action","params":{"threadId":"thread_1","turnId":"thread_1/turn/prompt_1","actionId":"pause_1","action":{"kind":"suspend"}}}
 {"jsonrpc":"2.0","id":7,"method":"turn/interrupt","params":{"threadId":"thread_1","expectedTurnId":"thread_1/turn/prompt_1","actionId":"cancel_1"}}
