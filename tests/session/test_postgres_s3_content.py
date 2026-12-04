@@ -3,11 +3,13 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from functools import partial
 from hashlib import sha256
+from itertools import groupby
 from multiprocessing import get_context
 from queue import Empty
 from threading import Event, Lock
@@ -1268,40 +1270,74 @@ def test_signed_postgres_s3_root_model_turn_reopens_with_authenticated_content(o
 def test_signed_postgres_s3_native_child_delivery_reencrypts_the_result(
     object_primary, publication_authority, tmp_path, monkeypatch, cleanup
 ):
-    from vv_agent.kernel._driver import CoreDriver
-
     owner, dsn, _, provider, objects, _, _, _ = object_primary
     assert objects.supports_child_turns
     owner._rows("UPDATE sk_settings SET write_level=2 WHERE singleton=1")
-    child = Agent("worker", "Return the child fixture result.", model="m")
-    parent = Agent("parent", "Delegate, then answer from the result.", model="m", tools=[child.as_tool()])
+    child_model, parent_model = "fixture-child", "fixture-parent"
+    child = Agent("worker", "Return the child fixture result.", model=child_model)
+    parent = Agent("parent", "Delegate, then answer from the result.", model=parent_model, tools=[child.as_tool()])
     child_reply = "signed child fixture result"
     final_reply = "parent received the fixture result"
     ledger_key = Ed25519PrivateKey.generate()
     signer = Ed25519LedgerSigner("object-child-ledger", ledger_key)
     verifier = Ed25519LedgerVerifier({"object-child-ledger": ledger_key.public_key()})
-    publication_errors = []
-    commit = CoreDriver.commit
+    publication_errors, model_calls = Counter(), []
+    publish = _ContentSessionStoreAdapter._root_publication
 
-    def observe_commit(driver, records, *args, **kwargs):
+    def scope(sid):
+        return "root" if sid == "root" else "child"
+
+    def failure_chain(error):
+        chain = []
+        while error is not None and len(chain) < 4:
+            reason = str(error)
+            chain.append(
+                (
+                    type(error).__name__,
+                    reason
+                    if reason
+                    in {
+                        "external persistence deadline expired",
+                        "external allocation policy request did not confirm success",
+                        "external ciphertext policy grant did not confirm closure",
+                        "external ciphertext journal is unavailable",
+                        "restore generation is unavailable for publication",
+                        "restore publication settlement could not be confirmed",
+                    }
+                    else None,
+                )
+            )
+            error = error.__cause__ or error.__context__
+        return tuple(chain)
+
+    @contextmanager
+    def observe_publication(adapter, operation=None, **kwargs):
         try:
-            return commit(driver, records, *args, **kwargs)
+            with publish(adapter, operation, **kwargs) as tx:
+                yield tx
         except Exception as exc:
-            publication_errors.append((driver.sid, [record.kind for record in records], repr(exc), repr(exc.__context__)))
+            if operation and operation[0] in {"session/append", "session/child-delivery"}:
+                publication_errors[operation[0], scope(operation[1]), failure_chain(exc)] += 1
             raise
 
-    monkeypatch.setattr(CoreDriver, "commit", observe_commit)
+    monkeypatch.setattr(_ContentSessionStoreAdapter, "_root_publication", observe_publication)
 
-    def finish(request):
-        assert child_reply in json.dumps([message.to_dict() for message in request.messages])
+    def respond(request):
+        metadata = request.metadata
+        # A retried model call keeps its original phase after an unrecorded reply.
+        phase = (request.model, metadata["vv_session"]["cycle_index"])
+        model_calls.append((phase, metadata["operation_id"], metadata["attempt"]))
+        if phase == (parent_model, 1):
+            return LLMResponse("", [ToolCall("delegate", "worker", {"task_description": "Work"})])
+        if phase == (child_model, 1):
+            return LLMResponse(child_reply)
+        assert phase == (parent_model, 2)
+        (delivered,) = [message for message in request.messages if message.role == "tool" and message.tool_call_id == "delegate"]
+        assert child_reply in delivered.content
         return LLMResponse(final_reply)
 
     config = RunConfig(
-        model_provider=ScriptedModelProvider.from_steps(
-            "fixture",
-            "m",
-            [LLMResponse("", [ToolCall("delegate", "worker", {"task_description": "Work"})]), LLMResponse(child_reply), finish],
-        ),
+        model_provider=ScriptedModelProvider.from_callback("fixture", parent_model, respond),
         workspace=tmp_path,
     )
     with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
@@ -1312,20 +1348,41 @@ def test_signed_postgres_s3_native_child_delivery_reencrypts_the_result(
             try:
                 result = handle.result(timeout=100)
             except Exception as exc:
+                pending = json.loads(_pending_publication(publication_authority["path"]) or "[]")
+                active_errors = {scope(sid): failure_chain(failure.error) for sid, failure in driver._errors.copy().items()}
                 pytest.fail(
-                    f"result error={exc!r}; worker={driver._worker.last_error!r}, "
-                    f"heads={[(sid, store.read(sid).records[-1].record.kind) for sid in store.list_sessions()]!r}, "
-                    f"publication={_pending_publication(publication_authority['path'])!r}; errors={publication_errors!r}"
+                    f"result={failure_chain(exc)}; worker={failure_chain(driver._worker.last_error)}; drives={active_errors}; "
+                    f"heads={[(scope(sid), store.read(sid).records[-1].record.kind) for sid in store.list_sessions()]}; "
+                    f"pending={[(pending[0], scope(pending[1]))] if pending else []}; "
+                    f"publication_errors={dict(publication_errors)}; "
+                    f"calls={[(phase, attempt) for phase, _, attempt in model_calls]}"
                 )
-            assert result.final_output == final_reply, (result.raw_result.error, result.completion_reason)
+            assert result.final_output == final_reply, (
+                result.completion_reason,
+                [(phase, attempt) for phase, _, attempt in model_calls],
+            )
             (child_id,) = [sid for sid in store.list_sessions() if sid != "root"]
-            root_state, _, _ = store.read_state("root")
+            root_state, root_records, _ = store.read_state("root")
             (attempt,) = [a for op in root_state.operations.values() for a in op.attempts.values() if a.child_handle]
             journal = objects.journal._key_retirement_journal
             (key,) = [key for key in journal.scoped_key_intents(TENANT, (child_id,)) if key.intent.session_id == child_id]
             expected_admission = ("root", _child_admission_id(attempt.plan.record_id))
             assert (key.intent.admission_root_id, key.intent.admission_id) == expected_admission
             child_records = store.read(child_id).records
+            phases = [(phase, list(calls)) for phase, calls in groupby(model_calls, key=lambda call: call[0])]
+            assert [phase for phase, _ in phases] == [(parent_model, 1), (child_model, 1), (parent_model, 2)]
+            for (model, _), calls in phases:
+                (operation_id,) = {operation_id for _, operation_id, _ in calls}
+                attempts = [number for _, _, number in calls]
+                assert attempts in ([1], [2], [1, 2])
+                if attempts[-1] == 2:
+                    records = child_records if model == child_model else root_records
+                    (unknown,) = [
+                        row.record
+                        for row in records
+                        if row.record.kind == "op_unknown" and row.record.operation_id == operation_id and row.record.attempt == 1
+                    ]
+                    assert unknown._payload["retry"] == "retry" and unknown._payload["duplicate_cost_risk"] is True
             terminal = child_records[-1]
             assert terminal.record.kind == "turn_ended"
             delivered_id = f"child/{child_id}/{terminal.record.record_id}"
