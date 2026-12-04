@@ -3762,6 +3762,17 @@ class SessionDriver:
         snapshot=None,
         store: SessionStore | None = None,
     ) -> list[tuple[str, Runtime | _ProjectionRuntime | None, dict[str, Any]]]:
+        return self._waits(sid, runtime, snapshot=snapshot, store=store)
+
+    def _waits(
+        self,
+        sid: str,
+        runtime: Runtime | _ProjectionRuntime | None = None,
+        *,
+        snapshot=None,
+        store: SessionStore | None = None,
+        can_read_child: Callable[[str], bool] | None = None,
+    ) -> list[tuple[str, Runtime | _ProjectionRuntime | None, dict[str, Any]]]:
         selected_store = store or self.store
         state, _records, _ = snapshot or self._read_state(sid, selected_store)
         from .interactions import user_interaction
@@ -3799,11 +3810,14 @@ class SessionDriver:
             if handle["kind"] == "child":
                 for child in child_handles(handle):
                     child_id = child["session_id"]
+                    if can_read_child is not None and not can_read_child(child_id):
+                        continue
                     found.extend(
-                        self.waits(
+                        self._waits(
                             child_id,
                             None,
                             store=selected_store,
+                            can_read_child=can_read_child,
                         )
                     )
             elif handle["kind"] in {"user", "approval"}:
@@ -3923,6 +3937,19 @@ class SessionDriver:
         *,
         actor: PrincipalInput | None = None,
     ):
+        return self._approve(sid, runtime, request_id, decision, input_id, actor=actor)
+
+    def _approve(
+        self,
+        sid: str,
+        runtime: Runtime | _ProjectionRuntime,
+        request_id: str,
+        decision: ApprovalDecision | str,
+        input_id: str,
+        *,
+        actor: PrincipalInput | None = None,
+        authorize_target: Callable[[str, str | None], None] | None = None,
+    ):
         if isinstance(decision, str):
             decision = ApprovalDecision.from_input(decision)
         previous = self._retained_reply(sid, input_id)
@@ -3936,35 +3963,29 @@ class SessionDriver:
                 "reason": decision.reason,
                 "metadata": decision.metadata,
             }
-            return self.push(
-                target,
-                replace(item, payload=payload),
-                actor=actor,
-                actor_subject_id="approval",
+            item = replace(item, payload=payload)
+        else:
+            waits = [w for w in self.waits(sid, runtime) if w[2].get("request_id") == request_id]
+            if len(waits) != 1:
+                raise KeyError(f"Unknown approval request: {request_id}")
+            target, _, wait = waits[0]
+            state, _, _ = self._read_state(target)
+            payload = {k: wait[k] for k in ("operation_id", "attempt", "request_id", "request_digest", "scope")}
+            payload.update(
+                decision="approve" if decision.action == "allow" else decision.action,
+                reason=decision.reason,
+                metadata=decision.metadata,
             )
-        waits = [w for w in self.waits(sid, runtime) if w[2].get("request_id") == request_id]
-        if len(waits) != 1:
-            raise KeyError(f"Unknown approval request: {request_id}")
-        target, _, wait = waits[0]
-        state, _, _ = self._read_state(target)
-        payload = {k: wait[k] for k in ("operation_id", "attempt", "request_id", "request_digest", "scope")}
-        payload.update(
-            decision="approve" if decision.action == "allow" else decision.action,
-            reason=decision.reason,
-            metadata=decision.metadata,
-        )
-        return self.push(
-            target,
-            InboxItem(
+            item = InboxItem(
                 input_id,
                 "approval_answer",
                 payload,
                 wait["turn_id"],
                 state.turns[wait["turn_id"]].start._payload["generation"],
-            ),
-            actor=actor,
-            actor_subject_id="approval",
-        )
+            )
+        if authorize_target is not None:
+            authorize_target(target, item.target_turn_id)
+        return self.push(target, item, actor=actor, actor_subject_id="approval")
 
     def _retained_reply(self, sid: str, input_id: str):
         state, records, _ = self._read_state(sid)

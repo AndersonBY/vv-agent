@@ -783,10 +783,11 @@ class MessageProcessor:
         if not self._closed_params(connection_id, request, params, {"threadId"}):
             return
         try:
-            snapshot = self._snapshot_to_dict(thread_id)
+            snapshot = self._snapshot_to_dict(thread_id, connection_id=connection_id)
         except KeyError:
             self._router.send_error(connection_id, request.id, AppServerError.thread_not_found())
             return
+        snapshot["state"] = self._run_adapter._visible_thread_status(connection_id, snapshot["state"])
         self._router.send_response(connection_id, request.id, snapshot)
 
     def _handle_thread_status(self, connection_id: str, request: JsonRpcRequest) -> None:
@@ -802,12 +803,13 @@ class MessageProcessor:
         if not thread_id:
             return
         try:
-            self._store.read_thread(thread_id)
+            payload = self._store.read_thread(
+                thread_id, can_read_child=lambda child_id: self._run_adapter._can_read_child(connection_id, child_id)
+            ).state
         except KeyError:
             self._router.send_error(connection_id, request.id, AppServerError.thread_not_found())
             return
-        payload = self._run_adapter.public_thread_status(thread_id)
-        self._router.send_response(connection_id, request.id, payload)
+        self._router.send_response(connection_id, request.id, self._run_adapter._visible_thread_status(connection_id, payload))
 
     def _handle_thread_resume(self, connection_id: str, request: JsonRpcRequest) -> None:
         params = self._params_object(connection_id, request)
@@ -825,7 +827,7 @@ class MessageProcessor:
         try:
             while True:
                 generation = self._state_manager.notification_generation(thread_id) if subscribe else 0
-                snapshot = self._snapshot_to_dict(thread_id, read_only=subscribe)
+                snapshot = self._snapshot_to_dict(thread_id, connection_id=connection_id, read_only=subscribe)
                 if not subscribe:
                     break
                 thread = snapshot["thread"]
@@ -849,6 +851,7 @@ class MessageProcessor:
         except KeyError:
             self._router.send_error(connection_id, request.id, AppServerError.thread_not_found())
             return
+        snapshot["state"] = self._run_adapter._visible_thread_status(connection_id, snapshot["state"])
         self._router.send_response(connection_id, request.id, snapshot)
 
         if subscribe:
@@ -911,10 +914,10 @@ class MessageProcessor:
             return
         self._state_manager.set_status(thread_id, "archived")
         payload = {"threadId": thread_id, "archived": True}
-        status_payload = self._run_adapter.public_thread_status(thread_id)
+        status_payload = self._run_adapter.public_thread_status(thread_id, connection_id=connection_id)
         self._router.send_response(connection_id, request.id, payload)
         self._router.send_notification(connection_id, "thread/archived", payload)
-        self._router.send_notification(
+        self._run_adapter._send_thread_notification(
             connection_id,
             "thread/status/changed",
             status_payload,
@@ -1144,7 +1147,7 @@ class MessageProcessor:
         status_payload = self._run_adapter.public_thread_status(action.thread_id)
         self._router.send_response(connection_id, request.id, payload)
         for subscriber in self._state_manager.subscribers(action.thread_id):
-            self._router.send_notification(subscriber, "thread/status/changed", status_payload)
+            self._run_adapter._send_thread_notification(subscriber, "thread/status/changed", status_payload)
 
     def _handle_approval_resolve(
         self,
@@ -1180,6 +1183,7 @@ class MessageProcessor:
                 request_id=approval_request_id,
                 decision=decision,
                 actor=principal,
+                authorization_params=params,
             )
         except SubmissionConflict:
             raise
@@ -1203,8 +1207,9 @@ class MessageProcessor:
         params = request.params if isinstance(request.params, dict) else {}
         return str(params.get("threadId") or "")
 
-    def _snapshot_to_dict(self, thread_id: str, *, read_only: bool = False) -> dict[str, Any]:
-        snapshot = self._store.read_resume_snapshot(thread_id) if read_only else self._store.read_thread(thread_id)
+    def _snapshot_to_dict(self, thread_id: str, *, connection_id: str, read_only: bool = False) -> dict[str, Any]:
+        read = self._store.read_resume_snapshot if read_only else self._store.read_thread
+        snapshot = read(thread_id, can_read_child=lambda child_id: self._run_adapter._can_read_child(connection_id, child_id))
         result: dict[str, Any] = {
             "thread": self._thread_record_to_dict(snapshot.thread),
             "turns": [

@@ -3,6 +3,7 @@
 from contextlib import ExitStack
 from threading import Event
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from test_app_server_distributed import eventually, node, request, submission
@@ -12,7 +13,101 @@ from vv_agent import Agent, RunConfig, ScriptedModelProvider, function_tool
 from vv_agent.app_server import ChannelTransport, DefaultAppServerHost, MessageProcessor, OutgoingRouter, RequestId
 from vv_agent.app_server.thread_state import ThreadStateManager
 from vv_agent.session.app_server import _KernelRunAdapter, _KernelThreadStore, _NotificationPosition
+from vv_agent.session.records import InboxItem
+from vv_agent.session.surfaces import SessionDriver
+from vv_agent.session.timing import SystemClock
 from vv_agent.types import LLMResponse, ToolCall
+
+
+def test_parent_status_denies_child_before_reading_and_when_sending(monkeypatch):
+    child_wait = {"handle": {"kind": "child", "session_id": "child"}}
+    state = SimpleNamespace(
+        active_turn_id="parent-turn",
+        turns={"parent-turn": SimpleNamespace(wait=None, suspended=False)},
+        closed=False,
+        archived=False,
+        phase="parked",
+        next_drive_ms=None,
+        operations={},
+        applied_inputs={},
+        _pending_turn_waits=lambda _: [(("op", 1), child_wait)],
+    )
+    driver = object.__new__(SessionDriver)
+    store = Mock()
+    store.peek_inbox.return_value = ()
+    store.read_state.return_value = (state, [SimpleNamespace(seq=1)], 0)
+    driver.store = store
+    adapter = object.__new__(_KernelRunAdapter)
+    adapter.kernel = driver
+    adapter.clock = SystemClock()
+    adapter._host = host = Mock()
+    adapter._router = router = Mock()
+    monkeypatch.setattr(host, "authorize", Mock(return_value=False))
+
+    status = adapter.public_thread_status("parent", connection_id="observer")
+    assert status["waitKind"] == "child" and status["pendingInteraction"] is None
+    store.read_state.assert_called_once_with("parent")
+    host.authorize.assert_called_once_with("observer", "thread/read", {"threadId": "child"})
+
+    shared = {**status, "pendingInteraction": {"kind": "approval", "sessionId": "child"}}
+    adapter._send_thread_notification("observer", "thread/status/changed", shared)
+    router.send_notification.assert_called_once_with("observer", "thread/status/changed", status)
+    assert shared["pendingInteraction"] is not None
+
+
+@pytest.mark.parametrize("retained", [False, True])
+def test_parent_approval_requires_current_authority_for_owning_child(monkeypatch, retained):
+    wait = {
+        "turn_id": "child-turn",
+        "request_id": "request",
+        "operation_id": "operation",
+        "attempt": 1,
+        "request_digest": "digest",
+        "scope": "call",
+    }
+    previous = ("child", InboxItem("approval/request/answer", "approval_answer", wait, "child-turn", 0)) if retained else None
+    driver = object.__new__(SessionDriver)
+    store = Mock()
+    store.read_state.return_value = (SimpleNamespace(active_turn_id="parent-turn"), [], 0)
+    driver.store = store
+    monkeypatch.setattr(driver, "_retained_reply", Mock(return_value=previous))
+    monkeypatch.setattr(driver, "waits", Mock(return_value=[("child", None, wait)]))
+    monkeypatch.setattr(
+        driver,
+        "_read_state",
+        Mock(
+            return_value=(
+                SimpleNamespace(turns={"child-turn": SimpleNamespace(start=SimpleNamespace(_payload={"generation": 0}))}),
+                [],
+                0,
+            )
+        ),
+    )
+    push = Mock(side_effect=AssertionError("a denied approval must never reach the inbox"))
+    monkeypatch.setattr(driver, "push", push)
+    adapter = object.__new__(_KernelRunAdapter)
+    adapter.kernel = driver
+    adapter._store = Mock()
+    adapter._host = host = Mock()
+    adapter._router = router = Mock()
+    host.authorize.return_value = False
+    params = {"threadId": "parent", "turnId": "parent-turn", "requestId": "request", "decision": "deny"}
+
+    with pytest.raises(PermissionError, match="permission_denied"):
+        adapter.resolve_approval(
+            connection_id="observer",
+            thread_id="parent",
+            turn_id="parent-turn",
+            request_id="request",
+            decision={"action": "deny", "reason": "", "metadata": {}},
+            authorization_params=params,
+        )
+
+    host.authorize.assert_called_once_with(
+        "observer", "approval/resolve", {**params, "threadId": "child", "turnId": "child-turn"}
+    )
+    push.assert_not_called()
+    router.cancel_server_request.assert_not_called()
 
 
 @pytest.mark.parametrize("access", ["denied", "revoked", "allowed", "unsubscribed"])
