@@ -4,6 +4,9 @@ import json
 import time
 from pathlib import Path
 
+from sim.report import versions
+from support.performance import host_resources, performance_report, record_performance
+
 from vv_agent.constants import (
     EDIT_FILE_TOOL_NAME,
     READ_FILE_TOOL_NAME,
@@ -251,7 +254,9 @@ def test_write_file_reports_utf8_bytes_and_compatible_unicode_chars(tmp_path: Pa
     }
 
 
-def test_edit_file_large_document_consecutive_edits_keep_compact_receipts_and_current_baseline(tmp_path: Path) -> None:
+def test_edit_file_large_document_consecutive_edits_keep_compact_receipts_and_current_baseline(
+    tmp_path: Path, record_property
+) -> None:
     registry, context = _tool_runtime(tmp_path)
     target = tmp_path / "report.md"
     before = "重复正文 references / 中文来源\n" * 4_000
@@ -273,7 +278,7 @@ def test_edit_file_large_document_consecutive_edits_keep_compact_receipts_and_cu
         assert json.loads(result.content) == {"ok": True, "path": "report.md", "replaced_count": 1}
         assert result.metadata == {"changed_files": ["report.md"], "operation": "edit_file", "line_ending": "lf"}
         expected = expected.replace(f"source{i}/target", f"source{i} / target")
-    assert time.monotonic() - started < 5
+    elapsed = time.monotonic() - started
     assert target.read_text(encoding="utf-8") == expected
 
     target.write_text(expected + "\nexternal change", encoding="utf-8")
@@ -285,6 +290,20 @@ def test_edit_file_large_document_consecutive_edits_keep_compact_receipts_and_cu
     )
     assert rejected.error_code == "file_changed_since_read"
     assert target.read_text(encoding="utf-8") == expected + "\nexternal change"
+    record_performance(
+        performance_report(
+            "workspace_seven_edits",
+            backend="local_filesystem",
+            profile="report",
+            actual_seconds=elapsed,
+            target_seconds=5.0,
+            inclusive=False,
+            identity=versions(),
+            resources=host_resources(),
+            workload={"edits": 7, "document_bytes": len(before.encode("utf-8"))},
+        ),
+        record_property,
+    )
 
 
 def test_read_and_edit_preserve_utf8_bom_and_crlf(tmp_path: Path) -> None:

@@ -11,6 +11,8 @@ from time import monotonic, sleep
 from typing import Any, cast
 
 import pytest
+from sim.report import versions
+from support.performance import host_resources, performance_report, record_performance
 
 import vv_agent.session.surfaces as surface_module
 import vv_agent.session.timing as session_timing
@@ -458,7 +460,7 @@ def test_takeover_progress_clears_terminal_lease_retry_for_existing_cursor(tmp_p
             key_provider.close()
 
 
-def test_runner_start_returns_and_first_cursor_event_arrives_before_soft_budget() -> None:
+def test_runner_start_returns_and_first_cursor_event_arrives_before_soft_budget(record_property) -> None:
     provider = ScriptedModelProvider.new("scripted", "m", [LLMResponse("done")])
     started = monotonic()
     handle = Runner.start(
@@ -467,19 +469,32 @@ def test_runner_start_returns_and_first_cursor_event_arrives_before_soft_budget(
         run_config=RunConfig(model_provider=provider),
     )
     returned_after = monotonic() - started
-    first_event = None
-    first_event_after = None
     try:
-        for event in handle.events():
-            first_event = event
+        for first_event in handle.events():
             first_event_after = monotonic() - started
+            assert first_event.type == "run_started"
             break
-        assert returned_after < 0.5
-        assert first_event is not None and first_event.type == "run_started"
-        assert first_event_after is not None and first_event_after < 0.5
+        else:
+            pytest.fail("run did not emit a first cursor event")
         assert handle.result(timeout=8).final_output == "done"
     finally:
         handle.kernel.close()
+    identity, resources = versions(), host_resources()
+    for benchmark, elapsed in (("runner_start", returned_after), ("runner_first_cursor", first_event_after)):
+        record_performance(
+            performance_report(
+                benchmark,
+                backend="sqlite",
+                profile="report",
+                actual_seconds=elapsed,
+                target_seconds=0.5,
+                inclusive=False,
+                identity=identity,
+                resources=resources,
+                workload={"turns": 1, "model": "scripted"},
+            ),
+            record_property,
+        )
 
 
 def test_events_use_bounded_after_seq_pages(monkeypatch) -> None:

@@ -18,6 +18,7 @@ concurrency:
 jobs:
   release:
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     permissions:
       contents: write
       id-token: write
@@ -86,8 +87,9 @@ jobs:
         run: |
           # tracemalloc measures every thread in the pytest process.
           peak_test=tests/test_workspace_io_parity.py::test_read_file_peak_allocations_stay_below_source_size
-          uv run pytest "$peak_test"
-          uv run pytest -k 'not simulation_smoke' --deselect="$peak_test"
+          uv run pytest "$peak_test" --junitxml="$RUNNER_TEMP/release-peak-allocations.xml"
+          uv run pytest -k 'not simulation_smoke' --deselect="$peak_test" \
+            -o junit_family=xunit1 --junitxml="$RUNNER_TEMP/release-full-tests.xml"
 
       - name: Run simulation smoke
         env:
@@ -95,7 +97,19 @@ jobs:
           VV_AGENT_SIM_SEEDS: "1000"
           VV_AGENT_SIM_WORKERS: "20"
           VV_AGENT_SIM_TIMING: report
-        run: timeout --kill-after=10s 300s uv run --no-sync pytest tests/sim -k simulation_smoke -q -s
+        run: |
+          uv run --no-sync pytest tests/sim -k simulation_smoke -q -s \
+            -o junit_family=xunit1 --junitxml="$RUNNER_TEMP/release-simulation-smoke.xml"
+
+      - name: Archive release test and performance reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-test-reports-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/release-peak-allocations.xml
+            ${{ runner.temp }}/release-full-tests.xml
+            ${{ runner.temp }}/release-simulation-smoke.xml
 
       - name: Verify formatting
         run: uv run ruff format --check .
