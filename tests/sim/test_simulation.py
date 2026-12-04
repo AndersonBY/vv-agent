@@ -11,10 +11,10 @@ from concurrent.futures import Executor, Future, wait
 from pathlib import Path
 from textwrap import dedent
 from time import monotonic_ns
-from tomllib import load as load_toml
 from unittest.mock import Mock
 
 import pytest
+from support.colab_timing import COLAB_041_TIMING, require_colab_041_runtime
 
 from vv_agent.kernel._boundary_hydration import hydrate_session_records
 from vv_agent.kernel._content import ContentRef
@@ -29,7 +29,6 @@ from .scenarios import (
 from .world import SimWorld
 
 SMOKE_INVARIANTS = tuple(f"I{i}" for i in range(1, 12))
-COLAB_041_TIMING = "colab-0.41.0"
 COLAB_041_CAMPAIGN_LIMIT_SECONDS = 510
 
 
@@ -144,20 +143,6 @@ def test_seed_replay(tmp_path):
     assert original["calls"] == replayed["calls"]
 
 
-def _require_colab_041_runtime():
-    assert os.environ.get("GITHUB_ACTIONS") != "true", "Colab 0.41.0 simulation timing cannot run in GitHub Actions"
-    assert os.environ.get("COLAB_RELEASE_TAG", "").strip(), "Colab 0.41.0 simulation timing requires a Colab runtime"
-    affinity = getattr(os, "sched_getaffinity", None)
-    assert os.cpu_count() == 2 and affinity is not None and len(affinity(0)) == 2, (
-        "Colab 0.41.0 simulation timing requires two logical CPUs and two allowed CPUs"
-    )
-    with (Path(__file__).resolve().parents[2] / "pyproject.toml").open("rb") as project_file:
-        project = load_toml(project_file)["project"]
-    assert (project["name"], project["version"]) == ("vv-agent", "0.41.0"), (
-        "Colab simulation timing requires the vv-agent 0.41.0 source"
-    )
-
-
 def test_simulation_smoke(monkeypatch):
     timing = os.environ.get("VV_AGENT_SIM_TIMING", "enforce")
     assert timing in {"enforce", "report", COLAB_041_TIMING}, f"invalid simulation timing mode: {timing!r}"
@@ -171,7 +156,7 @@ def test_simulation_smoke(monkeypatch):
         summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
         assert summary_path, "simulation timing report requires GITHUB_STEP_SUMMARY"
     elif timing == COLAB_041_TIMING:
-        _require_colab_041_runtime()
+        require_colab_041_runtime(__file__, "simulation")
     if fixed_workload:
         assert count == 1000, f"simulation timing {timing} requires exactly 1000 seeds"
         assert workers == 20, f"simulation timing {timing} requires 20 workers"

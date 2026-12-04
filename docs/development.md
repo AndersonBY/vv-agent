@@ -109,6 +109,17 @@ TMPDIR=/dev/shm VV_AGENT_SIM_TIMING=enforce VV_AGENT_SIM_SEEDS=1000 VV_AGENT_SIM
   timeout 90s uv run --no-sync pytest tests/sim -k simulation_smoke -q -s
 ```
 
+For vv-agent 0.41.0 on standard two-CPU Colab, opt in to the 2,000-record
+cold-drive limits of 3.3 seconds on SQLite and 3.0 seconds on PostgreSQL. The
+mode requires a Colab release tag and two logical CPUs with both available to
+the test process. GitHub Actions and the default mode enforce the 2-second limit.
+
+```bash
+VV_AGENT_CAPACITY_TIMING=colab-0.41.0 uv run --no-sync pytest -q \
+  'tests/session/test_capacity.py::test_capacity_2000_records[sqlite]' \
+  'tests/session/test_capacity.py::test_capacity_2000_records[postgres]'
+```
+
 ### Deterministic session simulation
 
 `tests/sim/` schedules the real driver and SQL stores with scripted external

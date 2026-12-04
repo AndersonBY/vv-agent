@@ -1,10 +1,12 @@
 """M6 capacity bounds use the M5 PostgreSQL history and default lease settings."""
 
+import os
 import time
 from collections import Counter
 from contextlib import suppress
 
 import pytest
+from support.colab_timing import COLAB_041_TIMING, require_colab_041_runtime
 from support.s1_fixture_values import (
     append_fixture_records,
     content_ref,
@@ -27,6 +29,7 @@ from .conftest import open_store
 from .helpers import record
 
 DEFAULT_BUDGET = RunBudgetLimits().to_dict()
+COLAB_041_CAPACITY_LIMITS = {"sqlite": 3.3, "postgres": 3.0}
 # Readiness includes spawn, cold replay and new-turn admission before the fault.
 LONG_LOG_READINESS_TIMEOUT = 45
 
@@ -137,19 +140,108 @@ def seed_history(store, database, size):
     return tid, tuple(r.record for r in rows)
 
 
-def test_capacity_2000_records(store, database):
+def _cold_drive_limit_seconds(backend: str) -> float:
+    assert backend in COLAB_041_CAPACITY_LIMITS, f"invalid capacity timing backend: {backend!r}"
+    timing = os.environ.get("VV_AGENT_CAPACITY_TIMING", "enforce")
+    assert timing in {"enforce", COLAB_041_TIMING}, f"invalid capacity timing mode: {timing!r}"
+    if timing == "enforce":
+        return 2.0
+
+    require_colab_041_runtime(__file__, "capacity")
+    return COLAB_041_CAPACITY_LIMITS[backend]
+
+
+def _assert_cold_drive_time(elapsed: float, limit: float) -> None:
+    assert elapsed <= limit, f"2000-record cold drive took {elapsed:.3f}s (limit {limit:g}s)"
+
+
+def test_capacity_2000_records(store, database, store_backend, record_property):
+    limit = _cold_drive_limit_seconds(store_backend)
     tid, _ = seed_history(store, database, 2000)
     with open_store(database) as cold:
         cold = wrap_fixture_store(cold)
         before = time.monotonic()
         drive(cold, "s", runtime=runtime(cold, database, []))
         elapsed = time.monotonic() - before
+    record_property("capacity_backend", store_backend)
+    record_property("capacity_elapsed_seconds", elapsed)
+    record_property("capacity_limit_seconds", limit)
     state, rows, _ = read_fixture_state(store, "s")
     turn_rows = [row.record for row in rows if row.record.kind in {"turn_started", "turn_ended"}]
-    assert elapsed <= 2, f"2000-record cold drive took {elapsed:.3f}s (limit 2s)"
+    _assert_cold_drive_time(elapsed, limit)
     assert state.active_turn_id is None
     assert turn_rows[-1].kind == "turn_ended" and turn_rows[-1].turn_id == tid
     assert tid is not None
+
+
+@pytest.fixture
+def capacity_colab_041_runtime(monkeypatch, tmp_path):
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setenv("COLAB_RELEASE_TAG", "fixture")
+    monkeypatch.setattr(os, "cpu_count", lambda: 2)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: {0, 1}, raising=False)
+    monkeypatch.setattr(f"{__name__}.__file__", str(tmp_path / "tests/session/test_capacity.py"))
+    project = tmp_path / "pyproject.toml"
+    project.write_text('[project]\nname = "vv-agent"\nversion = "0.41.0"\n')
+    return project
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+def test_capacity_timing_defaults_to_two_seconds(monkeypatch, capacity_colab_041_runtime, backend):
+    monkeypatch.delenv("VV_AGENT_CAPACITY_TIMING", raising=False)
+    monkeypatch.setenv("VV_AGENT_SIM_TIMING", COLAB_041_TIMING)
+    assert _cold_drive_limit_seconds(backend) == 2.0
+    monkeypatch.setenv("VV_AGENT_CAPACITY_TIMING", "enforce")
+    assert _cold_drive_limit_seconds(backend) == 2.0
+
+
+@pytest.mark.parametrize(("backend", "seconds"), [("sqlite", 3.3), ("postgres", 3.0)])
+def test_capacity_timing_colab_limits_are_inclusive(monkeypatch, capacity_colab_041_runtime, backend, seconds):
+    monkeypatch.setenv("VV_AGENT_CAPACITY_TIMING", COLAB_041_TIMING)
+    limit = _cold_drive_limit_seconds(backend)
+    assert limit == seconds
+    _assert_cold_drive_time(seconds, limit)
+    with pytest.raises(AssertionError, match="2000-record cold drive took"):
+        _assert_cold_drive_time(seconds + 0.001, limit)
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ("github", "cannot run in GitHub Actions"),
+        ("missing-marker", "requires a Colab runtime"),
+        ("blank-marker", "requires a Colab runtime"),
+        ("cpu-count", "two logical CPUs and two allowed CPUs"),
+        ("affinity", "two logical CPUs and two allowed CPUs"),
+        ("missing-affinity", "two logical CPUs and two allowed CPUs"),
+        ("version", "requires the vv-agent 0.41.0 source"),
+        ("mode", "invalid capacity timing mode"),
+        ("backend", "invalid capacity timing backend"),
+    ],
+)
+def test_capacity_timing_colab_rejects_wrong_scope(monkeypatch, capacity_colab_041_runtime, change, message):
+    monkeypatch.setenv("VV_AGENT_CAPACITY_TIMING", COLAB_041_TIMING)
+    backend = "sqlite"
+    if change == "github":
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    elif change == "missing-marker":
+        monkeypatch.delenv("COLAB_RELEASE_TAG")
+    elif change == "blank-marker":
+        monkeypatch.setenv("COLAB_RELEASE_TAG", "  ")
+    elif change == "cpu-count":
+        monkeypatch.setattr(os, "cpu_count", lambda: 4)
+    elif change == "affinity":
+        monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: {0})
+    elif change == "missing-affinity":
+        monkeypatch.delattr(os, "sched_getaffinity")
+    elif change == "version":
+        capacity_colab_041_runtime.write_text('[project]\nname = "vv-agent"\nversion = "0.41.1"\n')
+    elif change == "mode":
+        monkeypatch.setenv("VV_AGENT_CAPACITY_TIMING", "report")
+    elif change == "backend":
+        backend = "other"
+    with pytest.raises(AssertionError, match=message):
+        _cold_drive_limit_seconds(backend)
 
 
 def test_recovery_hydrates_completed_tool_results_once(store, database, monkeypatch):
