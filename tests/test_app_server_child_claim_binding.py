@@ -81,7 +81,9 @@ def _assert_claimed_child(store, handle, epoch):
     snapshot = store.read_state(child_id)
     (terminal,) = (row for row in snapshot[1] if row.record.kind == "turn_ended")
     assert terminal.writer_epoch == epoch
-    assert terminal.record._payload["status"] == "completed", terminal.record._payload["reason"]
+    assert terminal.record._payload["status"] == "completed", hydrate_record_payload(
+        terminal, hydration_for_session_store(store, child_id)
+    )["reason"]
     assert project_result(store, child_id, turn_id, snapshot=snapshot).final_output == "child done"
 
 
@@ -116,7 +118,11 @@ def test_warm_peer_claims_new_foreground_child_with_owning_turn_binding(tmp_path
 
                     def admit(plan):
                         spec = fixture_child_spec(store, plan.session_id, f"{sid}/custom-child")
-                        return ChildSession(replace(spec, workspace=str(child_workspace)), "Do the work.")
+                        requirements = replace(runtime.requirements_bound(), level=2)
+                        return ChildSession(
+                            replace(spec, workspace=str(child_workspace), feature_level=2, bootstrap=requirements),
+                            "Do the work.",
+                        )
 
                     runtime.children["delegate"] = ChildTool(admit)
                 else:
@@ -153,9 +159,14 @@ def test_warm_peer_claims_new_foreground_child_with_owning_turn_binding(tmp_path
         assert "result" in request(b, 4, "thread/resume", {"threadId": sid})
         params = submission(sid, "second", expected=first) | {"metadata": {"phase": "second"}}
         second = request(b, 5, "turn/start", params)["result"]["turnId"]
-        assert admitted.wait(20), "B did not commit the foreground child admission"
-
         store = a.kernel.store
+        if not admitted.wait(20):
+            _, rows, _ = store.read_state(sid)
+            kinds = [row.record.kind for row in rows if row.record.turn_id == second]
+            failure = b.kernel._errors.get(sid)
+            cause = failure.error if failure else b.kernel._worker.last_error
+            raise AssertionError(f"B did not commit the foreground child admission. Retained records: {kinds}") from cause
+
         state, _, _ = store.read_state(sid)
         assert state.active_turn_id == second and store.lease_status(sid)[2] > 0
         assert state.turns[first].start._payload["requirements"] == state.turns[second].start._payload["requirements"]
@@ -166,8 +177,7 @@ def test_warm_peer_claims_new_foreground_child_with_owning_turn_binding(tmp_path
         if custom:
             attributes = hydrate_record_payload(child_created, hydration_for_session_store(store, child_id))["attributes"]
             assert attributes["child_handle"] == handle and "child_admission" not in attributes
-        else:
-            assert set(child_created.record._payload["bootstrap"]["capabilities"]) <= set(worker.support.capabilities)
+        assert set(child_created.record._payload["bootstrap"]["capabilities"]) <= set(worker.support.capabilities)
         assert store.lease_status(child_id)[1:] == (0, 0)
         assert a.kernel._registered_client_turn(sid, first) is not None
 
