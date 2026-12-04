@@ -292,7 +292,6 @@ def test_character_offset_read_memory_is_independent_of_line_length(tmp_path, re
 
 def test_kernel_retention_failure_commits_success_without_replaying_command(tmp_path, monkeypatch):
     import shlex
-    from contextlib import nullcontext
 
     from vv_agent import Agent, RunConfig
     from vv_agent.config import ResolvedModelConfig
@@ -344,7 +343,7 @@ def test_kernel_retention_failure_commits_success_without_replaying_command(tmp_
             ),
             resolved=ResolvedModelConfig("scripted", "scripted", "scripted", "scripted", []),
             llm=ScriptedLLM([LLMResponse("", [ToolCall("capture", "bash", {"command": command})]), LLMResponse("done")]),
-            heartbeat_store=lambda: nullcontext(store),
+            heartbeat_store=store.heartbeat_store_factory(),
             content_reader=fixture_content_reader(store, "retention"),
         )
         drive(store, "retention", runtime=runtime)

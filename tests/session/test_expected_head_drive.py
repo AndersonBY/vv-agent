@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
-from contextlib import nullcontext
 from hashlib import sha256
 from pathlib import Path
 
@@ -36,7 +35,7 @@ def _runtime(store, tmp_path: Path, steps) -> Runtime:
         RunConfig(workspace=tmp_path),
         RESOLVED,
         ScriptedLLM(steps),
-        lambda: nullcontext(store),
+        store.heartbeat_store_factory(),
         content_reader=fixture_content_reader(store, "s"),
     )
 

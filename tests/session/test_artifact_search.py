@@ -3,7 +3,6 @@
 import json
 import runpy
 import tracemalloc
-from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
@@ -261,7 +260,7 @@ def test_real_kernel_search_completion_uses_unified_projection_without_repeating
             ),
             resolved=ResolvedModelConfig("scripted", "scripted", "scripted", "scripted", []),
             llm=ScriptedLLM([LLMResponse("", [ToolCall("search", "search_files", arguments)]), LLMResponse("done")]),
-            heartbeat_store=lambda: nullcontext(store),
+            heartbeat_store=store.heartbeat_store_factory(),
             content_reader=fixture_content_reader(store, "artifact-search"),
         )
         drive(store, "artifact-search", runtime=runtime)
