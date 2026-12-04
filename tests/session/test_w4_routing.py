@@ -19,6 +19,7 @@ from tests.sim.world import SimClock, SimWorld
 from vv_agent.kernel import _content_runtime
 from vv_agent.kernel._requirements import SessionRequirements
 from vv_agent.kernel._sql import InputAdmissionProofError, LedgerIntegrityError, UnsupportedFeatureLevel
+from vv_agent.kernel._store import WorkerSupports
 from vv_agent.session import postgres as session_postgres
 from vv_agent.session import sqlite as session_sqlite
 from vv_agent.session.records import InboxItem, SessionSpec, digest, make_record
@@ -49,6 +50,7 @@ def _create_session(
     tenant_id: str = "default",
     bootstrap: SessionRequirements | None = None,
     consumers: tuple[str, ...] = (),
+    parent: str | None = None,
 ) -> Any:
     if bootstrap is not None:
         store._rows("UPDATE sk_settings SET write_level=2 WHERE singleton=1")
@@ -62,6 +64,8 @@ def _create_session(
                 attributes=content_ref(f"attributes/{tenant_id}/{session_id}"),
                 feature_level=2 if bootstrap is not None else 1,
                 bootstrap=bootstrap,
+                parent_session_id=parent,
+                parent_operation_id=f"{parent}/operation" if parent is not None else None,
             ),
             consumers=consumers,
         )
@@ -241,6 +245,42 @@ def test_heterogeneous_workers_filter_ready_candidates_before_body_decode(store,
     assert claimed[0].lease.epoch == 1
     assert _lease_row(bound, "heterogeneous")[:2] == (1, "compatible")
     assert bound.release(claimed[0].lease)
+
+
+@pytest.mark.postgres
+def test_postgres_due_child_support_hint_is_tenant_and_root_scoped(store) -> None:
+    supported = _requirements("model:available")
+    missing = _requirements("model:needed")
+    root = _create_session(store, "scope", tenant_id="tenant-a")
+    _create_session(store, "elsewhere", tenant_id="tenant-a")
+    _create_session(store, "scope", tenant_id="tenant-b")
+    for tenant, parent, sid, route in (
+        ("tenant-a", "scope", "compatible-child", supported),
+        ("tenant-a", "compatible-child", "incompatible-grandchild", missing),
+        ("tenant-a", "elsewhere", "outside-child", missing),
+        ("tenant-b", "scope", "foreign-child", missing),
+    ):
+        bound = _create_session(store, sid, tenant_id=tenant, bootstrap=route, parent=parent)
+        _push(bound, sid, _input("work", "user", route, tenant_id=tenant))
+    _create_session(store, "no-due-work", tenant_id="tenant-a", bootstrap=missing, parent="scope")
+
+    raw = getattr(root, "_bound", root)
+
+    def unmatched(*capabilities):
+        work = raw._runnable_work(
+            limit=10,
+            after=None,
+            apply_worker_filter=False,
+            work_kinds=("drive",),
+            projection_consumers=(),
+            local_drive_roots=("scope",),
+            unsupported_by=WorkerSupports(max_level=2, handler_versions=("handler/h2",), capabilities=capabilities),
+        )
+        return [(row.tenant_id, row.session_id) for row in work]
+
+    assert unmatched() == [("tenant-a", "compatible-child"), ("tenant-a", "incompatible-grandchild")]
+    assert unmatched("model:available") == [("tenant-a", "incompatible-grandchild")]
+    assert unmatched("model:available", "model:needed") == []
 
 
 @pytest.mark.persistent_store
