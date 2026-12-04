@@ -2690,11 +2690,14 @@ class _KernelRunAdapter(RunAdapter):
             active = self._state_manager.active_turn(thread_id)
             if (
                 active is not None
-                or self.kernel._has_armed_client_runtime(thread_id)
+                or self.kernel._has_armed_client_runtime(thread_id, turn_id=turn_id)
                 or not self.kernel._can_drive_client_sessions
             ):
                 self.wake(thread_id)
                 return
+            # The coordinator must not claim the newer turn with the ended
+            # turn's registration while worker support is being widened.
+            self.kernel._discard_ended_client_runtime(thread_id, state)
             _, agent, config = self._binding(thread_id, turn_id=turn_id, snapshot=(state, records))
             config = self._with_app_server_controls(config, thread_id=thread_id, turn_id=turn_id)
             runtime_config = self._turn_runtime_config(config, thread_id=thread_id, turn_id=turn_id)

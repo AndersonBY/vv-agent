@@ -895,6 +895,64 @@ def test_level_two_approval_turn_start_replays_after_process_restart(tmp_path):
         assert calls == [arguments]
 
 
+def test_warm_peer_restores_second_turn_binding_after_cross_node_approval(tmp_path):
+    count_messages_tokens([{"role": "user", "content": "tokenizer warmup"}], model="m")
+    effects = []
+
+    @function_tool(needs_approval=True)
+    def protected() -> str:
+        effects.append("once")
+        return "allowed"
+
+    first_agent = Agent("first", "Answer without tools.")
+    second_agent = Agent("second", "Call protected.", tools=[protected])
+
+    class Host(DefaultAppServerHost):
+        def resolve_agent(self, request):
+            return second_agent if request.metadata.get("phase") == "second" else first_agent
+
+    before = ScriptedModelProvider.new("test", "m", [LLMResponse("first done"), LLMResponse("second done")])
+    during = ScriptedModelProvider.new("test", "m", [LLMResponse("", [ToolCall("protected-call", "protected", {})])])
+    path, sid = tmp_path / "store", "thread"
+    with app_server_replay("warm_peer_second_turn_approval") as replay, ExitStack() as stack:
+        a = node(stack, path, "A", before, host=Host(run_config=RunConfig(model_provider=before)))
+        assert "result" in request(a, 1, "thread/start", {"inputId": sid})
+        first = request(a, 2, "turn/start", submission(sid, "first"))["result"]["turnId"]
+        a.run_adapter.join()
+        assert a.store.read_thread(sid).turns[0].result["finalOutput"] == "first done"
+        assert a.kernel._registered_client_turn(sid, first) is not None
+        assert a.state_manager.active_turn(sid) is None
+        assert "result" in request(a, 3, "thread/unsubscribe", {"threadId": sid})
+        replay.record("A finished the first turn and retained its armed runtime")
+
+        b = node(stack, path, "B", during, host=Host(run_config=RunConfig(model_provider=during, approval_timeout_seconds=180)))
+        assert "result" in request(b, 4, "thread/resume", {"threadId": sid})
+        second_params = submission(sid, "second", expected=first) | {"metadata": {"phase": "second"}}
+        second = request(b, 5, "turn/start", second_params)["result"]["turnId"]
+        notice = until_method(b, "approval/request", timeout=20)["params"]
+        assert (notice["threadId"], notice["turnId"]) == (sid, second)
+        store = a.kernel.store
+        eventually(lambda: store.lease_status(sid)[2] == 0)
+        state, _, _ = store.read_state(sid)
+        required = state.turns[second].start._payload["requirements"]["capabilities"]
+        assert set(required).difference(a.kernel._worker.support.capabilities)
+        b.kernel._worker.stop()
+        assert b.kernel._worker.join(5)
+        replay.record("B parked with a capability A's first binding did not declare")
+
+        params = {"threadId": sid, "turnId": second, "requestId": notice["requestId"], "decision": "allow"}
+        assert request(a, 6, "approval/resolve", params)["result"] == {}
+        answer_id = f"approval/{notice['requestId']}/answer"
+        assert store.read_input(sid, answer_id) is not None
+        assert a.kernel._registered_client_turn(sid, second) is not None
+        assert not a.state_manager.subscribers(sid)
+        eventually(lambda: store.read_state(sid)[0].turns[second].ended, timeout=20)
+        assert [turn.result["finalOutput"] for turn in a.store.read_thread(sid).turns] == ["first done", "second done"]
+        assert store.read_input(sid, answer_id).consumed_seq is not None
+        assert effects == ["once"]
+        replay.record("A recovered the retained second turn and consumed the approval once without subscribing")
+
+
 def test_level_two_resume_does_not_elevate_an_incompatible_host(tmp_path):
     @function_tool
     def original_only() -> str:

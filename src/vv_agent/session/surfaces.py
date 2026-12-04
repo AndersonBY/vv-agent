@@ -1154,9 +1154,21 @@ class SessionDriver:
             self._runtimes[sid] = registration
         return registration
 
-    def _has_armed_client_runtime(self, sid: str) -> bool:
+    def _has_armed_client_runtime(self, sid: str, *, turn_id: str | None = None) -> bool:
         registration = self._runtimes.get(sid)
-        return registration is not None and registration.armed
+        return (
+            registration is not None
+            and registration.armed
+            and (turn_id is None or registration.config.metadata.get("turn_id") == turn_id)
+        )
+
+    def _discard_ended_client_runtime(self, sid: str, state: ExecutionState) -> None:
+        registration = self._runtimes.get(sid)
+        if registration is not None:
+            turn_id = registration.config.metadata.get("turn_id")
+            turn = state.turns.get(turn_id) if isinstance(turn_id, str) else None
+            if turn is not None and turn.ended and self._runtimes.get(sid) is registration:
+                self._runtimes.pop(sid, None)
 
     def _owns_client_lease(self, sid: str, epoch: int) -> bool:
         return self._worker._owns_lease(self.tenant_id, sid, epoch)
