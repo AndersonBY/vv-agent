@@ -1,4 +1,7 @@
-"""Capture and independently verify draft A17 receipts from synthetic, signed work."""
+"""Capture and independently verify A17 receipts on the locked release pair.
+
+Verify the historical Contract 41.1 capture with its archived Python and Contract source revisions.
+"""
 
 from __future__ import annotations
 
@@ -23,23 +26,19 @@ from unittest.mock import Mock, patch
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
+if __package__:
+    from .contract_snapshot import check_lock
+else:
+    from contract_snapshot import check_lock
+
 ROOT = Path(__file__).resolve().parents[1]
-GENERATOR_PATH = Path(__file__).resolve().relative_to(ROOT).as_posix()
 MODES = ("summary", "emergency", "micro")
 SLOT = "counting_evidence"
 SCHEMA = "vv-agent.session-compaction-counting-producer-capture.v1"
-CONTRACT_VERSION = "42.0.0"
+CAPTURE_CONTRACT_VERSIONS = frozenset({"42.0.0", "43.0.0"})
 KEY_ID = "vv-agent-a17-capture-fixture-ed25519-v1"
 PUBLIC_KEY = "TXinInq+fAvZvAI2Mc0jtcJsCNTjeQ2GAJ39k7VgC8E="
 FIXTURE_BLOCKS_PER_MODE = 1024
-SOURCE_PATHS = (
-    "src",
-    "tests",
-    "uv.lock",
-    "pyproject.toml",
-    "scripts/session_kernel_fixtures.py",
-    "scripts/s1_fixture_values.py",
-)
 
 
 def git(root: Path, *args: str) -> str:
@@ -57,6 +56,31 @@ def count_preimage(messages: list[dict[str, Any]]) -> dict[str, Any]:
 def require(condition: Any, message: str) -> None:
     if not condition:
         raise ValueError(message)
+
+
+def capture_identity(contract: Path, source_revision: str) -> dict[str, str]:
+    require(source_revision == git(ROOT, "rev-parse", "HEAD"), "capture requires the exact Python HEAD revision")
+    require(not git(ROOT, "status", "--porcelain", "--untracked-files=all"), "dirty Python checkout")
+    require(not git(contract, "status", "--porcelain", "--untracked-files=all"), "dirty Contract checkout")
+    locked = check_lock(ROOT, "contract.lock.json", source=contract)
+    require(locked["contract_version"] in CAPTURE_CONTRACT_VERSIONS, "capture requires a supported Contract 42 or 43 lock")
+    release = locked["contract_revision"]
+    execution = git(contract, "rev-parse", "HEAD")
+    # check_lock has already verified ancestry and compared all fixture bytes.
+    if execution != release:
+        differences = git(contract, "diff", "--no-renames", "--name-only", release, execution, "--").splitlines()
+        require(
+            set(differences) <= {"support-matrix.json"}, "Contract execution differs from the release outside adoption metadata"
+        )
+    return {
+        "contract_version": locked["contract_version"],
+        "contract_revision": execution,
+        "contract_release_revision": release,
+        "contract_manifest_sha256": locked["manifest_sha256"],
+        "source_revision": source_revision,
+        "source_tree": git(ROOT, "rev-parse", f"{source_revision}^{{tree}}"),
+        "generator_revision": source_revision,
+    }
 
 
 @contextmanager
@@ -254,28 +278,20 @@ def generate(contract: Path, source_revision: str) -> dict[str, Any]:
     import vv_agent
 
     require(Path(vv_agent.__file__).resolve().is_relative_to(ROOT / "src"), "use this checkout's src directory on PYTHONPATH")
-    require(git(ROOT, "rev-parse", source_revision) == source_revision, "supply the full producer revision")
-    require(not git(ROOT, "diff", "--name-only", source_revision, "--", *SOURCE_PATHS), "producer source differs from revision")
-    require(not git(ROOT, "status", "--porcelain", "--untracked-files=all", "--", *SOURCE_PATHS), "dirty producer source")
-    require(not git(ROOT, "status", "--porcelain", "--untracked-files=all", "--", GENERATOR_PATH), "dirty generator")
-    git(ROOT, "cat-file", "-e", f"HEAD:{GENERATOR_PATH}")
-    contract_validator(contract)
+    identity = capture_identity(contract, source_revision)
     key = Ed25519PrivateKey.from_private_bytes(sha256(b"public test-only vv-agent A17 capture fixture signer v1").digest())
     with TemporaryDirectory(prefix="vva-a17-capture-") as temp:
         modes = {mode: run_producer(Path(temp), mode, key) for mode in MODES}
     return {
         "schema_version": SCHEMA,
-        "contract_version": CONTRACT_VERSION,
+        "contract_version": identity.pop("contract_version"),
         "status": "producer-captured",
         "provenance": {
             "producer_capture": True,
             "adoption_evidence": False,
             "producer_repository": "https://github.com/AndersonBY/vv-agent",
-            "source_revision": source_revision,
-            "source_tree": git(ROOT, "rev-parse", f"{source_revision}^{{tree}}"),
-            "generator_revision": git(ROOT, "rev-parse", "HEAD"),
+            **identity,
             "source_worktree_dirty": False,
-            "contract_revision": git(contract, "rev-parse", "HEAD"),
             "input_origin": "synthetic deterministic fixture",
             "ledger_authority": "public test-only Ed25519 fixture signer",
             "store": "SQLite file",
@@ -290,11 +306,6 @@ def generate(contract: Path, source_revision: str) -> dict[str, Any]:
 
 @cache
 def contract_validator(contract: Path):
-    require(not git(contract, "status", "--porcelain"), "dirty contract checkout")
-    require(
-        json.loads((contract / "contract.json").read_text())["version"] == CONTRACT_VERSION,
-        f"capture requires Contract {CONTRACT_VERSION}",
-    )
     scripts = contract / "scripts"
     sys.path.insert(0, str(scripts))
     validator = importlib.import_module("session_validation")
@@ -304,7 +315,6 @@ def contract_validator(contract: Path):
 
 
 def verify_capture(contract: Path, capture: dict[str, Any]) -> None:
-    validator = contract_validator(contract)
     require(capture["schema_version"] == SCHEMA and capture["status"] == "producer-captured", "capture format/provenance")
     provenance = capture["provenance"]
     require(
@@ -313,17 +323,11 @@ def verify_capture(contract: Path, capture: dict[str, Any]) -> None:
         and provenance["source_worktree_dirty"] is False,
         "capture provenance",
     )
-    require(capture["contract_version"] == CONTRACT_VERSION, "wrong Contract version")
-    require(provenance["contract_revision"] == git(contract, "rev-parse", "HEAD"), "wrong Contract revision")
-    source = provenance["source_revision"]
-    require(
-        git(ROOT, "rev-parse", source) == source and git(ROOT, "rev-parse", f"{source}^{{tree}}") == provenance["source_tree"],
-        "producer source identity",
-    )
-    generator = provenance["generator_revision"]
-    require(git(ROOT, "rev-parse", generator) == generator, "generator source identity")
-    git(ROOT, "cat-file", "-e", f"{generator}:{GENERATOR_PATH}")
-    require(not git(ROOT, "diff", "--name-only", source, generator, "--", *SOURCE_PATHS), "generator producer source mismatch")
+    identity = capture_identity(contract, provenance["source_revision"])
+    require(capture["contract_version"] == identity.pop("contract_version"), "wrong Contract version")
+    for name, expected in identity.items():
+        require(provenance.get(name) == expected, f"capture provenance mismatch: {name}")
+    validator = contract_validator(contract)
     require(set(capture["modes"]) == set(MODES), "capture mode coverage")
     signer = capture["signer"]
     require(signer == {"key_id": KEY_ID, "public_key": PUBLIC_KEY}, "unexpected fixture signer")
@@ -494,6 +498,7 @@ def main() -> None:
         with args.output.open("x", encoding="utf-8") as output:
             output.write(json.dumps(result, ensure_ascii=True, sort_keys=True, separators=(",", ":")) + "\n")
     else:
+        capture_identity(contract, git(ROOT, "rev-parse", "HEAD"))
         result = contract_validator(contract).strict_json_loads(args.verify.read_text(encoding="utf-8"))
         verify_capture(contract, result)
         print(json.dumps({"verified_modes": sorted(result["modes"]), "negative_cases": check_negatives(contract, result)}))

@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from scripts import session_compaction_counting_evidence as capture
 from vv_agent import _token_counting as counting
 from vv_agent.kernel._boundary_hydration import hydrate_and_fold_records
 from vv_agent.kernel._compaction_text import build_compacted_tool_content
@@ -189,14 +190,18 @@ def test_canonical_counting_vectors():
     python_root = Path(__file__).resolve().parents[2]
     contract_source = os.environ.get("VV_AGENT_CONTRACT_SOURCE")
     if contract_source:
-        fixtures = Path(contract_source) / "fixtures"
+        root = Path(contract_source)
+        contract_version = json.loads((root / "contract.json").read_text())["version"]
+        fixtures = root / "fixtures"
     else:
         lock = json.loads((python_root / "contract.lock.json").read_text())
-        if lock["contract_version"] != "42.0.0":
-            pytest.skip("requires the Contract 42.0.0 fixture")
+        contract_version = lock["contract_version"]
         fixtures = python_root / lock["snapshot_path"]
+    if contract_version not in capture.CAPTURE_CONTRACT_VERSIONS:
+        pytest.skip("requires the A17 allocation in Contract 42 or 43")
     vectors = json.loads((fixtures / "session_compaction_counting.json").read_text())
-    assert vectors["contract_version"] == "42.0.0" and vectors["provenance"]["producer_capture"] is False
+    assert vectors["contract_version"] == "42.0.0" and vectors["status"] == "contract-allocation-only"
+    assert vectors["provenance"]["producer_capture"] is False and vectors["provenance"]["adoption_evidence"] is False
     binding = vectors["tokenizer_binding"]
     for mode in vectors["modes"].values():
         counts = draft._read_observations(binding, mode["body"])
@@ -214,3 +219,49 @@ def test_canonical_counting_vectors():
         assert logical == case["logical"] and projected == case["projected"]
         assert draft._count_input_digest(logical) == case["logical_digest"]
         assert draft._count_input_digest(projected) == case["projected_digest"]
+
+
+@pytest.mark.parametrize(
+    ("version", "delta", "error"),
+    [
+        ("42.0.0", None, None),
+        ("43.0.0", None, None),
+        ("43.0.0", "support-matrix.json", None),
+        ("43.0.0", "scripts/session_validation.py\nsupport-matrix.json", "outside adoption metadata"),
+        ("41.1.0", None, "supported Contract 42 or 43 lock"),
+    ],
+    ids=("v42-release", "v43-release", "v43-adoption", "v43-validator-change", "historical-draft"),
+)
+def test_a17_capture_binds_to_the_locked_release_and_execution_tree(monkeypatch, tmp_path, version, delta, error):
+    release, python_head, source_tree, manifest = "a" * 40, "b" * 40, "c" * 40, "d" * 64
+    execution = release if delta is None else "e" * 40
+    facts = {
+        (capture.ROOT, "rev-parse", "HEAD"): python_head,
+        (capture.ROOT, "status", "--porcelain", "--untracked-files=all"): "",
+        (capture.ROOT, "rev-parse", f"{python_head}^{{tree}}"): source_tree,
+        (tmp_path, "rev-parse", "HEAD"): execution,
+        (tmp_path, "status", "--porcelain", "--untracked-files=all"): "",
+        (tmp_path, "diff", "--no-renames", "--name-only", release, execution, "--"): delta,
+    }
+
+    def check_lock(repo, lock, *, source):
+        assert (repo, lock, source) == (capture.ROOT, "contract.lock.json", tmp_path)
+        return {"contract_version": version, "contract_revision": release, "manifest_sha256": manifest}
+
+    monkeypatch.setattr(capture, "git", lambda root, *args: facts[(root, *args)])
+    monkeypatch.setattr(capture, "check_lock", check_lock)
+    with pytest.raises(ValueError, match="exact Python HEAD"):
+        capture.capture_identity(tmp_path, "f" * 40)
+    if error is not None:
+        with pytest.raises(ValueError, match=error):
+            capture.capture_identity(tmp_path, python_head)
+    else:
+        assert capture.capture_identity(tmp_path, python_head) == {
+            "contract_version": version,
+            "contract_revision": execution,
+            "contract_release_revision": release,
+            "contract_manifest_sha256": manifest,
+            "source_revision": python_head,
+            "source_tree": source_tree,
+            "generator_revision": python_head,
+        }
