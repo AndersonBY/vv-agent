@@ -1796,7 +1796,18 @@ class Fixtures:
         )
         assert resolved_by_observer["result"] == {}
         server.run_adapter.join()
-        drain()
+        assert not server.state_manager.is_subscribed(sid, observer.connection_id)
+        assert not drain()
+        transport = owner
+        denied = drain()
+        assert any(message.get("method") == "approval/resolved" and message["params"]["decision"] == "deny" for message in denied)
+        assert any(
+            message.get("method") == "turn/completed"
+            and message["params"]["turnId"] == approval["turnId"]
+            and message["params"]["status"] == "completed"
+            for message in denied
+        )
+        transport = observer
         assert len(APPROVED_EFFECTS) == effects_before
         request(
             37,

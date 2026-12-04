@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 from contextlib import ExitStack
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -13,6 +14,7 @@ from scripts.session_kernel_fixtures import FixedDatetime, Fixtures, facts, inde
 from vv_agent import Agent, RunConfig, ScriptedModelProvider
 from vv_agent.app_server import AppServer, ChannelTransport, DefaultAppServerHost
 from vv_agent.app_server.host import model_summary
+from vv_agent.budget import BudgetEvaluator
 from vv_agent.config import resolve_model_endpoint
 from vv_agent.tools.registry import ToolRegistry
 from vv_agent.types import LLMResponse, Message
@@ -160,11 +162,13 @@ def exports(output):
         TemporaryDirectory(prefix="a2-fixtures-") as workspace,
         patch("vv_agent.memory.session_memory.SessionMemory.storage_path", return_value=Path(workspace) / "session_memory.json"),
         patch("vv_agent.session.timing.time.monotonic_ns", return_value=100_000_000),
+        patch("vv_agent.session.kernel.BudgetEvaluator", partial(BudgetEvaluator, clock_ns=lambda: 100_000_000)),
         patch("vv_agent.prompt.builder.datetime", FixedDatetime),
     ):
         fixtures = Fixtures()
         try:
             fixtures.produce()
+            fixtures.approval_answer_optionals()
             app = fixtures.app_server()
             author = Author(fixtures, independent_bytes, facts)
             author.app_observable(app)
@@ -173,7 +177,7 @@ def exports(output):
 
             (output / "public_api.json").write_text(public_api_source(author.outputs["public_api.json"]))
 
-            write_json(output, "app_server_observable.json", author.outputs["app_server_observable.json"])
+            (output / "app_server_observable.json").write_text(public_api_source(author.outputs["app_server_observable.json"]))
             for entry, raw in zip(app["transcripts"], independent_bytes(app["transcripts"]), strict=True):
                 entry.update(facts(raw))
             curate_app_server(app)
