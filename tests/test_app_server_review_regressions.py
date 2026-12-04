@@ -315,17 +315,16 @@ def test_start_or_attach_and_compare_clear_with_barriers(tmp_path, monkeypatch):
         stack.callback(allow_completion.set)
         request(server, 1, "thread/start", {"inputId": "thread"})
         clear = server.state_manager.clear_active_turn
-        starts = []
-        start = server.kernel.start
+        set_active = server.state_manager.set_active_turn
+        handles = []
 
-        def counted(*args, **kw):
-            handle = start(*args, **kw)
-            starts.append(handle)
-            return handle
+        def record_active(*, handle, **kwargs):
+            set_active(handle=handle, **kwargs)
+            handles.append(handle)
 
         def barrier_clear(*args, **kw):
             result = clear(*args, **kw)
-            if len(starts) == 1:
+            if result and not cleared.is_set():
                 cleared.set()
                 assert allow_completion.wait(10)
             return result
@@ -337,7 +336,7 @@ def test_start_or_attach_and_compare_clear_with_barriers(tmp_path, monkeypatch):
             pushed.set()
             return receipt
 
-        monkeypatch.setattr(server.kernel, "start", counted)
+        monkeypatch.setattr(server.state_manager, "set_active_turn", record_active)
         monkeypatch.setattr(server.kernel, "answer", barrier_answer)
         monkeypatch.setattr(server.state_manager, "clear_active_turn", barrier_clear)
         tid = request(server, 2, "turn/start", submission())["result"]["turnId"]
@@ -359,13 +358,25 @@ def test_start_or_attach_and_compare_clear_with_barriers(tmp_path, monkeypatch):
             allow_completion.set()
             assert future.result(timeout=5)["accepted"]
         assert resumed.wait(5)
-        assert len(starts) == 2
+        # Answering wakes the already-armed runtime. Explicit resume reattaches a cursor.
+        (old_handle,) = handles
+        assert server.state_manager.active_turn("thread") is None
+        params = {"threadId": "thread", "turnId": tid}
+        running = params | {"runId": tid, "status": "running"}
+        assert request(server, 3, "turn/resume", params)["result"] == running
         active = server.state_manager.active_turn("thread")
-        assert active.handle is starts[1]
-        assert not clear("thread", tid, handle=starts[0])
+        assert active is not None and active.handle is not old_handle
+        assert request(server, 4, "turn/resume", params)["result"] == running
+        assert handles == [old_handle, active.handle]
+        assert not clear("thread", tid, handle=old_handle)
         assert server.state_manager.active_turn("thread") is active
         release_model.set()
         server.run_adapter.join()
+        assert len(calls) == 2
+        assert server.store.read_thread("thread").turns[0].result["finalOutput"] == "done"
+        _, records, _ = server.kernel.store.read_state("thread")
+        assert [row.record.turn_id for row in records if row.record.kind == "turn_started"] == [tid]
+        assert [row.record.turn_id for row in records if row.record.kind == "turn_ended"] == [tid]
 
 
 def test_approval_inbox_polling_uses_capped_backoff(monkeypatch):
