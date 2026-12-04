@@ -11,7 +11,7 @@ from test_app_server_review_regressions import record_output
 from vv_agent import Agent, RunConfig, ScriptedModelProvider, function_tool
 from vv_agent.app_server import ChannelTransport, DefaultAppServerHost, MessageProcessor, OutgoingRouter, RequestId
 from vv_agent.app_server.thread_state import ThreadStateManager
-from vv_agent.session.app_server import _KernelRunAdapter, _NotificationPosition
+from vv_agent.session.app_server import _KernelRunAdapter, _KernelThreadStore, _NotificationPosition
 from vv_agent.types import LLMResponse, ToolCall
 
 
@@ -186,7 +186,8 @@ def test_transport_disconnect_preserves_replacement_approval(monkeypatch, write_
     for transport in (owner, replacement):
         state.subscribe(thread_id, transport.connection_id)
         router.register_transport(transport)
-    processor = MessageProcessor(router=router, store=SimpleNamespace(), state_manager=state, run_adapter=adapter)
+    store = object.__new__(_KernelThreadStore)
+    processor = MessageProcessor(router=router, store=store, state_manager=state, run_adapter=adapter)
     request_id = RequestId("approval")
     params = {"threadId": thread_id, "turnId": turn_id}
     old = router.send_server_request("owner", "approval/request", params, request_id=request_id)
