@@ -67,6 +67,13 @@ for exactly 1,000 seeds with 20 workers. Report mode requires GitHub Actions and
 a step summary. The summary records campaign time and the command has a
 300-second watchdog. Campaign errors or missing coverage fail the step.
 
+The 0.41.0 release check on standard dual-core Colab uses
+`VV_AGENT_SIM_TIMING=colab-0.41.0`. It requires the 0.41.0 source, the native
+Colab runtime marker, two logical and allowed CPUs, 1,000 seeds and 20
+effective workers. The campaign must finish in under 510 seconds. The release
+runner measures the original 19-case pytest step separately and requires
+under 540 seconds. Both checks use the monotonic clock.
+
 Independent seeds use standard-library processes with a guarded, warmed `fork` start
 method on Linux and a `spawn` fallback elsewhere. Each world stays single-threaded.
 SQLite worlds own separate disposable real database files. PostgreSQL campaigns run

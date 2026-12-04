@@ -10,6 +10,8 @@ import tempfile
 from concurrent.futures import Executor, Future, wait
 from pathlib import Path
 from textwrap import dedent
+from time import monotonic_ns
+from tomllib import load as load_toml
 from unittest.mock import Mock
 
 import pytest
@@ -27,6 +29,8 @@ from .scenarios import (
 from .world import SimWorld
 
 SMOKE_INVARIANTS = tuple(f"I{i}" for i in range(1, 12))
+COLAB_041_TIMING = "colab-0.41.0"
+COLAB_041_CAMPAIGN_LIMIT_SECONDS = 510
 
 
 @pytest.mark.parametrize("scenario", SCENARIOS)
@@ -140,24 +144,53 @@ def test_seed_replay(tmp_path):
     assert original["calls"] == replayed["calls"]
 
 
+def _require_colab_041_runtime():
+    assert os.environ.get("GITHUB_ACTIONS") != "true", "Colab 0.41.0 simulation timing cannot run in GitHub Actions"
+    assert os.environ.get("COLAB_RELEASE_TAG", "").strip(), "Colab 0.41.0 simulation timing requires a Colab runtime"
+    affinity = getattr(os, "sched_getaffinity", None)
+    assert os.cpu_count() == 2 and affinity is not None and len(affinity(0)) == 2, (
+        "Colab 0.41.0 simulation timing requires two logical CPUs and two allowed CPUs"
+    )
+    with (Path(__file__).resolve().parents[2] / "pyproject.toml").open("rb") as project_file:
+        project = load_toml(project_file)["project"]
+    assert (project["name"], project["version"]) == ("vv-agent", "0.41.0"), (
+        "Colab simulation timing requires the vv-agent 0.41.0 source"
+    )
+
+
 def test_simulation_smoke(monkeypatch):
     timing = os.environ.get("VV_AGENT_SIM_TIMING", "enforce")
-    assert timing in {"enforce", "report"}, f"invalid simulation timing mode: {timing!r}"
+    assert timing in {"enforce", "report", COLAB_041_TIMING}, f"invalid simulation timing mode: {timing!r}"
     count = int(os.environ.get("VV_AGENT_SIM_SEEDS", "1000"))
     assert count > 0, "simulation smoke requires a positive seed count"
-    workers = int(os.environ.get("VV_AGENT_SIM_WORKERS", str(20 if timing == "report" else DEFAULT_WORKERS)))
+    fixed_workload = timing in {"report", COLAB_041_TIMING}
+    workers = int(os.environ.get("VV_AGENT_SIM_WORKERS", str(20 if fixed_workload else DEFAULT_WORKERS)))
     summary_path = None
     if timing == "report":
         assert os.environ.get("GITHUB_ACTIONS") == "true", "simulation timing report requires GitHub Actions"
         summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
         assert summary_path, "simulation timing report requires GITHUB_STEP_SUMMARY"
-        assert count == 1000, "simulation timing report requires exactly 1000 seeds"
-        assert workers == 20, "simulation timing report requires 20 workers"
+    elif timing == COLAB_041_TIMING:
+        _require_colab_041_runtime()
+    if fixed_workload:
+        assert count == 1000, f"simulation timing {timing} requires exactly 1000 seeds"
+        assert workers == 20, f"simulation timing {timing} requires 20 workers"
     if os.environ.get("TMPDIR") is None and Path("/dev/shm").is_dir():
         monkeypatch.setenv("TMPDIR", "/dev/shm")
         monkeypatch.setattr(tempfile, "tempdir", None)
 
+    started_ns = monotonic_ns() if timing == COLAB_041_TIMING else None
     result = run_campaign(backend="sqlite", seeds=count, workers=workers)
+    elapsed_ns = None
+    if started_ns is not None:
+        finished_ns = monotonic_ns()
+        elapsed_ns = finished_ns - started_ns
+        result["smoke_timing"] = {
+            "mode": timing,
+            "clock": "monotonic_ns",
+            "started_ns": started_ns,
+            "finished_ns": finished_ns,
+        }
     assert "error" not in result, f"simulation campaign failed: {result!r}"
     print(result)
     assert result["backend"] == "sqlite", "simulation smoke requires SQLite"
@@ -172,12 +205,17 @@ def test_simulation_smoke(monkeypatch):
     elapsed = result["elapsed_seconds"]
     assert math.isfinite(elapsed) and elapsed > 0, "invalid simulation elapsed time"
 
-    if summary_path is None:
+    if fixed_workload:
+        assert result["workers"] == result["environment"]["postgres_worker_plan"]["effective_workers"] == 20, (
+            f"simulation timing {timing} requires 20 effective workers"
+        )
+    if elapsed_ns is not None:
+        assert 0 < elapsed_ns < COLAB_041_CAMPAIGN_LIMIT_SECONDS * 1_000_000_000 and elapsed < COLAB_041_CAMPAIGN_LIMIT_SECONDS, (
+            "Colab 0.41.0 simulation campaign must finish in less than 510 seconds"
+        )
+    elif summary_path is None:
         assert elapsed < count * 0.06, "W1 throughput acceptance remains unmet"
     else:
-        assert result["workers"] == result["environment"]["postgres_worker_plan"]["effective_workers"] == 20, (
-            "simulation timing report requires 20 effective workers"
-        )
         with Path(summary_path).open("a", encoding="utf-8") as summary:
             summary.write(
                 f"### Seeded SQLite simulation\n\n"
@@ -308,6 +346,76 @@ def test_simulation_smoke_enforce_allows_custom_full_workloads(monkeypatch, mock
     test_simulation_smoke(monkeypatch)
     assert mocked_campaign.call_count == 2
     mocked_campaign.assert_called_with(backend="sqlite", seeds=count, workers=4)
+
+
+@pytest.fixture
+def colab_041_runtime(monkeypatch, tmp_path, mocked_campaign):
+    monkeypatch.setenv("VV_AGENT_SIM_TIMING", COLAB_041_TIMING)
+    monkeypatch.setenv("COLAB_RELEASE_TAG", "fixture")
+    monkeypatch.setattr(os, "cpu_count", lambda: 2)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: {0, 1}, raising=False)
+    monkeypatch.setattr(f"{__name__}.__file__", str(tmp_path / "tests/sim/test_simulation.py"))
+    config = tmp_path / "pyproject.toml"
+    config.write_text('[project]\nname = "vv-agent"\nversion = "0.41.0"\n')
+    return config
+
+
+def test_colab_041_timing_enforces_strict_limit(monkeypatch, colab_041_runtime, mocked_campaign):
+    started_ns = 10_000
+    finish_ns = started_ns + 509_999_999_999
+    ticks = iter((started_ns, finish_ns, started_ns, finish_ns + 1))
+    monkeypatch.setattr(f"{__name__}.monotonic_ns", lambda: next(ticks))
+    test_simulation_smoke(monkeypatch)
+    mocked_campaign.assert_called_once_with(backend="sqlite", seeds=1000, workers=20)
+    assert mocked_campaign.return_value["smoke_timing"] == {
+        "mode": COLAB_041_TIMING,
+        "clock": "monotonic_ns",
+        "started_ns": started_ns,
+        "finished_ns": finish_ns,
+    }
+    with pytest.raises(AssertionError, match="less than 510 seconds"):
+        test_simulation_smoke(monkeypatch)
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ("github", "cannot run in GitHub Actions"),
+        ("missing-marker", "requires a Colab runtime"),
+        ("cpu-count", "two logical CPUs and two allowed CPUs"),
+        ("affinity", "two logical CPUs and two allowed CPUs"),
+        ("missing-affinity", "two logical CPUs and two allowed CPUs"),
+        ("version", "requires the vv-agent 0.41.0 source"),
+        ("seed-count", "requires exactly 1000 seeds"),
+        ("worker-count", "requires 20 workers"),
+    ],
+)
+def test_colab_041_timing_rejects_wrong_runtime_or_workload(monkeypatch, colab_041_runtime, mocked_campaign, change, message):
+    if change == "github":
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    elif change == "missing-marker":
+        monkeypatch.delenv("COLAB_RELEASE_TAG")
+    elif change == "cpu-count":
+        monkeypatch.setattr(os, "cpu_count", lambda: 4)
+    elif change == "affinity":
+        monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: {0})
+    elif change == "missing-affinity":
+        monkeypatch.delattr(os, "sched_getaffinity")
+    elif change == "version":
+        colab_041_runtime.write_text('[project]\nname = "vv-agent"\nversion = "0.40.0"\n')
+    elif change == "seed-count":
+        monkeypatch.setenv("VV_AGENT_SIM_SEEDS", "999")
+    elif change == "worker-count":
+        monkeypatch.setenv("VV_AGENT_SIM_WORKERS", "2")
+    with pytest.raises(AssertionError, match=message):
+        test_simulation_smoke(monkeypatch)
+    mocked_campaign.assert_not_called()
+
+
+def test_colab_041_timing_requires_twenty_effective_workers(monkeypatch, colab_041_runtime, mocked_campaign):
+    mocked_campaign.return_value["environment"]["postgres_worker_plan"]["effective_workers"] = 2
+    with pytest.raises(AssertionError, match="requires 20 effective workers"):
+        test_simulation_smoke(monkeypatch)
 
 
 def test_factory_not_ready_seed_zero_executes_real_core_on_sqlite(tmp_path, monkeypatch):
