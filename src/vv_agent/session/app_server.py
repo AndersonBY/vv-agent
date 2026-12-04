@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Iterator
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any, cast
@@ -869,7 +870,9 @@ class _KernelRunAdapter(RunAdapter):
         if not self._router.is_registered(connection_id):
             return True
         if resume_position is None:
-            self._subscribe_turn_snapshot(thread_id, connection_id, state, position)
+            self._notification_positions.setdefault(thread_id, _NotificationPosition(position, due=0.0))
+            self._claim_disconnected_turn_owner(connection_id, thread_id, state, allow_missing=True)
+            self._state_manager.subscribe(thread_id, connection_id)
         if self.kernel._can_drive_client_sessions:
             try:
                 self._restore_worker_support(thread_id, state=state, records=records)
@@ -916,11 +919,6 @@ class _KernelRunAdapter(RunAdapter):
             return True
         self.kernel._schedule_client_observation(self._observe_with_driver)
         return True
-
-    def _subscribe_turn_snapshot(self, thread_id, connection_id, state, position):
-        self._notification_positions.setdefault(thread_id, _NotificationPosition(position, due=0.0))
-        self._claim_disconnected_turn_owner(connection_id, thread_id, state, allow_missing=True)
-        self._state_manager.subscribe(thread_id, connection_id)
 
     def _discard_unsubscribed_cursor(self, thread_id: str) -> bool:
         def discard() -> None:
@@ -2165,7 +2163,17 @@ class _KernelRunAdapter(RunAdapter):
             state,
             input_id=input_id if content is not None else None,
         )
-        self._bind_starting_turn_owner(connection_id, thread_id, tid)
+        owner_key = (thread_id, tid)
+        if (
+            self._turn_connections.get(owner_key) is None
+            and connection_id is not None
+            and self._router.is_registered(connection_id)
+        ):
+            inherited_owner = self._latest_turn_owner(thread_id, exclude=tid)
+            if inherited_owner is not None:
+                self._turn_connections[owner_key] = inherited_owner
+            elif self.kernel.store.lease_status(thread_id)[2] == 0:
+                self._turn_connections[owner_key] = connection_id
         binding = self.kernel._registered_client_turn(thread_id, tid)
         if binding is not None:
             agent, runtime_config = binding
@@ -2217,20 +2225,6 @@ class _KernelRunAdapter(RunAdapter):
                 self._state_manager.clear_active_turn(thread_id, handle.run_id, handle=handle)
                 self.kernel._abandon_handle(handle)
         return handle
-
-    def _bind_starting_turn_owner(self, connection_id, thread_id, turn_id):
-        owner_key = (thread_id, turn_id)
-        if (
-            self._turn_connections.get(owner_key) is not None
-            or connection_id is None
-            or not self._router.is_registered(connection_id)
-        ):
-            return
-        inherited_owner = self._latest_turn_owner(thread_id, exclude=turn_id)
-        if inherited_owner is not None:
-            self._turn_connections[owner_key] = inherited_owner
-        elif self.kernel.store.lease_status(thread_id)[2] == 0:
-            self._turn_connections[owner_key] = connection_id
 
     @staticmethod
     def _has_recovery_input(store, thread_id, kinds, *, ready_only=True):
@@ -2542,6 +2536,29 @@ class _KernelRunAdapter(RunAdapter):
         self._validate_public_controller_action(action)
         input_id = "controller/" + derive_controller_command_id(thread_id, turn_id, action_id)
         actor_payload = self._controller_actor_payload(thread_id, actor)
+        response = {"threadId": thread_id, "turnId": turn_id, "actionId": action_id, "accepted": True, "status": "running"}
+
+        def authorize_child(target_id: str, target_turn_id: str) -> bool:
+            return self._host.authorize(
+                connection_id,
+                "turn/action",
+                {"threadId": target_id, "turnId": target_turn_id, "actionId": action_id, "action": action},
+            )
+
+        def wake_pending(target_id: str, *, recheck_child: bool = False) -> None:
+            try:
+                stored = self.kernel.store.read_input(target_id, input_id)
+                if stored is None or stored.consumed_seq is not None:
+                    return
+                if recheck_child and target_id != thread_id:
+                    target_turn_id = stored.item.target_turn_id
+                    if target_turn_id is None or not authorize_child(target_id, target_turn_id):
+                        return
+                self._recover_written_target(thread_id, turn_id, target_id)
+            except Exception:
+                # A local wake failure leaves the accepted controller input replayable.
+                pass
+
         previous = self.kernel._retained_reply(thread_id, input_id)
         if previous:
             retained = previous[1]
@@ -2558,20 +2575,19 @@ class _KernelRunAdapter(RunAdapter):
                 original = None
             if canonical_json_bytes(original) != canonical_json_bytes(action):
                 raise SubmissionConflict("submission_conflict")
-            return {"threadId": thread_id, "turnId": turn_id, "actionId": action_id, "accepted": True, "status": "running"}
+            wake_pending(previous[0], recheck_child=True)
+            return response
         from vv_agent.interaction import InteractionAnswer, InteractionReplyTarget
 
         from .interactions import InteractionError
         from .tool_result_read import ToolResultReadError, validate_child_graph
 
+        target_id = thread_id
         if action["kind"] == "respond":
             target = InteractionReplyTarget.from_dict(action["target"])
+            target_id = target.session_id
             if target.session_id != thread_id:
-                if not self._host.authorize(
-                    connection_id,
-                    "turn/action",
-                    {"threadId": target.session_id, "turnId": target.turn_id, "actionId": action_id, "action": action},
-                ):
+                if not authorize_child(target.session_id, target.turn_id):
                     raise PermissionError("permission_denied")
                 try:
                     _, root_turn = validate_child_graph(self.kernel.store, thread_id, target.session_id)
@@ -2590,7 +2606,7 @@ class _KernelRunAdapter(RunAdapter):
         runtime = self._store._runtime_view(thread_id)
         try:
             if action["kind"] == "respond":
-                receipt = self.kernel.answer(
+                self.kernel.answer(
                     thread_id,
                     runtime,
                     target,
@@ -2599,7 +2615,7 @@ class _KernelRunAdapter(RunAdapter):
                     actor=actor_payload,
                 )
             else:
-                receipt = self.kernel.push(
+                self.kernel.push(
                     thread_id,
                     InboxItem(
                         input_id,
@@ -2617,12 +2633,10 @@ class _KernelRunAdapter(RunAdapter):
             raise
         except ValueError as exc:
             raise TurnResumeError(str(exc)) from exc
-        active = self._state_manager.active_turn(thread_id)
-        if active is None and not receipt.replayed and not state.turns[turn_id].ended:
-            self.recover(connection_id, thread_id)
-        return {"threadId": thread_id, "turnId": turn_id, "actionId": action_id, "accepted": True, "status": "running"}
+        wake_pending(target_id)
+        return response
 
-    def _child_approval_recovery_root(self, child_id: str) -> tuple[str, str] | None:
+    def _child_turn_recovery_root(self, child_id: str) -> tuple[str, str] | None:
         from .tool_result_read import validate_child_graph
 
         store = self.kernel.store
@@ -2647,43 +2661,40 @@ class _KernelRunAdapter(RunAdapter):
             return None
         return None
 
-    def _recover_child_approval_turn(self, connection_id, thread_id: str, turn_id: str) -> None:
+    def _recover_written_target(self, thread_id: str, turn_id: str, target_id: str) -> None:
+        creation = self.kernel.store.read(thread_id, limit=1).records[0].record
+        is_child = creation._payload["parent_session_id"] is not None
+        if is_child or target_id != thread_id:
+            recovery = self._child_turn_recovery_root(target_id)
+            if recovery is None or (not is_child and recovery != (thread_id, turn_id)):
+                return
+            thread_id, turn_id = recovery
+        self._recover_written_turn(thread_id, turn_id)
+
+    def _recover_written_turn(self, thread_id: str, turn_id: str) -> None:
         if self.kernel._is_closed:
             return
-        if not self.kernel._can_drive_client_sessions:
-            self.wake(thread_id)
-            return
         with self._state_manager.turn_lock(thread_id):
-            active = self._state_manager.active_turn(thread_id)
-            if active is not None or (connection_id is None and self.kernel._has_armed_client_runtime(thread_id)):
-                if active is None or active.turn_id == turn_id:
-                    self.wake(thread_id)
+            state, records, _ = self.kernel.store.read_state(thread_id)
+            if state.active_turn_id != turn_id or state.closed or state.archived:
                 return
-            runtime = None
-            if self.kernel._registered_client_turn(thread_id, turn_id) is None:
-                state, records, _ = self.kernel.store.read_state(thread_id)
-                if state.active_turn_id != turn_id or state.closed or state.archived:
+            active = self._state_manager.active_turn(thread_id)
+            if (
+                active is not None
+                or self.kernel._has_armed_client_runtime(thread_id)
+                or not self.kernel._can_drive_client_sessions
+            ):
+                self.wake(thread_id)
+                return
+            _, agent, config = self._binding(thread_id, turn_id=turn_id, snapshot=(state, records))
+            config = self._with_app_server_controls(config, thread_id=thread_id, turn_id=turn_id)
+            runtime_config = self._turn_runtime_config(config, thread_id=thread_id, turn_id=turn_id)
+            runtime = self.kernel.runtime(agent, runtime_config, session_id=thread_id)
+            self._restore_worker_support(thread_id, state=state, records=records, runtime=runtime)
+            with self.kernel._attach_recovered_client_turn(thread_id, turn_id, runtime) as attached:
+                if attached is None:
                     return
-                _, agent, config = self._binding(thread_id, turn_id=turn_id, snapshot=(state, records))
-                config = self._with_app_server_controls(config, thread_id=thread_id, turn_id=turn_id)
-                runtime_config = self._turn_runtime_config(config, thread_id=thread_id, turn_id=turn_id)
-                runtime = self.kernel.runtime(agent, runtime_config, session_id=thread_id)
-                self._restore_worker_support(thread_id, state=state, records=records, runtime=runtime)
-            subscribed = connection_id is not None and self._state_manager.is_subscribed(thread_id, connection_id)
-            try:
-                with self.kernel._attach_recovered_client_turn(thread_id, turn_id, runtime) as attached:
-                    if attached is None:
-                        return
-                    state, records, handle = attached
-                    if connection_id is not None and self._router.is_registered(connection_id):
-                        start = state.turns[turn_id].start
-                        position = next(row.seq for row in records if row.record == start) - 1
-                        self._subscribe_turn_snapshot(thread_id, connection_id, state, position)
-                        self._bind_starting_turn_owner(connection_id, thread_id, turn_id)
-            except Exception:
-                if connection_id is not None and not subscribed and self._state_manager.is_subscribed(thread_id, connection_id):
-                    self.unsubscribe(thread_id, connection_id)
-                raise
+                _, _, handle = attached
             self._state_manager.set_active_turn(thread_id=thread_id, turn_id=turn_id, handle=handle)
             try:
                 handle.start()
@@ -2706,16 +2717,19 @@ class _KernelRunAdapter(RunAdapter):
     ):
         from vv_agent.approval import ApprovalDecision
 
-        state, records, _ = self.kernel.store.read_state(thread_id)
+        state, _, _ = self.kernel.store.read_state(thread_id)
         previous = self.kernel._retained_reply(thread_id, f"approval/{request_id}/answer")
         if state.active_turn_id != turn_id and not previous:
             raise TurnResumeError("Turn does not belong to the active thread")
         runtime = self._store._runtime_view(thread_id)
         target_thread_id = thread_id
+        recovery_turn_id = turn_id
 
         def authorize_target(target: str, target_turn: str | None) -> None:
-            nonlocal target_thread_id
+            nonlocal recovery_turn_id, target_thread_id
             if target == thread_id:
+                if target_turn is not None:
+                    recovery_turn_id = target_turn
                 return
             params = (
                 authorization_params
@@ -2746,28 +2760,10 @@ class _KernelRunAdapter(RunAdapter):
         except Conflict as exc:
             raise SubmissionConflict("submission_conflict") from exc
         # The durable answer is authoritative. Release any legacy provider
-        # waiter, then wake the sole local worker to consume the inbox answer.
+        # waiter, then attempt execution without changing the replayable receipt.
         self._router.cancel_server_request(RequestId(request_id))
-        parent_id = records[0].record._payload["parent_session_id"]
-        if parent_id is not None or target_thread_id != thread_id:
-            try:
-                if parent_id is not None:
-                    self.kernel._signal_client_input(target_thread_id)
-                recovery = self._child_approval_recovery_root(target_thread_id)
-                if recovery is not None:
-                    root_id, root_turn_id = recovery
-                    if parent_id is not None or root_id == thread_id:
-                        self._recover_child_approval_turn(None if parent_id is not None else connection_id, root_id, root_turn_id)
-            except Exception:
-                # A local recovery failure must not change the committed answer's acknowledgement.
-                pass
-            return
-        self.kernel._signal_client_input(thread_id)
-        active = self._state_manager.active_turn(thread_id)
-        if active is None or active.handle.done():
-            self.recover(connection_id, thread_id)
-        else:
-            self.kernel._schedule_client_observation(self._observe_with_driver)
+        with suppress(Exception):
+            self._recover_written_target(thread_id, recovery_turn_id, target_thread_id)
 
     def join(self):
         self.kernel._join_client(

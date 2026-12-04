@@ -5,6 +5,7 @@ from dataclasses import replace
 from sqlite3 import OperationalError
 from threading import Event
 
+import pytest
 from test_app_server_distributed import eventually, node, request, submission, until_method
 from test_app_server_review_regressions import record_output
 
@@ -278,9 +279,9 @@ def test_cold_child_approval_answer_recovers_parent_without_subscribing(tmp_path
             raise OperationalError("temporary failure after durable approval admission")
 
         with monkeypatch.context() as patch:
-            patch.setattr(b.run_adapter, "_recover_child_approval_turn", unavailable)
+            patch.setattr(b.run_adapter, "_recover_written_turn", unavailable)
             assert request(b, 5, "approval/resolve", params)["result"] == {}
-            assert recovery_attempts == [(None, sid, root_turn)]
+            assert recovery_attempts == [(sid, root_turn)]
             pending_answer = store.read_input(child_sid, answer_id)
             assert pending_answer is not None and pending_answer.consumed_seq is None
             assert not b.kernel._armed_runtime_roots() and not effects
@@ -314,6 +315,63 @@ def test_cold_child_approval_answer_recovers_parent_without_subscribing(tmp_path
         assert not replay.state_manager.is_subscribed(child_sid, "replay")
         release_next.set()
         eventually(lambda: store.read_state(sid)[0].turns[next_tid].ended, timeout=20)
+        assert effects == ["once"]
+
+
+@pytest.mark.parametrize("delegate", [False, True], ids=["root-approval", "child-approval-via-root"])
+def test_write_only_approval_recovers_without_subscribing(tmp_path, monkeypatch, delegate):
+    effects = []
+    clock = SystemClock()
+    now_ms = clock.now_ms()
+    monkeypatch.setattr(clock, "now_ms", lambda: now_ms)
+    path, sid = tmp_path / "store", "thread"
+
+    @function_tool(needs_approval=True)
+    def protected() -> str:
+        effects.append("once")
+        return "ok"
+
+    agent = Agent("root", "Call protected.", tools=[protected])
+    steps = [LLMResponse("", [ToolCall("protected-call", "protected", {})]), LLMResponse("done")]
+    if delegate:
+        agent = Agent("parent", "Delegate.", tools=[agent.as_tool(name="child")])
+        steps = [
+            LLMResponse("", [ToolCall("child-call", "child", {"task_description": "go"})]),
+            *steps,
+            LLMResponse("parent done"),
+        ]
+    provider = ScriptedModelProvider.new("test", "m", steps)
+
+    class WriteOnlyApprover(DefaultAppServerHost):
+        def authorize(self, connection_id, method, params):
+            return method == "approval/resolve"
+
+    host = WriteOnlyApprover(agent=agent, run_config=RunConfig(model_provider=provider))
+    with ExitStack() as stack:
+        owner = node(stack, path, "owner", provider, agent=agent, clock=clock)
+        assert "result" in request(owner, 1, "thread/start", {"inputId": sid})
+        root_turn = request(owner, 2, "turn/start", submission(sid))["result"]["turnId"]
+        notice = until_method(owner, "approval/request", timeout=20)["params"]
+        target_sid, request_id = notice["threadId"], notice["requestId"]
+        assert (target_sid != sid) == delegate
+        owner.processor.disconnect_connection("owner")
+        owner.run_adapter.join()
+        owner.kernel._worker.stop()
+        assert owner.kernel._worker.join(5)
+
+        writer = node(stack, path, "writer", provider, host=host, clock=clock)
+        assert request(writer, 3, "thread/resume", {"threadId": sid})["error"]["code"] == -32027
+        assert not writer.kernel._armed_runtime_roots()
+        params = {"threadId": sid, "turnId": root_turn, "requestId": request_id, "decision": "allow"}
+        assert request(writer, 4, "approval/resolve", params)["result"] == {}
+        assert not writer.state_manager.is_subscribed(sid, "writer")
+        assert not writer.state_manager.is_subscribed(target_sid, "writer")
+        assert not writer.run_adapter._turn_connections
+        store = writer.kernel.store
+        eventually(lambda: store.read_state(sid)[0].turns[root_turn].ended, timeout=20)
+        assert writer.kernel._armed_runtime_roots() == (sid,)
+        receipt = store.read_input(target_sid, f"approval/{request_id}/answer")
+        assert receipt is not None and receipt.consumed_seq is not None
         assert effects == ["once"]
 
 

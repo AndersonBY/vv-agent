@@ -3,16 +3,18 @@
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+from dataclasses import replace
 from threading import Event
 
 import pytest
 from support.interactions import displayed_target
-from test_app_server_distributed import node, request, submission
+from test_app_server_distributed import eventually, node, request, submission
 
 from vv_agent import Agent, RunConfig, ScriptedModelProvider, function_tool
 from vv_agent.app_server import AppServer, AppServerHost, ChannelTransport, DefaultAppServerHost
 from vv_agent.app_server.processor import CLIENT_METHODS
 from vv_agent.app_server.protocol import ModelListResponse
+from vv_agent.interaction import derive_controller_command_id
 from vv_agent.types import LLMResponse, ToolCall
 
 
@@ -258,17 +260,27 @@ def test_child_approval_answer_from_b_wakes_a_while_a_stays_connected(tmp_path):
             LLMResponse("parent done"),
         ],
     )
+
+    class WriteOnlyApprover(DefaultAppServerHost):
+        def authorize(self, connection_id, method, params):
+            return method == "approval/resolve"
+
+    approver = WriteOnlyApprover(agent=parent, run_config=RunConfig(model_provider=provider))
     with ExitStack() as stack:
         a = node(stack, tmp_path / "store", "A", provider, agent=parent)
-        b = node(stack, tmp_path / "store", "B", provider, agent=parent)
+        b = node(stack, tmp_path / "store", "B", provider, host=approver)
         request(a, 1, "thread/start", {"inputId": "thread"})
         tid = request(a, 2, "turn/start", submission())["result"]["turnId"]
         while (notice := a.transport.receive_outbound(timeout=5)).get("method") != "approval/request":
             pass
         rid = notice["params"]["requestId"]
         assert a.router.is_registered("A")
+        assert a.run_adapter._turn_connections[("thread", tid)] == "A"
         params = {"threadId": "thread", "turnId": tid, "requestId": rid, "decision": "allow"}
         assert request(b, 3, "approval/resolve", params)["result"] == {}
+        assert a.state_manager.is_subscribed("thread", "A")
+        assert not b.state_manager.is_subscribed("thread", "B")
+        assert not b.run_adapter._turn_connections
         a.run_adapter.join()
         b.run_adapter.join()
         assert effects == ["once"], {
@@ -426,6 +438,58 @@ def test_controller_digest_cannot_be_squatted_in_client_input_namespace(tmp_path
         assert server.kernel.store.read_input("thread", "controller/" + digest).item.kind == "control"
 
 
+@pytest.mark.parametrize("method", ["turn/action", "turn/interrupt"])
+def test_write_only_controller_resumes_unconsumed_input_without_subscribing(tmp_path, method):
+    path, sid, action_id = tmp_path / "store", "thread", "cancel"
+    prompt = LLMResponse("", [ToolCall("ask", "ask_user", {"question": "Choose?"})])
+    provider = ScriptedModelProvider.new("test", "m", [prompt])
+
+    class WriteOnlyController(DefaultAppServerHost):
+        def authorize(self, connection_id, method, params):
+            return method in {"turn/action", "turn/interrupt"}
+
+    host = WriteOnlyController(agent=Agent("test", "Answer."), run_config=RunConfig(model_provider=provider))
+    with ExitStack() as stack:
+        owner = node(stack, path, "owner", provider)
+        assert "result" in request(owner, 1, "thread/start", {"inputId": sid})
+        tid = request(owner, 2, "turn/start", submission(sid))["result"]["turnId"]
+        owner.run_adapter.join()
+        owner.processor.disconnect_connection("owner")
+        owner.kernel._worker.stop()
+        assert owner.kernel._worker.join(5)
+
+        common = {"threadId": sid, "actionId": action_id}
+        params = (
+            common | {"turnId": tid, "action": {"kind": "cancel"}}
+            if method == "turn/action"
+            else common | {"expectedTurnId": tid}
+        )
+        input_id = "controller/" + derive_controller_command_id(sid, tid, action_id)
+        committed = None
+        if method == "turn/interrupt":
+            ingress = node(stack, path, "ingress", provider, host=host)
+            worker = ingress.kernel._worker
+            worker.support = replace(worker.support, drive=None, project=None, projection_consumers=())
+            committed = request(ingress, 3, method, params)["result"]
+            pending = ingress.kernel.store.read_input(sid, input_id)
+            assert pending is not None and pending.consumed_seq is None
+            assert not ingress.state_manager.is_subscribed(sid, "ingress")
+            assert not ingress.run_adapter._turn_connections
+
+        writer = node(stack, path, "writer", provider, host=host)
+        assert request(writer, 4, "thread/resume", {"threadId": sid})["error"]["code"] == -32027
+        assert not writer.kernel._armed_runtime_roots()
+        receipt = request(writer, 5, method, params)["result"]
+        assert receipt["accepted"] and (committed is None or receipt == committed)
+        assert not writer.state_manager.is_subscribed(sid, "writer")
+        assert not writer.run_adapter._turn_connections
+        store = writer.kernel.store
+        eventually(lambda: store.read_state(sid)[0].turns[tid].ended, timeout=20)
+        retained = store.read_input(sid, input_id)
+        assert retained is not None and retained.consumed_seq is not None
+        assert writer.kernel._armed_runtime_roots() == (sid,)
+
+
 def test_action_conflict_and_replay_precede_a_later_active_turn(tmp_path):
     entered, release = Event(), Event()
     calls = []
@@ -439,7 +503,10 @@ def test_action_conflict_and_replay_precede_a_later_active_turn(tmp_path):
         return LLMResponse("done")
 
     with ExitStack() as stack:
-        server = node(stack, tmp_path / "store", "A", ScriptedModelProvider.from_callback("test", "m", model))
+        path = tmp_path / "store"
+        provider = ScriptedModelProvider.from_callback("test", "m", model)
+        server = node(stack, path, "A", provider)
+        cold = node(stack, path, "cold", provider)
         stack.callback(release.set)
         request(server, 1, "thread/start", {"inputId": "thread"})
         tid = request(server, 2, "turn/start", submission())["result"]["turnId"]
@@ -453,6 +520,10 @@ def test_action_conflict_and_replay_precede_a_later_active_turn(tmp_path):
         assert entered.wait(5)
         assert request(server, 6, "turn/action", action)["result"] == receipt
         assert request(server, 7, "turn/action", action | {"action": {"kind": "cancel"}})["error"]["code"] == -32024
+        assert request(cold, 8, "turn/action", action)["result"] == receipt
+        assert not cold.kernel._armed_runtime_roots()
+        assert not cold.state_manager.is_subscribed("thread", "cold")
+        assert not cold.run_adapter._turn_connections
         release.set()
         server.run_adapter.join()
 
