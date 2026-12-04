@@ -404,6 +404,21 @@ def _tenant_bound_sql_store(store: SessionStore) -> SessionStore:
 
 
 @contextmanager
+def _lock_client_runtime_session(store: SessionStore, session_id: str) -> Iterator[None]:
+    """Hold the live tenant session row while publishing an in-process runtime."""
+    scoped = _tenant_bound_sql_store(store)
+    if isinstance(scoped, CorePostgresStore) and _uses_postgres_objects(store):
+        # Object-bound PostgreSQL forbids the general write transaction.
+        with scoped._transaction():
+            scoped._require_live(session_id, for_update=True)
+            yield
+        return
+    with scoped.atomic() as tx:
+        tx.lock_session(session_id)
+        yield
+
+
+@contextmanager
 def _snapshot_prefix_cache(concrete: SQLStore) -> Iterator[None]:
     previous_active = getattr(concrete, "_read_snapshot_active", False)
     setattr(concrete, "_read_snapshot_active", True)  # noqa: B010 - SQLStore keeps this cache state dynamically.
@@ -1178,9 +1193,7 @@ class SessionDriver:
         background_recovery: bool = False,
     ) -> _RuntimeRegistration | None:
         turn_id = registration.config.metadata["turn_id"]
-        # Only lock the session row. The object content adapter's write path is unused.
-        with _tenant_bound_sql_store(store).atomic() as tx:
-            tx.lock_session(sid)
+        with _lock_client_runtime_session(store, sid):
             current = self._runtimes.get(sid)
             if background_recovery:
                 state, _, _ = store.read_state(sid)
