@@ -1190,6 +1190,53 @@ class SessionDriver:
             return None
         return registration.agent, registration.config
 
+    @contextmanager
+    def _attach_recovered_client_turn(
+        self, sid: str, turn_id: str, runtime: Runtime | None
+    ) -> Iterator[tuple[ExecutionState, tuple[StoredRecord, ...], RunHandle] | None]:
+        """Attach the retained turn under its session row lock before starting the worker."""
+
+        registration = (
+            self._register_runtime(sid, runtime, armed=True, publish=False)
+            if runtime is not None
+            else self._runtime_registration(sid)
+        )
+        cursor = None
+        try:
+            with self.store.atomic() as tx:
+                tx.lock_session(sid)
+                state, records, _ = self.store.read_state(sid)
+                if state.active_turn_id != turn_id or state.closed or state.archived:
+                    yield None
+                    return
+                if not registration.armed or registration.config.metadata.get("turn_id") != turn_id:
+                    raise Conflict("recovery requires the original App Server turn binding")
+                previous = self._runtimes.get(sid)
+                previous_head = self._observer_cursors.get(sid)
+                head = records[-1].seq
+                cursor = self._attach_runtime_cursor(sid, turn_id, "app_server", registration, head)
+                self._runtimes[sid] = registration
+                yield state, records, cursor
+        except BaseException:
+            if cursor is not None:
+                self._abandon_handle(cursor)
+                if self._runtimes.get(sid) is registration:
+                    if previous is None:
+                        self._runtimes.pop(sid, None)
+                    else:
+                        self._runtimes[sid] = previous
+                if previous_head is None and self._observer_cursors.get(sid) == head:
+                    self._observer_cursors.pop(sid, None)
+            raise
+
+    def _attach_runtime_cursor(
+        self, sid: str, turn_id: str, consumer: str, registration: _RuntimeRegistration, head: int
+    ) -> RunHandle:
+        cursor = RunHandle(self, sid, turn_id, None, consumer, handler_version=registration.handler_version)
+        self.handles.append(cursor)
+        self._observer_cursors.setdefault(sid, head)
+        return cursor
+
     def _uses_host_approval_provider(self, sid: str) -> bool:
         registration = self._runtimes.get(sid)
         return registration is not None and registration.config.approval_provider is not None
@@ -3155,16 +3202,9 @@ class SessionDriver:
                 if pending_input
                 else next(reversed(state.turns), "")
             )
-            cursor = RunHandle(
-                self,
-                sid,
-                tid,
-                None,
-                consumer,
-                handler_version=existing_registration.handler_version,
+            cursor = self._attach_runtime_cursor(
+                sid, tid, consumer, existing_registration, source_records[-1].seq if source_records else 0
             )
-            self.handles.append(cursor)
-            self._observer_cursors.setdefault(sid, source_records[-1].seq if source_records else 0)
             if autostart:
                 cursor.start()
             return cursor

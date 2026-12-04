@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack
 from dataclasses import replace
+from sqlite3 import OperationalError
 from threading import Event
 
 from test_app_server_distributed import eventually, node, request, submission, until_method
@@ -270,7 +271,21 @@ def test_cold_child_approval_answer_recovers_parent_without_subscribing(tmp_path
         answer_id = f"approval/{request_id}/answer"
         assert store.read_input(child_sid, answer_id) is None and not effects
 
-        assert request(b, 5, "approval/resolve", params)["result"] == {}
+        recovery_attempts = []
+
+        def unavailable(*args):
+            recovery_attempts.append(args)
+            raise OperationalError("temporary failure after durable approval admission")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(b.run_adapter, "_recover_child_approval_turn", unavailable)
+            assert request(b, 5, "approval/resolve", params)["result"] == {}
+            assert recovery_attempts == [(None, sid, root_turn)]
+            pending_answer = store.read_input(child_sid, answer_id)
+            assert pending_answer is not None and pending_answer.consumed_seq is None
+            assert not b.kernel._armed_runtime_roots() and not effects
+
+        assert request(b, "retry", "approval/resolve", params)["result"] == {}
         eventually(lambda: store.read_state(sid)[0].turns[root_turn].ended, timeout=20)
         assert b.kernel._armed_runtime_roots() == (sid,)
         assert not b.state_manager.is_subscribed(sid, "B")
@@ -299,4 +314,81 @@ def test_cold_child_approval_answer_recovers_parent_without_subscribing(tmp_path
         assert not replay.state_manager.is_subscribed(child_sid, "replay")
         release_next.set()
         eventually(lambda: store.read_state(sid)[0].turns[next_tid].ended, timeout=20)
+        assert effects == ["once"]
+
+
+def test_approval_recovery_does_not_bind_replacement_turn_after_runtime_preparation(tmp_path, monkeypatch):
+    path, sid = tmp_path / "store", "thread"
+    release_child, next_started, release_next = Event(), Event(), Event()
+    effects = []
+    clock = SystemClock()
+    now_ms = clock.now_ms()
+    monkeypatch.setattr(clock, "now_ms", lambda: now_ms)
+
+    @function_tool(needs_approval=True)
+    def protected() -> str:
+        effects.append("once")
+        return "ok"
+
+    child = Agent("child", "Call protected.", tools=[protected])
+    parent = Agent("parent", "Delegate.", tools=[child.as_tool(name="child")])
+
+    def finish_child(_request):
+        assert release_child.wait(30), "the original turn was not released during recovery"
+        return LLMResponse("child done")
+
+    def next_turn(_request):
+        next_started.set()
+        assert release_next.wait(30), "the replacement turn was not released"
+        return LLMResponse("next done")
+
+    provider = ScriptedModelProvider.from_steps(
+        "test",
+        "m",
+        [
+            LLMResponse("", [ToolCall("child-call", "child", {"task_description": "go"})]),
+            LLMResponse("", [ToolCall("protected-call", "protected", {})]),
+            finish_child,
+            LLMResponse("parent done"),
+            next_turn,
+        ],
+    )
+    with ExitStack() as stack:
+        owner = node(stack, path, "owner", provider, agent=parent, clock=clock)
+        reply = node(stack, path, "reply", provider, agent=parent, clock=clock)
+        stack.callback(release_child.set)
+        stack.callback(release_next.set)
+        assert "result" in request(owner, 1, "thread/start", {"inputId": sid})
+        root_turn = request(owner, 2, "turn/start", submission(sid))["result"]["turnId"]
+        notice = until_method(owner, "approval/request", timeout=20)["params"]
+        assert not reply.kernel._armed_runtime_roots()
+
+        bind = reply.run_adapter._binding
+        replacement_turn = None
+
+        def advance_after_binding(*args, **kwargs):
+            nonlocal replacement_turn
+            binding = bind(*args, **kwargs)
+            if replacement_turn is None:
+                release_child.set()
+                while True:
+                    completed = until_method(owner, "turn/completed", timeout=20)["params"]
+                    if completed["turnId"] == root_turn and completed["status"] == "completed":
+                        break
+                replacement = request(owner, "next", "turn/start", submission(sid, identity="next", expected=root_turn))
+                replacement_turn = replacement["result"]["turnId"]
+                assert next_started.wait(20), "the replacement turn did not reach its model"
+            return binding
+
+        monkeypatch.setattr(reply.run_adapter, "_binding", advance_after_binding)
+        params = {"threadId": sid, "turnId": root_turn, "requestId": notice["requestId"], "decision": "allow"}
+        assert request(reply, 3, "approval/resolve", params)["result"] == {}
+        store = reply.kernel.store
+        assert next_started.is_set() and replacement_turn is not None
+        assert store.read_state(sid)[0].active_turn_id == replacement_turn
+        assert not reply.kernel._armed_runtime_roots() and not reply.kernel.handles
+        assert not reply.state_manager.is_subscribed(sid, "reply")
+        assert not reply.run_adapter._turn_connections
+        release_next.set()
+        eventually(lambda: store.read_state(sid)[0].turns[replacement_turn].ended, timeout=20)
         assert effects == ["once"]
