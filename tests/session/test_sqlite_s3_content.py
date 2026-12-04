@@ -13,7 +13,15 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from vv_agent import Agent, RunConfig
-from vv_agent.kernel._content import ContentCleanupUnavailable, ContentRef, ContentUnavailable, KeyUnavailable, Principal
+from vv_agent.kernel._content import (
+    SESSION_ATTRIBUTES,
+    SESSION_PRINCIPAL_ATTRIBUTES,
+    ContentCleanupUnavailable,
+    ContentRef,
+    ContentUnavailable,
+    KeyUnavailable,
+    Principal,
+)
 from vv_agent.kernel._content_runtime import SessionContentWriter, content_runtime_binding_for, durable_content_reader
 from vv_agent.kernel._hydration import HydrationError
 from vv_agent.kernel._requirements import SessionRequirements
@@ -78,6 +86,52 @@ def object_store_with_clock(tmp_path: Path):
     ):
         store.configure_input_admission(Ed25519LedgerSigner("fixture", Ed25519PrivateKey.generate()))
         yield store, transport, clock
+
+
+def test_sqlite_s3_root_create_links_fresh_content_without_reading_it_back(object_store_with_clock, monkeypatch):
+    store, transport, _clock = object_store_with_clock
+    binding = content_runtime_binding_for(store)
+    assert binding is not None
+    execute, decrypt = transport.execute, binding.cipher.decrypt
+    gets = decryptions = 0
+
+    def count_get(request, **kwargs):
+        nonlocal gets
+        gets += int(request.operation == "get_object")
+        return execute(request, **kwargs)
+
+    def count_decrypt(*args):
+        nonlocal decryptions
+        decryptions += 1
+        return decrypt(*args)
+
+    session_seed = {"role": "user", "content": "session seed"}
+    principal_seed = {"role": "user", "content": "principal seed"}
+    with closing(SessionDriver(store=store)) as driver:
+        with monkeypatch.context() as patch:
+            patch.setattr(transport, "execute", count_get)
+            patch.setattr(binding.cipher, "decrypt", count_decrypt)
+            driver.create(
+                "root",
+                "/workspace",
+                {"seed": {"messages": [session_seed]}},
+                principal={
+                    "tenant_id": "default",
+                    "subject_id": "host",
+                    "subject_kind": "user",
+                    "attributes": {"seed": {"messages": [principal_seed]}},
+                },
+            )
+        assert (gets, decryptions) == (0, 0)
+
+        created = store.read("root", limit=1).records[0].record.payload
+        for slot, ref, expected in (
+            (SESSION_ATTRIBUTES, created["attributes"], session_seed),
+            (SESSION_PRINCIPAL_ATTRIBUTES, created["principal"]["attributes"], principal_seed),
+        ):
+            outer = driver.read_record_content("root", 1, ref, slot=slot)
+            nested = outer["seed"]["messages"][0]
+            assert driver.read_record_content("root", 1, nested, slot=f"{slot}.seed.messages[0]") == expected
 
 
 def test_sqlite_s3_managed_host_rejects_level_four_before_admission(object_store_with_clock):

@@ -561,7 +561,7 @@ def test_custom_children_inherit_parent_choice(store, database, enabled, policy)
 def test_app_server_fork_inherits_choice(store, tmp_path, monkeypatch, enabled, policy):
     from vv_agent import Agent, RunConfig, ScriptedModelProvider
     from vv_agent.app_server import DefaultAppServerHost
-    from vv_agent.session import surfaces
+    from vv_agent.kernel import _content_runtime
 
     from .test_app_server_fork import run_turn, send, server_for
 
@@ -569,7 +569,7 @@ def test_app_server_fork_inherits_choice(store, tmp_path, monkeypatch, enabled, 
     host = DefaultAppServerHost(agent=Agent("test", "test", model="test"), run_config=RunConfig(model_provider=provider))
     server = server_for(store, host, tmp_path / "unseen-fork-keys.sqlite")
     try:
-        publish_created = surfaces.publish_session_created_content
+        publish_created = _content_runtime.publish_session_created_content
 
         def seed_created_content(writer, *, principal, workspace, attributes):
             return publish_created(
@@ -579,8 +579,9 @@ def test_app_server_fork_inherits_choice(store, tmp_path, monkeypatch, enabled, 
                 attributes=attributes | {"seed": {policy: enabled}},
             )
 
-        monkeypatch.setattr(surfaces, "publish_session_created_content", seed_created_content)
-        send(server, "create", "thread/start", {"inputId": "source"})
+        with monkeypatch.context() as patch:
+            patch.setattr(_content_runtime, "publish_session_created_content", seed_created_content)
+            send(server, "create", "thread/start", {"inputId": "source"})
         turn = run_turn(server, "source", "first")
         result = send(server, "fork", "thread/fork", {"threadId": "source", "forkId": "copy", "throughTurnId": turn})
         from vv_agent.session.projection import hydrate_record_payload, hydration_for_session_store

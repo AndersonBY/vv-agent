@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from vv_agent import Agent, Message, RunConfig, ScriptedModelProvider
-from vv_agent.kernel._content import ContentLabels, ContentUnavailable
+from vv_agent.kernel._content import ContentLabels, ContentRef, ContentUnavailable
 from vv_agent.session.content_runtime import SessionContentWriter, durable_content_store
 from vv_agent.session.content_store import LocalKeyProvider
 from vv_agent.session.postgres import PostgresStore
@@ -59,6 +59,31 @@ def test_creation_links_seed_and_child_admission_nested_slots(tmp_path: Path) ->
             "session.attributes.child_admission.definition.task.initial_messages[0]",
             "session.attributes.child_admission.definition.task.metadata.vv_session.input_messages[0]",
         } <= set(_links(store))
+
+
+def test_creation_rejects_a_foreign_nested_principal_ref(tmp_path: Path) -> None:
+    with (
+        SQLiteStore.standalone(str(tmp_path / "foreign-nested.sqlite")) as store,
+        closing(LocalKeyProvider(MASTER_KEY, state_path=tmp_path / "keys.sqlite3")) as provider,
+    ):
+        store.install_schema()
+        store.configure_input_admission(allow_unsigned=True)
+        with closing(SessionDriver(store=store, content_key_provider=provider)) as driver:
+            driver.create("source", "/workspace")
+            created = store.read("source", limit=1).records[0].record.payload
+            foreign = ContentRef.from_dict(created["principal"]["attributes"])
+            with pytest.raises(ContentUnavailable, match="content is unavailable"):
+                driver.create(
+                    "target",
+                    "/workspace",
+                    principal={
+                        "tenant_id": "default",
+                        "subject_id": "host",
+                        "subject_kind": "user",
+                        "attributes": {"seed": {"messages": [foreign]}},
+                    },
+                )
+            assert store.list_sessions() == ("source",)
 
 
 @pytest.mark.persistent_store

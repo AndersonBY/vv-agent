@@ -42,10 +42,10 @@ from vv_agent.kernel._content import (
 from vv_agent.kernel._content_publication import (
     declare_input_content,
     link_declared_input_content,
-    publish_session_created_content,
 )
 from vv_agent.kernel._content_runtime import (
     _root_content_publication,
+    _RootSessionCreation,
     _supports_postgres_child_turns,
     _supports_postgres_root_turns,
     _uses_postgres_objects,
@@ -109,7 +109,7 @@ from .projection import (
     hydration_for_session_store,
     project_records,
 )
-from .records import InboxItem, SessionSpec
+from .records import InboxItem
 from .reducer import ExecutionState, _fold_factory_for
 from .result import project_result
 from .runtime import (
@@ -3017,24 +3017,15 @@ class SessionDriver:
         with _root_content_publication(self.store, ("session/create", sid)) as tx:
             writer = SessionContentWriter.bind(tx, tenant_id=self.tenant_id, session_id=sid)
 
-            def session_spec(content: SessionContentWriter) -> SessionSpec:
-                bound_principal = self._bound_principal(principal, subject_id=subject_id, writer=content)
-                created = publish_session_created_content(
-                    content,
-                    principal=bound_principal,
+            def creation_values(content: SessionContentWriter) -> _RootSessionCreation:
+                return _RootSessionCreation(
+                    principal=self._bound_principal(principal, subject_id=subject_id, writer=content),
                     workspace=workspace,
                     attributes=attributes,
-                )
-                return SessionSpec(
-                    sid,
-                    created.principal,
-                    created.workspace.to_dict(),
-                    attributes=created.attributes.to_dict(),
-                    feature_level=2 if bootstrap is not None else 1,
                     bootstrap=bootstrap,
                 )
 
-            return writer.create_session(cast(Any, session_spec), consumers=("events", "app_server", "traces"))
+            return writer._create_session_from_factory(creation_values, consumers=("events", "app_server", "traces"))
 
     def _prepare_client_static_session(self, requirements: SessionRequirements) -> bool:
         requirements = normalize_requirements(requirements)

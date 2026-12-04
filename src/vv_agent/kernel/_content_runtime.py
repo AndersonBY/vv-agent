@@ -45,6 +45,7 @@ from ._content_publication import (
     PROVIDER_RESULT,
     PROVIDER_USAGE,
     ContentSlot,
+    SessionCreatedContent,
     has_record_content_payload,
     input_record_slots,
     publish_session_created_content,
@@ -61,6 +62,7 @@ from ._external_content import (
 )
 from ._postgres import CorePostgresContentStore, PostgresStore, _ObjectPublicationBusy
 from ._records import Record, SessionSpec
+from ._requirements import SessionRequirements
 from ._sql import SQLSessionTx, _TenantSQLStore
 from ._sqlite import CoreSQLiteContentStore, SQLiteStore
 from ._store import (
@@ -107,6 +109,14 @@ class ContentRuntimeBinding:
     def __post_init__(self) -> None:
         if not isinstance(self.key_provider, KeyProvider):
             raise TypeError("key_provider must implement the KeyProvider contract")
+
+
+@dataclass(frozen=True, slots=True)
+class _RootSessionCreation:
+    principal: dict[str, Any]
+    workspace: str
+    attributes: dict[str, Any]
+    bootstrap: SessionRequirements | None
 
 
 class _DeferredContentBackend:
@@ -935,6 +945,15 @@ class SessionContentWriter:
         parent_session_id: str | None = None,
     ) -> CreateReceipt:
         """Create session/key/content/record/links inside the current outer transaction."""
+        return self._create_session_from_factory(spec_factory, consumers=consumers, parent_session_id=parent_session_id)
+
+    def _create_session_from_factory(
+        self,
+        spec_factory: Callable[[SessionContentWriter], SessionSpec | _RootSessionCreation],
+        *,
+        consumers: tuple[str, ...],
+        parent_session_id: str | None = None,
+    ) -> CreateReceipt:
         self.tx._active()
         self._require_supported_creation(parent_session_id)
         existing = (
@@ -1003,13 +1022,32 @@ class SessionContentWriter:
 
     def _create_session(
         self,
-        spec_factory: Callable[[SessionContentWriter], SessionSpec],
+        spec_factory: Callable[[SessionContentWriter], SessionSpec | _RootSessionCreation],
         consumers: tuple[str, ...],
         existing: bool,
         factory_writer: SessionContentWriter,
         deferred_backend: _DeferredContentBackend | None,
     ) -> CreateReceipt:
-        spec = spec_factory(factory_writer)
+        supplied = spec_factory(factory_writer)
+        created_content: SessionCreatedContent | None = None
+        if isinstance(supplied, _RootSessionCreation):
+            # Use the inventory from the same publication that builds this spec.
+            created_content = publish_session_created_content(
+                factory_writer,
+                principal=supplied.principal,
+                workspace=supplied.workspace,
+                attributes=supplied.attributes,
+            )
+            spec = SessionSpec(
+                self.session_id,
+                created_content.principal,
+                created_content.workspace.to_dict(),
+                attributes=created_content.attributes.to_dict(),
+                feature_level=2 if supplied.bootstrap is not None else 1,
+                bootstrap=supplied.bootstrap,
+            )
+        else:
+            spec = supplied
         if spec.session_id != self.session_id:
             raise ValueError("session spec does not match the content writer binding")
         self._require_supported_creation(spec.parent_session_id)
@@ -1039,26 +1077,26 @@ class SessionContentWriter:
             _content_ref(spec.attributes)
             return self.tx.create(spec, consumers=consumers)
 
-        workspace_ref = _creation_ref(factory_writer, spec.workspace)
-        attributes = _creation_ref(factory_writer, spec.attributes)
-        principal_attributes = _creation_ref(factory_writer, spec.principal["attributes"])
-        principal_payload = (
-            spec.principal | {"attributes": principal_attributes} if principal_attributes is not None else spec.principal
-        )
-
-        created_content = publish_session_created_content(
-            factory_writer,
-            principal=principal_payload,
-            workspace=workspace_ref if workspace_ref is not None else spec.workspace,
-            attributes=attributes if attributes is not None else spec.attributes,
-        )
-        published = replace(
-            spec,
-            principal=created_content.principal,
-            workspace=created_content.workspace.to_dict(),
-            attributes=created_content.attributes.to_dict(),
-        )
-        receipt = self.tx.create(published, consumers=consumers)
+        if created_content is None:
+            workspace_ref = _creation_ref(factory_writer, spec.workspace)
+            attributes = _creation_ref(factory_writer, spec.attributes)
+            principal_attributes = _creation_ref(factory_writer, spec.principal["attributes"])
+            principal_payload = (
+                spec.principal | {"attributes": principal_attributes} if principal_attributes is not None else spec.principal
+            )
+            created_content = publish_session_created_content(
+                factory_writer,
+                principal=principal_payload,
+                workspace=workspace_ref if workspace_ref is not None else spec.workspace,
+                attributes=attributes if attributes is not None else spec.attributes,
+            )
+            spec = replace(
+                spec,
+                principal=created_content.principal,
+                workspace=created_content.workspace.to_dict(),
+                attributes=created_content.attributes.to_dict(),
+            )
+        receipt = self.tx.create(spec, consumers=consumers)
         if deferred_backend is not None:
             if receipt.replayed:
                 raise RuntimeError("a new deferred session cannot replay an existing create")
