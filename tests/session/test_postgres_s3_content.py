@@ -1478,7 +1478,9 @@ def _postgres_child_rollback_context(driver, store, path, stages, calls, commit_
 
 @pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
 @pytest.mark.parametrize("cut", ["confirmed-put", "unknown-put"])
-def test_registered_postgres_live_child_append_rollback(object_primary, publication_authority, cut, tmp_path, monkeypatch):
+def test_registered_postgres_live_child_append_rollback(
+    object_primary, publication_authority, cut, tmp_path, monkeypatch, record_property
+):
     from vv_agent.kernel._driver import CoreDriver
 
     owner, dsn, _, provider, objects, upload, inspector, bucket = object_primary
@@ -1488,7 +1490,7 @@ def test_registered_postgres_live_child_append_rollback(object_primary, publicat
     path = publication_authority["path"]
     observed = Event()
     terminal_attempts, xids, failures = [], [], []
-    before, uploaded = [], []
+    before, uploaded, calls = [], [], []
     stages, commit_failures = {}, {}
     commit, append = CoreDriver.commit, SQLSessionTx.append
     leased_publication = _ContentSessionStoreAdapter._leased_object_publication
@@ -1501,7 +1503,7 @@ def test_registered_postgres_live_child_append_rollback(object_primary, publicat
         (key,) = journal.scoped_key_intents(TENANT, allocation_scope)
         prefix = kernel.store.read(sid).records
         assert prefix[-1].record.kind == "op_completed"
-        before.append((kernel.scope.lease, prefix, retained, key))
+        before.append((kernel.scope.lease, prefix, retained, key, tuple(calls)))
 
         @contextmanager
         def capture_xid(producer, lease, *args, **kwargs):
@@ -1555,16 +1557,23 @@ def test_registered_postgres_live_child_append_rollback(object_primary, publicat
                 observed.set()
             raise
 
-    calls = []
+    parent_first, child_first, parent_final = ("fixture-parent", 1), ("fixture-child", 1), ("fixture-parent", 2)
+    child_reply = "retained child result"
     responses = {
-        ("fixture-parent", 1): LLMResponse("", [ToolCall("delegate", "worker", {"task_description": "Work"})]),
-        ("fixture-child", 1): LLMResponse("retained child result"),
-        ("fixture-parent", 2): LLMResponse("parent received the child result"),
+        parent_first: LLMResponse("", [ToolCall("delegate", "worker", {"task_description": "Work"})]),
+        child_first: LLMResponse(child_reply),
+        parent_final: LLMResponse("parent received the child result"),
     }
 
     def respond(request):
-        phase = request.model, request.metadata["vv_session"]["cycle_index"]
-        calls.append(phase)
+        metadata = request.metadata
+        phase = request.model, metadata["vv_session"]["cycle_index"]
+        calls.append((phase, metadata["operation_id"], metadata["attempt"]))
+        if phase == parent_final:
+            (delivered,) = [
+                message for message in request.messages if message.role == "tool" and message.tool_call_id == "delegate"
+            ]
+            assert child_reply in delivered.content
         return responses[phase]
 
     monkeypatch.setattr(CoreDriver, "commit", commit_with_cut)
@@ -1585,7 +1594,7 @@ def test_registered_postgres_live_child_append_rollback(object_primary, publicat
             driver._worker.wait_idle(timeout=15)
 
             (snapshot,) = before
-            lease, prefix, retained, key = snapshot
+            lease, prefix, retained, key, calls_before_cut = snapshot
             (xid,) = xids
             (failure,) = failures
             sid = lease.session_id
@@ -1598,21 +1607,56 @@ def test_registered_postgres_live_child_append_rollback(object_primary, publicat
             assert retained <= current
             stored = {entry["Key"] for entry in inspector.list_objects_v2(Bucket=bucket)["Contents"]}
             assert {objects.objects._key(row.allocation_id) for row in retained} <= stored
+            assert set(store.list_sessions()) == {"root", sid}
+
+            *parent_calls, child_call = calls_before_cut
+            assert child_call == (child_first, prefix[-1].record.operation_id, 1) and prefix[-1].record.attempt == 1
+            assert parent_calls and all(phase == parent_first for phase, _, _ in parent_calls), calls_before_cut
+            (parent_operation,) = {operation_id for _, operation_id, _ in parent_calls}
+            attempts = [attempt for _, _, attempt in parent_calls]
+            record_property("parent_model_attempts_before_child_terminal_cut", json.dumps(attempts))
+            assert attempts in ([1], [2], [1, 2]), calls_before_cut
+            root_records = store.read("root").records
+            (parent_completed,) = [
+                row.record
+                for row in root_records
+                if row.record.operation_id == parent_operation and row.record.kind == "op_completed"
+            ]
+            assert parent_completed.attempt == attempts[-1]
+            # A pre-cut model retry must be authorized by the durable outcome of the prior attempt.
+            if attempts[-1] == 2:
+                (unknown,) = [
+                    row.record
+                    for row in root_records
+                    if row.record.operation_id == parent_operation and row.record.kind == "op_unknown" and row.record.attempt == 1
+                ]
+                assert unknown._payload["retry"] == "retry" and unknown._payload["duplicate_cost_risk"] is True
+            calls_after_cut = calls[len(calls_before_cut) :]
+            delivery_rows = store._rows(
+                "SELECT input_id,consumed_seq FROM sk_inbox WHERE tenant_id=%s AND session_id='root' AND kind='child_result'",
+                (TENANT,),
+            )
             if cut == "confirmed-put":
                 assert str(failure) == "fixture cut after confirmed child terminal PUT"
                 assert len(terminal_attempts) == 2 and terminal_attempts[0] == terminal_attempts[1]
-                assert calls == list(responses)
+                assert [(phase, attempt) for phase, _, attempt in calls_after_cut] == [(parent_final, 1)], calls_after_cut
                 (terminal,) = [row for row in child_records if row.record.kind == "turn_ended"]
                 result_ref = ContentRef.from_dict(terminal.record.payload["result"])
                 assert result_ref.key_id == key.intent.key_id
                 child_result = driver.read_record_content(sid, terminal.seq, result_ref, slot="turn_ended_result")
-                assert child_result == "retained child result"
+                assert child_result == child_reply
+                input_id = f"child/{sid}/{terminal.record.record_id}"
+                delivered = store.read_input("root", input_id)
+                assert delivered is not None and delivered.consumed_seq is not None
+                assert delivery_rows == [(input_id, delivered.consumed_seq)]
+                assert delivered.item.payload["terminal_digest"] == terminal.record.digest
                 assert _pending_publication(path) is None
                 assert not set(uploaded).intersection(current)
                 assert not {objects.objects._key(row.allocation_id) for row in uploaded}.intersection(stored)
             else:
                 assert isinstance(failure, CiphertextTemporarilyUnavailable) and failure.may_have_dispatched
-                assert len(terminal_attempts) == 1 and calls == list(responses)[:2]
+                assert len(terminal_attempts) == 1 and not calls_after_cut
+                assert not delivery_rows
                 assert child_records == prefix
                 (uncertain,) = current - retained
                 assert not uncertain.put_confirmed and objects.objects._key(uncertain.allocation_id) in stored
