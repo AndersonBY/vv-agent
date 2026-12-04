@@ -178,6 +178,20 @@ def test_record_replacement_keeps_retained_payload_detached():
     assert wire_record.encode() == body
 
 
+def test_exact_canonical_record_uses_fast_parse_and_still_checks_semantic_identity(monkeypatch):
+    source = records.SessionSpec("s", principal(), ref("workspace"), attributes=ref("attributes")).record()
+    body = source.encode()
+    bad_body = core_records.canonical_json_bytes(source.to_dict() | {"record_id": "wrong"})
+
+    def unexpected_load(_body):
+        raise AssertionError("exact canonical bytes must not use the duplicate-key decoder")
+
+    monkeypatch.setattr(core_records, "_load", unexpected_load)
+    assert records.Record.parse(body).encode() is body
+    with pytest.raises(codec.RecordError, match="record_id does not match semantic position"):
+        records.Record.parse(bad_body)
+
+
 def test_record_and_inbox_keep_specific_semantic_and_content_ref_errors():
     wire = records.SessionSpec("s", principal(), ref("workspace"), attributes=ref("attributes")).record().to_dict()
     wire["record_id"] = "wrong"
