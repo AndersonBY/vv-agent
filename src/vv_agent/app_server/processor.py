@@ -1126,14 +1126,14 @@ class MessageProcessor:
             )
             return
         try:
-            snapshot = self._store.read_thread(action.thread_id)
+            archived, known_turn = self._store._controller_turn_flags(action.thread_id, action.turn_id)
         except KeyError:
             self._router.send_error(connection_id, request.id, AppServerError.thread_not_found())
             return
-        if snapshot.thread.archived_at is not None:
+        if archived:
             self._router.send_error(connection_id, request.id, AppServerError.thread_archived())
             return
-        if not any(candidate.turn_id == action.turn_id for candidate in snapshot.turns):
+        if not known_turn:
             self._router.send_error(
                 connection_id, request.id, AppServerError(-32025, "Turn does not belong to the requested thread")
             )

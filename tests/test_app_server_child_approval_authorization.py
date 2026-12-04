@@ -1,9 +1,9 @@
 """Implicit foreground-child approvals require the host's read authorization."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call, sentinel
 
 import pytest
 from test_app_server_distributed import eventually, node, request, submission
@@ -13,6 +13,7 @@ from vv_agent import Agent, RunConfig, ScriptedModelProvider, function_tool
 from vv_agent.app_server import ChannelTransport, DefaultAppServerHost, MessageProcessor, OutgoingRouter, RequestId
 from vv_agent.app_server.thread_state import ThreadStateManager
 from vv_agent.events import ApprovalResolvedEvent
+from vv_agent.interaction import derive_controller_command_id
 from vv_agent.session import app_server as app_server_module
 from vv_agent.session.app_server import _KernelRunAdapter, _KernelThreadStore, _NotificationPosition
 from vv_agent.session.records import InboxItem
@@ -244,6 +245,79 @@ def test_parent_approval_requires_current_authority_for_owning_child(monkeypatch
     )
     push.assert_not_called()
     router.cancel_server_request.assert_not_called()
+
+
+@pytest.mark.parametrize("consumed", [False, True], ids=["pending", "consumed"])
+def test_retained_child_reply_requires_current_authority_before_hydration(monkeypatch, consumed):
+    action = {
+        "kind": "respond",
+        "target": {
+            "sessionId": "child",
+            "turnId": "requested-turn",
+            "generation": 0,
+            "interactionId": "question",
+            "operationId": "operation",
+            "attempt": 1,
+            "requestDigest": "0" * 64,
+        },
+        "answer": {"kind": "text", "text": "synthetic reply"},
+    }
+    params = {"threadId": "parent", "turnId": "parent-turn", "actionId": "reply", "action": action}
+    input_id = "controller/" + derive_controller_command_id("parent", "parent-turn", "reply")
+    retained = InboxItem(input_id, "user", {}, "child-turn", 0)
+    created = sentinel.parent_creation
+    parked = SimpleNamespace(
+        record=SimpleNamespace(kind="op_parked", _payload={"handle": {"kind": "child", "session_id": "child"}})
+    )
+    child = _status_state("child")
+    store = Mock()
+    adapter = _status_adapter(store, monkeypatch)
+    store.atomic.side_effect = nullcontext
+    store.read_state.side_effect = {
+        "parent": (_status_state("parent"), [created, parked], 0),
+        "child": (child, [], 0),
+    }.__getitem__
+    if consumed:
+        child.applied_inputs[input_id] = SimpleNamespace(_payload={"input": retained.to_dict()})
+    else:
+        store.peek_inbox.side_effect = {"parent": (), "child": (SimpleNamespace(item=retained),)}.__getitem__
+
+    adapter._store = thread_store = _KernelThreadStore(adapter.kernel)
+    monkeypatch.setattr(thread_store, "_hydration", Mock(return_value=sentinel.parent_hydration))
+    creation = Mock(return_value={"attributes": {"app_server": {"agent_key": "fixture", "cwd": "/fixture", "metadata": {}}}})
+    monkeypatch.setattr(app_server_module, "hydrate_record_payload", creation)
+    forbidden = Mock(side_effect=AssertionError("child authorization must precede content access and delivery"))
+    monkeypatch.setattr(adapter.kernel, "_read_state", forbidden)
+    monkeypatch.setattr(app_server_module, "hydrate_input", forbidden)
+    for method in (
+        "_controller_actor_payload",
+        "_controller_actor_matches",
+        "_recover_written_target",
+        "_thread_status_projection",
+        "_notify_subscribers",
+    ):
+        monkeypatch.setattr(adapter, method, forbidden)
+
+    host = adapter._host
+    host.resolve_principal = None
+    host.authorize.side_effect = lambda _, _method, authorized: authorized["threadId"] == "parent"
+    router = OutgoingRouter()
+    transport = ChannelTransport(connection_id="observer")
+    router.register_transport(transport)
+    processor = MessageProcessor(router=router, host=host, store=thread_store, run_adapter=adapter)
+    processor.connection_state("observer").initialized = True
+    processor.process_message("observer", {"jsonrpc": "2.0", "id": "reply", "method": "turn/action", "params": params})
+
+    response = transport.receive_outbound(timeout=0)
+    assert response["id"] == "reply"
+    assert response["error"] == {"code": -32027, "message": "permission_denied", "data": {"reason": "permission_denied"}}
+    assert host.authorize.call_args_list == [
+        call("observer", "turn/action", params),
+        call("observer", "turn/action", params | {"threadId": "child", "turnId": "child-turn"}),
+    ]
+    creation.assert_called_once_with(created, sentinel.parent_hydration, hydrate_nested=False)
+    forbidden.assert_not_called()
+    store.read_input.assert_not_called()
 
 
 @pytest.mark.parametrize("access", ["denied", "revoked", "allowed", "unsubscribed"])

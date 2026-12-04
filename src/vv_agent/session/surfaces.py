@@ -4023,12 +4023,14 @@ class SessionDriver:
         return self.push(target, item, actor=actor, actor_subject_id="approval")
 
     def _retained_reply(self, sid: str, input_id: str):
-        state, records, _ = self._read_state(sid)
-        if input_id in state.applied_inputs:
-            return sid, InboxItem(**state.applied_inputs[input_id]._payload["input"])
-        for pending in self.store.peek_inbox(sid):
-            if pending.item.input_id == input_id:
-                return sid, pending.item
+        # Locate the original input and owner before a caller opens content slots.
+        with _read_snapshot(self.store):
+            state, records, _ = self.store.read_state(sid)
+            if input_id in state.applied_inputs:
+                return sid, InboxItem(**state.applied_inputs[input_id]._payload["input"])
+            for pending in self.store.peek_inbox(sid):
+                if pending.item.input_id == input_id:
+                    return sid, pending.item
         for stored in records:
             r = stored.record
             if r.kind == "op_parked" and r._payload["handle"]["kind"] == "child":

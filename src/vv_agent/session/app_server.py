@@ -431,6 +431,14 @@ class _KernelThreadStore:
     def read_thread(self, thread_id, *, can_read_child: Callable[[str], bool] | None = None):
         return self._read_thread_projection(thread_id, can_read_child=can_read_child)[0]
 
+    def _controller_turn_flags(self, thread_id: str, turn_id: str) -> tuple[bool, bool]:
+        (state, records, _), pending = self._read_thread_sources(thread_id)
+        # Check the root binding without projecting turns or opening their retained content.
+        creation = hydrate_record_payload(records[0], self._hydration(thread_id), hydrate_nested=False)
+        self._thread_binding_fields(thread_id, creation)
+        known_turn = turn_id in state.turns or any(turn_id == f"{thread_id}/turn/{item.input_id}" for item, _ in pending)
+        return state.archived, known_turn
+
     def _read_thread_projection(
         self, thread_id: str, *, read_only: bool = False, can_read_child: Callable[[str], bool] | None = None
     ) -> tuple[ThreadSnapshot, _ThreadStatusProjection]:
@@ -2535,7 +2543,6 @@ class _KernelRunAdapter(RunAdapter):
             raise TurnResumeError(str(exc)) from exc
         self._validate_public_controller_action(action)
         input_id = "controller/" + derive_controller_command_id(thread_id, turn_id, action_id)
-        actor_payload = self._controller_actor_payload(thread_id, actor)
         response = {"threadId": thread_id, "turnId": turn_id, "actionId": action_id, "accepted": True, "status": "running"}
 
         def authorize_child(target_id: str, target_turn_id: str) -> bool:
@@ -2545,15 +2552,11 @@ class _KernelRunAdapter(RunAdapter):
                 {"threadId": target_id, "turnId": target_turn_id, "actionId": action_id, "action": action},
             )
 
-        def wake_pending(target_id: str, *, recheck_child: bool = False) -> None:
+        def wake_pending(target_id: str) -> None:
             try:
                 stored = self.kernel.store.read_input(target_id, input_id)
                 if stored is None or stored.consumed_seq is not None:
                     return
-                if recheck_child and target_id != thread_id:
-                    target_turn_id = stored.item.target_turn_id
-                    if target_turn_id is None or not authorize_child(target_id, target_turn_id):
-                        return
                 self._recover_written_target(thread_id, turn_id, target_id)
             except Exception:
                 # A local wake failure leaves the accepted controller input replayable.
@@ -2561,11 +2564,16 @@ class _KernelRunAdapter(RunAdapter):
 
         previous = self.kernel._retained_reply(thread_id, input_id)
         if previous:
-            retained = previous[1]
-            if not self._controller_actor_matches(previous[0], retained, actor_payload):
+            target_id, retained = previous
+            if retained.kind == "user" and target_id != thread_id:
+                target_turn_id = retained.target_turn_id
+                if target_turn_id is None or not authorize_child(target_id, target_turn_id):
+                    raise PermissionError("permission_denied")
+            actor_payload = self._controller_actor_payload(thread_id, actor)
+            if not self._controller_actor_matches(target_id, retained, actor_payload):
                 raise SubmissionConflict("submission_conflict")
             if retained.kind == "user":
-                retained_content = hydrate_input(retained, self._hydration(previous[0])).payload.get("content")
+                retained_content = hydrate_input(retained, self._hydration(target_id)).payload.get("content")
                 if not isinstance(retained_content, dict):
                     raise SubmissionConflict("submission_conflict")
                 original = {"kind": "respond", **retained_content["metadata"]["interaction_response"]}
@@ -2575,7 +2583,7 @@ class _KernelRunAdapter(RunAdapter):
                 original = None
             if canonical_json_bytes(original) != canonical_json_bytes(action):
                 raise SubmissionConflict("submission_conflict")
-            wake_pending(previous[0], recheck_child=True)
+            wake_pending(target_id)
             return response
         from vv_agent.interaction import InteractionAnswer, InteractionReplyTarget
 
@@ -2603,6 +2611,7 @@ class _KernelRunAdapter(RunAdapter):
             raise TurnMismatch("Turn does not belong to the requested thread")
         if state.active_turn_id is not None and state.active_turn_id != turn_id:
             raise TurnMismatch("Thread has a different active turn")
+        actor_payload = self._controller_actor_payload(thread_id, actor)
         runtime = self._store._runtime_view(thread_id)
         try:
             if action["kind"] == "respond":
