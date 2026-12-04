@@ -280,28 +280,36 @@ def test_two_children_can_be_answered_in_order_and_require_root_and_child_author
     server = InteractionServer(store, InteractionHost(agent=agent, model=model))
     try:
         server.start()
-        waits = server.server.kernel.waits(THREAD)
+        kernel = server.server.kernel
+        waits = kernel.waits(THREAD)
         assert len(waits) == 2 and len({sid for sid, _, _ in waits}) == 2
         first = server.form()
-        assert first["sessionId"] != THREAD and server.status()["status"] == "child_running"
+        first_child = first["sessionId"]
+        sibling = next(wait["interaction"] for sid, _, wait in waits if sid != first_child)
+        assert first_child != THREAD and server.status()["status"] == "child_running"
         assert not store.read_state(THREAD)[0].turns[TURN].ended
-        server.host.denied.add(first["sessionId"])
+        server.host.denied.add(first_child)
         before = server.host.calls
+        inbox_seq = store.read_state(first_child)[2]
         error(server.answer(first, text()), "permission_denied", -32027)
-        assert server.host.calls == before and server.form() == first
+        assert server.host.calls == before
+        assert store.read_state(first_child)[2] == inbox_seq
+        assert kernel.waits(THREAD) == waits
+        assert server.form() == sibling
         server.host.denied.clear()
+        assert server.form() == first
         assert "result" in server.answer(first, text())
-        assert ("turn/action", THREAD) in server.host.authorizations and (
-            "turn/action",
-            first["sessionId"],
-        ) in server.host.authorizations
+        assert ("turn/action", THREAD) in server.host.authorizations
+        assert ("turn/action", first_child) in server.host.authorizations
         second = server.form()
-        assert second["sessionId"] != first["sessionId"]
+        assert second == sibling
         assert not store.read_state(THREAD)[0].turns[TURN].ended
         calls = server.host.calls
         error(server.answer(first, text(), action_id="finished-child"), "stale_interaction")
         assert server.host.calls == calls and server.form() == second
         assert "result" in server.answer(second, {"kind": "single", "selected": ["A"], "custom": []}, action_id="second")
+        for sid, _, wait in waits:
+            assert store.read_state(sid)[0].turns[wait["turn_id"]].ended
         assert store.read_state(THREAD)[0].turns[TURN].ended
         assert server.rpc("thread/read", {"threadId": THREAD})["result"]["turns"][-1]["result"]["finalOutput"] == "parent done"
     finally:
