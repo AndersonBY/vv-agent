@@ -10,7 +10,8 @@ from contextlib import suppress
 from hashlib import sha256
 from typing import Protocol
 
-from vv_agent.kernel._allocation_journal import Allocation, AllocationOwner, JournalIdentity
+from vv_agent.kernel._allocation_journal import _LOCATOR_VERSION as _LOCATOR_VERSION
+from vv_agent.kernel._allocation_journal import Allocation, AllocationOwner, JournalIdentity, _allocation_id_from_locator
 from vv_agent.kernel._content import (
     ContentBindingMismatch,
     ContentCleanupUnavailable,
@@ -19,15 +20,15 @@ from vv_agent.kernel._content import (
     KeyUnavailable,
     _ExactKeyIntent,
 )
-from vv_agent.kernel._external_content import _ObjectCallBudget
+from vv_agent.kernel._external_content import _ObjectCallBudget, _PublicationAllocationCheck
 
+from ._postgres_allocation_journal import PostgresAllocationJournal, PostgresObjectJournal
 from ._s3_transport import _disable_region_redirect as _disable_region_redirect
 from ._s3_transport import _S3ProcessTransport, _S3Reply, _S3Request, _S3Transport, _S3TransportError, _S3TransportTimeout
 from ._sqlite_allocation_issuer import _SQLiteAllocationIssuer
 from ._sqlite_allocation_journal import SQLiteAllocationJournal
 
 _OPERATION_NS = 5_000_000_000
-_LOCATOR_VERSION = b"\x01"
 _MARKER_BYTES = 8
 _RETIRED_VALUE = b"\x00"
 _STRONG_ETAG = re.compile(r'"[\x21\x23-\x2b\x2d-\x7e]+"')
@@ -356,15 +357,48 @@ class S3CiphertextStore:
             raise CiphertextTemporarilyUnavailable("external ciphertext write deadline expired")
 
     def _bound_allocation(self, owner: AllocationOwner, locator: bytes) -> Allocation:
-        if not isinstance(locator, bytes) or len(locator) != 33 or not locator.startswith(_LOCATOR_VERSION):
-            raise ContentBindingMismatch("external ciphertext locator is invalid")
-        allocation_id = locator[1:]
+        allocation_id = _allocation_id_from_locator(locator)
         current = self._lookup(allocation_id, owner=owner, published=True)
         if current is None or current.state != "bound":
             raise ContentUnavailable("external ciphertext allocation is unavailable")
         if current.owner != owner:
             raise ContentBindingMismatch("external ciphertext locator does not match its exact owner")
         return current
+
+    def _publication_allocation_check(self, journal: object) -> _PublicationAllocationCheck | None:
+        if (
+            type(self) is S3CiphertextStore
+            and type(journal) is PostgresObjectJournal
+            and type(journal._scope) is PostgresAllocationJournal
+            and self._uses_journal(journal)
+        ):
+            return self._bound_publication_allocations
+        return None
+
+    def _bound_publication_allocations(
+        self, key: _ExactKeyIntent, placements: tuple[tuple[str, bytes], ...], check_deadline: Callable[[], None]
+    ) -> None:
+        journal = self._journal
+        if type(journal) is not PostgresObjectJournal:
+            raise ContentUnavailable("external content batch requires its native object runtime")
+        requested = tuple((content_id, _allocation_id_from_locator(locator)) for content_id, locator in placements)
+        try:
+            rows = journal._published_placements(key, tuple(allocation_id for _, allocation_id in requested), check_deadline)
+        except ContentUnavailable:
+            raise CiphertextTemporarilyUnavailable("external ciphertext journal is unavailable") from None
+        bound = {(row.allocation_id, row.owner) for row in rows if row.state == "bound" and row.put_confirmed}
+        for content_id, allocation_id in requested:
+            owner = AllocationOwner(
+                key.tenant_id,
+                key.session_id,
+                content_id,
+                key.admission_root_id,
+                key.admission_id,
+                key.provider_instance_id,
+                key.key_id,
+            )
+            if (allocation_id, owner) not in bound:
+                raise ContentUnavailable("external ciphertext allocation is unavailable")
 
     def get(
         self, owner: AllocationOwner, locator: bytes, *, ciphertext_size: int, budget: _ObjectCallBudget | None = None

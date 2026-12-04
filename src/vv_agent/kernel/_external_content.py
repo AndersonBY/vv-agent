@@ -35,6 +35,7 @@ from ._content import (
 _AES_GCM_TAG_BYTES = 16
 _ALLOCATION_PIN_MS = 5_000
 type _ObjectCallBudget = tuple[int, Callable[[], int], Callable[[], None]]
+type _PublicationAllocationCheck = Callable[[_ExactKeyIntent, tuple[tuple[str, bytes], ...], Callable[[], None]], None]
 
 if TYPE_CHECKING:
     from ._postgres import PostgresStore
@@ -371,6 +372,23 @@ class _PostgresObjectContent(_ObjectContent[_PostgresContentJournal]):
     _rollback_attempt: ContextVar[_PostgresRollbackAttempt | None] = field(
         default_factory=lambda: ContextVar("postgres_publication_rollback", default=None), repr=False, compare=False
     )
+
+    def _publication_allocation_check(self) -> _PublicationAllocationCheck | None:
+        bind = getattr(type(self.objects), "_publication_allocation_check", None)
+        return bind(self.objects, self.journal) if callable(bind) else None
+
+    def require_bound_batch(
+        self,
+        tenant_id: str,
+        session_id: str,
+        key_id: str,
+        placements: tuple[tuple[str, bytes], ...],
+        check_fence: Callable[[], None],
+        validate_allocations: _PublicationAllocationCheck,
+    ) -> None:
+        key = self._key(tenant_id, session_id, key_id).intent
+        check_fence()
+        validate_allocations(key, placements, check_fence)
 
     @property
     def supports_child_turns(self) -> bool:

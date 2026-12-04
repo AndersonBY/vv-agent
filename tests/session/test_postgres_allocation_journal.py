@@ -8,14 +8,16 @@ from time import monotonic_ns
 import pytest
 
 import vv_agent.session._postgres_allocation_journal as journal_module
-from vv_agent.kernel._allocation_journal import AllocationOwner, _JournalTemporarilyUnavailable
+from vv_agent.kernel._allocation_journal import _LOCATOR_VERSION, AllocationOwner, _JournalTemporarilyUnavailable
 from vv_agent.kernel._content import (
     ContentCleanupUnavailable,
     ContentUnavailable,
     KeyDestroyOutcome,
     KeyDestroyStatus,
+    KeyUnavailable,
     _ExactKeyIntent,
 )
+from vv_agent.kernel._external_content import _PostgresObjectContent
 from vv_agent.kernel._postgres import CLOCK
 from vv_agent.session._postgres_allocation_journal import (
     JournalRole,
@@ -344,6 +346,93 @@ def test_object_journal_uses_exact_tenant_key_authority(provisioned):
     assert allocated is not None and allocated.state == "allocating"
     assert journal.get_key_intent(intent.provider_instance_id, intent.key_id) == allocated
     assert journal.claim_key_allocation(reserved) is None
+
+
+def test_publication_placement_batch_revalidates_exact_scope(provisioned, monkeypatch):
+    from psycopg import sql
+    from psycopg.conninfo import conninfo_to_dict
+
+    admin, _, journals, logins, _ = provisioned
+    tenant = OWNER.tenant_id
+    anonymous = journals[JournalRole("anonymous")]
+    scope_role = JournalRole("scope", tenant)
+    binder, scope, keys, cleanup = (journals[JournalRole(mode, tenant)] for mode in ("binder", "scope", "key-intent", "cleanup"))
+    journal = PostgresObjectJournal(anonymous=anonymous, binder=binder, scope=scope, keys=keys)
+    storage = S3CiphertextStore(_Client(scope.get), bucket="fixture", journal=journal)
+    objects = _PostgresObjectContent(journal, storage, OWNER.provider_instance_id, lambda *_: None, monotonic_ns)
+    key_id = objects._key_prefix() + "a" * 32
+    intent = _ExactKeyIntent(key_id, OWNER.provider_instance_id, tenant, "child", "parent", "admission")
+    pin = _now(admin) + 60_000
+    reserved = journal.reserve_key_intent(intent, pin_until_ms=pin)
+    assert reserved is not None
+    active = journal.claim_key_allocation(reserved)
+    assert active is not None
+
+    owners = (replace(OWNER, key_id=key_id), replace(OWNER, key_id=key_id, content_id="second"))
+    allocation_ids = (bytes(32), b"\x01" * 32)
+    for owner, allocation_id in zip(owners, allocation_ids, strict=True):
+        assert journal.reserve(allocation_id, pin_until_ms=pin)
+        assert journal.bind(allocation_id, owner, reservation_etag=ETAG)
+    first, second = (scope.get(allocation_id) for allocation_id in allocation_ids)
+    assert first is not None and second is not None
+    assert binder._complete_put(first) is not None
+
+    check = objects._publication_allocation_check()
+    assert check is not None
+    different_journal = PostgresObjectJournal(anonymous=anonymous, binder=binder, scope=scope, keys=keys)
+    assert replace(objects, journal=different_journal)._publication_allocation_check() is None
+
+    class DelegatingStorage:
+        def __getattr__(self, name):
+            return getattr(storage, name)
+
+    assert replace(objects, objects=DelegatingStorage())._publication_allocation_check() is None
+    placements = tuple((owner.content_id, _LOCATOR_VERSION + value) for owner, value in zip(owners, allocation_ids, strict=True))
+
+    with pytest.raises(ContentUnavailable, match="allocation is unavailable"):
+        objects.require_bound_batch(tenant, intent.session_id, key_id, placements, lambda: None, check)
+    assert binder._complete_put(second) is not None
+
+    original = scope._transaction
+    scope_reads = 0
+
+    @contextmanager
+    def tracked_transaction(**kwargs):
+        nonlocal scope_reads
+        scope_reads += 1
+        with original(**kwargs) as connection:
+            yield connection
+
+    monkeypatch.setattr(scope, "_transaction", tracked_transaction)
+    objects.require_bound_batch(tenant, intent.session_id, key_id, placements, lambda: None, check)
+    assert scope_reads == 2
+    with pytest.raises(ContentUnavailable, match="allocation is unavailable"):
+        swapped = ((owners[0].content_id, placements[1][1]), (owners[1].content_id, placements[0][1]))
+        objects.require_bound_batch(tenant, intent.session_id, key_id, swapped, lambda: None, check)
+
+    login = sql.Identifier(conninfo_to_dict(logins[scope_role])["user"])
+
+    def revoke_scope() -> None:
+        admin.execute(sql.SQL("ALTER ROLE {} NOLOGIN").format(login))
+
+    try:
+        with pytest.raises(CiphertextTemporarilyUnavailable, match="ciphertext journal is unavailable"):
+            objects.require_bound_batch(tenant, intent.session_id, key_id, placements, revoke_scope, check)
+    finally:
+        admin.execute(sql.SQL("ALTER ROLE {} LOGIN").format(login))
+
+    retired = False
+
+    def retire_key() -> None:
+        nonlocal retired
+        if not retired:
+            assert cleanup.claim_key_intent(active, require_expired_pin=False) is not None
+            retired = True
+
+    with pytest.raises(ContentUnavailable, match="allocation is unavailable"):
+        objects.require_bound_batch(tenant, intent.session_id, key_id, placements, retire_key, check)
+    with pytest.raises(KeyUnavailable, match="exact key is unavailable"):
+        objects.require_bound_batch(tenant, intent.session_id, key_id, placements, lambda: None, check)
 
 
 def test_bound_row_survives_primary_rollback_and_requires_exact_claim(provisioned, postgres_admin_dsn):

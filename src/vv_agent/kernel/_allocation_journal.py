@@ -5,7 +5,9 @@ from __future__ import annotations
 from dataclasses import astuple, dataclass
 from typing import Literal
 
-from ._content import ContentUnavailable, _ExactKeyIntent
+from ._content import ContentBindingMismatch, ContentUnavailable, _ExactKeyIntent
+
+_LOCATOR_VERSION = b"\x01"
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +63,12 @@ def _require_text(*values: str) -> None:
 def _require_id(allocation_id: bytes) -> None:
     if not isinstance(allocation_id, bytes) or len(allocation_id) != 32:
         raise ValueError("allocation ID must be 32 bytes")
+
+
+def _allocation_id_from_locator(locator: bytes) -> bytes:
+    if not isinstance(locator, bytes) or len(locator) != 33 or not locator.startswith(_LOCATOR_VERSION):
+        raise ContentBindingMismatch("external ciphertext locator is invalid")
+    return locator[1:]
 
 
 class _JournalTemporarilyUnavailable(ContentUnavailable):

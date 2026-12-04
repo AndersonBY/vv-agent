@@ -40,6 +40,7 @@ _KEY_TABLE = f"{_SCHEMA}.key_intent"
 _OWNER = "tenant_id,session_id,content_id,admission_session_id,admission_id,provider_instance_id,key_id"
 _COLUMNS = f"allocation_id,state,pin_until_ms,reservation_etag,delete_confirmed,put_confirmed,{_OWNER}"
 _KEY_OWNER = "key_id,provider_instance_id,tenant_id,session_id,admission_root_id,admission_id"
+_KEY_OWNER_MATCH = " AND ".join(f'{column} COLLATE pg_catalog."C"=%s' for column in _KEY_OWNER.split(","))
 _KEY_COLUMNS = f"{_KEY_OWNER},state,pin_until_ms,evidence_id"
 _VERSION = 8
 _BOUND_PAGE_LIMIT = 8
@@ -1152,6 +1153,42 @@ class PostgresObjectJournal:
 
     def get_key_intent(self, provider_instance_id: str, key_id: str) -> KeyIntent | None:
         return self._scope.get_key_intent(provider_instance_id, key_id)
+
+    def _published_placements(
+        self,
+        key: _ExactKeyIntent,
+        allocation_ids: tuple[bytes, ...],
+        check_deadline: Callable[[], None],
+    ) -> tuple[Allocation, ...]:
+        """Read confirmed placements under a fresh scope login and the still-active exact key."""
+
+        if key.tenant_id != self._tenant_id:
+            return ()
+        for allocation_id in allocation_ids:
+            _require_id(allocation_id)
+        with self._scope._transaction(check_deadline=check_deadline) as connection:
+            return self._scope._allocations(
+                _query_rows(
+                    connection,
+                    f"SELECT {_COLUMNS} FROM {_TABLE} WHERE allocation_id=ANY(%s::bytea[]) "
+                    "AND tenant_id=%s AND session_id=%s AND admission_session_id=%s AND admission_id=%s "
+                    "AND provider_instance_id=%s AND key_id=%s AND put_confirmed "
+                    f"AND EXISTS (SELECT 1 FROM {_KEY_TABLE} WHERE provider_instance_id=%s AND key_id=%s "
+                    f"AND {_KEY_OWNER_MATCH} AND state='allocating')",
+                    (
+                        list(allocation_ids),
+                        key.tenant_id,
+                        key.session_id,
+                        key.admission_root_id,
+                        key.admission_id,
+                        key.provider_instance_id,
+                        key.key_id,
+                        key.provider_instance_id,
+                        key.key_id,
+                        *astuple(key),
+                    ),
+                )
+            )
 
     def key_intents_for_admission(
         self, tenant_id: str, session_id: str, admission_root_id: str, admission_id: str

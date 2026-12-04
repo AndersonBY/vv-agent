@@ -18,6 +18,7 @@ from copy import copy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol, Self, cast, runtime_checkable
 
+from ._allocation_journal import _allocation_id_from_locator
 from ._canonical_json import canonical_json_bytes, validate_sha256
 from ._content import (
     _EXACT_KEY_ID_PREFIX,
@@ -1532,6 +1533,43 @@ class CoreSQLContentStore:
             raise ContentUnavailable("external content requires its bound object runtime")
         _require_inline_ciphertext(ciphertext, locator)
 
+    @staticmethod
+    def _require_link_ref(stored: ContentRef, ref: ContentRef, key_id: str) -> None:
+        if stored.key_id != key_id or ref.key_id != key_id:
+            raise ContentBindingMismatch("content key does not belong to the session binding")
+        if stored != ref:
+            raise ContentIntegrityError("content metadata does not match its reference")
+
+    @staticmethod
+    def _require_linkable_state(state: ContentState, pin_until_ms: int | None, now_ms: int) -> None:
+        if state is ContentState.GC_PENDING:
+            raise ContentUnavailable("content is unavailable")
+        if state is ContentState.STAGED and (pin_until_ms is None or pin_until_ms <= now_ms):
+            raise ContentUnavailable("content staging pin is expired")
+
+    def _batch_publication_placements(
+        self, rows: list[tuple[Any, ...]], refs_by_id: dict[str, list[ContentRef]], key_id: str, now_ms: int
+    ) -> tuple[tuple[str, bytes], ...] | None:
+        """Collect only locally valid placements so the single-read path still orders mixed failures."""
+
+        if len(rows) == 1 and len(refs_by_id.get(rows[0][0], [])) < 2:
+            return None
+        placements = []
+        try:
+            for row in rows:
+                stored, state, _nonce, _ciphertext, locator = _content_from_row(row[:-1])
+                refs = refs_by_id.get(stored.content_id)
+                if not refs or locator is None:
+                    return None
+                for ref in refs:
+                    self._require_link_ref(stored, ref, key_id)
+                self._require_linkable_state(state, row[-1], now_ms)
+                _allocation_id_from_locator(locator)
+                placements.append((stored.content_id, locator))
+        except (ContentBindingMismatch, ContentIntegrityError, ContentUnavailable):
+            return None
+        return tuple(placements)
+
     def _link(
         self,
         tenant_id: str,
@@ -1601,6 +1639,7 @@ class CoreSQLContentStore:
             refs_by_id.setdefault(ref.content_id, []).append(ref)
 
         content_ids = tuple(sorted(refs_by_id))
+        objects = self._object_content
         for offset in range(0, len(content_ids), _READ_FRAME_OWNER_BATCH):
             chunk = content_ids[offset : offset + _READ_FRAME_OWNER_BATCH]
             placeholders = ",".join("{p}" for _ in chunk)
@@ -1611,19 +1650,27 @@ class CoreSQLContentStore:
                 (tenant_id, session_id, *chunk),
             )
             now_ms = self._backend.now_ms()
+            if (
+                type(objects) is _PostgresObjectContent
+                and (validate_allocations := objects._publication_allocation_check()) is not None
+                and key.key_id.startswith(_EXACT_KEY_ID_PREFIX)
+            ):
+                placements = self._batch_publication_placements(rows, refs_by_id, key.key_id, now_ms)
+                if placements:
+                    with self._object_budget() as (_, _, check_fence):
+                        objects.require_bound_batch(
+                            tenant_id, session_id, key.key_id, placements, check_fence, validate_allocations
+                        )
+                    for content_id, _locator in placements:
+                        del refs_by_id[content_id]
+                    continue
             for row in rows:
                 stored, state, _nonce, ciphertext, locator = _content_from_row(row[:-1])
                 candidates = refs_by_id.pop(stored.content_id, ())
                 for ref in candidates:
-                    if stored.key_id != key.key_id or ref.key_id != key.key_id:
-                        raise ContentBindingMismatch("content key does not belong to the session binding")
-                    if stored != ref:
-                        raise ContentIntegrityError("content metadata does not match its reference")
+                    self._require_link_ref(stored, ref, key.key_id)
                     self._require_publication_placement(tenant_id, session_id, ref, ciphertext, locator)
-                    if state is ContentState.GC_PENDING:
-                        raise ContentUnavailable("content is unavailable")
-                    if state is ContentState.STAGED and (row[-1] is None or row[-1] <= now_ms):
-                        raise ContentUnavailable("content staging pin is expired")
+                    self._require_linkable_state(state, row[-1], now_ms)
         if refs_by_id:
             raise ContentUnavailable("content is unavailable")
 
