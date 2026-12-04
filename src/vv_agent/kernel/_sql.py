@@ -71,13 +71,16 @@ if TYPE_CHECKING:
 
 type _WorkerObservationProfiles = tuple[WorkerSupports, ...] | Mapping[str, tuple[WorkerSupports, ...]]
 
-_DRIVE_RUNNABLE_SQL = """
-    (s.lease_until_ms IS NULL OR s.lease_until_ms<=t.ms)
-    AND s.drive_retry_at_ms<=t.ms
-    AND (s.next_drive_ms<=t.ms OR EXISTS (
+_DRIVE_DUE_SQL = """
+    (s.next_drive_ms<=t.ms OR EXISTS (
         SELECT 1 FROM sk_inbox i
         WHERE i.tenant_id=s.tenant_id AND i.session_id=s.session_id
         AND i.consumed_seq IS NULL AND i.available_ms<=t.ms))
+"""
+_DRIVE_RUNNABLE_SQL = f"""
+    (s.lease_until_ms IS NULL OR s.lease_until_ms<=t.ms)
+    AND s.drive_retry_at_ms<=t.ms
+    AND {_DRIVE_DUE_SQL}
 """
 
 _INPUT_ADMISSION_DOMAIN = "vv-agent/S1/input"
@@ -2835,6 +2838,7 @@ class SQLStore:
         projection_consumers: ProjectionConsumers | None,
         session_id: str | None = None,
         local_drive_roots: tuple[str, ...] | None = None,
+        unsupported_by: WorkerSupports | None = None,
     ) -> tuple[WorkItem, ...]:
         _positive(limit, "limit")
         if work_kinds is not None:
@@ -2897,7 +2901,16 @@ class SQLStore:
             if after
             else ("", "", "", "")
         )
-        if apply_worker_filter:
+        drive_schedule = _DRIVE_RUNNABLE_SQL
+        if unsupported_by is not None:
+            handlers, capabilities = self._worker_filter_params(unsupported_by)
+            worker_predicate = (
+                f"AND NOT (s.level<=%s AND {self._worker_handler_filter_sql} AND {self._worker_capability_filter_sql})"
+            )
+            worker_params = (unsupported_by.max_level, handlers, capabilities)
+            # Support can be restored while another worker still holds the lease.
+            drive_schedule = _DRIVE_DUE_SQL
+        elif apply_worker_filter:
             candidate_predicate, worker_params = self._worker_candidate_predicate()
             worker_predicate = f"AND {candidate_predicate}"
         else:
@@ -2924,7 +2937,7 @@ class SQLStore:
                   AND s.schema_version='S1' AND s.deletion_state='live'
                   {worker_predicate}
                   {drive_filter}
-                  AND {_DRIVE_RUNNABLE_SQL}
+                  AND {drive_schedule}
                 ORDER BY s.tenant_id,s.session_id LIMIT %s
             ), projecting AS (
                 SELECT {project_tenant} AS tenant_id,c.session_id,'project' AS work_kind,c.consumer FROM sk_consumer c

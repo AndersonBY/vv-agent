@@ -75,7 +75,7 @@ from vv_agent.kernel._sql import (
 )
 from vv_agent.kernel._sqlite import SQLiteStore as CoreSQLiteStore
 from vv_agent.kernel._state import queued_input_starts_turn
-from vv_agent.kernel._store import DEFAULT_TENANT_ID, LeaseRetryExhausted
+from vv_agent.kernel._store import DEFAULT_TENANT_ID, LeaseRetryExhausted, WorkerSupports
 from vv_agent.memory import MemoryManager
 from vv_agent.model import ModelError, resolve_model_selection, resolve_run_model
 from vv_agent.result import RunResult
@@ -1565,6 +1565,33 @@ class SessionDriver:
     def _client_worker_declaration(self) -> tuple[int, tuple[str, ...]]:
         support = self._worker.support
         return support.level, support.capabilities
+
+    def _client_worker_supports(self) -> WorkerSupports:
+        support = self._worker.support
+        return WorkerSupports(
+            max_level=support.level, handler_versions=support.handler_versions, capabilities=support.capabilities
+        )
+
+    def _due_children_missing_support(self, root: str) -> Iterator[str] | None:
+        store = _tenant_bound_sql_store(self.store)
+        if not isinstance(store, SQLStore):
+            return None
+
+        def candidates() -> Iterator[str]:
+            after = None
+            while page := store._runnable_work(
+                limit=self._worker.support.page_size,
+                after=after,
+                apply_worker_filter=False,
+                work_kinds=("drive",),
+                projection_consumers=(),
+                local_drive_roots=(root,),
+                unsupported_by=self._client_worker_supports(),
+            ):
+                yield from (work.session_id for work in page if work.session_id != root)
+                after = page[-1].cursor
+
+        return candidates()
 
     def _install_client_observer(
         self,

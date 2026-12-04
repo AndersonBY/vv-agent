@@ -2322,6 +2322,20 @@ class _KernelRunAdapter(RunAdapter):
             for turn_id, handle in self._child_admissions(state)
             if handle["background"] and state.turns[turn_id].ended
         ]
+        if not pending:
+            return
+        if self.kernel._has_armed_client_runtime(thread_id):
+            missing = self.kernel._due_children_missing_support(thread_id)
+            if missing is not None:
+                admissions = {(turn_id, handle["session_id"]) for turn_id, handle in pending}
+                for child_id in missing:
+                    try:
+                        chain, owning_turn = validate_child_graph(store, thread_id, child_id)
+                    except ToolResultReadError:
+                        continue
+                    if owning_turn is not None and (owning_turn, chain[0]) in admissions:
+                        yield owning_turn, chain
+                return
         seen = {thread_id}
         while pending:
             owning_turn, handle = pending.pop()
@@ -2348,22 +2362,39 @@ class _KernelRunAdapter(RunAdapter):
                     yield owning_turn, chain
             pending.extend((owning_turn, child_handle) for _, child_handle in self._child_admissions(child))
 
-    def _bind_background_recovery(self, thread_id: str, turn_id: str, child_chain: list[str], state, records) -> bool:
+    def _bind_background_recovery(
+        self, thread_id: str, turn_id: str, child_chain: list[str], state, records, *, child_snapshot=None
+    ) -> bool:
         if self.kernel._is_closed or not self.kernel._can_drive_client_sessions:
             return False
-        if self.kernel._has_armed_client_runtime(thread_id):
-            return True
         store = self.kernel.store
+        child_id = child_chain[-1]
+        child, child_records, _ = child_snapshot if child_snapshot is not None else store.read_state(child_id)
+        if child.closed or child.archived:
+            return False
+        required = self._routing_requirements(
+            child_id, child, child_records, stored_inputs=self.kernel._inbox_entries(store, child_id)
+        )
+        supported = self.kernel._client_worker_supports().accepts(
+            level=required.level, handler_version=required.handler_version, capabilities=required.capabilities
+        )
+        armed = self.kernel._has_armed_client_runtime(thread_id)
+        if supported and armed:
+            return True
         _, agent, config = self._binding(thread_id, turn_id=turn_id, snapshot=(state, records))
         config = self._with_app_server_controls(config, thread_id=thread_id, turn_id=turn_id)
         config = self._turn_runtime_config(config, thread_id=thread_id, turn_id=turn_id)
         runtime = self.kernel.runtime(agent, config, session_id=thread_id)
-        with self.kernel._open_drive_store() as drive_store:
-            child_id = child_chain[-1]
-            children = [(sid, self.kernel._created_payload(drive_store, sid)) for sid in child_chain]
-            root = self.kernel._runtime_for_session(drive_store, agent, runtime.config, None, thread_id, runtime.handler_version)
-            child = self.kernel._derive_child_runtime(drive_store, root, children)
-            self._restore_worker_support(child_id, store=drive_store, runtime=child)
+        if not supported:
+            with self.kernel._open_drive_store() as drive_store:
+                children = [(sid, self.kernel._created_payload(drive_store, sid)) for sid in child_chain]
+                root = self.kernel._runtime_for_session(
+                    drive_store, agent, runtime.config, None, thread_id, runtime.handler_version
+                )
+                child_runtime = self.kernel._derive_child_runtime(drive_store, root, children)
+                self._restore_worker_support(child_id, store=drive_store, runtime=child_runtime)
+        if armed:
+            return True
         # A background child needs its historical binding, with no recovered root handle.
         return self.kernel._bind_scheduled_client_runtime(
             thread_id, runtime, store, head=records[-1].seq, background_recovery=True
@@ -2382,28 +2413,27 @@ class _KernelRunAdapter(RunAdapter):
                     if watch_scheduled and (state.closed or state.archived):
                         return
                     kinds = {"follow_up"} if follow_up_only else {"user", "follow_up"}
-                    if self._has_recovery_work(state, self.kernel.store, thread_id, kinds):
-                        if watch_scheduled:
-                            tid = self._next_turn_id(thread_id, self.kernel.store, state)
-                            if self.kernel._has_armed_client_runtime(thread_id, turn_id=tid):
-                                self.kernel._signal_client_input(thread_id)
-                                return
+                    root_work = self._has_recovery_work(state, self.kernel.store, thread_id, kinds)
+                    if root_work and not (
+                        watch_scheduled
+                        and self.kernel._has_armed_client_runtime(
+                            thread_id, turn_id=self._next_turn_id(thread_id, self.kernel.store, state)
+                        )
+                    ):
                         self._start(
                             connection_id,
                             thread_id,
                             None,
                             lease_retry=lease_retry,
                         )
-                    elif watch_scheduled:
-                        if self._has_recovery_input(self.kernel.store, thread_id, kinds, ready_only=False):
+                    if watch_scheduled:
+                        if not root_work and self._has_recovery_input(self.kernel.store, thread_id, kinds, ready_only=False):
                             self._scheduled_host_wakes.add(thread_id)
+                        for owning_turn, chain in self._background_recovery_targets(thread_id, state):
+                            with suppress(UnsupportedFeatureLevel, ModelError, MissingHostBinding):
+                                self._bind_background_recovery(thread_id, owning_turn, chain, state, records)
                         if self.kernel._has_armed_client_runtime(thread_id):
                             self.kernel._signal_client_input(thread_id)
-                        else:
-                            for owning_turn, chain in self._background_recovery_targets(thread_id, state):
-                                with suppress(UnsupportedFeatureLevel, ModelError, MissingHostBinding):
-                                    if self._bind_background_recovery(thread_id, owning_turn, chain, state, records):
-                                        break
         except Exception as exc:
             self._notify_subscribers(thread_id, "error/warning", {"message": str(exc), "code": "drive_start"})
 
@@ -2818,7 +2848,8 @@ class _KernelRunAdapter(RunAdapter):
             if child_chain is not None:
                 with self._state_manager.turn_lock(thread_id):
                     state, records, _ = store.read_state(thread_id)
-                    child, _, _ = store.read_state(target_id)
+                    child_snapshot = store.read_state(target_id)
+                    child = child_snapshot[0]
                     stored = store.read_input(target_id, input_id)
                     if (
                         state.closed
@@ -2831,7 +2862,9 @@ class _KernelRunAdapter(RunAdapter):
                         or child.active_turn_id != stored.item.target_turn_id
                     ):
                         return
-                    if self._bind_background_recovery(thread_id, turn_id, child_chain, state, records):
+                    if self._bind_background_recovery(
+                        thread_id, turn_id, child_chain, state, records, child_snapshot=child_snapshot
+                    ):
                         self.wake(thread_id)
                 return
         self._recover_written_turn(thread_id, turn_id)
