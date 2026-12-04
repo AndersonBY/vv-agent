@@ -18,7 +18,6 @@ _SURROGATE_RE = re.compile("[\ud800-\udfff]")
 
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-_COMPACT_SORTED_JSON = json.JSONEncoder(sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
 def canonical_json_bytes(value: Any, field_name: str = "value") -> bytes:
@@ -28,7 +27,7 @@ def canonical_json_bytes(value: Any, field_name: str = "value") -> bytes:
 def _canonical_json(value: Any, field_name: str) -> str:
     try:
         if _stdlib_compatible(value):
-            return _COMPACT_SORTED_JSON.encode(value)
+            return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         return _jcs_encode(value, fast=True)
     except (TypeError, ValueError, UnicodeError) as exc:
         raise ValueError(f"{field_name} must be RFC 8785 I-JSON: {exc}") from exc
@@ -70,7 +69,7 @@ def _stdlib_compatible(value: Any) -> bool:
 
 def _jcs_encode(value: Any, *, fast: bool = False) -> str:
     if fast and isinstance(value, dict | list | tuple) and _stdlib_compatible(value):
-        return _COMPACT_SORTED_JSON.encode(value)
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     if value is None:
         return "null"
     if value is True:

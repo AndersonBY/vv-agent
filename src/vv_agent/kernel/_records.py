@@ -10,7 +10,7 @@ from dataclasses import dataclass, field, fields, replace
 from hashlib import sha256
 from typing import Any, cast
 
-from vv_agent.kernel._canonical_json import _canonical_json, _stdlib_compatible, canonical_json_bytes, utf16_sort_key
+from vv_agent.kernel._canonical_json import _stdlib_compatible, canonical_json_bytes, utf16_sort_key
 from vv_agent.kernel._execution_values import AgentTask, execution_id_for_values
 from vv_agent.kernel._message_values import Message
 from vv_agent.kernel._model_settings import ResponseFormat
@@ -745,19 +745,7 @@ class Record:
 
     @classmethod
     def _parse(cls, body: bytes, messages: _MessageCache | None = None) -> Record:
-        value = None
-        if cls is Record and type(body) is bytes:
-            try:
-                text = body.decode("utf-8")
-                candidate = json.loads(text)
-                # Exact canonical bytes rule out duplicate keys and non-I-JSON values.
-                if type(candidate) is dict and _canonical_json(candidate, "record body") == text:
-                    value = candidate
-            except (RecursionError, TypeError, ValueError):
-                pass
-        canonical_body = body if value is not None else None
-        if value is None:
-            value = _load(body)
+        value = _load(body)
         # The envelope alternatives are disjoint on the required exact integer level.
         level = value.get("feature_level")
         schema = _RECORD_LEVEL_SCHEMAS.get(level) if type(level) is int else None
@@ -770,7 +758,7 @@ class Record:
             raise RecordError(str(exc)) from exc
         encoded_fields = record._validate_payload(value) if cls is Record else record._validate(value, messages)
         try:
-            canonical = canonical_body if canonical_body is not None else _record_bytes(value, encoded_fields)
+            canonical = _record_bytes(value, encoded_fields)
             if canonical == body:
                 record._retain(body if type(body) is bytes else canonical, value)
                 if messages is not None:

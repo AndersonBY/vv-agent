@@ -17,7 +17,7 @@ from hashlib import sha256
 from typing import Any, Protocol, cast, runtime_checkable
 
 from ._budget_values import RunBudgetLimits
-from ._canonical_json import _canonical_json, canonical_json_bytes, validate_sha256
+from ._canonical_json import canonical_json_bytes, validate_sha256
 from ._content import (
     ContentBindingMismatch,
     ContentRef,
@@ -180,13 +180,6 @@ def _decode_json(
         raise TypedSchemaFailure(f"{label} reader must return bytes")
     try:
         text = body.decode("utf-8", errors="strict")
-        if not canonical_checked:
-            try:
-                value = json.loads(text)
-                if _canonical_json(value, label) == text:
-                    return value
-            except (RecursionError, TypeError, ValueError):
-                pass
         value = json.loads(text, object_pairs_hook=_pairs, parse_constant=_reject_constant)
         canonical = None if canonical_checked else canonical_json_bytes(value, label)
     except (UnicodeError, ValueError, TypeError) as exc:
