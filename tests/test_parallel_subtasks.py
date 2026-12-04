@@ -5,12 +5,13 @@ from threading import Event
 
 import pytest
 from session.test_delegation_parity import routed
-from support.interactions import target_of
 from support.kernel_runtime import start_runner
 
-from vv_agent import Agent, InteractionAnswer, RunConfig, SubAgentConfig
+from vv_agent import Agent, RunConfig, ScriptedModelProvider, SubAgentConfig, function_tool
+from vv_agent.llm import LlmRequest
 from vv_agent.session.projection import SessionHydration, hydrate_records
 from vv_agent.session.surfaces import SessionDriver
+from vv_agent.tools import build_default_registry
 from vv_agent.types import AgentStatus, LLMResponse, ToolCall, ToolResultStatus
 from vv_agent.workspace import INVALID_EXCLUDE_FILES_PATTERN_CODE, INVALID_EXCLUDE_FILES_PATTERN_MESSAGE
 
@@ -140,22 +141,67 @@ def test_create_sub_task_requires_agent_id_before_admission(driver, tmp_path):
 
 
 def test_run_handle_returns_remaining_batch_child_wait_after_sibling_delivery(driver, tmp_path):
-    handle = start(
+    arguments = {
+        "agent_id": "worker",
+        "tasks": [{"task_description": "finish now"}, {"task_description": "wait here"}],
+    }
+    effects = []
+
+    @function_tool(needs_approval=True)
+    def protected() -> str:
+        effects.append("once")
+        return "accepted"
+
+    def registry():
+        configured = build_default_registry()
+        configured.register_executor(protected.to_executor())
+        return configured
+
+    def respond(request: LlmRequest) -> LLMResponse:
+        tool_messages = [message for message in request.messages if message.role == "tool"]
+        if request.model == "parent":
+            if tool_messages:
+                return LLMResponse("parent done")
+            return LLMResponse("", [ToolCall("delegate", "create_sub_task", arguments)])
+        prompt = next(message.content for message in request.messages if message.role == "user")
+        if prompt == "finish now":
+            return LLMResponse("first done")
+        assert prompt == "wait here"
+        if tool_messages:
+            (reply,) = tool_messages
+            assert reply.tool_call_id == "protect"
+            return LLMResponse("second done")
+        return LLMResponse("", [ToolCall("protect", "protected", {})])
+
+    handle = start_runner(
         driver,
-        tmp_path,
-        {"agent_id": "worker", "tasks": [{"task_description": "first"}, {"task_description": "second"}]},
-        [
-            LLMResponse("first done"),
-            LLMResponse("", [ToolCall("ask", "ask_user", {"question": "Continue?"})]),
-            LLMResponse("second done"),
-        ],
+        "parent",
+        Agent("parent", "Delegate.", model="parent", sub_agents={"worker": SubAgentConfig(model="m", description="Work.")}),
+        "go",
+        run_config=RunConfig(
+            workspace=tmp_path,
+            model_provider=ScriptedModelProvider.from_callback("test", "parent", respond),
+            tool_registry_factory=registry,
+        ),
     )
     waiting = handle.result(timeout=15)
     assert waiting.status is AgentStatus.WAIT_USER
     (wait,) = waiting.metadata["session_waits"]
-    target = target_of(wait["interaction"])
+    child_state, _, _ = driver.store.read_state(wait["session_id"])
+    assert child_state.active_turn_id == wait["turn_id"]
+    parked = child_state.waits[wait["operation_id"], wait["attempt"]]["handle"]
+    assert parked["kind"] == "approval" and parked["request_id"] == wait["request_id"]
     state, _, _ = driver.store.read_state(handle.session_id)
-    (delivered,) = state.child_completions.values()
-    assert delivered.payload["input"]["payload"]["session_id"] != target.session_id
-    driver.answer(handle.session_id, handle.runtime, target, InteractionAnswer("text", text="yes"), "answer")
-    assert handle.result(timeout=15).final_output == "parent done"
+    (delivery,) = (state.child_completions or {}).values()
+    completed_id = delivery.payload["input"]["payload"]["session_id"]
+    assert completed_id != wait["session_id"]
+    completed_state, _, _ = driver.store.read_state(completed_id)
+    (completed_turn,) = completed_state.turns.values()
+    assert completed_turn.ended
+    assert effects == []
+    handle.approve(wait["request_id"], "approve")
+    resumed = handle.result(timeout=15)
+    assert resumed.run_id == waiting.run_id and resumed.final_output == "parent done"
+    (batch,) = resumed.raw_result.cycles[0].tool_results
+    assert [child["final_answer"] for child in json.loads(batch.content)["results"]] == ["first done", "second done"]
+    assert effects == ["once"]
