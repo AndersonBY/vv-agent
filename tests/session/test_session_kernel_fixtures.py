@@ -157,6 +157,28 @@ def test_generated_fixtures_match_vendored_snapshot(generated_fixtures):
     assert not differences, differences
 
 
+def test_curated_approval_reply_preserves_subscription_evidence(generated_fixtures):
+    _, _, values, _ = generated_fixtures
+    rows = values["app_server_protocol.json"]["transcripts"]
+    index = next(i for i, row in enumerate(rows) if row.get("request", {}).get("method") == "approval/resolve")
+    reply, observer, owner = rows[index : index + 3]
+    request = reply["request"]
+    params = request["params"]
+    assert request["id"] == 34 and reply["connection_id"] == "observer"
+    assert reply["responses"] == [{"jsonrpc": "2.0", "id": request["id"], "result": {}}]
+    assert observer["connection_id"] == "observer" and observer["notifications"] == []
+    assert owner["connection_id"] == "approval-owner"
+    notices = [row["params"] for row in owner["notifications"] if row["method"] == "approval/resolved"]
+    assert [(notice["requestId"], notice["decision"]) for notice in notices] == [(params["requestId"], "deny")]
+    assert any(
+        row["method"] == "turn/completed"
+        and row["params"]["threadId"] == params["threadId"]
+        and row["params"]["turnId"] == params["turnId"]
+        and row["params"]["status"] == "completed"
+        for row in owner["notifications"]
+    )
+
+
 @pytest.mark.parametrize("parent_arrival", [0, 2, 3])
 def test_child_wait_capture_only_places_parent_delta_at_its_start(parent_arrival):
     fields = {"itemId": "parent-item"}
