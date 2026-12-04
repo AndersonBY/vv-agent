@@ -298,12 +298,15 @@ def test_child_approval_answer_from_b_wakes_a_while_a_stays_connected(tmp_path):
 
 
 def test_start_or_attach_and_compare_clear_with_barriers(tmp_path, monkeypatch):
+    initial_model, release_initial = Event(), Event()
     cleared, allow_completion, pushed, resumed, release_model = (Event() for _ in range(5))
     calls = []
 
     def model(req):
         calls.append(req)
         if len(calls) == 1:
+            initial_model.set()
+            assert release_initial.wait(10)
             return LLMResponse("", [ToolCall("ask", "ask_user", {"question": "Choose?"})])
         resumed.set()
         assert release_model.wait(10)
@@ -311,6 +314,7 @@ def test_start_or_attach_and_compare_clear_with_barriers(tmp_path, monkeypatch):
 
     with ExitStack() as stack:
         server = node(stack, tmp_path / "store", "A", ScriptedModelProvider.from_callback("test", "m", model))
+        stack.callback(release_initial.set)
         stack.callback(release_model.set)
         stack.callback(allow_completion.set)
         request(server, 1, "thread/start", {"inputId": "thread"})
@@ -340,7 +344,29 @@ def test_start_or_attach_and_compare_clear_with_barriers(tmp_path, monkeypatch):
         monkeypatch.setattr(server.kernel, "answer", barrier_answer)
         monkeypatch.setattr(server.state_manager, "clear_active_turn", barrier_clear)
         tid = request(server, 2, "turn/start", submission())["result"]["turnId"]
-        assert cleared.wait(5)
+        assert initial_model.wait(5)
+        params = {"threadId": "thread", "turnId": tid}
+        running = params | {"runId": tid, "status": "running"}
+        # The start receipt can precede cursor attachment. Bind it while the model is still running.
+        assert request(server, "attach-initial", "turn/resume", params)["result"] == running
+        (old_handle,) = handles
+        initial = server.state_manager.active_turn("thread")
+        assert initial is not None and initial.handle is old_handle
+        release_initial.set()
+
+        store = server.kernel.store
+
+        def parked_and_released():
+            state, _, _ = store.read_state("thread")
+            return (
+                state.active_turn_id == tid
+                and any(wait["handle"]["kind"] == "user" for wait in state.waits.values())
+                and store.lease_status("thread")[2] == 0
+            )
+
+        eventually(parked_and_released)
+        server.run_adapter.wake("thread")
+        assert cleared.wait(5), "the observer did not clear the parked initial handle"
         with ThreadPoolExecutor(1) as pool:
             future = pool.submit(
                 server.run_adapter.controller_action,
@@ -359,10 +385,8 @@ def test_start_or_attach_and_compare_clear_with_barriers(tmp_path, monkeypatch):
             assert future.result(timeout=5)["accepted"]
         assert resumed.wait(5)
         # Answering wakes the already-armed runtime. Explicit resume reattaches a cursor.
-        (old_handle,) = handles
+        assert handles == [old_handle]
         assert server.state_manager.active_turn("thread") is None
-        params = {"threadId": "thread", "turnId": tid}
-        running = params | {"runId": tid, "status": "running"}
         assert request(server, 3, "turn/resume", params)["result"] == running
         active = server.state_manager.active_turn("thread")
         assert active is not None and active.handle is not old_handle
