@@ -12,6 +12,7 @@ from test_app_server_review_regressions import record_output
 from vv_agent import Agent, RunConfig, ScriptedModelProvider, function_tool
 from vv_agent.app_server import ChannelTransport, DefaultAppServerHost, MessageProcessor, OutgoingRouter, RequestId
 from vv_agent.app_server.thread_state import ThreadStateManager
+from vv_agent.events import ApprovalResolvedEvent
 from vv_agent.session import app_server as app_server_module
 from vv_agent.session.app_server import _KernelRunAdapter, _KernelThreadStore, _NotificationPosition
 from vv_agent.session.records import InboxItem
@@ -165,18 +166,17 @@ def test_child_approval_resolved_requires_current_read_and_subscription(monkeypa
     monkeypatch.setattr(adapter, "_hydration", Mock())
     monkeypatch.setattr(adapter, "_settle_turn_connections", Mock())
     monkeypatch.setattr(adapter, "_has_pending_start_input", Mock(return_value=False))
-    monkeypatch.setattr(app_server_module, "project_records", Mock(return_value=[SimpleNamespace(metadata={"session_seq": 2})]))
-    monkeypatch.setattr(
-        app_server_module,
-        "map_run_event",
-        Mock(
-            return_value=SimpleNamespace(
-                notification_method=None,
-                item=None,
-                additional_notifications=[("approval/resolved", {"threadId": "child", "requestId": "request"})],
-            )
-        ),
+    resolved = ApprovalResolvedEvent(
+        run_id="child-turn",
+        trace_id="trace",
+        session_id="child",
+        tool_name="fixture",
+        tool_call_id="tool-call",
+        request_id="request",
+        action="deny",
+        metadata={"session_seq": 2},
     )
+    monkeypatch.setattr(app_server_module, "project_records", Mock(return_value=[resolved]))
 
     def authorize(*_):
         if replaced_subscription:
