@@ -2521,7 +2521,8 @@ class SessionDriver:
                 # sub_task_status is the durable observation edge for a running
                 # child. Its poll timeout is progress, not a public WAIT_USER edge.
                 return True
-        return any(child_pending(child) for child in foreground_children(state, waits.items()))
+        with _read_snapshot(store):
+            return any(child_pending(child) for child in foreground_children(state, waits.items()))
 
     @staticmethod
     def _provider_failure_has_consumable_input(store: SessionStore, sid: str, state) -> bool:
