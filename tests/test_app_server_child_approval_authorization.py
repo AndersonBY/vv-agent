@@ -18,6 +18,7 @@ from vv_agent.types import LLMResponse, ToolCall
 @pytest.mark.parametrize("access", ["denied", "revoked", "allowed", "unsubscribed"])
 def test_implicit_child_approval_requires_host_read_access(tmp_path, monkeypatch, access):
     child_model_entered, release_model = Event(), Event()
+    child_read_denied = Event()
     sid, connection = "thread", "owner"
 
     @function_tool(needs_approval=True)
@@ -45,8 +46,11 @@ def test_implicit_child_approval_requires_host_read_access(tmp_path, monkeypatch
         def authorize(self, connection_id, method, params):
             if method != "thread/read" or params.get("threadId") == sid:
                 return super().authorize(connection_id, method, params)
-            child_reads.append((connection_id, dict(params), self.child_read_allowed))
-            return self.child_read_allowed
+            allowed = self.child_read_allowed
+            child_reads.append((connection_id, dict(params), allowed))
+            if not allowed:
+                child_read_denied.set()
+            return allowed
 
     host = Host(agent=parent, run_config=RunConfig(model_provider=provider, approval_timeout_seconds=180))
     with ExitStack() as stack:
@@ -67,6 +71,9 @@ def test_implicit_child_approval_requires_host_read_access(tmp_path, monkeypatch
             eventually(lambda: server.state_manager.is_subscribed(child_sid, connection))
             assert (*read_request, True) in child_reads
         if access == "revoked":
+            child_turn_id = store.read_state(child_sid)[0].active_turn_id
+            assert child_turn_id is not None
+            assert server.run_adapter._turn_connections[(child_sid, child_turn_id)] == connection
             host.child_read_allowed = False
         if access == "unsubscribed":
             response = request(server, "unsubscribe", "thread/unsubscribe", {"threadId": sid})
@@ -99,6 +106,9 @@ def test_implicit_child_approval_requires_host_read_access(tmp_path, monkeypatch
         if access == "allowed":
             eventually(lambda: server.router.get_pending_server_request(RequestId(request_id)) is not None, timeout=10)
             eventually(lambda: len(approval_messages()) >= 2)
+        if access == "revoked":
+            # A coordinator pass can read the child before the approval commits.
+            assert child_read_denied.wait(10), "approval observer did not check the revoked child read permission"
         worker = server.kernel._worker
         assert worker.wait_for_coordinate_pass(worker.coordinate_pass, 10)
         delivery = approval_messages()
