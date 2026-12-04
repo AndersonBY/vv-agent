@@ -1,5 +1,6 @@
 """A cold App Server needs the applicable model routes of a parked root turn."""
 
+import json
 from contextlib import ExitStack
 from dataclasses import replace
 
@@ -24,16 +25,66 @@ from vv_agent.types import LLMResponse, ToolCall
 
 
 @pytest.mark.parametrize("unavailable_model", [None, "b"], ids=["compatible", "unresolved"])
-def test_cold_peer_restores_parked_root_applied_and_pending_model_routes(tmp_path, monkeypatch, unavailable_model):
-    _recover_parked_root(tmp_path, monkeypatch, unavailable_model, short_page=False)
+def test_cold_peer_restores_parked_root_applied_and_pending_model_routes(
+    tmp_path, monkeypatch, unavailable_model, record_property
+):
+    _recover_parked_root(tmp_path, monkeypatch, unavailable_model, record_property, short_page=False)
 
 
 @pytest.mark.parametrize("unavailable_model", [None, "c"], ids=["compatible", "unresolved"])
-def test_cold_peer_restores_ready_model_beyond_first_inbox_page(tmp_path, monkeypatch, unavailable_model):
-    _recover_parked_root(tmp_path, monkeypatch, unavailable_model, short_page=True)
+def test_cold_peer_restores_ready_model_beyond_first_inbox_page(tmp_path, monkeypatch, unavailable_model, record_property):
+    _recover_parked_root(tmp_path, monkeypatch, unavailable_model, record_property, short_page=True)
 
 
-def _recover_parked_root(tmp_path, monkeypatch, unavailable_model, *, short_page):
+def _drive_schedule(store, sid):
+    (schedule,) = store._rows(
+        "SELECT session_now_ms(),drive_retry_at_ms,next_drive_ms FROM sk_session WHERE tenant_id=%s AND session_id=%s",
+        (store.tenant_id, sid),
+    )
+    return schedule
+
+
+def _timeout_state(server, sid, turn_id, reply_id):
+    store = server.kernel.store
+    state, rows, inbox_seq = store.read_state(sid)
+    head, epoch, lease_remaining = store.lease_status(sid)
+    now, retry_at, due_at = _drive_schedule(store, sid)
+    inputs = store.peek_inbox(sid, through_input_seq=inbox_seq, limit=max(1, inbox_seq), ready_only=False)
+    watched = {}
+    for label, input_id in (("reply", reply_id), ("later", "later"), ("future", "future")):
+        item = store.read_input(sid, input_id)
+        applied = state.applied_inputs.get(input_id)
+        if item is not None:
+            watched[label] = {
+                "seq": item.input_seq,
+                "available_ms": item.item.available_ms,
+                "consumed_seq": item.consumed_seq,
+                "disposition": applied._payload["disposition"] if applied else None,
+            }
+    failure = server.kernel._errors.get(sid)
+    worker_error = server.kernel._worker.last_error
+    return {
+        "head": head,
+        "epoch": epoch,
+        "lease_remaining_ms": lease_remaining,
+        "db_now_ms": now,
+        "wall_now_ms": SystemClock().now_ms(),
+        "drive_retry_at_ms": retry_at,
+        "next_drive_ms": due_at,
+        "armed": server.kernel._has_armed_client_runtime(sid, turn_id=turn_id),
+        "runnable": store.is_runnable(sid),
+        "phase": state.phase,
+        "active_turn": state.active_turn_id == turn_id,
+        "wait_kinds": [wait["handle"]["kind"] for wait in state.waits.values()],
+        "inbox": [(entry.input_seq, entry.item.kind, entry.item.available_ms) for entry in inputs],
+        "watched_inputs": watched,
+        "ledger_tail": [(row.seq, row.writer_epoch, row.record.kind) for row in rows[-12:]],
+        "drive_error_type": type(failure.error).__name__ if failure else None,
+        "worker_error_type": type(worker_error).__name__ if worker_error else None,
+    }
+
+
+def _recover_parked_root(tmp_path, monkeypatch, unavailable_model, record_property, *, short_page):
     count_messages_tokens([{"role": "user", "content": "tokenizer warmup"}], model="a")
     sid, path = "thread", tmp_path / "store"
     clock = SystemClock()
@@ -127,6 +178,27 @@ def _recover_parked_root(tmp_path, monkeypatch, unavailable_model, *, short_page
         _, old_epoch, remaining = store.lease_status(sid)
         assert old_epoch > 0 and remaining == 0
         replay.record("A stopped after a worker scan left the later choice pending behind the reply")
+        db_now, retry_at, due_at = _drive_schedule(store, sid)
+        assert db_now == now_ms
+        # Worker shutdown can defer a claim made just before it stopped.
+        now_ms = max(db_now, retry_at)
+        assert now_ms < future.item.available_ms
+        source_failure = first.kernel._errors.get(sid)
+        record_property(
+            "app_server_handoff_schedule",
+            json.dumps(
+                {
+                    "source_epoch": old_epoch,
+                    "db_now_ms": db_now,
+                    "wall_now_ms": SystemClock().now_ms(),
+                    "drive_retry_at_ms": retry_at,
+                    "next_drive_ms": due_at,
+                    "cold_clock_ms": now_ms,
+                    "drive_error_type": type(source_failure.error).__name__ if source_failure else None,
+                },
+                sort_keys=True,
+            ),
+        )
 
         second_provider = ScriptedModelProvider.from_callback("test", "a", finish)
         cold = node(
@@ -189,7 +261,24 @@ def _recover_parked_root(tmp_path, monkeypatch, unavailable_model, *, short_page
             assert accepted is not None and accepted.consumed_seq is None
             assert store.lease_status(sid)[1:] == (old_epoch, 0) and after == []
         assert later_tags <= set(capabilities), "cold worker omitted a ready model beyond its first inbox page"
-        eventually(lambda: store.read_state(sid)[0].turns[turn_id].ended, timeout=20)
+        try:
+            eventually(lambda: store.read_state(sid)[0].turns[turn_id].ended, timeout=20)
+        except AssertionError as exc:
+            diagnostic: dict[str, object]
+            try:
+                diagnostic = _timeout_state(cold, sid, turn_id, reply_id)
+            except Exception as diagnostic_error:
+                diagnostic = {"diagnostic_error_type": type(diagnostic_error).__name__}
+            diagnostic.update(
+                source_epoch=old_epoch,
+                applied_capability=selected_tag in capabilities,
+                later_capabilities=later_tags <= set(capabilities),
+                cold_model_calls=len(after),
+            )
+            details = json.dumps(diagnostic, sort_keys=True)
+            record_property("app_server_cold_drive_timeout", details)
+            exc.add_note(f"B cold drive timeout: {details}")
+            raise
         finished, rows, _ = store.read_state(sid)
         (terminal,) = (row for row in rows if row.record.kind == "turn_ended")
         assert terminal.writer_epoch > old_epoch and project_result(store, sid, turn_id).final_output == "done"
