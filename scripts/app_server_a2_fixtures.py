@@ -66,13 +66,12 @@ def produce() -> dict:
         ),
         models=[model_summary(resolve_model_endpoint(catalog, "test", key)) for key in ("known", "unknown")],
     )
-    server = AppServer(
-        transport=ChannelTransport(connection_id="a2", outbound_capacity=10000), store=fixtures.kernel.store, host=host
-    )
+    transport = ChannelTransport(connection_id="a2", outbound_capacity=10000)
+    server = AppServer(transport=transport, store=fixtures.kernel.store, host=host)
 
     def request(identity, method, params):
         server.processor.process_message("a2", {"jsonrpc": "2.0", "id": identity, "method": method, "params": params})
-        while (wire := server.transport.receive_outbound(timeout=5)).get("id") != identity:
+        while (wire := transport.receive_outbound(timeout=5)).get("id") != identity:
             pass
         return wire
 
