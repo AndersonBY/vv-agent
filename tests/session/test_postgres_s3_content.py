@@ -4150,22 +4150,23 @@ def test_postgres_s3_witnessed_root_rollback_keeps_intent_for_separate_cleanup(o
     _, dsn, _, provider, objects, transport, inspector, bucket = object_primary
     journal = objects.journal
     admission = (TENANT, "failed-root", "failed-root", "session/create")
-    link = SessionContentWriter.link_record
+    link_records = SessionContentWriter.link_records
 
     def fail_before_dispatch(*args, **kwargs):
         raise ValueError("root creation interrupted")
 
-    def fail_after_link(*args, **kwargs):
-        link(*args, **kwargs)
-        assert store._rows("SELECT 1 FROM sk_content_link WHERE session_id=%s", (admission[1],))
-        raise ValueError("root creation interrupted")
+    def fail_after_link(writer, links):
+        link_records(writer, links)
+        if writer.session_id == admission[1]:
+            assert store._rows("SELECT 1 FROM sk_content_link WHERE session_id=%s", (writer.session_id,))
+            raise ValueError("root creation interrupted")
 
     with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
         store.configure_input_admission(Ed25519LedgerSigner("fixture", Ed25519PrivateKey.generate()))
         with closing(SessionDriver(store=store)) as driver:
             with monkeypatch.context() as cut:
                 if after_object_write:
-                    cut.setattr(SessionContentWriter, "link_record", fail_after_link)
+                    cut.setattr(SessionContentWriter, "link_records", fail_after_link)
                 else:
                     cut.setattr(transport, "execute", fail_before_dispatch)
                 with pytest.raises(ValueError, match="root creation interrupted"):
@@ -4180,6 +4181,10 @@ def test_postgres_s3_witnessed_root_rollback_keeps_intent_for_separate_cleanup(o
 
             before = inspector.list_objects_v2(Bucket=bucket).get("Contents", [])
             assert bool(before) is after_object_write
+            if after_object_write:
+                allocations = journal._scope.scoped_allocations(TENANT, (admission[1],))
+                assert all(row.state == "bound" and row.put_confirmed for row in allocations)
+                assert {objects.objects._key(row.allocation_id) for row in allocations} == {entry["Key"] for entry in before}
 
     with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as reopened:
         reopened.configure_input_admission(Ed25519LedgerSigner("fixture", Ed25519PrivateKey.generate()))
@@ -4199,13 +4204,17 @@ def test_registered_postgres_s3_witnessed_root_rollback_releases_only_failed_cre
     journal = objects.journal._key_retirement_journal
     signer = Ed25519LedgerSigner("fixture", Ed25519PrivateKey.generate())
     staged = []
-    link = SessionContentWriter.link_record
+    link_records = SessionContentWriter.link_records
 
-    def fail_after_link(*args, **kwargs):
-        link(*args, **kwargs)
-        assert store._rows("SELECT 1 FROM sk_content_link WHERE session_id='failed-root'")
-        staged.extend(journal.scoped_key_intents(TENANT, ("failed-root",)))
-        raise ValueError("root creation interrupted")
+    def fail_after_link(writer, links):
+        link_records(writer, links)
+        if writer.session_id == "failed-root":
+            assert store._rows("SELECT 1 FROM sk_content_link WHERE session_id=%s", (writer.session_id,))
+            scope = (writer.session_id,)
+            allocations = journal.scoped_allocations(TENANT, scope)
+            assert allocations and all(row.state == "bound" and row.put_confirmed for row in allocations)
+            staged.extend(journal.scoped_key_intents(TENANT, scope))
+            raise ValueError("root creation interrupted")
 
     with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
         store.configure_input_admission(signer)
@@ -4213,7 +4222,7 @@ def test_registered_postgres_s3_witnessed_root_rollback_releases_only_failed_cre
             driver.create("kept-root", "/kept")
             retained = inspector.list_objects_v2(Bucket=bucket)["Contents"]
             with monkeypatch.context() as cut:
-                cut.setattr(SessionContentWriter, "link_record", fail_after_link)
+                cut.setattr(SessionContentWriter, "link_records", fail_after_link)
                 with pytest.raises(ValueError, match="root creation interrupted"):
                     driver.create("failed-root", "/interrupted")
 
