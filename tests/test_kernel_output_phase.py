@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from typing import Any
 
 import pytest
@@ -124,7 +123,7 @@ def produce(case: str, database, *, guardrail_error: Exception | None = None) ->
             RunConfig(no_tool_policy="finish", max_cycles=1),
             ResolvedModelConfig("scripted", "m", "m", "m", []),
             ScriptedLLM([respond]),
-            lambda: nullcontext(store),
+            store.heartbeat_store_factory(),
             hook=hook,
         )
         drive(store, "s", runtime=runtime)
