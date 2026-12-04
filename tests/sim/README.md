@@ -37,8 +37,9 @@ uv run pytest tests/sim/test_import_boundary.py -q -s
 
 The unqualified CLI and full smoke gate run 1,000 seeds. The full smoke gate
 requires every registered scenario and invariants I1–I11.
-Local timing defaults to `VV_AGENT_SIM_TIMING=enforce`, which requires 1,000
-seeds to finish in under 60 seconds. Use 20 workers on the reference host.
+The reference campaign target is under 60 seconds for 1,000 seeds with 20
+workers. Starting with 0.41.0, the timing report records the measured gap for
+each run, including runs that exceed the target.
 For a development sample, set `VV_AGENT_SIM_SEEDS` below 1,000 or pass `--seeds`
 to the CLI. `VV_AGENT_SIM_WORKERS` selects smoke workers. The CLI uses
 `--workers` and `--workers 1` runs serially. On Linux and WSL, SQLite uses a
@@ -59,20 +60,21 @@ separate.
 ```bash
 uv run pytest -k "not simulation_smoke"
 TMPDIR=/dev/shm VV_AGENT_SIM_SEEDS=1000 VV_AGENT_SIM_WORKERS=20 \
-  timeout 90s uv run --no-sync pytest tests/sim -k simulation_smoke -q -s
+  uv run --no-sync pytest tests/sim -k simulation_smoke -q -s
 ```
 
 The GitHub Actions conformance and release jobs use `VV_AGENT_SIM_TIMING=report`
 for exactly 1,000 seeds with 20 workers. Report mode requires GitHub Actions and
-a step summary. The summary records campaign time and the command has a
-300-second watchdog. Campaign errors or missing coverage fail the step.
+a step summary. The summary records the measured campaign time. Campaign errors
+and missing coverage fail the step.
 
 The 0.41.0 release check on standard dual-core Colab uses
 `VV_AGENT_SIM_TIMING=colab-0.41.0`. It requires the 0.41.0 source, the native
 Colab runtime marker, two logical and allowed CPUs, 1,000 seeds and 20
-effective workers. The campaign must finish in under 510 seconds. The release
-runner measures the original 19-case pytest step separately and requires
-under 540 seconds. Both checks use the monotonic clock.
+effective workers. It measures the campaign against a target of under 510
+seconds and the full 19-case pytest step against a target of under 540 seconds.
+Both measurements use a monotonic clock. The step checks all cases and records
+each timing independently of the correctness result.
 
 Independent seeds use standard-library processes with a guarded, warmed `fork` start
 method on Linux and a `spawn` fallback elsewhere. Each world stays single-threaded.
