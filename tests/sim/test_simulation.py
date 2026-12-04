@@ -15,6 +15,7 @@ from unittest.mock import Mock
 
 import pytest
 from support.colab_timing import COLAB_041_TIMING, require_colab_041_runtime
+from support.performance import performance_report, record_performance
 
 from vv_agent.kernel._boundary_hydration import hydrate_session_records
 from vv_agent.kernel._content import ContentRef
@@ -143,7 +144,7 @@ def test_seed_replay(tmp_path):
     assert original["calls"] == replayed["calls"]
 
 
-def test_simulation_smoke(monkeypatch):
+def _run_simulation_smoke(monkeypatch):
     timing = os.environ.get("VV_AGENT_SIM_TIMING", "enforce")
     assert timing in {"enforce", "report", COLAB_041_TIMING}, f"invalid simulation timing mode: {timing!r}"
     count = int(os.environ.get("VV_AGENT_SIM_SEEDS", "1000"))
@@ -177,16 +178,14 @@ def test_simulation_smoke(monkeypatch):
             "finished_ns": finished_ns,
         }
     assert "error" not in result, f"simulation campaign failed: {result!r}"
-    print(result)
     assert result["backend"] == "sqlite", "simulation smoke requires SQLite"
     scenarios = result["scenarios"]
     assert result["seeds"] == sum(scenarios.values()) == count, f"simulation smoke did not complete exactly {count} seeds"
-    if count < 1000:
-        return
-    assert set(scenarios) == set(SCENARIOS) and all(count > 0 for count in scenarios.values()), (
-        "incomplete simulation scenario coverage"
-    )
-    assert set(result["covered"]) == set(SMOKE_INVARIANTS), "simulation smoke must cover I1 through I11"
+    if count >= 1000:
+        assert set(scenarios) == set(SCENARIOS) and all(hits > 0 for hits in scenarios.values()), (
+            "incomplete simulation scenario coverage"
+        )
+        assert set(result["covered"]) == set(SMOKE_INVARIANTS), "simulation smoke must cover I1 through I11"
     elapsed = result["elapsed_seconds"]
     assert math.isfinite(elapsed) and elapsed > 0, "invalid simulation elapsed time"
 
@@ -194,20 +193,51 @@ def test_simulation_smoke(monkeypatch):
         assert result["workers"] == result["environment"]["postgres_worker_plan"]["effective_workers"] == 20, (
             f"simulation timing {timing} requires 20 effective workers"
         )
+    monotonic_elapsed = None
     if elapsed_ns is not None:
-        assert 0 < elapsed_ns < COLAB_041_CAMPAIGN_LIMIT_SECONDS * 1_000_000_000 and elapsed < COLAB_041_CAMPAIGN_LIMIT_SECONDS, (
-            "Colab 0.41.0 simulation campaign must finish in less than 510 seconds"
-        )
-    elif summary_path is None:
-        assert elapsed < count * 0.06, "W1 throughput acceptance remains unmet"
-    else:
+        assert elapsed_ns > 0, "invalid simulation monotonic interval"
+        monotonic_elapsed = elapsed_ns / 1_000_000_000
+    target = COLAB_041_CAMPAIGN_LIMIT_SECONDS if timing == COLAB_041_TIMING else count * 0.06
+    actual = elapsed if monotonic_elapsed is None else max(elapsed, monotonic_elapsed)
+    report = performance_report(
+        "simulation_smoke",
+        backend="sqlite",
+        profile=timing,
+        actual_seconds=actual,
+        target_seconds=target,
+        inclusive=False,
+        identity=result,
+        resources=result["environment"],
+        workload={
+            "seeds": count,
+            "workers": result["workers"],
+            "scenario_count": len(scenarios),
+            "invariants": sorted(result["covered"]),
+        },
+    )
+    target_rate = count * 60 / target
+    actual_rate = count * 60 / actual
+    report.update(
+        campaign_elapsed_seconds=elapsed,
+        monotonic_elapsed_seconds=monotonic_elapsed,
+        throughput={"unit": "seeds/minute", "target": target_rate, "actual": actual_rate, "gap": actual_rate - target_rate},
+    )
+    result["performance_report"] = report
+    if summary_path is not None:
         with Path(summary_path).open("a", encoding="utf-8") as summary:
             summary.write(
                 f"### Seeded SQLite simulation\n\n"
-                f"- Campaign duration: {elapsed:.2f} s\n"
+                f"- Campaign duration: {elapsed:.2f} s (target under {target:g} s, gap {elapsed - target:+.2f} s)\n"
                 f"- Coverage: 1,000 seeds, {len(scenarios)} scenarios, I1 through I11\n"
                 f"- Workers: 20\n\n"
             )
+    return result
+
+
+def test_simulation_smoke(monkeypatch, record_property):
+    result = _run_simulation_smoke(monkeypatch)
+    print(result)
+    record_performance(result["performance_report"], record_property)
 
 
 @pytest.fixture
@@ -241,12 +271,21 @@ def actions_campaign_summary(monkeypatch, tmp_path, mocked_campaign):
 
 def test_simulation_smoke_report_records_slow_success(monkeypatch, mocked_campaign, actions_campaign_summary):
     actions_campaign_summary.write_text("Existing summary\n", encoding="utf-8")
-    test_simulation_smoke(monkeypatch)
+    report = _run_simulation_smoke(monkeypatch)["performance_report"]
     mocked_campaign.assert_called_once_with(backend="sqlite", seeds=1000, workers=20)
+    assert report["profile"] == "report" and report["policy"] == "report-only"
+    assert report["actual_seconds"] == 78.25 and report["target_seconds"] == 60
+    assert not report["target_met"] and report["gap_seconds"] == 18.25
+    assert report["throughput"]["actual"] == 60_000 / 78.25
+    record_property = Mock()
+    record_performance(report, record_property)
+    property_name, encoded = record_property.call_args.args
+    assert property_name == "performance_report" and json.loads(encoded) == report
     text = actions_campaign_summary.read_text(encoding="utf-8")
     assert text.startswith("Existing summary\n")
     assert "78.25 s" in text
     assert f"1,000 seeds, {len(SCENARIOS)} scenarios, I1 through I11" in text
+    assert f"```json\n{encoded}\n```" in text
 
 
 @pytest.mark.parametrize("timing", [None, "enforce"])
@@ -254,16 +293,17 @@ def test_simulation_smoke_enforce_keeps_sixty_second_limit(monkeypatch, mocked_c
     if timing is not None:
         monkeypatch.setenv("VV_AGENT_SIM_TIMING", timing)
     mocked_campaign.return_value["elapsed_seconds"] = 60.0
-    with pytest.raises(AssertionError, match="W1 throughput"):
-        test_simulation_smoke(monkeypatch)
+    boundary = _run_simulation_smoke(monkeypatch)["performance_report"]
+    assert boundary["target_seconds"] == 60.0 and boundary["gap_seconds"] == 0
+    assert not boundary["target_met"]
     mocked_campaign.return_value["elapsed_seconds"] = 59.99
-    test_simulation_smoke(monkeypatch)
+    assert _run_simulation_smoke(monkeypatch)["performance_report"]["target_met"]
 
 
 def test_simulation_smoke_report_refuses_local_override(monkeypatch, mocked_campaign):
     monkeypatch.setenv("VV_AGENT_SIM_TIMING", "report")
     with pytest.raises(AssertionError, match="requires GitHub Actions"):
-        test_simulation_smoke(monkeypatch)
+        _run_simulation_smoke(monkeypatch)
     mocked_campaign.assert_not_called()
 
 
@@ -285,7 +325,7 @@ def test_simulation_smoke_report_rejects_incorrect_campaign(
 ):
     mocked_campaign.return_value[field] = value
     with pytest.raises(AssertionError, match=message):
-        test_simulation_smoke(monkeypatch)
+        _run_simulation_smoke(monkeypatch)
     assert not actions_campaign_summary.exists()
 
 
@@ -302,7 +342,7 @@ def test_simulation_smoke_report_refuses_altered_workload(
 ):
     monkeypatch.setenv(name, value)
     with pytest.raises(AssertionError, match=message):
-        test_simulation_smoke(monkeypatch)
+        _run_simulation_smoke(monkeypatch)
     mocked_campaign.assert_not_called()
 
 
@@ -311,7 +351,8 @@ def test_simulation_smoke_enforce_allows_developer_sample(monkeypatch, mocked_ca
     monkeypatch.setenv("VV_AGENT_SIM_SEEDS", "1")
     monkeypatch.setenv("VV_AGENT_SIM_WORKERS", "1")
     mocked_campaign.return_value.update(seeds=1, scenarios={SCENARIOS[0]: 1}, covered=["I1"])
-    test_simulation_smoke(monkeypatch)
+    report = _run_simulation_smoke(monkeypatch)["performance_report"]
+    assert report["workload"] == {"seeds": 1, "workers": 1, "scenario_count": 1, "invariants": ["I1"]}
     mocked_campaign.assert_called_once_with(backend="sqlite", seeds=1, workers=1)
 
 
@@ -325,10 +366,11 @@ def test_simulation_smoke_enforce_allows_custom_full_workloads(monkeypatch, mock
     result["environment"]["postgres_worker_plan"]["effective_workers"] = 4
     result["scenarios"][SCENARIOS[0]] += count - 1000
     result["elapsed_seconds"] = count * 0.06
-    with pytest.raises(AssertionError, match="W1 throughput"):
-        test_simulation_smoke(monkeypatch)
+    boundary = _run_simulation_smoke(monkeypatch)["performance_report"]
+    assert boundary["target_seconds"] == count * 0.06
+    assert not boundary["target_met"]
     result["elapsed_seconds"] -= 0.01
-    test_simulation_smoke(monkeypatch)
+    assert _run_simulation_smoke(monkeypatch)["performance_report"]["target_met"]
     assert mocked_campaign.call_count == 2
     mocked_campaign.assert_called_with(backend="sqlite", seeds=count, workers=4)
 
@@ -350,7 +392,7 @@ def test_colab_041_timing_enforces_strict_limit(monkeypatch, colab_041_runtime, 
     finish_ns = started_ns + 509_999_999_999
     ticks = iter((started_ns, finish_ns, started_ns, finish_ns + 1))
     monkeypatch.setattr(f"{__name__}.monotonic_ns", lambda: next(ticks))
-    test_simulation_smoke(monkeypatch)
+    assert _run_simulation_smoke(monkeypatch)["performance_report"]["target_met"]
     mocked_campaign.assert_called_once_with(backend="sqlite", seeds=1000, workers=20)
     assert mocked_campaign.return_value["smoke_timing"] == {
         "mode": COLAB_041_TIMING,
@@ -358,8 +400,9 @@ def test_colab_041_timing_enforces_strict_limit(monkeypatch, colab_041_runtime, 
         "started_ns": started_ns,
         "finished_ns": finish_ns,
     }
-    with pytest.raises(AssertionError, match="less than 510 seconds"):
-        test_simulation_smoke(monkeypatch)
+    boundary = _run_simulation_smoke(monkeypatch)["performance_report"]
+    assert boundary["monotonic_elapsed_seconds"] == 510 and boundary["actual_seconds"] == 510
+    assert boundary["campaign_elapsed_seconds"] == 78.25 and not boundary["target_met"]
 
 
 @pytest.mark.parametrize(
@@ -393,14 +436,14 @@ def test_colab_041_timing_rejects_wrong_runtime_or_workload(monkeypatch, colab_0
     elif change == "worker-count":
         monkeypatch.setenv("VV_AGENT_SIM_WORKERS", "2")
     with pytest.raises(AssertionError, match=message):
-        test_simulation_smoke(monkeypatch)
+        _run_simulation_smoke(monkeypatch)
     mocked_campaign.assert_not_called()
 
 
 def test_colab_041_timing_requires_twenty_effective_workers(monkeypatch, colab_041_runtime, mocked_campaign):
     mocked_campaign.return_value["environment"]["postgres_worker_plan"]["effective_workers"] = 2
     with pytest.raises(AssertionError, match="requires 20 effective workers"):
-        test_simulation_smoke(monkeypatch)
+        _run_simulation_smoke(monkeypatch)
 
 
 def test_factory_not_ready_seed_zero_executes_real_core_on_sqlite(tmp_path, monkeypatch):

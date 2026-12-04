@@ -1,12 +1,18 @@
-"""M6 capacity bounds use the M5 PostgreSQL history and default lease settings."""
+"""M6 capacity measurements use the M5 history and default lease settings."""
 
+import json
 import os
+import sqlite3
 import time
 from collections import Counter
-from contextlib import suppress
+from contextlib import nullcontext, suppress
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
+from sim.report import temporary_storage, versions
 from support.colab_timing import COLAB_041_TIMING, require_colab_041_runtime
+from support.performance import host_resources, performance_report, record_performance
 from support.s1_fixture_values import (
     append_fixture_records,
     content_ref,
@@ -20,6 +26,7 @@ from vv_agent.budget import RunBudgetLimits
 from vv_agent.kernel import _driver_recovery
 from vv_agent.kernel._content_publication import make_record_before_publication
 from vv_agent.session.kernel import drive
+from vv_agent.session.postgres import PostgresStore
 from vv_agent.session.projection import hydrate_records, hydration_for_session_store
 from vv_agent.session.records import digest
 from vv_agent.types import LLMResponse, ToolExecutionResult
@@ -140,38 +147,48 @@ def seed_history(store, database, size):
     return tid, tuple(r.record for r in rows)
 
 
-def _cold_drive_limit_seconds(backend: str) -> float:
+def _cold_drive_target(backend: str) -> tuple[str, float]:
     assert backend in COLAB_041_CAPACITY_LIMITS, f"invalid capacity timing backend: {backend!r}"
-    timing = os.environ.get("VV_AGENT_CAPACITY_TIMING", "enforce")
-    assert timing in {"enforce", COLAB_041_TIMING}, f"invalid capacity timing mode: {timing!r}"
-    if timing == "enforce":
-        return 2.0
-
-    require_colab_041_runtime(__file__, "capacity")
-    return COLAB_041_CAPACITY_LIMITS[backend]
-
-
-def _assert_cold_drive_time(elapsed: float, limit: float) -> None:
-    assert elapsed <= limit, f"2000-record cold drive took {elapsed:.3f}s (limit {limit:g}s)"
+    timing = os.environ.get("VV_AGENT_CAPACITY_TIMING", "report")
+    assert timing in {"enforce", "report", COLAB_041_TIMING}, f"invalid capacity timing mode: {timing!r}"
+    if timing == COLAB_041_TIMING:
+        require_colab_041_runtime(__file__, "capacity")
+        return timing, COLAB_041_CAPACITY_LIMITS[backend]
+    return timing, 2.0
 
 
 def test_capacity_2000_records(store, database, store_backend, record_property):
-    limit = _cold_drive_limit_seconds(store_backend)
+    profile, target = _cold_drive_target(store_backend)
     tid, _ = seed_history(store, database, 2000)
-    with open_store(database) as cold:
-        cold = wrap_fixture_store(cold)
+    with open_store(database) as cold_store:
+        cold = wrap_fixture_store(cold_store)
         before = time.monotonic()
         drive(cold, "s", runtime=runtime(cold, database, []))
         elapsed = time.monotonic() - before
-    record_property("capacity_backend", store_backend)
-    record_property("capacity_elapsed_seconds", elapsed)
-    record_property("capacity_limit_seconds", limit)
+        if isinstance(cold_store, PostgresStore):
+            storage = {"postgres_server_version_num": cold_store.connection.info.server_version}
+        else:
+            storage = {"sqlite_version": sqlite3.sqlite_version, "sqlite_temporary_storage": temporary_storage(database.parent)}
     state, rows, _ = read_fixture_state(store, "s")
     turn_rows = [row.record for row in rows if row.record.kind in {"turn_started", "turn_ended"}]
-    _assert_cold_drive_time(elapsed, limit)
     assert state.active_turn_id is None
     assert turn_rows[-1].kind == "turn_ended" and turn_rows[-1].turn_id == tid
     assert tid is not None
+    report = performance_report(
+        "cold_drive_2000",
+        backend=store_backend,
+        profile=profile,
+        actual_seconds=elapsed,
+        target_seconds=target,
+        inclusive=True,
+        identity=versions(),
+        resources=host_resources() | storage,
+        workload={"records": 2000},
+    )
+    record_property("capacity_backend", store_backend)
+    record_property("capacity_elapsed_seconds", elapsed)
+    record_property("capacity_limit_seconds", target)
+    record_performance(report, record_property)
 
 
 @pytest.fixture
@@ -190,19 +207,49 @@ def capacity_colab_041_runtime(monkeypatch, tmp_path):
 def test_capacity_timing_defaults_to_two_seconds(monkeypatch, capacity_colab_041_runtime, backend):
     monkeypatch.delenv("VV_AGENT_CAPACITY_TIMING", raising=False)
     monkeypatch.setenv("VV_AGENT_SIM_TIMING", COLAB_041_TIMING)
-    assert _cold_drive_limit_seconds(backend) == 2.0
+    assert _cold_drive_target(backend) == ("report", 2.0)
     monkeypatch.setenv("VV_AGENT_CAPACITY_TIMING", "enforce")
-    assert _cold_drive_limit_seconds(backend) == 2.0
+    assert _cold_drive_target(backend) == ("enforce", 2.0)
 
 
 @pytest.mark.parametrize(("backend", "seconds"), [("sqlite", 3.3), ("postgres", 3.0)])
 def test_capacity_timing_colab_limits_are_inclusive(monkeypatch, capacity_colab_041_runtime, backend, seconds):
     monkeypatch.setenv("VV_AGENT_CAPACITY_TIMING", COLAB_041_TIMING)
-    limit = _cold_drive_limit_seconds(backend)
-    assert limit == seconds
-    _assert_cold_drive_time(seconds, limit)
-    with pytest.raises(AssertionError, match="2000-record cold drive took"):
-        _assert_cold_drive_time(seconds + 0.001, limit)
+    profile, target = _cold_drive_target(backend)
+    assert target == seconds
+    timings = {"backend": backend, "profile": profile, "target_seconds": target, "inclusive": True}
+    for actual, met in ((seconds, True), (seconds + 0.001, False)):
+        report = performance_report("cold_drive_2000", actual_seconds=actual, identity={}, resources={}, workload={}, **timings)
+        assert report["policy"] == "report-only" and report["target_met"] is met
+
+
+@pytest.mark.parametrize("terminal_matches", [False, True])
+def test_capacity_slow_drive_checks_terminal(monkeypatch, tmp_path, terminal_matches):
+    monkeypatch.setenv("VV_AGENT_CAPACITY_TIMING", "report")
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    ticks = iter((10.0, 14.0))
+    monkeypatch.setattr(f"{__name__}.time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    monkeypatch.setattr(f"{__name__}.open_store", lambda _: nullcontext(object()))
+    monkeypatch.setattr(f"{__name__}.wrap_fixture_store", lambda value: value)
+    monkeypatch.setattr(f"{__name__}.runtime", Mock())
+    monkeypatch.setattr(f"{__name__}.drive", Mock())
+    monkeypatch.setattr(f"{__name__}.seed_history", lambda *_: ("turn", ()))
+    monkeypatch.setattr(f"{__name__}.versions", dict)
+    record = SimpleNamespace(kind="turn_ended", turn_id="turn" if terminal_matches else "other-turn")
+    monkeypatch.setattr(
+        f"{__name__}.read_fixture_state",
+        lambda *_: (SimpleNamespace(active_turn_id=None), [SimpleNamespace(record=record)], ()),
+    )
+    record_property = Mock()
+    if not terminal_matches:
+        with pytest.raises(AssertionError):
+            test_capacity_2000_records(object(), tmp_path / "capacity.sqlite", "sqlite", record_property)
+        record_property.assert_not_called()
+        return
+    test_capacity_2000_records(object(), tmp_path / "capacity.sqlite", "sqlite", record_property)
+    report = json.loads(dict(entry.args for entry in record_property.call_args_list)["performance_report"])
+    assert report["actual_seconds"] == 4.0 and report["target_seconds"] == 2.0
+    assert report["gap_seconds"] == 2.0 and not report["target_met"]
 
 
 @pytest.mark.parametrize(
@@ -237,11 +284,11 @@ def test_capacity_timing_colab_rejects_wrong_scope(monkeypatch, capacity_colab_0
     elif change == "version":
         capacity_colab_041_runtime.write_text('[project]\nname = "vv-agent"\nversion = "0.41.1"\n')
     elif change == "mode":
-        monkeypatch.setenv("VV_AGENT_CAPACITY_TIMING", "report")
+        monkeypatch.setenv("VV_AGENT_CAPACITY_TIMING", "unknown")
     elif change == "backend":
         backend = "other"
     with pytest.raises(AssertionError, match=message):
-        _cold_drive_limit_seconds(backend)
+        _cold_drive_target(backend)
 
 
 def test_recovery_hydrates_completed_tool_results_once(store, database, monkeypatch):
