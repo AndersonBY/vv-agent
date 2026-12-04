@@ -4013,6 +4013,13 @@ class SessionDriver:
             )
         if authorize_target is not None:
             authorize_target(target, item.target_turn_id)
+        if previous:
+            stored = self.store.read_input(target, input_id)
+            if stored is None or stored.item.kind != "approval_answer":
+                raise Conflict("retained approval answer is missing its original inbox input")
+            # The writer verifies this scope against the original input owner and slot.
+            scope = ContentRef.from_dict(stored.item.payload["scope"])
+            item = replace(item, payload=item.payload | {"scope": scope})
         return self.push(target, item, actor=actor, actor_subject_id="approval")
 
     def _retained_reply(self, sid: str, input_id: str):

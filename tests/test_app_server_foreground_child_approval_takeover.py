@@ -296,6 +296,7 @@ def test_cold_child_approval_answer_recovers_parent_without_subscribing(tmp_path
         assert not b.run_adapter._turn_connections
         receipt = store.read_input(child_sid, answer_id)
         assert receipt is not None and receipt.item.target_turn_id == child_turn and receipt.consumed_seq is not None
+        assert (receipt.input_seq, receipt.item) == (pending_answer.input_seq, pending_answer.item)
         assert store.read_input(sid, answer_id) is None
         assert request(b, 6, "approval/resolve", params)["result"] == {}
         assert request(b, 7, "approval/resolve", params | {"decision": "deny"})["error"]["code"] == -32024
