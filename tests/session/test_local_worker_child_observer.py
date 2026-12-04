@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import Future
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -14,6 +15,7 @@ from vv_agent.kernel._sql import SessionNotLive
 from vv_agent.kernel._state import Attempt, ExecutionState, Operation
 from vv_agent.session.store import Conflict, ReadPage, SessionStore
 from vv_agent.session.surfaces import SessionDriver
+from vv_agent.session.timing import SystemClock
 
 from .helpers import record
 
@@ -85,6 +87,22 @@ def _state(*child_sessions: str) -> ExecutionState:
         plan = record("op_planned", oid=operation_id)
         operations[operation_id] = Operation("t", "model", {1: Attempt(plan, child_handle=_child_handle(child_session))})
     return ExecutionState(operations=operations)
+
+
+def test_observer_only_join_accepts_wake_left_after_unsubscribe(monkeypatch) -> None:
+    driver = SessionDriver()
+    try:
+        driver.create("root", "/fixture")
+        state = _state("child")
+        monkeypatch.setattr(driver.store, "read_state", lambda _sid: (state, (), 0))
+        worker = driver._worker
+        worker.support = replace(worker.support, drive=None, project=None, projection_consumers=())
+        # Freeze the pending wake until join captures it after the subscription is gone.
+        monkeypatch.setattr(worker, "post_observation", lambda _observe: None)
+        worker.wake("root")
+        driver._join_client(consumer="app_server", observed_sessions=tuple, observe=lambda _store: None, clock=SystemClock())
+    finally:
+        driver.close()
 
 
 def test_observer_wakes_known_child_only_for_new_head_or_first_discovery(monkeypatch) -> None:

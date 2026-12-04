@@ -1625,7 +1625,9 @@ class SessionDriver:
                 sid = pending_sessions.pop(0)
                 pending_ids.remove(sid)
                 self._join_session(sid, clock)
-                for child_sid in self._discover_child_runtimes(self.store, sid, allow_unbound=sid in observation_only):
+                # An observer-only worker can retain a wake after the last unsubscribe.
+                allow_unbound = sid in observation_only or not self._can_drive_client_sessions
+                for child_sid in self._discover_child_runtimes(self.store, sid, allow_unbound=allow_unbound):
                     observation_only.discard(child_sid)
                     enqueue(child_sid)
 
