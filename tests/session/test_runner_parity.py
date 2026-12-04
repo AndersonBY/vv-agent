@@ -1,6 +1,5 @@
 """Same scripted scenarios on the public Runner and the internal SQLite kernel."""
 
-from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -74,7 +73,7 @@ def observe(agent, steps, config, *, kernel, provider_settings=None):
             config,
             RESOLVED,
             provider.llm,
-            lambda: nullcontext(store),
+            store.heartbeat_store_factory(),
             content_reader=fixture_content_reader(store, "parity"),
         )
         drive(store, "parity", runtime=rt)
@@ -380,7 +379,7 @@ def test_endpoint_attempts_do_not_stack(tmp_path, monkeypatch):
             RunConfig(workspace=tmp_path),
             RESOLVED,
             llm,
-            lambda: nullcontext(store),
+            store.heartbeat_store_factory(),
             content_reader=fixture_content_reader(store, "s"),
         )
         drive(store, "s", runtime=runtime)
@@ -429,7 +428,7 @@ def test_shared_state_survives_runtime_reconstruction(tmp_path):
                     LLMResponse("", [ToolCall("a", "increment", {}), ToolCall("b", "increment", {})]),
                 ]
             ),
-            lambda: nullcontext(store),
+            store.heartbeat_store_factory(),
             hook=stop,
             content_reader=fixture_content_reader(store, "s"),
         )
@@ -441,7 +440,7 @@ def test_shared_state_survives_runtime_reconstruction(tmp_path):
             config,
             RESOLVED,
             ScriptedLLM([LLMResponse("done")]),
-            lambda: nullcontext(store),
+            store.heartbeat_store_factory(),
             content_reader=fixture_content_reader(store, "s"),
         )
         drive(store, "s", runtime=second)
@@ -480,7 +479,7 @@ def test_result_projection_parity(tmp_path):
             config,
             RESOLVED,
             ScriptedLLM(deepcopy(steps)),
-            lambda: nullcontext(store),
+            store.heartbeat_store_factory(),
             content_reader=fixture_content_reader(store, "s"),
         )
         drive(store, "s", runtime=runtime)
@@ -792,7 +791,7 @@ def test_user_vv_session_metadata_is_rejected(location, tmp_path):
     with SQLiteStore.standalone(str(tmp_path / "metadata.sqlite")) as store:
         agent = Agent("test", "Be precise.", metadata={"vv_session": {}} if location == "agent" else {})
         config = RunConfig(metadata={"vv_session": {}} if location == "config" else {})
-        rt = Runtime(agent, config, RESOLVED, ScriptedLLM([]), lambda: nullcontext(store))
+        rt = Runtime(agent, config, RESOLVED, ScriptedLLM([]), store.heartbeat_store_factory())
         with pytest.raises(ValueError, match="vv_session is reserved"):
             rt.compile("go", "turn")
 
