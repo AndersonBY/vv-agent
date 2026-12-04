@@ -13,6 +13,7 @@ import vv_agent.session.surfaces as surface_module
 from vv_agent import RunConfig
 from vv_agent.kernel._sql import SessionNotLive
 from vv_agent.kernel._state import Attempt, ExecutionState, Operation
+from vv_agent.session.bindings import MissingHostBinding
 from vv_agent.session.store import Conflict, ReadPage, SessionStore
 from vv_agent.session.surfaces import SessionDriver
 from vv_agent.session.timing import SystemClock
@@ -89,18 +90,38 @@ def _state(*child_sessions: str) -> ExecutionState:
     return ExecutionState(operations=operations)
 
 
-def test_observer_only_join_accepts_wake_left_after_unsubscribe(monkeypatch) -> None:
+@pytest.mark.parametrize("can_drive", [False, True], ids=["observer-only", "drive-capable"])
+def test_join_accepts_unbound_wake_left_after_unsubscribe(monkeypatch, can_drive) -> None:
     driver = SessionDriver()
     try:
         driver.create("root", "/fixture")
         state = _state("child")
         monkeypatch.setattr(driver.store, "read_state", lambda _sid: (state, (), 0))
         worker = driver._worker
-        worker.support = replace(worker.support, drive=None, project=None, projection_consumers=())
+        if not can_drive:
+            worker.support = replace(worker.support, drive=None, project=None, projection_consumers=())
+        assert driver._can_drive_client_sessions is can_drive
         # Freeze the pending wake until join captures it after the subscription is gone.
         monkeypatch.setattr(worker, "post_observation", lambda _observe: None)
         worker.wake("root")
         driver._join_client(consumer="app_server", observed_sessions=tuple, observe=lambda _store: None, clock=SystemClock())
+    finally:
+        driver.close()
+
+
+def test_join_propagates_lost_binding_for_local_wake(monkeypatch) -> None:
+    driver = SessionDriver()
+    try:
+        driver.create("root", "/fixture")
+        driver._runtimes["root"] = _registration()
+        state = _state("child")
+        monkeypatch.setattr(driver.store, "read_state", lambda _sid: (state, (), 0))
+        monkeypatch.setattr(driver, "_join_session", lambda sid, _clock: driver._runtimes.pop(sid))
+        worker = driver._worker
+        monkeypatch.setattr(worker, "post_observation", lambda _observe: None)
+        worker.wake("root")
+        with pytest.raises(MissingHostBinding, match="'root' has no trusted root runtime configuration"):
+            driver._join_client(consumer="app_server", observed_sessions=tuple, observe=lambda _store: None, clock=SystemClock())
     finally:
         driver.close()
 

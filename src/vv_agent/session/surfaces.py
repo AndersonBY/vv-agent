@@ -1599,11 +1599,11 @@ class SessionDriver:
         # Apply that declaration before probing runnable work on this thread.
         worker._configure_store(self.store)
         handles = tuple(handle for handle in self.handles if handle.consumer == consumer)
-        observed = tuple(observed_sessions())
-        observation_only = set(observed).difference(handle.session_id for handle in handles)
+        # Observation can leave a wake after unsubscribe. A wake alone does not bind execution.
+        local_sessions = set(self._runtimes).union(handle.session_id for handle in handles)
         session_ids = dict.fromkeys(
             (
-                *observed,
+                *observed_sessions(),
                 *wake_sessions,
                 *worker.active_wake_sessions,
                 *(handle.session_id for handle in handles),
@@ -1625,10 +1625,8 @@ class SessionDriver:
                 sid = pending_sessions.pop(0)
                 pending_ids.remove(sid)
                 self._join_session(sid, clock)
-                # An observer-only worker can retain a wake after the last unsubscribe.
-                allow_unbound = sid in observation_only or not self._can_drive_client_sessions
-                for child_sid in self._discover_child_runtimes(self.store, sid, allow_unbound=allow_unbound):
-                    observation_only.discard(child_sid)
+                for child_sid in self._discover_child_runtimes(self.store, sid, allow_unbound=sid not in local_sessions):
+                    local_sessions.add(child_sid)
                     enqueue(child_sid)
 
             # A child-delivery projection can wake a parent after its child drive
