@@ -4,6 +4,7 @@ import inspect
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from queue import SimpleQueue
@@ -11,25 +12,28 @@ from threading import Barrier, Event, Thread
 
 import pytest
 from support.app_server_replay import AppServerReplay, app_server_replay
-from support.s1_fixture_values import wrap_fixture_store
+from support.s1_fixture_values import append_fixture_records, push_fixture_inputs, wrap_fixture_store
 
 from vv_agent import Agent, RunConfig, ScriptedModelProvider, function_tool
 from vv_agent.app_server import AppServer, ChannelTransport, DefaultAppServerHost
+from vv_agent.app_server.host import AgentResolutionRequest
 from vv_agent.kernel._content import KeyUnavailable
 from vv_agent.kernel._hydration import HydrationError
 from vv_agent.kernel._requirements import SessionRequirements
-from vv_agent.kernel._sql import LedgerIntegrityError, UnsupportedFeatureLevel
+from vv_agent.kernel._sql import LedgerIntegrityError, SQLStore, UnsupportedFeatureLevel
+from vv_agent.llm.base import LlmRequest
 from vv_agent.memory.token_utils import count_messages_tokens
 from vv_agent.model import ModelError, ModelRef
 from vv_agent.session.content_store import LocalKeyProvider
 from vv_agent.session.projection import hydration_for_session_store, project_records
-from vv_agent.session.records import InboxItem
+from vv_agent.session.records import InboxItem, make_record
 from vv_agent.session.replay import InvalidCursor, list_events
 from vv_agent.session.runtime import static_model_selection_requirements
 from vv_agent.session.sqlite import SQLiteStore
-from vv_agent.session.store import Conflict
+from vv_agent.session.store import Conflict, StoredInput
 from vv_agent.session.timing import SystemClock
-from vv_agent.types import LLMResponse, ToolCall
+from vv_agent.session.worker import LocalWorker
+from vv_agent.types import LLMResponse, Message, ToolCall
 
 
 def eventually(predicate, timeout=10):
@@ -266,10 +270,11 @@ def test_two_processors_concurrent_create_submit_lost_ack_and_reconnect(tmp_path
 
 
 def test_steer_and_followup_receipts_survive_turn_completion(tmp_path):
+    count_messages_tokens([{"role": "user", "content": "tokenizer warmup"}], model="m")
     entered, release = Event(), Event()
     calls = []
 
-    def model(r):
+    def model(r: LlmRequest) -> LLMResponse:
         calls.append(r.model)
         if len(calls) == 1:
             entered.set()
@@ -951,6 +956,223 @@ def test_warm_peer_restores_second_turn_binding_after_cross_node_approval(tmp_pa
         assert store.read_input(sid, answer_id).consumed_seq is not None
         assert effects == ["once"]
         replay.record("A recovered the retained second turn and consumed the approval once without subscribing")
+
+
+def test_seeded_warm_peer_rebinds_second_turn_before_claim(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    count_messages_tokens([{"role": "user", "content": "tokenizer warmup"}], model="m")
+    effects = []
+
+    @function_tool(needs_approval=True)
+    def protected() -> str:
+        effects.append("once")
+        return "allowed"
+
+    first_agent = Agent("first", "Answer the first request.", tools=[protected])
+    second_agent = Agent("second", "Call protected for the second request.", tools=[protected])
+
+    class Host(DefaultAppServerHost):
+        def resolve_agent(self, request: AgentResolutionRequest) -> Agent:
+            return second_agent if (request.metadata or {}).get("phase") == "second" else first_agent
+
+    first_provider = ScriptedModelProvider.new("test", "m", [LLMResponse("first done"), LLMResponse("second done")])
+    second_provider = ScriptedModelProvider.new("test", "m", [LLMResponse("", [ToolCall("protected-call", "protected", {})])])
+    sid, path = "thread", tmp_path / "two-turns"
+    with app_server_replay("warm_peer_same_capability_claim") as replay, ExitStack() as stack:
+        entry = replay.choose("second-turn/claim-source", ["periodic-scan", "subscribe-before-recover"])
+        a = node(stack, path, "A", first_provider, host=Host(run_config=RunConfig(model_provider=first_provider)))
+        assert "result" in request(a, 1, "thread/start", {"inputId": sid})
+        first = request(a, 2, "turn/start", submission(sid, "first"))["result"]["turnId"]
+        a.run_adapter.join()
+        assert a.store.read_thread(sid).turns[0].result["finalOutput"] == "first done"
+        assert a.kernel._registered_client_turn(sid, first) is not None
+        assert "result" in request(a, 3, "thread/unsubscribe", {"threadId": sid})
+        worker: LocalWorker = a.kernel._worker
+        drive = worker.support.drive
+        assert drive is not None
+        claims_enabled = Event()
+        if entry == "periodic-scan":
+            worker.support = replace(worker.support, drive=None)
+        else:
+            drive_roots = worker.support._local_drive_roots
+            assert drive_roots is not None
+            worker.support = replace(worker.support, _local_drive_roots=lambda: drive_roots() if claims_enabled.is_set() else ())
+        worker.wait_idle(5)
+        replay.record("A retained the completed turn binding and paused claims")
+
+        host = Host(run_config=RunConfig(model_provider=second_provider, approval_timeout_seconds=180))
+        b = node(stack, path, "B", second_provider, host=host)
+        assert "result" in request(b, 4, "thread/resume", {"threadId": sid})
+        params = submission(sid, "second", expected=first) | {"metadata": {"phase": "second"}}
+        second = request(b, 5, "turn/start", params)["result"]["turnId"]
+        notice = until_method(b, "approval/request", timeout=20)["params"]
+        assert (notice["threadId"], notice["turnId"]) == (sid, second)
+
+        store = a.kernel.store
+        eventually(lambda: store.lease_status(sid)[2] == 0)
+        state, _, _ = store.read_state(sid)
+        first_requirements = state.turns[first].start._payload["requirements"]
+        second_requirements = state.turns[second].start._payload["requirements"]
+        assert first_requirements == second_requirements
+        assert set(second_requirements["capabilities"]) <= set(worker.support.capabilities)
+        peer_worker: LocalWorker = b.kernel._worker
+        peer_worker.stop()
+        assert peer_worker.join(5)
+        answer = {"threadId": sid, "turnId": second, "requestId": notice["requestId"], "decision": "allow"}
+        assert request(b, 6, "approval/resolve", answer)["result"] == {}
+        answer_id = f"approval/{notice['requestId']}/answer"
+        stored = store.read_input(sid, answer_id)
+        assert stored is not None and stored.consumed_seq is None
+        replay.record("B parked and left a durable answer for an equally capable peer")
+
+        def completed() -> bool:
+            return store.read_state(sid)[0].turns[second].ended
+
+        if entry == "periodic-scan":
+            worker.support = replace(worker.support, drive=drive)
+            eventually(completed, timeout=20)
+            assert not a.state_manager.subscribers(sid)
+        else:
+            restore_support = a.run_adapter._restore_worker_support
+            recovery_deferred = Event()
+
+            def enable_scan(*args, **kwargs) -> None:
+                restore_support(*args, **kwargs)
+                claims_enabled.set()
+
+            def defer_recovery(*args, **kwargs) -> None:
+                recovery_deferred.set()
+
+            monkeypatch.setattr(a.run_adapter, "_restore_worker_support", enable_scan)
+            monkeypatch.setattr(a.run_adapter, "recover", defer_recovery)
+            assert "result" in request(a, 7, "thread/resume", {"threadId": sid})
+            assert claims_enabled.is_set() and recovery_deferred.is_set()
+            eventually(completed, timeout=20)
+
+        first_result, second_result = a.store.read_thread(sid).turns
+        assert second_result.status == "completed", second_result.result
+        assert (first_result.result["finalOutput"], second_result.result["finalOutput"]) == ("first done", "second done")
+        binding = a.kernel._registered_client_turn(sid, second)
+        assert binding is not None and binding[0] is second_agent
+        assert store.read_input(sid, answer_id).consumed_seq is not None
+        assert effects == ["once"]
+        replay.record("A completed the second turn with the matching host binding")
+
+
+@pytest.mark.parametrize("held_steer", [False, True], ids=["follow-up-pages", "held-steer-page"])
+def test_queued_app_server_turn_binding_handoff_waits_for_actual_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, held_steer: bool
+) -> None:
+    count_messages_tokens([{"role": "user", "content": "tokenizer warmup"}], model="m")
+    entered, release = Event(), Event()
+    first_agent = Agent("first", "Answer the first request.")
+    second_agent = Agent("second", "Answer the urgent request.")
+
+    class Host(DefaultAppServerHost):
+        def resolve_agent(self, request: AgentResolutionRequest) -> Agent:
+            return second_agent if (request.metadata or {}).get("phase") == "urgent" else first_agent
+
+    def complete_second(_request: LlmRequest) -> LLMResponse:
+        entered.set()
+        assert release.wait(90)
+        return LLMResponse("urgent done")
+
+    provider = ScriptedModelProvider.from_steps("test", "m", [LLMResponse("first done"), complete_second])
+    sid, root = "thread", tmp_path / "paged"
+    with ExitStack() as stack:
+        a = node(stack, root, "A", provider, host=Host(run_config=RunConfig(model_provider=provider)))
+        assert "result" in request(a, 1, "thread/start", {"inputId": sid})
+        first = request(a, 2, "turn/start", submission(sid, "first"))["result"]["turnId"]
+        a.run_adapter.join()
+        assert a.store.read_thread(sid).turns[0].result["finalOutput"] == "first done"
+        assert a.kernel._registered_client_turn(sid, first) is not None
+        assert "result" in request(a, 3, "thread/unsubscribe", {"threadId": sid})
+        worker: LocalWorker = a.kernel._worker
+        drive = worker.support.drive
+        assert drive is not None
+        worker.support = replace(worker.support, drive=None)
+        worker.wait_idle(5)
+        store = a.kernel.store
+        page_size = 4
+        saw_full_drive_page = Event()
+        peek_inbox = SQLStore.peek_inbox
+        assert inspect.signature(peek_inbox).parameters["limit"].default == 256
+
+        def peek_drive_page(
+            sql: SQLStore,
+            session_id: str,
+            *,
+            through_input_seq: int | None = None,
+            limit: int = 256,
+            ready_only: bool = True,
+        ) -> tuple[StoredInput, ...]:
+            bounded = session_id == sid and through_input_seq is not None and limit == 256
+            rows = peek_inbox(
+                sql, session_id, through_input_seq=through_input_seq, limit=page_size if bounded else limit, ready_only=ready_only
+            )
+            if bounded and len(rows) == page_size:
+                saw_full_drive_page.set()
+            return rows
+
+        monkeypatch.setattr(SQLStore, "peek_inbox", peek_drive_page)
+        content = {
+            "text": "urgent",
+            "messages": [Message("user", "urgent").to_dict()],
+            "app_server": {"metadata": {"phase": "urgent"}},
+        }
+        kind = "steer" if held_steer else "follow_up"
+        page = tuple(InboxItem(f"page-{index}", kind, {"content": "later"}) for index in range(page_size))
+        if held_steer:
+            chosen = InboxItem("queued", "follow_up", {"content": content})
+            push_fixture_inputs(store, sid, (chosen,))
+            queued = store.read_input(sid, chosen.input_id).item
+            append_fixture_records(
+                store,
+                sid,
+                (
+                    make_record(
+                        "input_applied",
+                        session_id=sid,
+                        payload={
+                            "input": queued.to_dict(),
+                            "input_digest": queued.digest,
+                            "input_proof": queued.admission_proof,
+                            "disposition": "queued",
+                            "reason": None,
+                            "target_operation_id": None,
+                            "target_wait_id": None,
+                            "position": "pending",
+                        },
+                    ),
+                ),
+                commit_id="apply-first-follow-up",
+                consume_input_ids=(chosen.input_id,),
+            )
+            last = InboxItem("next-page-user", "user", {"content": "the following page"})
+        else:
+            last = chosen = InboxItem("urgent", "user", {"content": content})
+        push_fixture_inputs(store, sid, (*page, last))
+        assert store.peek_inbox(sid, limit=page_size)[-1].item.input_id == page[-1].input_id
+        assert store.peek_inbox(sid, limit=page_size + 1)[-1].item.input_id == last.input_id
+        worker.support = replace(worker.support, drive=drive)
+        try:
+            assert entered.wait(90), "the selected turn never reached its model"
+            state, rows, _ = store.read_state(sid)
+            second = f"{sid}/turn/{chosen.input_id}"
+            assert saw_full_drive_page.is_set()
+            assert state.active_turn_id == second
+            binding = a.kernel._registered_client_turn(sid, second)
+            assert binding is not None and binding[0] is second_agent
+            applied = {row.record._payload["input"]["input_id"]: row for row in rows if row.record.kind == "input_applied"}
+            started = next(row for row in rows if row.record == state.turns[second].start)
+            if held_steer:
+                assert last.input_id not in applied or applied[last.input_id].seq > started.seq
+            else:
+                (apply_epoch,) = {applied[item.input_id].writer_epoch for item in (*page, last)}
+                assert started.writer_epoch == apply_epoch + 1
+        finally:
+            worker.stop()
+            release.set()
+            assert worker.join(10)
 
 
 def test_level_two_resume_does_not_elevate_an_incompatible_host(tmp_path):

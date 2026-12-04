@@ -24,6 +24,7 @@ from vv_agent.kernel._content_publication import (
     publish_turn_started,
 )
 from vv_agent.kernel._cycles import project_cycles, turn_result_prefix
+from vv_agent.kernel._drive import _ReleaseDrive
 from vv_agent.kernel._driver_requests import CommitRecords
 from vv_agent.kernel._microcompaction_apply import ArchiveToolMessage, ToolMarkerInput
 from vv_agent.kernel._sql import UnsupportedFeatureLevel
@@ -209,6 +210,9 @@ class _Host:
         if isinstance(request, inputs.CommitInput):
             return driver.commit(request.records, request.input_ids, guarded=True)
         if isinstance(request, inputs.CompileTurn):
+            accept = driver.runtime._accept_app_server_turn
+            if accept is not None and not accept(request.turn_id):
+                raise _ReleaseDrive
             task = driver.runtime.compile(request.content, request.turn_id, seed=request.seed, control=request.control)
             if not request.control:
                 memory.freeze_retained_memory(driver, task)

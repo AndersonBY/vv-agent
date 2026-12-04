@@ -24,7 +24,7 @@ from vv_agent.kernel._postgres import _ObjectPublicationBusy
 from vv_agent.kernel._provider_outcomes import ProviderResultInvalid
 from vv_agent.kernel._requirements import SessionRequirements, normalize_requirements
 from vv_agent.kernel._sql import MAX_WORKER_FEATURE_LEVEL, UnsupportedFeatureLevel
-from vv_agent.kernel._state import child_handles, queued_input_starts_turn
+from vv_agent.kernel._state import child_handles, queued_input_starts_turn, queued_turn_inputs
 from vv_agent.model import ModelError
 from vv_agent.types import AgentStatus, Message
 
@@ -40,7 +40,13 @@ from .projection import (
 from .records import InboxItem, digest
 from .reducer import ExecutionState
 from .result import project_result
-from .runtime import _ChildWaitTarget, static_model_selection_requirements, static_session_requirements, static_worker_supports
+from .runtime import (
+    Runtime,
+    _ChildWaitTarget,
+    static_model_selection_requirements,
+    static_session_requirements,
+    static_worker_supports,
+)
 from .store import Conflict, Lease, SessionStore, StoredRecord
 from .surfaces import PrincipalInput, SessionDriver, _LocalTurnBinding, _persisted_principal, _principal_payload, _read_snapshot
 from .timing import Clock, SystemClock
@@ -600,6 +606,7 @@ class _KernelRunAdapter(RunAdapter):
         self.kernel = kernel
         self.clock = self._store.clock
         self.kernel.model_resolver = self._host.resolve_model
+        self.kernel._app_server_claim_binding = self._resolve_claim_binding
         self._notification_positions: dict[str, _NotificationPosition] = {}
         self._scheduled_host_wakes: set[str] = set()
         self._turn_connections: dict[tuple[str, str], str | None] = {}
@@ -1039,7 +1046,6 @@ class _KernelRunAdapter(RunAdapter):
             if self.kernel._has_armed_client_runtime(sid, turn_id=tid):
                 self._scheduled_host_wakes.discard(sid)
                 return
-            self.kernel._discard_ended_client_runtime(sid, state)
             _, agent, config = self._binding(sid, store=store, snapshot=(state, records))
             config = self._with_app_server_controls(config, thread_id=sid, turn_id=tid)
             config = self._turn_runtime_config(config, thread_id=sid, turn_id=tid)
@@ -1887,6 +1893,28 @@ class _KernelRunAdapter(RunAdapter):
         self._scheduled_host_wakes.clear()
         self._turn_connections.clear()
 
+    def _resolve_claim_binding(
+        self, store: SessionStore, sid: str, registered_turn: str, selected_turn: str | None
+    ) -> Runtime | None:
+        state, records, _ = store.read_state(sid)
+        turn_id = state.active_turn_id or selected_turn
+        if turn_id is None or turn_id == registered_turn:
+            return None
+        content = None
+        if state.active_turn_id is None:
+            queued = next(iter(queued_turn_inputs(state)), None)
+            if queued is None:
+                raise Conflict("selected App Server turn has no applied input")
+            input_id, row = queued
+            item = InboxItem(**row._payload["input"])
+            if (item.target_turn_id or f"{sid}/turn/{input_id}") != turn_id:
+                raise Conflict("selected App Server turn no longer owns admission")
+            content = hydrate_input(item, self._hydration(sid, store)).payload["content"]
+        _, agent, config = self._binding(sid, content, turn_id=state.active_turn_id, store=store, snapshot=(state, records))
+        config = self._with_app_server_controls(config, thread_id=sid, turn_id=turn_id)
+        config = self._turn_runtime_config(config, thread_id=sid, turn_id=turn_id)
+        return self.kernel.runtime(agent, config, session_id=sid, store=store)
+
     def _binding(self, thread_id, content=None, *, turn_id=None, store=None, snapshot=None):
         active = self.kernel.store if store is None else store
         if snapshot is None:
@@ -2200,7 +2228,8 @@ class _KernelRunAdapter(RunAdapter):
             runtime = self.kernel.runtime(agent, runtime_config, session_id=thread_id)
             if content is None and not subscribe:
                 self._restore_worker_support(thread_id, state=state, records=_records, runtime=runtime)
-            self.kernel._register_runtime(thread_id, runtime, armed=True)
+            registered = self.kernel._bind_client_turn_runtime(thread_id, runtime)
+            agent, runtime_config = registered.agent, registered.config
         handle = self.kernel.start(
             thread_id,
             agent,
@@ -2277,7 +2306,6 @@ class _KernelRunAdapter(RunAdapter):
                             if self.kernel._has_armed_client_runtime(thread_id, turn_id=tid):
                                 self.kernel._signal_client_input(thread_id)
                                 return
-                            self.kernel._discard_ended_client_runtime(thread_id, state)
                         self._start(
                             connection_id,
                             thread_id,
@@ -2710,9 +2738,6 @@ class _KernelRunAdapter(RunAdapter):
             ):
                 self.wake(thread_id)
                 return
-            # The coordinator must not claim the newer turn with the ended
-            # turn's registration while worker support is being widened.
-            self.kernel._discard_ended_client_runtime(thread_id, state)
             _, agent, config = self._binding(thread_id, turn_id=turn_id, snapshot=(state, records))
             config = self._with_app_server_controls(config, thread_id=thread_id, turn_id=turn_id)
             runtime_config = self._turn_runtime_config(config, thread_id=thread_id, turn_id=turn_id)

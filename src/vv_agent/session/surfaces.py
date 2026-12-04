@@ -115,6 +115,7 @@ from .reducer import ExecutionState, _fold_factory_for
 from .result import project_result
 from .runtime import (
     Runtime,
+    RuntimeNotReady,
     _ChildWaitTarget,
     _resolve_static_model_config,
     _resolved_model_binding,
@@ -819,6 +820,7 @@ class SessionDriver:
         # starts are arbitrated by the SQL admission lock before this map is
         # replaced with the winning armed registration.
         self._runtimes: dict[str, _RuntimeRegistration] = {}
+        self._app_server_claim_binding: Callable[[SessionStore, str, str, str | None], Runtime | None] | None = None
         self._local_turn_bindings: (
             Callable[[Lease, str, bool, _ChildWaitTarget | None], tuple[Callable[[SessionStore, bool], bool], ...]] | None
         ) = None
@@ -1162,23 +1164,44 @@ class SessionDriver:
             and (turn_id is None or registration.config.metadata.get("turn_id") == turn_id)
         )
 
-    def _discard_ended_client_runtime(self, sid: str, state: ExecutionState) -> None:
-        registration = self._runtimes.get(sid)
-        if registration is not None:
-            turn_id = registration.config.metadata.get("turn_id")
-            turn = state.turns.get(turn_id) if isinstance(turn_id, str) else None
-            if turn is not None and turn.ended and self._runtimes.get(sid) is registration:
-                self._runtimes.pop(sid, None)
+    @staticmethod
+    def _is_armed_client_turn(registration: _RuntimeRegistration | None, turn_id: str) -> bool:
+        return registration is not None and registration.armed and registration.config.metadata.get("turn_id") == turn_id
+
+    def _publish_client_turn_runtime(
+        self,
+        sid: str,
+        registration: _RuntimeRegistration,
+        store: SessionStore,
+        *,
+        previous: _RuntimeRegistration | None = None,
+    ) -> _RuntimeRegistration | None:
+        turn_id = registration.config.metadata["turn_id"]
+        # Only lock the session row. The object content adapter's write path is unused.
+        with _tenant_bound_sql_store(store).atomic() as tx:
+            tx.lock_session(sid)
+            current = self._runtimes.get(sid)
+            if current is not None and self._is_armed_client_turn(current, turn_id):
+                return current
+            if previous is not None and current is not previous:
+                return None
+            self._runtimes[sid] = registration
+        return registration
+
+    def _bind_client_turn_runtime(self, sid: str, runtime: Runtime, *, store: SessionStore | None = None) -> _RuntimeRegistration:
+        active = self.store if store is None else store
+        registration = self._register_runtime(sid, runtime, armed=True, publish=False, store=store)
+        published = self._publish_client_turn_runtime(sid, registration, active)
+        assert published is not None
+        return published
 
     def _owns_client_lease(self, sid: str, epoch: int) -> bool:
         return self._worker._owns_lease(self.tenant_id, sid, epoch)
 
     def _bind_scheduled_client_runtime(self, sid: str, runtime: Runtime, store: SessionStore, *, head: int) -> bool:
-        registration = self._register_runtime(sid, runtime, armed=True, publish=False, store=store)
-        active = self._runtimes.setdefault(sid, registration)
-        if active is registration:
-            self._observer_cursors.setdefault(sid, head)
-            self._worker.wake(sid)
+        active = self._bind_client_turn_runtime(sid, runtime, store=store)
+        self._observer_cursors.setdefault(sid, head)
+        self._worker.wake(sid)
         return active.armed
 
     def _registered_client_turn(self, sid: str, turn_id: str) -> tuple[Agent, RunConfig] | None:
@@ -1209,6 +1232,8 @@ class SessionDriver:
                 if not registration.armed or registration.config.metadata.get("turn_id") != turn_id:
                     raise Conflict("recovery requires the original App Server turn binding")
                 previous = self._runtimes.get(sid)
+                if previous is not None and self._is_armed_client_turn(previous, turn_id):
+                    registration = previous
                 previous_head = self._observer_cursors.get(sid)
                 head = records[-1].seq
                 cursor = self._attach_runtime_cursor(sid, turn_id, "app_server", registration, head)
@@ -1278,6 +1303,29 @@ class SessionDriver:
 
     def _build_runtime_for_claim(self, store: SessionStore, sid: str) -> Runtime:
         registration, child_chain = self._runtime_lineage(store, sid)
+        accept_turn = None
+        resolver = self._app_server_claim_binding
+        if resolver is not None and not child_chain and isinstance(registration.config.metadata.get("turn_id"), str):
+
+            def select(turn_id: str | None) -> _RuntimeRegistration | None:
+                bound = registration.config.metadata["turn_id"]
+                replacement = resolver(store, sid, bound, turn_id)
+                if replacement is None:
+                    return registration
+                prepared = self._register_runtime(sid, replacement, armed=True, publish=False, store=store)
+                return self._publish_client_turn_runtime(sid, prepared, store, previous=registration)
+
+            selected = select(None)
+            if selected is None:
+                raise RuntimeNotReady(max(1, round(self._worker.scan_interval * 1000)))
+            registration = selected
+
+            def accept_turn(turn_id: str) -> bool:
+                if self._is_armed_client_turn(registration, turn_id):
+                    return True
+                select(turn_id)
+                return False
+
         runtime = self._runtime_for_session(
             store,
             registration.agent,
@@ -1286,6 +1334,7 @@ class SessionDriver:
             registration.session_id,
             registration.handler_version,
         )
+        runtime._accept_app_server_turn = accept_turn
         for child_sid in child_chain:
             created = self._created_payload(store, child_sid)
             attributes = created.get("attributes", {})
@@ -3578,7 +3627,7 @@ class SessionDriver:
                 if postgres_objects and start_registration is not None:
                     # Keep the runtime out of the scan while ingress owns the shared object slot.
                     self._observer_cursors.setdefault(sid, records[-1].seq)
-                    self._runtimes[sid] = start_registration
+                    self._publish_client_turn_runtime(sid, start_registration, self.store)
                 return receipt
             except _RetainedObjectSubmission as replay:
                 retained = replay.stored

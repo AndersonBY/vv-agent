@@ -18,6 +18,10 @@ FACTORY_HEARTBEAT_SECONDS = 0.25
 _TYPED_HEARTBEAT_FAILURES = (UnsupportedFeatureLevel, UnsupportedWorkerCapabilities)
 
 
+class _ReleaseDrive(Exception):
+    """The host needs a fresh drive before it can admit the selected turn."""
+
+
 class DriveRuntimeCore(Protocol):
     ttl_ms: int
     poll_ms: int
@@ -265,6 +269,8 @@ def drive_core(
                     break
             except SequenceConflict:
                 continue
+            except _ReleaseDrive:
+                break
         if scope.lost:
             typed_failure = _typed_heartbeat_failure(scope)
             if typed_failure is not None:

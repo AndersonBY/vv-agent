@@ -357,6 +357,7 @@ class Runtime:
     _requirements_bound: SessionRequirements | None = field(default=None, init=False, repr=False)
     _key_unavailable: bool = field(default=False, init=False, repr=False)
     _on_local_turn_bound: _LocalTurnObserver | None = field(default=None, init=False, repr=False, compare=False)
+    _accept_app_server_turn: Callable[[str], bool] | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if (
