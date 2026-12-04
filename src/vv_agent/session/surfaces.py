@@ -136,6 +136,7 @@ _STORE_CLOSERS: WeakKeyDictionary[SessionStore, list[Any]] = WeakKeyDictionary()
 _DEFAULT_SQLITE_PATH = object()
 _ALL_RECORDS_LIMIT = (1 << 31) - 1
 _EVENT_PAGE_SIZE = 256
+_INBOX_PAGE_SIZE = 256
 _PROVIDER_RECOVERY_SUBJECT_ID = "provider-recovery"
 _TRANSIENT_STREAM_EVENTS = (AssistantDeltaEvent, ReasoningDeltaEvent, ModelToolCallStartedEvent, ModelToolCallProgressEvent)
 _RUNTIME_CLAIM_BOUND = object()
@@ -2553,13 +2554,13 @@ class SessionDriver:
 
     @staticmethod
     def _inbox_entries(store: SessionStore, sid: str):
-        """Read the complete ready inbox without treating the first 256 rows as the boundary."""
+        """Read the ready inbox through a fixed cut when the first page fills."""
 
-        entries = store.peek_inbox(sid, limit=256)
-        if len(entries) < 256:
+        entries = store.peek_inbox(sid, limit=_INBOX_PAGE_SIZE)
+        if len(entries) < _INBOX_PAGE_SIZE:
             return entries
         inbox_seq = store.read(sid, limit=1).inbox_seq
-        return store.peek_inbox(sid, limit=max(257, inbox_seq))
+        return store.peek_inbox(sid, through_input_seq=inbox_seq, limit=max(1, inbox_seq))
 
     def _pending_child_work(self, store: SessionStore, state) -> bool:
         seen: set[str] = set()

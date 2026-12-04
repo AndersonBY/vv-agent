@@ -12,8 +12,10 @@ from vv_agent import Agent, RunConfig, ScriptedModelProvider
 from vv_agent.app_server import DefaultAppServerHost
 from vv_agent.interaction import derive_controller_command_id
 from vv_agent.kernel._requirements import normalize_requirements
+from vv_agent.kernel._sql import SQLStore
 from vv_agent.memory.token_utils import count_messages_tokens
 from vv_agent.model import ModelError
+from vv_agent.session import surfaces as session_surfaces
 from vv_agent.session.records import InboxItem
 from vv_agent.session.result import project_result
 from vv_agent.session.store import Conflict
@@ -21,8 +23,17 @@ from vv_agent.session.timing import SystemClock
 from vv_agent.types import LLMResponse, ToolCall
 
 
-@pytest.mark.parametrize("resolves_applied", [True, False], ids=["compatible", "unresolved"])
-def test_cold_peer_restores_parked_root_applied_and_pending_model_routes(tmp_path, monkeypatch, resolves_applied):
+@pytest.mark.parametrize("unavailable_model", [None, "b"], ids=["compatible", "unresolved"])
+def test_cold_peer_restores_parked_root_applied_and_pending_model_routes(tmp_path, monkeypatch, unavailable_model):
+    _recover_parked_root(tmp_path, monkeypatch, unavailable_model, short_page=False)
+
+
+@pytest.mark.parametrize("unavailable_model", [None, "c"], ids=["compatible", "unresolved"])
+def test_cold_peer_restores_ready_model_beyond_first_inbox_page(tmp_path, monkeypatch, unavailable_model):
+    _recover_parked_root(tmp_path, monkeypatch, unavailable_model, short_page=True)
+
+
+def _recover_parked_root(tmp_path, monkeypatch, unavailable_model, *, short_page):
     count_messages_tokens([{"role": "user", "content": "tokenizer warmup"}], model="a")
     sid, path = "thread", tmp_path / "store"
     clock = SystemClock()
@@ -46,12 +57,13 @@ def test_cold_peer_restores_parked_root_applied_and_pending_model_routes(tmp_pat
         def resolve_model(self, request):
             model = request["model"]
             recovery_resolutions.append(model)
-            if model == "b" and not resolves_applied:
-                raise ModelError("model b is unavailable on this host")
+            if model == unavailable_model:
+                raise ModelError(f"model {model} is unavailable on this host")
             return super().resolve_model(request)
 
-    with app_server_replay("cold_parked_root_model_routing") as replay, ExitStack() as stack:
-        mode = replay.choose("parked/pending-selection", ["clear", "switch"])
+    scenario = "cold_parked_root_model_page" if short_page else "cold_parked_root_model_routing"
+    with app_server_replay(scenario) as replay, ExitStack() as stack:
+        mode = replay.choose("parked/pending-selection", ["switch"] if short_page else ["clear", "switch"])
         pending = None if mode == "clear" else {"model": "c", "route": {}}
         first_provider = ScriptedModelProvider.from_callback("test", "a", ask)
         first = node(stack, path, "A", first_provider, agent=agent, clock=clock)
@@ -75,6 +87,11 @@ def test_cold_peer_restores_parked_root_applied_and_pending_model_routes(tmp_pat
         assert form["turnId"] == turn_id
         replay.record("A parked the root on a tool reply after invoking applied model b")
 
+        page_ids = ("clear-1", "clear-2")
+        if short_page:
+            for item_id in page_ids:
+                selection = {"threadId": sid, "inputId": item_id, "selection": None}
+                assert request(first, item_id, "thread/model/select", selection)["result"]["accepted"]
         assert request(first, 4, "thread/model/select", {"threadId": sid, "inputId": "later", "selection": pending})["result"][
             "accepted"
         ]
@@ -128,6 +145,18 @@ def test_cold_peer_restores_parked_root_applied_and_pending_model_routes(tmp_pat
 
         stack.callback(stop_cold)
         assert selected_tag not in cold_worker.support.capabilities
+        if short_page:
+            assert [entry.item.input_id for entry in store.peek_inbox(sid, limit=len(page_ids) + 1)] == [*page_ids, "later"]
+            peek = SQLStore.peek_inbox
+
+            def short_unbounded_peek(sql, session_id, *, through_input_seq=None, limit=256, ready_only=True):
+                if session_id == sid and through_input_seq is None and limit == 256 and ready_only:
+                    limit = len(page_ids)
+                return peek(sql, session_id, through_input_seq=through_input_seq, limit=limit, ready_only=ready_only)
+
+            monkeypatch.setattr(session_surfaces, "_INBOX_PAGE_SIZE", len(page_ids), raising=False)
+            monkeypatch.setattr(SQLStore, "peek_inbox", short_unbounded_peek)
+            replay.record("The next model was behind two ready clear inputs")
         action_id = "reply"
         params = {"threadId": sid, "turnId": turn_id, "actionId": action_id, "action": text_action(form, "Yes")}
         response = request(cold, 5, "turn/action", params)
@@ -142,17 +171,24 @@ def test_cold_peer_restores_parked_root_applied_and_pending_model_routes(tmp_pat
         capabilities = cold_worker.support.capabilities
         assert "b" in recovery_resolutions
         assert delayed_tag not in capabilities
-        if not resolves_applied:
-            assert selected_tag not in capabilities
+        later_tags = set(normalize_requirements(later.item.requirements).capabilities)
+        if unavailable_model is not None:
+            assert unavailable_model in recovery_resolutions
+            denied_tags = {selected_tag} if unavailable_model == "b" else later_tags
+            assert denied_tags.isdisjoint(capabilities)
             assert store.lease_status(sid)[1:] == (old_epoch, 0)
             accepted = store.read_input(sid, reply_id)
             assert accepted is not None and accepted.consumed_seq is None
             assert after == []
-            replay.record("B kept the accepted reply pending when its host could not resolve model b")
+            replay.record(f"B kept the accepted reply pending when its host could not resolve model {unavailable_model}")
             return
 
         assert selected_tag in capabilities, "cold worker omitted the applied model required by the parked turn"
-        assert set(normalize_requirements(later.item.requirements).capabilities) <= set(capabilities)
+        if short_page and not later_tags <= set(capabilities):
+            accepted = store.read_input(sid, reply_id)
+            assert accepted is not None and accepted.consumed_seq is None
+            assert store.lease_status(sid)[1:] == (old_epoch, 0) and after == []
+        assert later_tags <= set(capabilities), "cold worker omitted a ready model beyond its first inbox page"
         eventually(lambda: store.read_state(sid)[0].turns[turn_id].ended, timeout=20)
         finished, rows, _ = store.read_state(sid)
         (terminal,) = (row for row in rows if row.record.kind == "turn_ended")

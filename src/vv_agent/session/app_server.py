@@ -694,7 +694,10 @@ class _KernelRunAdapter(RunAdapter):
         if state is None or records is None:
             state, records, _ = active.read_state(thread_id)
         # A recovery binding comes from the work ready to run on this worker.
-        stored_inputs = active.peek_inbox(thread_id, ready_only=state.active_turn_id is not None or runtime is not None)
+        if state.active_turn_id is not None:
+            stored_inputs = self.kernel._inbox_entries(active, thread_id)
+        else:
+            stored_inputs = active.peek_inbox(thread_id, ready_only=runtime is not None)
         required = self._routing_requirements(thread_id, state, records, stored_inputs=stored_inputs)
         if required.level < 2:
             return
