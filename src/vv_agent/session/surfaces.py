@@ -1599,9 +1599,11 @@ class SessionDriver:
         # Apply that declaration before probing runnable work on this thread.
         worker._configure_store(self.store)
         handles = tuple(handle for handle in self.handles if handle.consumer == consumer)
+        observed = tuple(observed_sessions())
+        observation_only = set(observed).difference(handle.session_id for handle in handles)
         session_ids = dict.fromkeys(
             (
-                *observed_sessions(),
+                *observed,
                 *wake_sessions,
                 *worker.active_wake_sessions,
                 *(handle.session_id for handle in handles),
@@ -1623,7 +1625,8 @@ class SessionDriver:
                 sid = pending_sessions.pop(0)
                 pending_ids.remove(sid)
                 self._join_session(sid, clock)
-                for child_sid in self._discover_child_runtimes(self.store, sid):
+                for child_sid in self._discover_child_runtimes(self.store, sid, allow_unbound=sid in observation_only):
+                    observation_only.discard(child_sid)
                     enqueue(child_sid)
 
             # A child-delivery projection can wake a parent after its child drive
@@ -1768,7 +1771,7 @@ class SessionDriver:
             cursor = next_seq
             self._observer_cursors[sid] = max(self._observer_cursors.get(sid, 0), cursor)
 
-    def _discover_child_runtimes(self, store: SessionStore, sid: str) -> tuple[str, ...]:
+    def _discover_child_runtimes(self, store: SessionStore, sid: str, *, allow_unbound: bool = False) -> tuple[str, ...]:
         concrete = _tenant_bound_sql_store(store)
         transaction_in_progress = isinstance(concrete, SQLStore) and concrete._transaction_in_progress()
         state, _, _ = store.read_state(sid)
@@ -1779,13 +1782,12 @@ class SessionDriver:
                 if attempt.child_handle is None:
                     continue
                 if parent is None:
-                    if self._can_drive_client_sessions:
-                        parent, _ = self._runtime_lineage(store, sid)
-                    else:
-                        # A notification-only subscriber may have no local execution binding.
+                    if allow_unbound:
                         parent = self._registration_for_cursor(sid, store=store)
                         if parent is None:
                             return ()
+                    else:
+                        parent, _ = self._runtime_lineage(store, sid)
                 for child in child_handles(attempt.child_handle):
                     child_sid = child["session_id"]
                     try:

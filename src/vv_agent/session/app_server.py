@@ -949,7 +949,7 @@ class _KernelRunAdapter(RunAdapter):
         for sid in self._scheduled_host_wakes.copy():
             self._recover_scheduled_host_wake(store, sid)
         for parent_id in tuple(self._notification_positions):
-            for child_id in self.kernel._discover_child_runtimes(store, parent_id):
+            for child_id in self.kernel._discover_child_runtimes(store, parent_id, allow_unbound=True):
                 self._ensure_child_observation(child_id, store, parent_id=parent_id)
         self._observe(store)
         active_threads = {

@@ -396,6 +396,56 @@ def test_observer_lifecycle_order_matches_committed_turn_records_once(tmp_path):
         assert _lifecycle(messages) == durable
 
 
+def test_remote_completed_child_thread_does_not_block_other_subscription(tmp_path):
+    child = Agent("child", "Answer the delegated task.")
+    parent = Agent("parent", "Delegate when asked.", tools=[child.as_tool(name="child")])
+    provider = ScriptedModelProvider.new(
+        "test",
+        "m",
+        [
+            LLMResponse("", [ToolCall("child-call", "child", {"task_description": "go"})]),
+            LLMResponse("child done"),
+            LLMResponse("parent done"),
+            LLMResponse("one more"),
+        ],
+    )
+    remote, local = "remote", "local"
+    with ExitStack() as stack:
+        path = tmp_path / "store"
+        a = node(stack, path, "A", provider, agent=parent)
+        assert "result" in request(a, 1, "thread/start", {"inputId": remote})
+        first_turn = request(a, 2, "turn/start", submission(remote))["result"]["turnId"]
+        a.run_adapter.join()
+        state, _, _ = a.kernel.store.read_state(remote)
+        assert state.turns[first_turn].ended and state.active_turn_id is None
+        assert any(attempt.child_handle for op in state.operations.values() for attempt in op.attempts.values())
+
+        b = node(stack, path, "B", ScriptedModelProvider.new("test", "m", [LLMResponse("local done")]), agent=parent)
+        assert b.kernel._can_drive_client_sessions
+        assert "result" in request(b, 3, "thread/resume", {"threadId": remote, "subscribe": True})
+        assert b.state_manager.is_subscribed(remote, "B") and remote not in b.kernel._runtimes
+        assert "result" in request(b, 4, "thread/start", {"inputId": local})
+        assert b.state_manager.is_subscribed(local, "B")
+
+        remote_turn = request(a, 5, "turn/start", submission(remote, identity="next", expected=first_turn))["result"]["turnId"]
+        accepted, messages = _request_with_messages(b, b.transport, 6, "turn/start", submission(local))
+        local_turn = accepted["result"]["turnId"]
+        for sid, tid in ((local, local_turn), (remote, remote_turn)):
+            _until(
+                b.transport,
+                lambda message, sid=sid, tid=tid: (
+                    message.get("method") == "turn/completed"
+                    and message["params"]["threadId"] == sid
+                    and message["params"]["turnId"] == tid
+                ),
+                timeout=10,
+                messages=messages,
+            )
+            assert [method for method, turn in _lifecycle(messages) if turn == tid] == ["turn/started", "turn/completed"]
+        b.run_adapter.join()
+        assert remote not in b.kernel._runtimes
+
+
 def test_blocked_local_model_does_not_block_observer_store_or_thread(tmp_path, monkeypatch):
     entered, release = threading.Event(), threading.Event()
 
