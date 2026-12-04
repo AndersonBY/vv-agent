@@ -40,6 +40,11 @@ turn/action and interrupt submit existing durable controls. App Server keeps no
 execution owner connection and no second ledger. SessionDriver binds the host
 model resolver; CLI and interactive paths resolve through their ModelProvider.
 
+A worker claiming a delegated child resolves the root host configuration from
+the turn that admitted its lineage. A background child can keep that binding
+across later root turns, whose worker registration stays independent.
+Custom child runtimes still use the host factory and the retained child workspace.
+
 Context lifecycle notifications map memory_compact_started and
 memory_compact_completed with requested_by identities. A terminal DiagnosticEvent
 reports requests that never completed, including cancellation before summary

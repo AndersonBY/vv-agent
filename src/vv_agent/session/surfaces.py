@@ -820,7 +820,7 @@ class SessionDriver:
         # starts are arbitrated by the SQL admission lock before this map is
         # replaced with the winning armed registration.
         self._runtimes: dict[str, _RuntimeRegistration] = {}
-        self._app_server_claim_binding: Callable[[SessionStore, str, str, str | None], Runtime | None] | None = None
+        self._app_server_claim_binding: Callable[[SessionStore, str, str, str | None, str | None], Runtime | None] | None = None
         self._local_turn_bindings: (
             Callable[[Lease, str, bool, _ChildWaitTarget | None], tuple[Callable[[SessionStore, bool], bool], ...]] | None
         ) = None
@@ -1175,12 +1175,19 @@ class SessionDriver:
         store: SessionStore,
         *,
         previous: _RuntimeRegistration | None = None,
+        background_recovery: bool = False,
     ) -> _RuntimeRegistration | None:
         turn_id = registration.config.metadata["turn_id"]
         # Only lock the session row. The object content adapter's write path is unused.
         with _tenant_bound_sql_store(store).atomic() as tx:
             tx.lock_session(sid)
             current = self._runtimes.get(sid)
+            if background_recovery:
+                state, _, _ = store.read_state(sid)
+                if state.closed or state.archived:
+                    return None
+                if current is not None:
+                    return current
             if current is not None and self._is_armed_client_turn(current, turn_id):
                 return current
             if previous is not None and current is not previous:
@@ -1198,11 +1205,16 @@ class SessionDriver:
     def _owns_client_lease(self, sid: str, epoch: int) -> bool:
         return self._worker._owns_lease(self.tenant_id, sid, epoch)
 
-    def _bind_scheduled_client_runtime(self, sid: str, runtime: Runtime, store: SessionStore, *, head: int) -> bool:
-        active = self._bind_client_turn_runtime(sid, runtime, store=store)
+    def _bind_scheduled_client_runtime(
+        self, sid: str, runtime: Runtime, store: SessionStore, *, head: int, background_recovery: bool = False
+    ) -> bool:
+        registration = self._register_runtime(sid, runtime, armed=True, publish=False, store=store)
+        active = self._publish_client_turn_runtime(sid, registration, store, background_recovery=background_recovery)
+        if active is None or not active.armed:
+            return False
         self._observer_cursors.setdefault(sid, head)
         self._worker.wake(sid)
-        return active.armed
+        return True
 
     def _registered_client_turn(self, sid: str, turn_id: str) -> tuple[Agent, RunConfig] | None:
         registration = self._runtimes.get(sid)
@@ -1303,13 +1315,31 @@ class SessionDriver:
 
     def _build_runtime_for_claim(self, store: SessionStore, sid: str) -> Runtime:
         registration, child_chain = self._runtime_lineage(store, sid)
+        children = [(child_sid, self._created_payload(store, child_sid)) for child_sid in child_chain]
+        child_attributes = [created.get("attributes", {}) for _, created in children]
         accept_turn = None
         resolver = self._app_server_claim_binding
-        if resolver is not None and not child_chain and isinstance(registration.config.metadata.get("turn_id"), str):
+        bound = registration.config.metadata.get("turn_id")
+        # Custom admissions carry the same retained handles as built-in ones.
+        if (
+            resolver is not None
+            and isinstance(bound, str)
+            and child_attributes
+            and (
+                all("child_handle" in attributes for attributes in child_attributes)
+                or any("child_admission" in attributes for attributes in child_attributes)
+            )
+        ):
+            replacement = resolver(store, registration.session_id, bound, None, sid)
+            if replacement is not None:
+                # Historical child work must leave the armed root binding intact.
+                registration = replace(
+                    registration, agent=replacement.agent, config=replacement.config, task=replacement.frozen_task
+                )
+        elif resolver is not None and isinstance(bound, str) and not child_chain:
 
             def select(turn_id: str | None) -> _RuntimeRegistration | None:
-                bound = registration.config.metadata["turn_id"]
-                replacement = resolver(store, sid, bound, turn_id)
+                replacement = resolver(store, sid, registration.config.metadata["turn_id"], turn_id, None)
                 if replacement is None:
                     return registration
                 prepared = self._register_runtime(sid, replacement, armed=True, publish=False, store=store)
@@ -1335,8 +1365,7 @@ class SessionDriver:
             registration.handler_version,
         )
         runtime._accept_app_server_turn = accept_turn
-        for child_sid in child_chain:
-            created = self._created_payload(store, child_sid)
+        for child_sid, created in children:
             attributes = created.get("attributes", {})
             if "child_admission" in attributes:
                 # The admitted child derives from the host-provided root runtime;
