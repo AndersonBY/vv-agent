@@ -286,7 +286,9 @@ def test_cold_child_approval_answer_recovers_parent_without_subscribing(tmp_path
             assert pending_answer is not None and pending_answer.consumed_seq is None
             assert not b.kernel._armed_runtime_roots() and not effects
 
-        assert request(b, "retry", "approval/resolve", params)["result"] == {}
+        retry = request(b, "retry", "approval/resolve", params)
+        error = retry.get("error", {})
+        assert retry.get("result") == {}, (error.get("code"), error.get("message"))
         eventually(lambda: store.read_state(sid)[0].turns[root_turn].ended, timeout=20)
         assert b.kernel._armed_runtime_roots() == (sid,)
         assert not b.state_manager.is_subscribed(sid, "B")
