@@ -1456,6 +1456,32 @@ def test_signed_postgres_s3_native_child_delivery_reencrypts_the_result(
                 reopened_driver.content_key_provider.unwrap(TENANT, child_id, child_key)
 
 
+def _postgres_child_rollback_context(driver, store, path, stages, calls, commit_failures):
+    from traceback import extract_tb
+
+    def summarize(error):
+        return type(error).__name__, [(frame.name, frame.lineno) for frame in extract_tb(error.__traceback__)[-6:]]
+
+    try:
+        heads = [("root" if sid == "root" else "child", store.read(sid).records[-1].record.kind) for sid in store.list_sessions()]
+        operation = _pending_publication(path)
+        publication = json.loads(operation)[0] if operation is not None else None
+    except Exception as error:
+        heads, publication = [], summarize(error)
+    worker = driver._worker.last_error
+    return {
+        "stages": stages.copy(),
+        "model_calls": tuple(calls),
+        "heads": heads,
+        "publication": publication,
+        "worker": summarize(worker) if worker is not None else None,
+        "drive_failures": [
+            ("root" if sid == "root" else "child", summarize(failure.error)) for sid, failure in driver._errors.copy().items()
+        ],
+        "commit_failures": [(stage, summarize(error)) for stage, error in commit_failures.copy().items()],
+    }
+
+
 @pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
 @pytest.mark.parametrize("cut", ["confirmed-put", "unknown-put"])
 def test_registered_postgres_live_child_append_rollback(object_primary, publication_authority, cut, tmp_path, monkeypatch):
@@ -1469,16 +1495,12 @@ def test_registered_postgres_live_child_append_rollback(object_primary, publicat
     observed = Event()
     terminal_attempts, xids, failures = [], [], []
     before, uploaded = [], []
+    stages, commit_failures = {}, {}
     commit, append = CoreDriver.commit, SQLSessionTx.append
     leased_publication = _ContentSessionStoreAdapter._leased_object_publication
 
-    def commit_with_cut(kernel, records, *args, **kwargs):
-        if kernel.sid == "root" or not any(record.kind == "turn_ended" for record in records):
-            return commit(kernel, records, *args, **kwargs)
-        terminal_attempts.append((kernel.sid, kernel.state.active_turn_id))
-        if len(terminal_attempts) != 1:
-            return commit(kernel, records, *args, **kwargs)
-
+    def cut_terminal_commit(kernel, records, *args, **kwargs):
+        stages["terminal"] = "inventory"
         sid = kernel.sid
         allocation_scope = (sid,)
         retained = set(journal.scoped_allocations(TENANT, allocation_scope))
@@ -1491,15 +1513,21 @@ def test_registered_postgres_live_child_append_rollback(object_primary, publicat
         def capture_xid(producer, lease, *args, **kwargs):
             with leased_publication(producer, lease, *args, **kwargs) as tx:
                 if lease.session_id == sid:
+                    stages["terminal"] = "publication"
                     xids.append(producer._root._transaction_id())
                 yield tx
 
         def after_append(tx, session_id, *, records, **kwargs):
+            terminal = session_id == sid and any(record.kind == "turn_ended" for record in records)
+            if terminal:
+                stages["terminal"] = "sql_append"
             receipt = append(tx, session_id, records=records, **kwargs)
-            if session_id == sid and any(record.kind == "turn_ended" for record in records):
+            if terminal:
+                stages["terminal"] = "verify_confirmed_put"
                 uploaded.extend(set(journal.scoped_allocations(TENANT, allocation_scope)) - retained)
                 assert uploaded and all(row.put_confirmed for row in uploaded)
                 assert all(row.owner is not None and row.owner.key_id == key.intent.key_id for row in uploaded)
+                stages["terminal"] = "injected"
                 raise KeyUnavailable("fixture cut after confirmed child terminal PUT")
             return receipt
 
@@ -1509,38 +1537,55 @@ def test_registered_postgres_live_child_append_rollback(object_primary, publicat
                 fault.setattr(SQLSessionTx, "append", after_append)
             else:
                 fault.setattr(upload, "fail", True)
-            try:
-                return commit(kernel, records, *args, **kwargs)
-            except KeyUnavailable as exc:
-                failures.append(exc)
-                raise
-            finally:
+            terminal_attempts.append((sid, kernel.state.active_turn_id))
+            return commit(kernel, records, *args, **kwargs)
+
+    def commit_with_cut(kernel, records, *args, **kwargs):
+        scope = "root" if kernel.sid == "root" else "child"
+        kinds = tuple(record.kind for record in records)
+        terminal = scope == "child" and "turn_ended" in kinds
+        first_terminal = terminal and not terminal_attempts
+        try:
+            if first_terminal:
+                return cut_terminal_commit(kernel, records, *args, **kwargs)
+            if terminal:
+                terminal_attempts.append((kernel.sid, kernel.state.active_turn_id))
+            return commit(kernel, records, *args, **kwargs)
+        except Exception as error:
+            commit_failures.setdefault((scope, kinds), error)
+            if first_terminal and (
+                (cut == "confirmed-put" and stages.get("terminal") == "injected" and isinstance(error, KeyUnavailable))
+                or (cut == "unknown-put" and isinstance(error, CiphertextTemporarilyUnavailable) and error.may_have_dispatched)
+            ):
+                failures.append(error)
                 observed.set()
+            raise
 
     calls = []
-    responses = iter(
-        [
-            LLMResponse("", [ToolCall("delegate", "worker", {"task_description": "Work"})]),
-            LLMResponse("retained child result"),
-            LLMResponse("parent received the child result"),
-        ]
-    )
+    responses = {
+        ("fixture-parent", 1): LLMResponse("", [ToolCall("delegate", "worker", {"task_description": "Work"})]),
+        ("fixture-child", 1): LLMResponse("retained child result"),
+        ("fixture-parent", 2): LLMResponse("parent received the child result"),
+    }
 
     def respond(request):
-        calls.append(request)
-        return next(responses)
+        phase = request.model, request.metadata["vv_session"]["cycle_index"]
+        calls.append(phase)
+        return responses[phase]
 
     monkeypatch.setattr(CoreDriver, "commit", commit_with_cut)
     signer = Ed25519LedgerSigner("object-child-append-rollback", Ed25519PrivateKey.generate())
-    child = Agent("worker", "Return the result.", model="m")
-    parent = Agent("parent", "Delegate once and answer.", model="m", tools=[child.as_tool()])
-    config = RunConfig(model_provider=ScriptedModelProvider.from_callback("fixture", "m", respond), workspace=tmp_path)
+    child = Agent("worker", "Return the result.", model="fixture-child")
+    parent = Agent("parent", "Delegate once and answer.", model="fixture-parent", tools=[child.as_tool()])
+    config = RunConfig(
+        model_provider=ScriptedModelProvider.from_callback("fixture", "fixture-parent", respond), workspace=tmp_path
+    )
     with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
         store.configure_input_admission(signer)
         with closing(SessionDriver(store=store, worker_level=2)) as driver:
             driver.create("root", str(tmp_path))
             handle = driver.start("root", parent, config, "Delegate once.")
-            assert observed.wait(100)
+            assert observed.wait(100), _postgres_child_rollback_context(driver, store, path, stages, calls, commit_failures)
             if cut == "confirmed-put":
                 assert handle.result(timeout=100).final_output == "parent received the child result"
             driver._worker.wait_idle(timeout=15)
@@ -1562,7 +1607,7 @@ def test_registered_postgres_live_child_append_rollback(object_primary, publicat
             if cut == "confirmed-put":
                 assert str(failure) == "fixture cut after confirmed child terminal PUT"
                 assert len(terminal_attempts) == 2 and terminal_attempts[0] == terminal_attempts[1]
-                assert len(calls) == 3
+                assert calls == list(responses)
                 (terminal,) = [row for row in child_records if row.record.kind == "turn_ended"]
                 result_ref = ContentRef.from_dict(terminal.record.payload["result"])
                 assert result_ref.key_id == key.intent.key_id
@@ -1573,7 +1618,7 @@ def test_registered_postgres_live_child_append_rollback(object_primary, publicat
                 assert not {objects.objects._key(row.allocation_id) for row in uploaded}.intersection(stored)
             else:
                 assert isinstance(failure, CiphertextTemporarilyUnavailable) and failure.may_have_dispatched
-                assert len(terminal_attempts) == 1 and len(calls) == 2
+                assert len(terminal_attempts) == 1 and calls == list(responses)[:2]
                 assert child_records == prefix
                 (uncertain,) = current - retained
                 assert not uncertain.put_confirmed and objects.objects._key(uncertain.allocation_id) in stored
@@ -1584,18 +1629,39 @@ def test_registered_postgres_live_child_append_rollback(object_primary, publicat
 def test_registered_postgres_child_delivery_recovers_witnessed_rollback(
     object_primary, publication_authority, tmp_path, monkeypatch
 ):
+    from vv_agent.kernel._driver import CoreDriver
+
     owner, dsn, _, provider, objects, _, inspector, bucket = object_primary
     owner._rows("UPDATE sk_settings SET write_level=2 WHERE singleton=1")
     journal = objects.journal._key_retirement_journal
     assert journal is not None
     path = publication_authority["path"]
     observed, rolled_back, pending = Event(), [], []
+    stages, calls, commit_failures = {}, [], {}
+    commit = CoreDriver.commit
     ack, deliver = SQLSessionTx.ack, SessionDriver._deliver_child_session
 
+    def observe_commit(kernel, records, *args, **kwargs):
+        scope = "root" if kernel.sid == "root" else "child"
+        kinds = tuple(record.kind for record in records)
+        terminal = scope == "child" and "turn_ended" in kinds
+        if terminal:
+            stages["terminal"] = "started"
+        try:
+            result = commit(kernel, records, *args, **kwargs)
+        except Exception as error:
+            commit_failures.setdefault((scope, kinds), error)
+            raise
+        if terminal:
+            stages["terminal"] = "committed"
+        return result
+
     def cut_after_ack(tx, batch):
-        ack(tx, batch)
         if batch.consumer != "child_delivery" or rolled_back:
-            return
+            return ack(tx, batch)
+        stages["delivery"] = "ack"
+        ack(tx, batch)
+        stages["delivery"] = "verify_parent_locator"
         terminal = next(row for row in batch.records if row.record.kind == "turn_ended")
         input_id = f"child/{batch.session_id}/{terminal.record.record_id}"
         ((locator,),) = tx.store._rows(
@@ -1606,39 +1672,49 @@ def test_registered_postgres_child_delivery_recovers_witnessed_rollback(
         allocation = journal.get(locator[1:])
         assert allocation is not None and allocation.put_confirmed
         assert allocation.owner is not None and allocation.owner.session_id == "root"
+        stages["delivery"] = "verify_reservation"
         assert json.loads(_pending_publication(path)) == ["session/child-delivery", batch.session_id, str(batch.from_seq - 1)]
         rolled_back.append((tx.transaction_id, batch, input_id, allocation))
+        stages["delivery"] = "injected"
         raise KeyUnavailable("fixture cut after confirmed child delivery")
 
     def observe_delivery(driver, store, sid):
+        stages.setdefault("delivery", "scan")
         try:
             return deliver(driver, store, sid)
-        except KeyUnavailable as exc:
-            if str(exc) == "fixture cut after confirmed child delivery":
+        except Exception as error:
+            commit_failures.setdefault(("delivery", stages["delivery"]), error)
+            if isinstance(error, KeyUnavailable) and str(error) == "fixture cut after confirmed child delivery":
+                stages["delivery"] = "verify_rollback_settlement"
                 pending.append(_pending_publication(path))
+                stages["delivery"] = "observed"
                 observed.set()
             raise
 
+    monkeypatch.setattr(CoreDriver, "commit", observe_commit)
     monkeypatch.setattr(SQLSessionTx, "ack", cut_after_ack)
     monkeypatch.setattr(SessionDriver, "_deliver_child_session", observe_delivery)
-    child = Agent("worker", "Return the child result.", model="m")
-    parent = Agent("parent", "Delegate once and answer.", model="m", tools=[child.as_tool()])
-    model = ScriptedModelProvider.from_steps(
-        "fixture",
-        "m",
-        [
-            LLMResponse("", [ToolCall("delegate", "worker", {"task_description": "Work"})]),
-            LLMResponse("unique child delivery result"),
-            LLMResponse("parent received the result"),
-        ],
-    )
+    child = Agent("worker", "Return the child result.", model="fixture-child")
+    parent = Agent("parent", "Delegate once and answer.", model="fixture-parent", tools=[child.as_tool()])
+    responses = {
+        ("fixture-parent", 1): LLMResponse("", [ToolCall("delegate", "worker", {"task_description": "Work"})]),
+        ("fixture-child", 1): LLMResponse("unique child delivery result"),
+        ("fixture-parent", 2): LLMResponse("parent received the result"),
+    }
+
+    def respond(request):
+        phase = request.model, request.metadata["vv_session"]["cycle_index"]
+        calls.append(phase)
+        return responses[phase]
+
+    model = ScriptedModelProvider.from_callback("fixture", "fixture-parent", respond)
     signer = Ed25519LedgerSigner("child-delivery-rollback-fixture", Ed25519PrivateKey.generate())
     with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
         store.configure_input_admission(signer)
         with closing(SessionDriver(store=store, worker_level=2)) as driver:
             driver.create("root", str(tmp_path))
             handle = driver.start("root", parent, RunConfig(model_provider=model, workspace=tmp_path), "Delegate once.")
-            assert observed.wait(100)
+            assert observed.wait(100), _postgres_child_rollback_context(driver, store, path, stages, calls, commit_failures)
             ((xid, batch, input_id, allocation),) = rolled_back
             assert store._one("SELECT pg_catalog.pg_xact_status(%s::xid8)", (xid,)) == ("aborted",)
             assert pending == [None]
