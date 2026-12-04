@@ -4,16 +4,20 @@ import json
 import threading
 from pathlib import Path
 from threading import Event, Thread
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from support import FixedModelProvider
 
+import vv_agent.session.surfaces as surface_module
 from vv_agent import Agent, GuardrailResult, RunConfig, Runner, function_tool, input_guardrail
 from vv_agent.config import EndpointConfig, EndpointOption, ResolvedModelConfig
 from vv_agent.llm import LlmRequest, ScriptedLLM
 from vv_agent.model import ModelRef
 from vv_agent.model_settings import ModelSettings
+from vv_agent.run_handle import RunHandle
+from vv_agent.session.surfaces import SessionDriver
 from vv_agent.types import AgentStatus, LLMResponse, SubAgentConfig, ToolCall
 
 RUN_HANDLE_FIXTURE = Path(__file__).parent / "fixtures" / "parity" / "run_handle.json"
@@ -36,6 +40,93 @@ def _resolved_model(model: str = "test-model") -> ResolvedModelConfig:
 
 def _finish_llm(message: str = "done") -> ScriptedLLM:
     return ScriptedLLM(steps=[LLMResponse(content=message)])
+
+
+@pytest.mark.parametrize(
+    ("local", "running", "scan_interval", "complete", "checks"),
+    [
+        (True, True, 0.25, True, [0, 0, 0.25, 0.30]),
+        (True, True, 0.25, False, [0, 0, 0.25, 0.30]),
+        (False, True, 0.25, True, [0, 0, 0.05, 0.10, 0.15, 0.20, 0.25, 0.30]),
+        (True, False, 0.25, True, [0, 0, 0.05, 0.10, 0.15, 0.20, 0.25, 0.30]),
+        (True, True, 1.0, True, [0, 0, 0.25, 0.30]),
+    ],
+    ids=["local", "timeout", "unbound", "worker-stopped", "slow-coordinator"],
+)
+def test_result_checks_on_notification_scan_and_deadline(monkeypatch, local, running, scan_interval, complete, checks):
+    driver = object.__new__(SessionDriver)
+    handle = RunHandle(driver, "session", "turn", None, None)
+    driver.handles = [handle]
+    driver._closed = False
+    worker = SimpleNamespace(running=running, scan_interval=scan_interval, support=SimpleNamespace(drive=object()))
+    monkeypatch.setattr(driver, "_worker", worker, raising=False)
+    monkeypatch.setattr(driver, "_has_armed_client_runtime", lambda _sid: local)
+    now = 0.0
+    observed = []
+    projected = object()
+
+    class Waiter(Event):
+        def wait(self, timeout: float | None = None) -> bool:
+            nonlocal now
+            if self.is_set():
+                return True
+            assert timeout is not None
+            now += timeout
+            return False
+
+    def handle_done(_sid, _tid):
+        observed.append(round(now, 2))
+        if len(observed) == 1:
+            handle.notify()
+            handle._notify.clear()  # The stream may consume its own notification.
+        return complete and now >= 0.30
+
+    monkeypatch.setattr(surface_module, "Event", Waiter)
+    monkeypatch.setattr(surface_module, "monotonic", lambda: now)
+    monkeypatch.setattr(driver, "_handle_done", handle_done)
+    monkeypatch.setattr(driver, "_project_handle_result", lambda _handle: projected)
+    if complete:
+        assert handle.result(timeout=0.30) is projected
+    else:
+        with pytest.raises(TimeoutError, match="session execution is still active"):
+            handle.result(timeout=0.30)
+    assert observed == checks
+    assert handle._result_waiters == []
+
+
+def test_result_close_notifies_each_overlapping_call(monkeypatch):
+    driver = object.__new__(SessionDriver)
+    handle = RunHandle(driver, "session", "turn", None, None)
+    driver.handles = [handle]
+    driver._closed = False
+    projected = object()
+    checks = 0
+
+    class Waiter(Event):
+        def wait(self, timeout: float | None = None) -> bool:
+            assert self.is_set()
+            return True
+
+    def handle_done(_sid, _tid):
+        nonlocal checks
+        checks += 1
+        if checks == 1:
+            assert handle.result() is projected
+            return False
+        if checks == 2:
+            assert len(handle._result_waiters) == 2
+            handle.close()
+            handle._notify.clear()
+            assert all(waiter.is_set() for waiter in handle._result_waiters)
+        return True
+
+    monkeypatch.setattr(surface_module, "Event", Waiter)
+    monkeypatch.setattr(driver, "_handle_done", handle_done)
+    monkeypatch.setattr(driver, "_project_handle_result", lambda _handle: projected)
+    assert handle.result() is projected
+    assert checks == 3
+    assert handle._result_waiters == []
+    assert driver.handles == []
 
 
 def test_runner_start_yields_tool_started_and_result(tmp_path) -> None:

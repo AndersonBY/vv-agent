@@ -11,7 +11,8 @@ from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from time import sleep
+from threading import Event
+from time import monotonic, sleep
 from typing import Any, cast
 from uuid import uuid4
 from weakref import WeakKeyDictionary, WeakValueDictionary
@@ -2749,19 +2750,32 @@ class SessionDriver:
         return quiescent or error is not None
 
     def _wait_for_handle(self, handle: RunHandle, timeout: float | None) -> None:
-        from time import monotonic
-
         deadline = None if timeout is None else monotonic() + timeout
-        while True:
-            if self._handle_done(handle.session_id, handle.run_id):
-                return
-            if self._closed:
-                raise RuntimeError("SessionDriver closed before the run became quiescent")
-            remaining = None if deadline is None else deadline - monotonic()
-            if remaining is not None and remaining <= 0:
-                raise TimeoutError("session execution is still active")
-            handle._notify.wait(0.05 if remaining is None else min(0.05, remaining))
-            handle._notify.clear()
+        waiter = Event()
+        handle._result_waiters.append(waiter)
+        try:
+            while True:
+                # Keep any notification that arrives during the subsequent state read.
+                waiter.clear()
+                if self._handle_done(handle.session_id, handle.run_id):
+                    return
+                if self._closed:
+                    raise RuntimeError("SessionDriver closed before the run became quiescent")
+                remaining = None if deadline is None else deadline - monotonic()
+                if remaining is not None and remaining <= 0:
+                    raise TimeoutError("session execution is still active")
+                interval = 0.05
+                if (
+                    handle in self.handles
+                    and self._can_drive_client_sessions
+                    and self._has_armed_client_runtime(handle.session_id)
+                    and self._worker.running
+                ):
+                    # Even a bound cursor needs a fallback for progress on a remote node.
+                    interval = max(interval, min(0.25, self._worker.scan_interval))
+                waiter.wait(interval if remaining is None else min(interval, remaining))
+        finally:
+            handle._result_waiters.remove(waiter)
 
     def _project_handle_result(self, handle: RunHandle) -> RunResult:
         store = self.store

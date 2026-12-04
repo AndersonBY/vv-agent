@@ -76,6 +76,7 @@ class RunHandle:
     ) -> None:
         self.kernel, self.session_id, self.run_id, self.consumer = kernel, sid, tid, consumer
         self._notify = Event()
+        self._result_waiters: list[Event] = []
         self._stream_mailboxes: list[ReferenceType[SimpleQueue[_StreamEvent]]] = []
         self._stream_ordinal = 0
         self._pending_submission = None
@@ -125,10 +126,12 @@ class RunHandle:
             mailbox = mailbox_ref()
             if mailbox is not None:
                 mailbox.put(entry)
-        self._notify.set()
+        self.notify()
 
     def notify(self) -> None:
         self._notify.set()
+        for waiter in tuple(self._result_waiters):
+            waiter.set()
 
     def _durable_event_page(
         self,
