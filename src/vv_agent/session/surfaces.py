@@ -475,12 +475,6 @@ def _drive_flags_in_snapshot(store: SessionStore, sid: str) -> tuple[bool, bool]
     return bool(row[0]), bool(row[1])
 
 
-def _is_runnable_in_snapshot(store: SessionStore, sid: str) -> bool:
-    """Evaluate the normal worker predicate on the caller's current SQL snapshot."""
-
-    return _drive_flags_in_snapshot(store, sid)[0]
-
-
 @dataclass(slots=True)
 class _ProjectionDelivery:
     """One verified ledger prefix captured for one caller-owned page read."""
@@ -518,16 +512,6 @@ def _read_hydrated_state(
         records = hydrate_records(source_records, hydration)
         state = fold_hydrated_records(records, source_records, _fold_factory_for(store), hydration)
     return state, source_records, page.inbox_seq
-
-
-def _has_pending_drive_input(store: SessionStore, sid: str, state) -> bool:
-    """Return whether an otherwise waiting session already has a next input."""
-
-    if _is_runnable_in_snapshot(store, sid) or store.peek_inbox(sid):
-        return True
-    return any(
-        key not in state.admitted_inputs and queued_input_starts_turn(record) for key, record in state.applied_inputs.items()
-    )
 
 
 def _capture_record_page(
@@ -2472,6 +2456,16 @@ class SessionDriver:
     def _pending_child_work(self, store: SessionStore, state) -> bool:
         seen: set[str] = set()
 
+        def foreground_children(state, waits):
+            delivered = state.child_completions or {}
+            for (operation_id, attempt), wait in waits:
+                handle = wait["handle"]
+                if handle["kind"] != "child":
+                    continue
+                for child in child_handles(handle):
+                    if not child["background"] and (operation_id, attempt, child["session_id"]) not in delivered:
+                        yield child
+
         def child_pending(child: dict[str, Any]) -> bool:
             child_sid = child["session_id"]
             if child_sid in seen:
@@ -2484,55 +2478,50 @@ class SessionDriver:
                 child_state, _, _ = self._read_observed_state(store, child_sid)
                 if child_state is None:
                     return True
-                requested = child_state.active_turn_id or child.get("turn_id")
-                turn = child_state.turns.get(requested) if isinstance(requested, str) else None
-                if turn is None:
-                    turn = child_state.turns.get(next(reversed(child_state.turns), ""))
-                if turn is not None and (turn.wait is not None or turn.suspended):
-                    # A real answer/evidence resumes the paused child. Steering and
-                    # future follow-ups stay queued until its current result exists.
-                    return any(
-                        entry.item.kind not in {"steer", "follow_up"}
-                        and not (entry.item.kind == "user" and entry.item.target_turn_id is None)
-                        for entry in self._inbox_entries(store, child_sid)
-                    )
-                handles = [wait["handle"] for wait in child_state.waits.values()]
-                if any(handle.get("kind") in {"user", "approval"} for handle in handles):
-                    return False
-                _, _, lease_remaining = store.lease_status(child_sid)
-                if lease_remaining > 0 or _is_runnable_in_snapshot(store, child_sid):
+                turn_id = child["turn_id"]
+                turn = child_state.turns.get(turn_id)
+                if turn is None or turn.ended:
+                    # Delivery still owes the parent a result for this exact turn.
                     return True
-                if _has_pending_drive_input(store, child_sid, child_state):
+                turn_paused = turn.wait is not None or turn.suspended
+                waits = list(child_state._pending_turn_waits(turn_id))
+                interaction_pending = any(wait["handle"]["kind"] in {"user", "approval"} for _, wait in waits)
+                nested = list(foreground_children(child_state, waits))
+                if not (turn_paused or interaction_pending or nested):
                     return True
-                nested = [
-                    grandchild
-                    for handle in handles
-                    if handle.get("kind") == "child"
-                    for grandchild in child_handles(handle)
-                    if not grandchild.get("background")
-                ]
-                if nested:
-                    return any(child_pending(grandchild) for grandchild in nested)
-                # A terminal child remains pending until child_delivery appends
-                # the parent result. A live unpaused child is also pending.
-                return True
+                # A lease may belong to an idle inspection. A scheduled drive or
+                # an input for the current turn can advance the committed wait.
+                _, schedule_due = _drive_flags_in_snapshot(store, child_sid)
+                if schedule_due:
+                    return True
+                generation = turn.start._payload["generation"]
+                for entry in self._inbox_entries(store, child_sid):
+                    item = entry.item
+                    if item.target_turn_id not in {None, turn_id} or item.generation not in {None, generation}:
+                        continue
+                    if item.kind in {"follow_up", "model_selection"}:
+                        continue
+                    if item.kind == "user" and item.target_turn_id is None:
+                        continue
+                    if item.kind == "child_result" and not any(
+                        grandchild["session_id"] == item.payload["session_id"] for grandchild in nested
+                    ):
+                        continue
+                    if item.kind == "steer" and (turn_paused or _steer_held_in_state(child_state, item, one_turn=False)):
+                        continue
+                    return True
+                return not turn_paused and any(child_pending(grandchild) for grandchild in nested)
             finally:
                 seen.remove(child_sid)
 
-        for wait in state.waits.values():
+        waits = state.waits
+        for wait in waits.values():
             handle = wait["handle"]
             if handle.get("kind") == "provider" and handle.get("provider") == SUB_TASK_STATUS_TOOL_NAME:
                 # sub_task_status is the durable observation edge for a running
                 # child. Its poll timeout is progress, not a public WAIT_USER edge.
                 return True
-            if handle.get("kind") != "child":
-                continue
-            for child in child_handles(handle):
-                if child.get("background"):
-                    continue
-                if child_pending(child):
-                    return True
-        return False
+        return any(child_pending(child) for child in foreground_children(state, waits.items()))
 
     @staticmethod
     def _provider_failure_has_consumable_input(store: SessionStore, sid: str, state) -> bool:

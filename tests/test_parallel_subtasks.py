@@ -5,9 +5,10 @@ from threading import Event
 
 import pytest
 from session.test_delegation_parity import routed
+from support.interactions import target_of
 from support.kernel_runtime import start_runner
 
-from vv_agent import Agent, RunConfig, SubAgentConfig
+from vv_agent import Agent, InteractionAnswer, RunConfig, SubAgentConfig
 from vv_agent.session.projection import SessionHydration, hydrate_records
 from vv_agent.session.surfaces import SessionDriver
 from vv_agent.types import AgentStatus, LLMResponse, ToolCall, ToolResultStatus
@@ -136,3 +137,25 @@ def test_create_sub_task_requires_agent_id_before_admission(driver, tmp_path):
     assert result.status_code is ToolResultStatus.ERROR
     assert result.error_code == "invalid_tool_arguments"
     assert driver.store.list_sessions() == ("parent",)
+
+
+def test_run_handle_returns_remaining_batch_child_wait_after_sibling_delivery(driver, tmp_path):
+    handle = start(
+        driver,
+        tmp_path,
+        {"agent_id": "worker", "tasks": [{"task_description": "first"}, {"task_description": "second"}]},
+        [
+            LLMResponse("first done"),
+            LLMResponse("", [ToolCall("ask", "ask_user", {"question": "Continue?"})]),
+            LLMResponse("second done"),
+        ],
+    )
+    waiting = handle.result(timeout=15)
+    assert waiting.status is AgentStatus.WAIT_USER
+    (wait,) = waiting.metadata["session_waits"]
+    target = target_of(wait["interaction"])
+    state, _, _ = driver.store.read_state(handle.session_id)
+    (delivered,) = state.child_completions.values()
+    assert delivered.payload["input"]["payload"]["session_id"] != target.session_id
+    driver.answer(handle.session_id, handle.runtime, target, InteractionAnswer("text", text="yes"), "answer")
+    assert handle.result(timeout=15).final_output == "parent done"

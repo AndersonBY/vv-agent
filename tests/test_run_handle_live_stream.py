@@ -9,15 +9,29 @@ from typing import Any
 
 import pytest
 from support import FixedModelProvider
+from support.interactions import target_of
+from support.kernel_runtime import start_runner
+from test_app_server_distributed import eventually
 
 import vv_agent.session.surfaces as surface_module
-from vv_agent import Agent, GuardrailResult, RunConfig, Runner, function_tool, input_guardrail
+from vv_agent import (
+    Agent,
+    GuardrailResult,
+    InteractionAnswer,
+    RunConfig,
+    Runner,
+    ScriptedModelProvider,
+    function_tool,
+    input_guardrail,
+)
 from vv_agent.config import EndpointConfig, EndpointOption, ResolvedModelConfig
 from vv_agent.llm import LlmRequest, ScriptedLLM
 from vv_agent.model import ModelRef
 from vv_agent.model_settings import ModelSettings
 from vv_agent.run_handle import RunHandle
+from vv_agent.session.records import InboxItem
 from vv_agent.session.surfaces import SessionDriver
+from vv_agent.session.timing import SystemClock
 from vv_agent.types import AgentStatus, LLMResponse, SubAgentConfig, ToolCall
 
 RUN_HANDLE_FIXTURE = Path(__file__).parent / "fixtures" / "parity" / "run_handle.json"
@@ -486,12 +500,67 @@ class _AsyncChildModelProvider:
         return ModelRef.named("test-model")
 
 
+@pytest.mark.parametrize("kind", ["user", "approval"])
+def test_run_handle_waits_for_admitted_foreground_child_reply(tmp_path, kind):
+    @function_tool(needs_approval=True)
+    def protected() -> str:
+        return "approved"
+
+    child = Agent("child", "Work.", model="m", tools=[protected])
+    interaction = (
+        ToolCall("ask", "ask_user", {"question": "Continue?"}) if kind == "user" else ToolCall("approve", "protected", {})
+    )
+    provider = ScriptedModelProvider.from_steps(
+        "test",
+        "m",
+        [
+            LLMResponse("", [ToolCall("delegate", "child", {"task_description": "go"})]),
+            LLMResponse("", [interaction]),
+            LLMResponse("child done"),
+            LLMResponse("parent done"),
+        ],
+    )
+    driver = SessionDriver()
+    try:
+        handle = start_runner(
+            driver,
+            "parent",
+            Agent("parent", "Delegate.", model="m", tools=[child.as_tool(name="child")]),
+            "go",
+            run_config=RunConfig(workspace=tmp_path, model_provider=provider),
+        )
+        first = handle.result(timeout=15)
+        assert first.status is AgentStatus.WAIT_USER
+        (wait,) = first.metadata["session_waits"]
+        child_id, child_turn = wait["session_id"], wait["turn_id"]
+        store = driver.store
+        eventually(lambda: store.lease_status(child_id)[2] == 0)
+        lease = store.acquire(child_id, owner="idle-inspection", ttl_ms=60_000)
+        assert lease is not None
+        try:
+            driver.push(child_id, InboxItem("foreign", "control", {"action": "suspend"}, "foreign-turn"))
+            driver.push(
+                child_id,
+                InboxItem("future", "control", {"action": "suspend"}, child_turn, available_ms=SystemClock().now_ms() + 600_000),
+            )
+            assert handle.done()
+            if kind == "approval":
+                handle.approve(wait["request_id"], "approve")
+            else:
+                target = target_of(wait["interaction"])
+                driver.answer(handle.session_id, handle.runtime, target, InteractionAnswer("text", text="yes"), "answer")
+            assert not handle.done()
+            with pytest.raises(TimeoutError, match="session execution is still active"):
+                handle.result(timeout=0)
+        finally:
+            store.release(lease)
+        resumed = handle.result(timeout=15)
+        assert resumed.run_id == first.run_id and resumed.final_output == "parent done"
+    finally:
+        driver.close()
+
+
 def test_run_handle_parent_terminal_is_retained_and_child_delivery_is_separate(tmp_path):
-    from support.kernel_runtime import start_runner
-
-    from vv_agent import ScriptedModelProvider
-    from vv_agent.session.surfaces import SessionDriver
-
     contract = _run_handle_contract()["completion"]
     driver = SessionDriver()
     try:
