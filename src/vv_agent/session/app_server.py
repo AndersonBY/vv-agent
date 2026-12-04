@@ -896,16 +896,31 @@ class _KernelRunAdapter(RunAdapter):
             self._settle_turn_connections(thread_id, state, self.kernel.store)
 
     def unsubscribe_connection(self, connection_id):
-        self._state_manager.unsubscribe_connection(connection_id)
-        owned = [key for key, owner in self._turn_connections.items() if owner == connection_id]
-        for key in owned:
-            self._release_turn_connection(key)
-        for thread_id, turn_id in owned:
-            self._router.cancel_matching_server_requests(thread_id=thread_id, turn_id=turn_id)
-        for sid in list(self._notification_positions):
-            if self._discard_unsubscribed_cursor(sid):
-                state, _, _ = self.kernel.store.read_state(sid)
-                self._settle_turn_connections(sid, state, self.kernel.store)
+        discarded = []
+
+        def release_routes() -> None:
+            for key, owner in tuple(self._turn_connections.items()):
+                if owner == connection_id:
+                    self._release_turn_connection(key)
+            for sid, position in tuple(self._notification_positions.items()):
+                if self._discard_unsubscribed_cursor(sid):
+                    if position.implicit_child:
+                        self._clear_turn_connections(sid)
+                    else:
+                        discarded.append(sid)
+
+        # The router has already resolved the disconnected connection's pending requests.
+        self._state_manager._unsubscribe_connection(connection_id, release_routes)
+        for sid in discarded:
+            state, _, _ = self.kernel.store.read_state(sid)
+            unended = {turn_id for turn_id, turn in state.turns.items() if not turn.ended}
+
+            def prune_released(sid=sid, unended=unended) -> None:
+                for key, owner in tuple(self._turn_connections.items()):
+                    if key[0] == sid and owner is None and key[1] not in unended:
+                        self._turn_connections.pop(key, None)
+
+            self._state_manager.discard_unsubscribed_cursor(sid, prune_released)
 
     def _release_turn_connection(self, key: tuple[str, str]) -> None:
         position = self._notification_positions.get(key[0])
@@ -1428,9 +1443,18 @@ class _KernelRunAdapter(RunAdapter):
         # A local cursor can observe another worker's drive without owning its lease.
         if lease_remaining > 0 and not self.kernel._owns_client_lease(thread_id, lease_epoch):
             return False
-        self._turn_connections[owner_key] = connection_id
-        self._request_approval_replay(thread_id)
-        return True
+
+        def publish_owner() -> bool:
+            if not self._router.is_registered(connection_id) or (owner_key not in self._turn_connections and not allow_missing):
+                return False
+            owner = self._turn_connections.get(owner_key)
+            if owner is not None and self._router.is_registered(owner):
+                return False
+            self._turn_connections[owner_key] = connection_id
+            self._request_approval_replay(thread_id)
+            return True
+
+        return self._state_manager._bind_subscriber(thread_id, connection_id, publish_owner, require_subscription=False)
 
     def _request_approval_replay(self, thread_id: str) -> None:
         """Trigger a durable-record scan after an owner connection transition."""

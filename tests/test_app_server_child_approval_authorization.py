@@ -2,15 +2,16 @@
 
 from contextlib import ExitStack
 from threading import Event
+from types import SimpleNamespace
 
 import pytest
 from test_app_server_distributed import eventually, node, request, submission
 from test_app_server_review_regressions import record_output
 
 from vv_agent import Agent, RunConfig, ScriptedModelProvider, function_tool
-from vv_agent.app_server import ChannelTransport, DefaultAppServerHost, OutgoingRouter, RequestId
+from vv_agent.app_server import ChannelTransport, DefaultAppServerHost, MessageProcessor, OutgoingRouter, RequestId
 from vv_agent.app_server.thread_state import ThreadStateManager
-from vv_agent.session.app_server import _KernelRunAdapter
+from vv_agent.session.app_server import _KernelRunAdapter, _NotificationPosition
 from vv_agent.types import LLMResponse, ToolCall
 
 
@@ -169,3 +170,56 @@ def test_parent_unsubscribe_preserves_replacement_child_callback(monkeypatch):
     assert adapter._turn_connections[("child", "turn")] == "replacement"
     pending = router.get_pending_server_request(request_id)
     assert pending is not None and pending.connection_id == "replacement"
+
+
+@pytest.mark.parametrize("write_failure", [False, True], ids=["disconnect", "write-failure"])
+def test_transport_disconnect_preserves_replacement_approval(monkeypatch, write_failure):
+    adapter = object.__new__(_KernelRunAdapter)
+    state = adapter._state_manager = ThreadStateManager()
+    router = adapter._router = OutgoingRouter()
+    adapter.kernel = SimpleNamespace(store=SimpleNamespace(lease_status=lambda _sid: (1, 1, 0)))
+    thread_id, turn_id = "thread", "thread/turn/input"
+    adapter._notification_positions = {thread_id: _NotificationPosition(0)}
+    adapter._turn_connections = {(thread_id, turn_id): "owner"}
+    owner = ChannelTransport(connection_id="owner")
+    replacement = ChannelTransport(connection_id="replacement")
+    for transport in (owner, replacement):
+        state.subscribe(thread_id, transport.connection_id)
+        router.register_transport(transport)
+    processor = MessageProcessor(router=router, store=SimpleNamespace(), state_manager=state, run_adapter=adapter)
+    request_id = RequestId("approval")
+    params = {"threadId": thread_id, "turnId": turn_id}
+    old = router.send_server_request("owner", "approval/request", params, request_id=request_id)
+    cancel_matching = router.cancel_matching_server_requests
+
+    def rebind():
+        assert not router.is_registered("owner")
+        assert router.get_pending_server_request(request_id) is None
+        with pytest.raises(RuntimeError, match="client_disconnected"):
+            old.result(timeout=0)
+        assert adapter._claim_disconnected_turn_owner("replacement", thread_id, SimpleNamespace(active_turn_id=turn_id))
+        router.send_server_request("replacement", "approval/request", params, request_id=request_id)
+
+    def rebind_before_stale_cancel(**filters):
+        rebind()
+        return cancel_matching(**filters)
+
+    def handle_disconnect(connection_id):
+        processor._handle_disconnect(connection_id)
+        if adapter._turn_connections[(thread_id, turn_id)] is None:
+            rebind()
+
+    monkeypatch.setattr(router, "cancel_matching_server_requests", rebind_before_stale_cancel)
+    router.set_disconnect_handler(handle_disconnect)
+
+    if write_failure:
+        owner.close()
+        router.send_response("owner", RequestId("write"), {})
+    else:
+        processor.disconnect_connection("owner")
+
+    assert state.subscribers(thread_id) == {"replacement"}
+    assert adapter._turn_connections[(thread_id, turn_id)] == "replacement"
+    pending = router.get_pending_server_request(request_id)
+    assert pending is not None and pending.connection_id == "replacement"
+    assert replacement.receive_outbound(timeout=0)["id"] == request_id.to_wire()

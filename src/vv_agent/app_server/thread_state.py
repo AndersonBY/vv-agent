@@ -105,10 +105,16 @@ class ThreadStateManager:
             return removed
 
     def unsubscribe_connection(self, connection_id: str) -> None:
+        self._unsubscribe_connection(connection_id)
+
+    def _unsubscribe_connection(self, connection_id: str, on_unsubscribe: Callable[[], None] | None = None) -> None:
         with self._lock:
             self._implicit_parents.pop(connection_id, None)
             for state in self._states.values():
-                state.subscribers.pop(connection_id, None)
+                if state.subscribers.pop(connection_id, None) is not None:
+                    state.listener_generation += 1
+            if on_unsubscribe is not None:
+                on_unsubscribe()
 
     def subscribers(self, thread_id: str, *, publishing: bool = False) -> set[str]:
         with self._lock:
@@ -122,9 +128,11 @@ class ThreadStateManager:
             current = self.load(thread_id).subscribers.get(connection_id)
             return current is not None and (subscription is None or current is subscription)
 
-    def _bind_subscriber(self, thread_id: str, connection_id: str, bind: Callable[[], bool]) -> bool:
+    def _bind_subscriber(
+        self, thread_id: str, connection_id: str, bind: Callable[[], bool], *, require_subscription: bool = True
+    ) -> bool:
         with self._lock:
-            return connection_id in self.load(thread_id).subscribers and bind()
+            return (not require_subscription or connection_id in self.load(thread_id).subscribers) and bind()
 
     def set_status(self, thread_id: str, status: str) -> None:
         with self._lock:
