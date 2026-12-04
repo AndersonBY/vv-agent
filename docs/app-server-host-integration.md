@@ -134,7 +134,9 @@ handle stays Unknown and cannot automatically retry. See
   when a wake is lost. Use rich thread/status for machine and human waits.
   A trusted wake on the root thread can recover a retained background child
   after the root turn ends. Replaying an authorized, still-pending child reply
-  also wakes the child. The completed root turn stays terminal.
+  also wakes the child. A cold worker verifies the child's required model and
+  tool support against the local host binding before claiming it. The completed
+  root turn stays terminal.
 - The built-in server retries a blocked drive at the observed holder's lease
   expiry. Renewal, progress and replacement epochs keep recovery pending;
   while a live lease exists it waits for the new expiry without acquiring.

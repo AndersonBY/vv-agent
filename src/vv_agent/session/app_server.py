@@ -662,16 +662,24 @@ class _KernelRunAdapter(RunAdapter):
 
         capabilities = set(route.capabilities)
         level = route.level
-        applied_selection = state.model_selection
-        selections = [InboxItem(**applied_selection._payload["input"])] if applied_selection is not None else []
+        applied_selection = InboxItem(**state.model_selection._payload["input"]) if state.model_selection is not None else None
+        selections = [applied_selection] if applied_selection is not None else []
         selections.extend(stored.item for stored in stored_inputs if stored.item.kind == "model_selection")
         effective_selection = None
         for selection in selections:
             requirements = normalize_requirements(selection.requirements) if selection.requirements is not None else None
-            if requirements is not None and requirements.handler_version not in {None, route.handler_version}:
+            if (
+                requirements is not None
+                and requirements.handler_version not in {None, route.handler_version}
+                and (state.active_turn_id is None or selection is not applied_selection)
+            ):
                 continue
             effective_selection = None if selection.payload.get("selection") is None else requirements
-        if effective_selection is not None:
+            if state.active_turn_id is not None and effective_selection is not None:
+                # A parked operation can still need the applied model while a new selection waits.
+                level = max(level, effective_selection.level)
+                capabilities.update(effective_selection.capabilities)
+        if state.active_turn_id is None and effective_selection is not None:
             level = max(level, effective_selection.level)
             capabilities.update(effective_selection.capabilities)
 
@@ -686,7 +694,7 @@ class _KernelRunAdapter(RunAdapter):
         if state is None or records is None:
             state, records, _ = active.read_state(thread_id)
         # A recovery binding comes from the work ready to run on this worker.
-        stored_inputs = active.peek_inbox(thread_id, ready_only=runtime is not None)
+        stored_inputs = active.peek_inbox(thread_id, ready_only=state.active_turn_id is not None or runtime is not None)
         required = self._routing_requirements(thread_id, state, records, stored_inputs=stored_inputs)
         if required.level < 2:
             return
@@ -734,7 +742,7 @@ class _KernelRunAdapter(RunAdapter):
             try:
                 declared = static_model_selection_requirements(
                     selection,
-                    resolve_model=self._host.resolve_model,
+                    resolve_model=runtime.resolve_model,
                     handler_version=handler_version,
                 )
             except (ModelError, ValueError):
@@ -2302,7 +2310,7 @@ class _KernelRunAdapter(RunAdapter):
                     for handle in child_handles(attempt.child_handle):
                         yield operation.turn_id, handle
 
-    def _background_recovery_turn(self, thread_id: str, state: ExecutionState) -> str | None:
+    def _background_recovery_targets(self, thread_id: str, state: ExecutionState) -> Iterator[tuple[str, list[str]]]:
         from .tool_result_read import ToolResultReadError, validate_child_graph
 
         store = self.kernel.store
@@ -2330,15 +2338,14 @@ class _KernelRunAdapter(RunAdapter):
                 child.next_drive_ms is not None or store.peek_inbox(child_id, ready_only=False)
             ):
                 try:
-                    _, verified_turn = validate_child_graph(store, thread_id, child_id)
+                    chain, verified_turn = validate_child_graph(store, thread_id, child_id)
                 except ToolResultReadError:
                     continue
                 if verified_turn == owning_turn:
-                    return owning_turn
+                    yield owning_turn, chain
             pending.extend((owning_turn, child_handle) for _, child_handle in self._child_admissions(child))
-        return None
 
-    def _bind_background_recovery(self, thread_id: str, turn_id: str, state, records) -> bool:
+    def _bind_background_recovery(self, thread_id: str, turn_id: str, child_chain: list[str], state, records) -> bool:
         if self.kernel._is_closed or not self.kernel._can_drive_client_sessions:
             return False
         if self.kernel._has_armed_client_runtime(thread_id):
@@ -2348,6 +2355,12 @@ class _KernelRunAdapter(RunAdapter):
         config = self._with_app_server_controls(config, thread_id=thread_id, turn_id=turn_id)
         config = self._turn_runtime_config(config, thread_id=thread_id, turn_id=turn_id)
         runtime = self.kernel.runtime(agent, config, session_id=thread_id)
+        with self.kernel._open_drive_store() as drive_store:
+            child_id = child_chain[-1]
+            children = [(sid, self.kernel._created_payload(drive_store, sid)) for sid in child_chain]
+            root = self.kernel._runtime_for_session(drive_store, agent, runtime.config, None, thread_id, runtime.handler_version)
+            child = self.kernel._derive_child_runtime(drive_store, root, children)
+            self._restore_worker_support(child_id, store=drive_store, runtime=child)
         # A background child needs its historical binding, with no recovered root handle.
         return self.kernel._bind_scheduled_client_runtime(
             thread_id, runtime, store, head=records[-1].seq, background_recovery=True
@@ -2383,8 +2396,11 @@ class _KernelRunAdapter(RunAdapter):
                             self._scheduled_host_wakes.add(thread_id)
                         if self.kernel._has_armed_client_runtime(thread_id):
                             self.kernel._signal_client_input(thread_id)
-                        elif (owning_turn := self._background_recovery_turn(thread_id, state)) is not None:
-                            self._bind_background_recovery(thread_id, owning_turn, state, records)
+                        else:
+                            for owning_turn, chain in self._background_recovery_targets(thread_id, state):
+                                with suppress(UnsupportedFeatureLevel, ModelError, MissingHostBinding):
+                                    if self._bind_background_recovery(thread_id, owning_turn, chain, state, records):
+                                        break
         except Exception as exc:
             self._notify_subscribers(thread_id, "error/warning", {"message": str(exc), "code": "drive_start"})
 
@@ -2756,7 +2772,7 @@ class _KernelRunAdapter(RunAdapter):
         wake_pending(target_id)
         return response
 
-    def _child_turn_recovery_root(self, child_id: str) -> tuple[str, str, bool] | None:
+    def _child_turn_recovery_root(self, child_id: str) -> tuple[str, str, list[str] | None] | None:
         from .tool_result_read import validate_child_graph
 
         store = self.kernel.store
@@ -2784,7 +2800,7 @@ class _KernelRunAdapter(RunAdapter):
             if state.active_turn_id != root_turn_id and not background:
                 return None
             creation = hydrate_record_payload(row, self._hydration(root_id, store))
-            return (root_id, root_turn_id, background) if "app_server" in creation["attributes"] else None
+            return (root_id, root_turn_id, chain if background else None) if "app_server" in creation["attributes"] else None
         return None
 
     def _recover_written_target(self, thread_id: str, turn_id: str, target_id: str, *, input_id: str) -> None:
@@ -2795,8 +2811,8 @@ class _KernelRunAdapter(RunAdapter):
             recovery = self._child_turn_recovery_root(target_id)
             if recovery is None or (not is_child and recovery[:2] != (thread_id, turn_id)):
                 return
-            thread_id, turn_id, background = recovery
-            if background:
+            thread_id, turn_id, child_chain = recovery
+            if child_chain is not None:
                 with self._state_manager.turn_lock(thread_id):
                     state, records, _ = store.read_state(thread_id)
                     child, _, _ = store.read_state(target_id)
@@ -2812,7 +2828,7 @@ class _KernelRunAdapter(RunAdapter):
                         or child.active_turn_id != stored.item.target_turn_id
                     ):
                         return
-                    if self._bind_background_recovery(thread_id, turn_id, state, records):
+                    if self._bind_background_recovery(thread_id, turn_id, child_chain, state, records):
                         self.wake(thread_id)
                 return
         self._recover_written_turn(thread_id, turn_id)

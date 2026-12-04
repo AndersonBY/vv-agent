@@ -1326,6 +1326,24 @@ class SessionDriver:
             raise Conflict(f"session {sid!r} has no session_created record")
         return hydrate_record_payload(page.records[0], hydration_for_session_store(store, sid))
 
+    def _derive_child_runtime(self, store: SessionStore, runtime: Runtime, children: list[tuple[str, dict[str, Any]]]) -> Runtime:
+        handler_version = runtime.handler_version
+        for child_sid, created in children:
+            if "child_admission" in created.get("attributes", {}):
+                # The admitted child derives from the host-provided root runtime;
+                # rebuilding it would discard bindings that are not factory inputs.
+                runtime = runtime.child_runtime(store, child_sid)
+            else:
+                runtime = self._runtime_for_session(
+                    store,
+                    runtime.agent,
+                    replace(runtime.config, workspace=created.get("workspace", runtime.config.workspace)),
+                    None,
+                    child_sid,
+                    handler_version,
+                )
+        return runtime
+
     def _build_runtime_for_claim(self, store: SessionStore, sid: str) -> Runtime:
         registration, child_chain = self._runtime_lineage(store, sid)
         children = [(child_sid, self._created_payload(store, child_sid)) for child_sid in child_chain]
@@ -1378,21 +1396,7 @@ class SessionDriver:
             registration.handler_version,
         )
         runtime._accept_app_server_turn = accept_turn
-        for child_sid, created in children:
-            attributes = created.get("attributes", {})
-            if "child_admission" in attributes:
-                # The admitted child derives from the host-provided root runtime;
-                # rebuilding it would discard bindings that are not factory inputs.
-                runtime = runtime.child_runtime(store, child_sid)
-            else:
-                runtime = self._runtime_for_session(
-                    store,
-                    runtime.agent,
-                    replace(runtime.config, workspace=created.get("workspace", runtime.config.workspace)),
-                    None,
-                    child_sid,
-                    registration.handler_version,
-                )
+        runtime = self._derive_child_runtime(store, runtime, children)
         if runtime.handler_version != registration.handler_version:
             raise Conflict("runtime handler_version does not match SessionDriver worker support")
         runtime.heartbeat_store = store.heartbeat_store
