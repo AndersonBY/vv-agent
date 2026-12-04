@@ -994,10 +994,10 @@ class _KernelRunAdapter(RunAdapter):
 
     def wake(self, thread_id, *, recover_unbound: bool = False):
         if self.kernel._can_drive_client_sessions and not self.kernel._is_closed:
-            if self.kernel._has_armed_client_runtime(thread_id):
-                self.kernel._signal_client_input(thread_id)
-            elif recover_unbound:
+            if recover_unbound:
                 self.recover(None, thread_id, watch_scheduled=True)
+            elif self.kernel._has_armed_client_runtime(thread_id):
+                self.kernel._signal_client_input(thread_id)
         position = self._notification_positions.get(thread_id)
         if position is not None:
             position.due = 0.0
@@ -1022,7 +1022,7 @@ class _KernelRunAdapter(RunAdapter):
             self._reconcile_local_turn(sid, store)
 
     def _recover_scheduled_host_wake(self, store, sid: str) -> None:
-        if not self.kernel._can_drive_client_sessions or self.kernel._has_armed_client_runtime(sid):
+        if not self.kernel._can_drive_client_sessions:
             self._scheduled_host_wakes.discard(sid)
             return
         try:
@@ -1036,6 +1036,10 @@ class _KernelRunAdapter(RunAdapter):
                     self._scheduled_host_wakes.discard(sid)
                 return
             tid = self._next_turn_id(sid, store, state)
+            if self.kernel._has_armed_client_runtime(sid, turn_id=tid):
+                self._scheduled_host_wakes.discard(sid)
+                return
+            self.kernel._discard_ended_client_runtime(sid, state)
             _, agent, config = self._binding(sid, store=store, snapshot=(state, records))
             config = self._with_app_server_controls(config, thread_id=sid, turn_id=tid)
             config = self._turn_runtime_config(config, thread_id=sid, turn_id=tid)
@@ -2264,16 +2268,27 @@ class _KernelRunAdapter(RunAdapter):
                     self.kernel._signal_client_input(thread_id)
                 else:
                     state, _, _ = self.kernel.store.read_state(thread_id)
+                    if watch_scheduled and (state.closed or state.archived):
+                        return
                     kinds = {"follow_up"} if follow_up_only else {"user", "follow_up"}
                     if self._has_recovery_work(state, self.kernel.store, thread_id, kinds):
+                        if watch_scheduled:
+                            tid = self._next_turn_id(thread_id, self.kernel.store, state)
+                            if self.kernel._has_armed_client_runtime(thread_id, turn_id=tid):
+                                self.kernel._signal_client_input(thread_id)
+                                return
+                            self.kernel._discard_ended_client_runtime(thread_id, state)
                         self._start(
                             connection_id,
                             thread_id,
                             None,
                             lease_retry=lease_retry,
                         )
-                    elif watch_scheduled and self._has_recovery_input(self.kernel.store, thread_id, kinds, ready_only=False):
-                        self._scheduled_host_wakes.add(thread_id)
+                    elif watch_scheduled:
+                        if self._has_recovery_input(self.kernel.store, thread_id, kinds, ready_only=False):
+                            self._scheduled_host_wakes.add(thread_id)
+                        elif self.kernel._has_armed_client_runtime(thread_id):
+                            self.kernel._signal_client_input(thread_id)
         except Exception as exc:
             self._notify_subscribers(thread_id, "error/warning", {"message": str(exc), "code": "drive_start"})
 

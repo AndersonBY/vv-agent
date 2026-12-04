@@ -949,31 +949,52 @@ def test_wake_after_kernel_close_is_a_dropped_hint(tmp_path, monkeypatch):
         assert not server.kernel._worker.running
 
 
-@pytest.mark.parametrize("due_on_wake", [False, True], ids=["future", "ready"])
-def test_trusted_wake_recovers_future_input_after_restart_without_a_second_hint(tmp_path, provider_setup_clock, due_on_wake):
+@pytest.mark.parametrize(
+    ("warm", "due_on_wake"),
+    [(False, False), (False, True), (True, False)],
+    ids=["future", "ready", "warm-future"],
+)
+def test_trusted_wake_recovers_future_input_after_restart_without_a_second_hint(
+    tmp_path, provider_setup_clock, warm, due_on_wake
+):
     # Load the tokenizer before testing the coordinator's wake and claim behavior.
     count_messages_tokens([{"role": "user", "content": "tokenizer warmup"}], model="m")
     path = tmp_path / "scheduled-session.sqlite"
-    provider = ScriptedModelProvider.new("test", "m", [LLMResponse("done")])
+    provider = ScriptedModelProvider.new(
+        "test", "m", [LLMResponse("first done"), LLMResponse("done")] if warm else [LLMResponse("done")]
+    )
     with ExitStack() as stack:
         first = _distributed_node(stack, path, "A", provider, clock=provider_setup_clock)
         assert "result" in request(first, 1, "thread/start", {"inputId": "scheduled"})
         assert first.kernel.store.read("scheduled", limit=1).records[0].record.feature_level == 2
-        first.kernel.close()
-
-        peer = _distributed_node(stack, path, "B", provider, clock=provider_setup_clock)
+        if warm:
+            prior = request(first, 2, "turn/start", submission("scheduled", "first"))["result"]["turnId"]
+            first.run_adapter.join()
+            assert first.kernel._registered_client_turn("scheduled", prior) is not None
+            assert "result" in request(first, 3, "thread/unsubscribe", {"threadId": "scheduled"})
+            peer = first
+        else:
+            first.kernel.close()
+            peer = _distributed_node(stack, path, "B", provider, clock=provider_setup_clock)
         due = provider_setup_clock.now_ms() + 60_000
         peer.kernel.push("scheduled", InboxItem("later", "user", {"content": "run when due"}, available_ms=due))
         worker = peer.kernel._worker
-        assert worker.support.level == 1
-        assert not first.kernel._worker.running and worker is not first.kernel._worker
+        if not warm:
+            assert worker.support.level == 1
+            assert not first.kernel._worker.running and worker is not first.kernel._worker
         if due_on_wake:
             provider_setup_clock.release_at(due)
         peer.wake("scheduled")
         if not due_on_wake:
             assert worker.wait_for_coordinate_pass(worker.coordinate_pass, 5)
-            assert peer.kernel.store.lease_status("scheduled")[1:] == (0, 0)
-            assert not peer.kernel.store.read_state("scheduled")[0].turns
+            state, _, _ = peer.kernel.store.read_state("scheduled")
+            if warm:
+                assert peer.kernel.store.lease_status("scheduled")[2] == 0
+                assert state.active_turn_id is None
+                assert list(state.turns) == [prior]
+            else:
+                assert peer.kernel.store.lease_status("scheduled")[1:] == (0, 0)
+                assert not state.turns
             provider_setup_clock.release_at(due)
 
         def completed():
@@ -981,7 +1002,8 @@ def test_trusted_wake_recovers_future_input_after_restart_without_a_second_hint(
             return turn is not None and turn.ended
 
         _eventually(completed)
-        assert peer.store.read_thread("scheduled").turns[0].result["finalOutput"] == "done"
+        assert peer.store.read_thread("scheduled").turns[-1].result["finalOutput"] == "done"
+        assert peer.kernel._registered_client_turn("scheduled", "scheduled/turn/later") is not None
         assert worker.support.level == 2
         assert not peer.state_manager.subscribers("scheduled")
 
