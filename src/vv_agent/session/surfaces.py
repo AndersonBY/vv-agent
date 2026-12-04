@@ -43,6 +43,7 @@ from vv_agent.kernel._content_publication import (
     declare_input_content,
     link_declared_input_content,
 )
+from vv_agent.kernel._content_runtime import SessionContentWriter as CoreSessionContentWriter
 from vv_agent.kernel._content_runtime import (
     _root_content_publication,
     _RootSessionCreation,
@@ -2896,7 +2897,7 @@ class SessionDriver:
         principal: PrincipalInput | None,
         *,
         subject_id: str,
-        writer: SessionContentWriter,
+        writer: CoreSessionContentWriter,
     ) -> dict[str, Any]:
         if principal is None:
             bound, _ = writer.service_principal(subject_id)
@@ -3007,7 +3008,7 @@ class SessionDriver:
         with _root_content_publication(self.store, ("session/create", sid)) as tx:
             writer = SessionContentWriter.bind(tx, tenant_id=self.tenant_id, session_id=sid)
 
-            def creation_values(content: SessionContentWriter) -> _RootSessionCreation:
+            def creation_values(content: CoreSessionContentWriter) -> _RootSessionCreation:
                 return _RootSessionCreation(
                     principal=self._bound_principal(principal, subject_id=subject_id, writer=content),
                     workspace=workspace,
