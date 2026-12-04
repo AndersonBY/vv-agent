@@ -224,7 +224,7 @@ def test_capacity_timing_colab_limits_are_inclusive(monkeypatch, capacity_colab_
 
 
 @pytest.mark.parametrize("terminal_matches", [False, True])
-def test_capacity_slow_drive_checks_terminal(monkeypatch, tmp_path, terminal_matches):
+def test_capacity_slow_drive_checks_terminal(monkeypatch, tmp_path, terminal_matches, capsys):
     monkeypatch.setenv("VV_AGENT_CAPACITY_TIMING", "report")
     monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
     ticks = iter((10.0, 14.0))
@@ -248,6 +248,7 @@ def test_capacity_slow_drive_checks_terminal(monkeypatch, tmp_path, terminal_mat
         return
     test_capacity_2000_records(object(), tmp_path / "capacity.sqlite", "sqlite", record_property)
     report = json.loads(dict(entry.args for entry in record_property.call_args_list)["performance_report"])
+    assert json.loads(capsys.readouterr().out.removeprefix("VV_AGENT_PERFORMANCE_REPORT ")) == report
     assert report["actual_seconds"] == 4.0 and report["target_seconds"] == 2.0
     assert report["gap_seconds"] == 2.0 and not report["target_met"]
 

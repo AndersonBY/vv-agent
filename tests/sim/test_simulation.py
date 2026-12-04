@@ -269,7 +269,7 @@ def actions_campaign_summary(monkeypatch, tmp_path, mocked_campaign):
     return summary
 
 
-def test_simulation_smoke_report_records_slow_success(monkeypatch, mocked_campaign, actions_campaign_summary):
+def test_simulation_smoke_report_records_slow_success(monkeypatch, mocked_campaign, actions_campaign_summary, capsys):
     actions_campaign_summary.write_text("Existing summary\n", encoding="utf-8")
     report = _run_simulation_smoke(monkeypatch)["performance_report"]
     mocked_campaign.assert_called_once_with(backend="sqlite", seeds=1000, workers=20)
@@ -281,6 +281,7 @@ def test_simulation_smoke_report_records_slow_success(monkeypatch, mocked_campai
     record_performance(report, record_property)
     property_name, encoded = record_property.call_args.args
     assert property_name == "performance_report" and json.loads(encoded) == report
+    assert capsys.readouterr().out.strip() == f"VV_AGENT_PERFORMANCE_REPORT {encoded}"
     text = actions_campaign_summary.read_text(encoding="utf-8")
     assert text.startswith("Existing summary\n")
     assert "78.25 s" in text
@@ -350,7 +351,8 @@ def test_simulation_smoke_enforce_allows_developer_sample(monkeypatch, mocked_ca
     monkeypatch.setenv("VV_AGENT_SIM_TIMING", "enforce")
     monkeypatch.setenv("VV_AGENT_SIM_SEEDS", "1")
     monkeypatch.setenv("VV_AGENT_SIM_WORKERS", "1")
-    mocked_campaign.return_value.update(seeds=1, scenarios={SCENARIOS[0]: 1}, covered=["I1"])
+    mocked_campaign.return_value.update(seeds=1, workers=1, scenarios={SCENARIOS[0]: 1}, covered=["I1"])
+    mocked_campaign.return_value["environment"]["postgres_worker_plan"]["effective_workers"] = 1
     report = _run_simulation_smoke(monkeypatch)["performance_report"]
     assert report["workload"] == {"seeds": 1, "workers": 1, "scenario_count": 1, "invariants": ["I1"]}
     mocked_campaign.assert_called_once_with(backend="sqlite", seeds=1, workers=1)
