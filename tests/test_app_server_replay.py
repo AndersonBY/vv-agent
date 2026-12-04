@@ -204,17 +204,17 @@ def test_resume_snapshot_allows_worker_completion_before_the_response(monkeypatc
         {"jsonrpc": "2.0", "id": 10, "method": "initialize", "params": {"clientInfo": {"name": "observer"}}},
     )
     assert _receive_response(observer, 10).get("result")
-    read_snapshot = server.store.read_resume_snapshot
+    read_projection = server.store._read_thread_projection
 
-    def pause_first_snapshot(thread_id):
-        result = read_snapshot(thread_id)
+    def pause_first_snapshot(thread_id, **kwargs):
+        snapshot, status = read_projection(thread_id, **kwargs)
         if not snapshot_captured.is_set():
-            assert result.turns[0].status == "running"
+            assert snapshot.turns[0].status == "running"
             snapshot_captured.set()
             assert release_snapshot.wait(10)
-        return result
+        return snapshot, status
 
-    monkeypatch.setattr(server.store, "read_resume_snapshot", pause_first_snapshot)
+    monkeypatch.setattr(server.store, "_read_thread_projection", pause_first_snapshot)
     with ThreadPoolExecutor(max_workers=1) as pool:
         resume = pool.submit(
             server.processor.process_message,
