@@ -110,6 +110,8 @@ class _PostgresContentJournal(_ContentJournal, Protocol):
     @property
     def _key_retirement_journal(self) -> _KeyRetirementJournal | None: ...
 
+    def _key_with_pin(self, provider_instance_id: str, key_id: str, ttl_ms: int) -> tuple[KeyIntent, int] | None: ...
+
 
 class _KeyRetirementJournal(Protocol):
     def scoped_allocations(self, tenant_id: str, session_ids: tuple[str, ...]) -> tuple[Allocation, ...]: ...
@@ -173,16 +175,23 @@ class _ObjectContent[JournalT: _ContentJournal]:
             key.key_id,
         )
 
-    def _key(self, tenant_id: str, session_id: str, key_id: str) -> KeyIntent:
+    def _require_key_prefix(self, key_id: str) -> None:
         if not key_id.startswith(self._key_prefix()):
             raise ContentBindingMismatch("external content exact key does not match its storage binding")
-        with _journal_key_access():
-            key = self.journal.get_key_intent(self.provider_instance_id, key_id)
+
+    @staticmethod
+    def _require_active_key(key: KeyIntent | None, tenant_id: str, session_id: str) -> KeyIntent:
         if key is None or key.state != "allocating":
             raise KeyUnavailable("external content exact key is unavailable")
         if (key.intent.tenant_id, key.intent.session_id) != (tenant_id, session_id):
             raise ContentBindingMismatch("external content exact key does not match its SQL owner")
         return key
+
+    def _key(self, tenant_id: str, session_id: str, key_id: str) -> KeyIntent:
+        self._require_key_prefix(key_id)
+        with _journal_key_access():
+            key = self.journal.get_key_intent(self.provider_instance_id, key_id)
+        return self._require_active_key(key, tenant_id, session_id)
 
     def allocate(
         self,
@@ -238,6 +247,9 @@ class _ObjectContent[JournalT: _ContentJournal]:
         with _journal_key_access():
             return self.journal._pin_until_ms(_ALLOCATION_PIN_MS)
 
+    def _key_for_put(self, tenant_id: str, session_id: str, key_id: str) -> tuple[_ExactKeyIntent, int]:
+        return self._key(tenant_id, session_id, key_id).intent, self.pin()
+
     def put(
         self,
         tenant_id: str,
@@ -254,9 +266,8 @@ class _ObjectContent[JournalT: _ContentJournal]:
         if len(ciphertext) != plaintext_size + _AES_GCM_TAG_BYTES:
             raise ContentUnavailable("external content requires AES-GCM ciphertext length")
         check_fence()
-        key = self._key(tenant_id, session_id, key_id).intent
+        key, pin_until_ms = self._key_for_put(tenant_id, session_id, key_id)
         owner = self._owner(key, content_id)
-        pin_until_ms = self.pin()
         check_fence()
         attempt = self._rollback_attempt.get() if isinstance(self, _PostgresObjectContent) else None
         if attempt is not None:
@@ -372,6 +383,15 @@ class _PostgresObjectContent(_ObjectContent[_PostgresContentJournal]):
     _rollback_attempt: ContextVar[_PostgresRollbackAttempt | None] = field(
         default_factory=lambda: ContextVar("postgres_publication_rollback", default=None), repr=False, compare=False
     )
+
+    def _key_for_put(self, tenant_id: str, session_id: str, key_id: str) -> tuple[_ExactKeyIntent, int]:
+        self._require_key_prefix(key_id)
+        with _journal_key_access():
+            result = self.journal._key_with_pin(self.provider_instance_id, key_id, _ALLOCATION_PIN_MS)
+        if result is None:
+            raise KeyUnavailable("external content exact key is unavailable")
+        key, pin_until_ms = result
+        return self._require_active_key(key, tenant_id, session_id).intent, pin_until_ms
 
     def _publication_allocation_check(self) -> _PublicationAllocationCheck | None:
         bind = getattr(type(self.objects), "_publication_allocation_check", None)

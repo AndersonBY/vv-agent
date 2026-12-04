@@ -1154,6 +1154,19 @@ class PostgresObjectJournal:
     def get_key_intent(self, provider_instance_id: str, key_id: str) -> KeyIntent | None:
         return self._scope.get_key_intent(provider_instance_id, key_id)
 
+    def _key_with_pin(self, provider_instance_id: str, key_id: str, ttl_ms: int) -> tuple[KeyIntent, int] | None:
+        _require_text(provider_instance_id, key_id)
+        with self._scope._transaction() as connection:
+            rows = _query_rows(
+                connection,
+                f"SELECT {_KEY_COLUMNS},{CLOCK}+%s FROM {_KEY_TABLE} WHERE provider_instance_id=%s AND key_id=%s",
+                (ttl_ms, provider_instance_id, key_id),
+            )
+            if not rows:
+                return None
+            (row,) = rows
+            return self._scope._key_rows([row[:-1]])[0], row[-1]
+
     def _published_placements(
         self,
         key: _ExactKeyIntent,

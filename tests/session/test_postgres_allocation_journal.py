@@ -310,7 +310,7 @@ def test_object_store_reconciles_lost_journal_commit_reply(provisioned, monkeypa
         denied.get(replace(owner, tenant_id="tenant-b"), locator, ciphertext_size=len(_CIPHERTEXT))
 
 
-def test_object_journal_uses_exact_tenant_key_authority(provisioned):
+def test_object_journal_uses_exact_tenant_key_authority(provisioned, monkeypatch):
     admin, identity, journals, logins, _ = provisioned
     anonymous = journals[JournalRole("anonymous")]
     tenant = "tenant-a"
@@ -330,6 +330,7 @@ def test_object_journal_uses_exact_tenant_key_authority(provisioned):
     assert journal.reserve_key_intent(foreign, pin_until_ms=pin) is None
     assert journals[JournalRole("key-intent", foreign.tenant_id)].reserve_key_intent(foreign, pin_until_ms=pin) is not None
     assert journal.get_key_intent(foreign.provider_instance_id, foreign.key_id) is None
+    assert journal._key_with_pin(foreign.provider_instance_id, foreign.key_id, 5000) is None
     assert journal.reserve_key_intent(intent, pin_until_ms=_now(admin)) is None
     reserved = journal.reserve_key_intent(intent, pin_until_ms=pin)
     assert reserved is not None and reserved.intent == intent
@@ -346,6 +347,24 @@ def test_object_journal_uses_exact_tenant_key_authority(provisioned):
     assert allocated is not None and allocated.state == "allocating"
     assert journal.get_key_intent(intent.provider_instance_id, intent.key_id) == allocated
     assert journal.claim_key_allocation(reserved) is None
+
+    scope_reads = 0
+    original = scope._transaction
+
+    @contextmanager
+    def count_scope_reads():
+        nonlocal scope_reads
+        scope_reads += 1
+        with original() as connection:
+            yield connection
+
+    monkeypatch.setattr(scope, "_transaction", count_scope_reads)
+    before = _now(admin)
+    result = journal._key_with_pin(intent.provider_instance_id, intent.key_id, 5000)
+    assert result is not None
+    key, put_pin = result
+    assert key == allocated and before + 5000 <= put_pin <= _now(admin) + 5000
+    assert scope_reads == 1
 
 
 def test_publication_placement_batch_revalidates_exact_scope(provisioned, monkeypatch):

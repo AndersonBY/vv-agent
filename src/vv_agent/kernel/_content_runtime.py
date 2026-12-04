@@ -1064,11 +1064,17 @@ class SessionContentWriter:
                 raise RuntimeError("a new deferred session cannot replay an existing create")
             deferred_backend.replay()
 
-        self.link_record(1, _content_ref(created_content.principal["attributes"]), SESSION_PRINCIPAL_ATTRIBUTES)
-        self.link_record(1, created_content.workspace, SESSION_WORKSPACE)
-        self.link_record(1, created_content.attributes, SESSION_ATTRIBUTES)
-        for nested in created_content.nested:
-            self.link_record(1, nested.ref, nested.slot)
+        links = [
+            (1, _content_ref(created_content.principal["attributes"]), SESSION_PRINCIPAL_ATTRIBUTES),
+            (1, created_content.workspace, SESSION_WORKSPACE),
+            (1, created_content.attributes, SESSION_ATTRIBUTES),
+        ]
+        links.extend((1, nested.ref, nested.slot) for nested in created_content.nested)
+        if isinstance(self._binding._object_content, _PostgresObjectContent):
+            self.link_records(links)
+        else:
+            for record_seq, ref, slot in links:
+                self.link_record(record_seq, ref, slot)
         return receipt
 
 
