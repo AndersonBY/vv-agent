@@ -1779,7 +1779,13 @@ class SessionDriver:
                 if attempt.child_handle is None:
                     continue
                 if parent is None:
-                    parent, _ = self._runtime_lineage(store, sid)
+                    if self._can_drive_client_sessions:
+                        parent, _ = self._runtime_lineage(store, sid)
+                    else:
+                        # A notification-only subscriber may have no local execution binding.
+                        parent = self._registration_for_cursor(sid, store=store)
+                        if parent is None:
+                            return ()
                 for child in child_handles(attempt.child_handle):
                     child_sid = child["session_id"]
                     try:
