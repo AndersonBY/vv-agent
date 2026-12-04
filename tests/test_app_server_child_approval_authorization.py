@@ -12,6 +12,7 @@ from test_app_server_review_regressions import record_output
 from vv_agent import Agent, RunConfig, ScriptedModelProvider, function_tool
 from vv_agent.app_server import ChannelTransport, DefaultAppServerHost, MessageProcessor, OutgoingRouter, RequestId
 from vv_agent.app_server.thread_state import ThreadStateManager
+from vv_agent.session import app_server as app_server_module
 from vv_agent.session.app_server import _KernelRunAdapter, _KernelThreadStore, _NotificationPosition
 from vv_agent.session.records import InboxItem
 from vv_agent.session.surfaces import SessionDriver
@@ -19,40 +20,175 @@ from vv_agent.session.timing import SystemClock
 from vv_agent.types import LLMResponse, ToolCall
 
 
-def test_parent_status_denies_child_before_reading_and_when_sending(monkeypatch):
-    child_wait = {"handle": {"kind": "child", "session_id": "child"}}
-    state = SimpleNamespace(
-        active_turn_id="parent-turn",
-        turns={"parent-turn": SimpleNamespace(wait=None, suspended=False)},
+def _status_state(thread_id, waits=(), operations=None):
+    turn_id = f"{thread_id}-turn"
+    return SimpleNamespace(
+        active_turn_id=turn_id,
+        turns={turn_id: SimpleNamespace(wait=None, suspended=False, start=SimpleNamespace(_payload={"generation": 0}))},
         closed=False,
         archived=False,
         phase="parked",
         next_drive_ms=None,
-        operations={},
+        operations=operations or {},
         applied_inputs={},
-        _pending_turn_waits=lambda _: [(("op", 1), child_wait)],
+        _pending_turn_waits=lambda _: [((operation_id, 1), {"handle": handle}) for operation_id, handle in waits],
     )
+
+
+def _status_adapter(store, monkeypatch):
     driver = object.__new__(SessionDriver)
-    store = Mock()
     store.peek_inbox.return_value = ()
-    store.read_state.return_value = (state, [SimpleNamespace(seq=1)], 0)
     driver.store = store
+    monkeypatch.setattr(driver, "_read_state", lambda sid, _store: store.read_state(sid))
     adapter = object.__new__(_KernelRunAdapter)
     adapter.kernel = driver
     adapter.clock = SystemClock()
-    adapter._host = host = Mock()
-    adapter._router = router = Mock()
-    monkeypatch.setattr(host, "authorize", Mock(return_value=False))
+    adapter._host = Mock()
+    adapter._router = Mock()
+    adapter._state_manager = ThreadStateManager()
+    return adapter
+
+
+@pytest.mark.parametrize("background", [False, True], ids=["parked", "background"])
+def test_parent_status_denies_child_before_reading_and_when_sending(background, monkeypatch):
+    handle = {"kind": "child", "session_id": "child", "background": background}
+    state = _status_state(
+        "parent",
+        waits=() if background else [("op", handle)],
+        operations={
+            "op": SimpleNamespace(
+                turn_id="parent-turn", state="completed", attempts={1: SimpleNamespace(child_handle=handle, state="completed")}
+            )
+        }
+        if background
+        else None,
+    )
+    store = Mock()
+    store.read_state.side_effect = {"parent": (state, [SimpleNamespace(seq=1)], 0)}.__getitem__
+    adapter = _status_adapter(store, monkeypatch)
+    adapter._host.authorize.return_value = False
 
     status = adapter.public_thread_status("parent", connection_id="observer")
-    assert status["waitKind"] == "child" and status["pendingInteraction"] is None
+    assert status["pendingInteraction"] is None
     store.read_state.assert_called_once_with("parent")
-    host.authorize.assert_called_once_with("observer", "thread/read", {"threadId": "child"})
+    adapter._host.authorize.assert_called_once_with("observer", "thread/read", {"threadId": "child"})
+    projection = adapter._thread_status_projection("parent", connection_id="observer")
+    adapter._send_thread_notification("observer", "thread/status/changed", projection)
+    adapter._router.send_notification.assert_called_once_with("observer", "thread/status/changed", status)
 
-    shared = {**status, "pendingInteraction": {"kind": "approval", "sessionId": "child"}}
-    adapter._send_thread_notification("observer", "thread/status/changed", shared)
-    router.send_notification.assert_called_once_with("observer", "thread/status/changed", status)
-    assert shared["pendingInteraction"] is not None
+
+def test_parent_status_notifications_select_visible_waits_from_the_captured_snapshot(monkeypatch):
+    def approval(sid, operation, kind="approval"):
+        handle = {"kind": kind, **({"request_id": operation} if kind == "approval" else {})}
+        record = SimpleNamespace(kind="op_parked", turn_id=f"{sid}-turn", operation_id=operation, attempt=1, record_id=operation)
+        return handle, SimpleNamespace(seq=2, record=record, payload={"handle": handle})
+
+    def waiting(sid, *waits):
+        entries = [approval(sid, *wait) for wait in waits]
+        records = [row for _, row in entries]
+        return _status_state(sid, [(row.record.operation_id, handle) for handle, row in entries]), records, 0
+
+    def children(*ids):
+        return {"kind": "child", "session_id": ids[0], "background": False, "siblings": [{"session_id": sid} for sid in ids[1:]]}
+
+    monkeypatch.setattr("vv_agent.session.surfaces.hydration_for_session_store", Mock())
+    monkeypatch.setattr("vv_agent.session.surfaces.hydrate_record_payload", lambda row, _: row.payload)
+    monkeypatch.setattr(
+        "vv_agent.session.interactions.user_interaction", lambda sid, *_args, **_kwargs: {"kind": "user", "sessionId": sid}
+    )
+    store = Mock()
+    store.read_state.side_effect = {
+        "parent": (
+            _status_state("parent", [("branch", children("denied-ancestor", "z", "b", "a-user"))]),
+            [SimpleNamespace(seq=17)],
+            0,
+        ),
+        "denied-ancestor": (_status_state("denied-ancestor", [("nested", children("a-approval"))]), [SimpleNamespace(seq=2)], 0),
+        "a-approval": waiting("a-approval", ("hidden",)),
+        "z": waiting("z", ("last-session",)),
+        "b": waiting("b", ("second-operation",), ("first-operation",)),
+        "a-user": waiting("a-user", ("question", "user")),
+    }.__getitem__
+    adapter = _status_adapter(store, monkeypatch)
+    allowed = {"observer": {"a-approval", "a-user", "b", "z"}, "blocked": {"a-approval"}}
+    adapter._host.authorize.side_effect = lambda owner, _, params: params["threadId"] in allowed[owner]
+
+    public = adapter.public_thread_status("parent", connection_id="observer")
+    assert public["pendingInteraction"]["requestId"] == "first-operation"
+    assert all(call.args != ("a-approval",) for call in store.read_state.call_args_list)
+    status = adapter._thread_status_projection("parent")
+    store.read_state.reset_mock(side_effect=True)
+    store.read_state.side_effect = AssertionError("notification must reuse the captured status")
+    state = adapter._state_manager
+    state.subscribe("parent", "observer")
+    state.subscribe("parent", "blocked")
+
+    adapter._notify_subscribers("parent", "thread/status/changed", status)
+    by_receiver = {call.args[0]: call.args[2] for call in adapter._router.send_notification.call_args_list}
+    assert by_receiver == {"observer": public, "blocked": {**public, "pendingInteraction": None}}
+    assert status.status["projectionWatermark"] == 17
+    store.read_state.assert_not_called()
+
+    adapter._router.send_notification.reset_mock()
+    allowed["observer"].remove("b")
+    adapter._notify_subscribers("parent", "thread/status/changed", status)
+    by_receiver = {call.args[0]: call.args[2] for call in adapter._router.send_notification.call_args_list}
+    assert by_receiver["observer"]["pendingInteraction"]["requestId"] == "last-session"
+    assert by_receiver["observer"]["projectionWatermark"] == 17
+    store.read_state.assert_not_called()
+
+    adapter._router.send_notification.reset_mock()
+    subscriptions = state.reserve_notification_batch("parent", lambda: True)
+    assert subscriptions is not None
+
+    def replace_subscription(*_):
+        state.unsubscribe("parent", "observer")
+        state.subscribe("parent", "observer")
+        return True
+
+    adapter._host.authorize.side_effect = replace_subscription
+    adapter._send_thread_notification("observer", "thread/status/changed", status, subscription=subscriptions["observer"])
+    adapter._router.send_notification.assert_not_called()
+
+
+@pytest.mark.parametrize("replaced_subscription", [False, True])
+def test_child_approval_resolved_requires_current_read_and_subscription(monkeypatch, replaced_subscription):
+    created = SimpleNamespace(record=SimpleNamespace(_payload={"parent_session_id": "parent"}))
+    applied = SimpleNamespace(seq=2, record=SimpleNamespace(kind="input_applied", turn_id="child-turn"))
+    store = Mock()
+    store.read_state.return_value = (SimpleNamespace(active_turn_id=None), [created, applied], 0)
+    adapter = _status_adapter(store, monkeypatch)
+    adapter._store = Mock()
+    adapter._notification_positions = {"child": _NotificationPosition(1, implicit_child=True)}
+    state = adapter._state_manager
+    state.subscribe("child", "observer")
+    monkeypatch.setattr(adapter, "_hydration", Mock())
+    monkeypatch.setattr(adapter, "_settle_turn_connections", Mock())
+    monkeypatch.setattr(adapter, "_has_pending_start_input", Mock(return_value=False))
+    monkeypatch.setattr(app_server_module, "project_records", Mock(return_value=[SimpleNamespace(metadata={"session_seq": 2})]))
+    monkeypatch.setattr(
+        app_server_module,
+        "map_run_event",
+        Mock(
+            return_value=SimpleNamespace(
+                notification_method=None,
+                item=None,
+                additional_notifications=[("approval/resolved", {"threadId": "child", "requestId": "request"})],
+            )
+        ),
+    )
+
+    def authorize(*_):
+        if replaced_subscription:
+            state.unsubscribe("child", "observer")
+            state.subscribe("child", "observer")
+        return replaced_subscription
+
+    adapter._host.authorize.side_effect = authorize
+    assert adapter._publish_turns("child", store=store, rows=(applied,))
+    assert adapter._notification_positions["child"].seq == 2
+    adapter._host.authorize.assert_called_once_with("observer", "thread/read", {"threadId": "child"})
+    adapter._router.send_notification.assert_not_called()
 
 
 @pytest.mark.parametrize("retained", [False, True])

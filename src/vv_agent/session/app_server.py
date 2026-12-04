@@ -120,7 +120,24 @@ def _pending_thread_inputs(store, thread_id, state, records) -> Iterator[tuple[I
             yield InboxItem(**record._payload["input"]), records[-1].created_ms
 
 
-def thread_status(
+@dataclass(frozen=True, slots=True)
+class _ThreadStatusProjection:
+    status: dict[str, Any]
+    interactions: tuple[tuple[tuple[str, ...], dict[str, Any]], ...]
+
+    def render(self, can_read_child: Callable[[str], bool] | None = None) -> dict[str, Any]:
+        access: dict[str, bool] = {}
+
+        def readable(child_id: str) -> bool:
+            if child_id not in access:
+                access[child_id] = can_read_child is None or can_read_child(child_id)
+            return access[child_id]
+
+        interaction = next((form for path, form in self.interactions if all(readable(child_id) for child_id in path)), None)
+        return self.status | {"pendingInteraction": interaction}
+
+
+def _capture_thread_status(
     kernel,
     thread_id,
     *,
@@ -129,7 +146,7 @@ def thread_status(
     store=None,
     pending: bool | None = None,
     can_read_child: Callable[[str], bool] | None = None,
-):
+) -> _ThreadStatusProjection:
     selected_store = store or kernel.store
     state, records, _ = snapshot or selected_store.read_state(thread_id)
     if pending is None:
@@ -142,36 +159,40 @@ def thread_status(
         "approval_wait": "approval",
         "retry_backoff": "retry",
     }.get(status.value)
-    interaction = None
+    interactions = []
     if state.active_turn_id:
+        child_paths: dict[str, tuple[str, ...]] = {}
         waits = [
-            {"session_id": sid, **wait}
+            {**wait, "session_id": sid}
             for sid, _, wait in kernel._waits(
                 thread_id,
                 snapshot=(state, records, 0),
                 store=selected_store,
                 can_read_child=can_read_child,
+                child_paths=child_paths,
             )
         ]
-        if waits:
-            waits.sort(key=lambda w: ("request_id" not in w, w["session_id"], w.get("operation_id", "")))
+        waits.sort(key=lambda w: ("request_id" not in w, w["session_id"], w.get("operation_id", "")))
+        for wait in waits:
+            sid = wait["session_id"]
             interaction = (
-                waits[0]["interaction"]
-                if "interaction" in waits[0]
+                wait["interaction"]
+                if "interaction" in wait
                 else {
                     "kind": "approval",
-                    "sessionId": waits[0]["session_id"],
-                    "turnId": waits[0]["turn_id"],
-                    "requestId": waits[0]["request_id"],
+                    "sessionId": sid,
+                    "turnId": wait["turn_id"],
+                    "requestId": wait["request_id"],
                 }
             )
-    return {
+            interactions.append((() if sid == thread_id else child_paths[sid], interaction))
+    payload = {
         "threadId": thread_id,
         "status": status.value,
         "phase": state.phase,
         "waitKind": wait_kind,
         "nextDriveAt": state.next_drive_ms,
-        "pendingInteraction": interaction,
+        "pendingInteraction": None,
         "unconfirmedCount": sum(
             any(a.state != "completed" for a in op.attempts.values())
             for op in state.operations.values()
@@ -179,6 +200,11 @@ def thread_status(
         ),
         "projectionWatermark": records[-1].seq,
     }
+    return _ThreadStatusProjection(payload, tuple(interactions))
+
+
+def thread_status(kernel, thread_id, *, snapshot=None, clock: Clock | None = None, store=None, pending: bool | None = None):
+    return _capture_thread_status(kernel, thread_id, snapshot=snapshot, clock=clock, store=store, pending=pending).render()
 
 
 class SubmissionConflict(ValueError):
@@ -399,13 +425,21 @@ class _KernelThreadStore:
         return hydrate_input(item, self._hydration(thread_id)).payload.get("content")
 
     def read_resume_snapshot(self, thread_id: str, *, can_read_child: Callable[[str], bool] | None = None) -> ThreadSnapshot:
-        with _read_snapshot(self.kernel.store):
+        return self._read_thread_projection(thread_id, read_only=True, can_read_child=can_read_child)[0]
+
+    def read_thread(self, thread_id, *, can_read_child: Callable[[str], bool] | None = None):
+        return self._read_thread_projection(thread_id, can_read_child=can_read_child)[0]
+
+    def _read_thread_projection(
+        self, thread_id: str, *, read_only: bool = False, can_read_child: Callable[[str], bool] | None = None
+    ) -> tuple[ThreadSnapshot, _ThreadStatusProjection]:
+        if read_only:
+            with _read_snapshot(self.kernel.store):
+                sources = self._read_thread_sources(thread_id)
+        else:
             sources = self._read_thread_sources(thread_id)
         # Retained object reads open their own authorization snapshots around external I/O.
         return self._project_thread(thread_id, *sources, can_read_child=can_read_child)
-
-    def read_thread(self, thread_id, *, can_read_child: Callable[[str], bool] | None = None):
-        return self._project_thread(thread_id, *self._read_thread_sources(thread_id), can_read_child=can_read_child)
 
     def _read_thread_sources(self, thread_id):
         try:
@@ -468,10 +502,10 @@ class _KernelThreadStore:
             )
             if projection.item:
                 items.append(projection.item)
-        status = thread_status(
+        status = _capture_thread_status(
             self.kernel, thread_id, snapshot=snapshot, clock=self.clock, pending=bool(pending), can_read_child=can_read_child
         )
-        return ThreadSnapshot(thread, turns, items, status)
+        return ThreadSnapshot(thread, turns, items, status.render()), status
 
     def list_threads(self, *, include_archived=False, authorize=None, archived=None, offset=0, limit=None):
         candidates = []
@@ -1112,11 +1146,14 @@ class _KernelRunAdapter(RunAdapter):
             self.kernel._abandon_handle(active.handle)
         return True
 
-    def _interrupted_turn_notifications(self, sid, turn_id, *, store, runtime, snapshot, approval_request_id=None):
-        status = thread_status(self.kernel, sid, snapshot=snapshot, clock=self.clock, store=store)
-        if approval_request_id is not None:
-            form = status["pendingInteraction"]
-            if status["waitKind"] != "approval" or form is None or form.get("requestId") != approval_request_id:
+    def _interrupted_turn_notifications(
+        self, sid, turn_id, *, store, runtime, snapshot, approval_route: tuple[str, str] | None = None
+    ):
+        status = _capture_thread_status(self.kernel, sid, snapshot=snapshot, clock=self.clock, store=store)
+        if approval_route is not None:
+            connection_id, request_id = approval_route
+            form = self._visible_thread_status(connection_id, status)["pendingInteraction"]
+            if status.status["waitKind"] != "approval" or form is None or form.get("requestId") != request_id:
                 return ()
         result = project_result(store, sid, turn_id, runtime=runtime, snapshot=snapshot)
         return (
@@ -1141,11 +1178,12 @@ class _KernelRunAdapter(RunAdapter):
             return False
         if not rows:
             return publish_child_wait and self._publish_child_wait(sid, store, position)
-        notifications: list[tuple[int, str, dict[str, Any]]] = []
+        notifications: list[tuple[int, str, dict[str, Any] | _ThreadStatusProjection]] = []
         approval_owners: dict[int, str] = {}
         child_approvals: set[int] = set()
         user_wait = False
         state, all_records, _ = store.read_state(sid)
+        is_child = bool(all_records[0].record._payload.get("parent_session_id"))
         snapshot = (state, all_records, 0)
         runtime = self._store._runtime_view(sid, store=store)
         for stored in rows:
@@ -1154,7 +1192,7 @@ class _KernelRunAdapter(RunAdapter):
             kind = handle.get("kind")
             if kind == "child" and not handle["background"]:
                 position.child_wait_pending = True
-            if kind == "approval" and all_records[0].record._payload.get("parent_session_id"):
+            if kind == "approval" and is_child:
                 child_approvals.add(stored.seq)
             parked_for_user = record.kind == "turn_parked" or kind == "user"
             user_wait |= parked_for_user
@@ -1185,7 +1223,7 @@ class _KernelRunAdapter(RunAdapter):
                         store=store,
                         runtime=runtime,
                         snapshot=snapshot,
-                        approval_request_id=handle["request_id"] if pending is not None else None,
+                        approval_route=(pending.connection_id, handle["request_id"]) if pending is not None else None,
                     )
                 )
             elif record.kind == "turn_ended":
@@ -1194,7 +1232,7 @@ class _KernelRunAdapter(RunAdapter):
                     (
                         stored.seq,
                         "thread/status/changed",
-                        thread_status(
+                        _capture_thread_status(
                             self.kernel,
                             sid,
                             snapshot=(state, all_records, 0),
@@ -1257,7 +1295,11 @@ class _KernelRunAdapter(RunAdapter):
             recipients = (owner,) if owner is not None and method in {"thread/status/changed", "turn/completed"} else subscribers
             for connection_id in recipients:
                 subscription = subscribers.get(connection_id)
-                if seq in child_approvals and not self._can_read_child(connection_id, sid):
+                if (
+                    is_child
+                    and (seq in child_approvals or method == "approval/resolved")
+                    and not self._can_read_child(connection_id, sid)
+                ):
                     continue
                 if subscription is not None and self._state_manager.is_subscribed(sid, connection_id, subscription=subscription):
                     self._send_thread_notification(connection_id, method, params, subscription=subscription)
@@ -1294,8 +1336,8 @@ class _KernelRunAdapter(RunAdapter):
             if error is not None or not quiescent:
                 return False
         # Retained form and result reads perform external I/O outside the ledger snapshot.
-        status = thread_status(self.kernel, sid, snapshot=snapshot, clock=self.clock, store=store, pending=False)
-        if status["waitKind"] != "child" or status["pendingInteraction"] is None:
+        status = _capture_thread_status(self.kernel, sid, snapshot=snapshot, clock=self.clock, store=store, pending=False)
+        if status.status["waitKind"] != "child" or not status.interactions:
             return False
         runtime = self._store._runtime_view(sid, store=store)
         result = project_result(store, sid, turn_id, runtime=runtime, snapshot=snapshot)
@@ -1323,8 +1365,8 @@ class _KernelRunAdapter(RunAdapter):
             snapshot = store.read_state(parent_id)
             position = self._notification_positions.get(parent_id)
             if position is not None and not position.implicit_child and self._state_manager.subscribers(parent_id):
-                status = thread_status(self.kernel, parent_id, snapshot=snapshot, clock=self.clock, store=store)
-                if status["waitKind"] == "child":
+                status = _capture_thread_status(self.kernel, parent_id, snapshot=snapshot, clock=self.clock, store=store)
+                if status.status["waitKind"] == "child":
                     self._publish_child_wait(parent_id, store, position)
                 else:
                     self._notify_subscribers(parent_id, "thread/status/changed", status)
@@ -1544,20 +1586,18 @@ class _KernelRunAdapter(RunAdapter):
         except Exception:
             return False
 
-    def _visible_thread_status(self, connection_id: str, status: dict[str, Any]) -> dict[str, Any]:
-        interaction = status["pendingInteraction"]
-        if (
-            interaction is not None
-            and interaction["sessionId"] != status["threadId"]
-            and not self._can_read_child(connection_id, interaction["sessionId"])
-        ):
-            return {**status, "pendingInteraction": None}
-        return status
+    def _visible_thread_status(self, connection_id: str, status: _ThreadStatusProjection) -> dict[str, Any]:
+        return status.render(lambda child_id: self._can_read_child(connection_id, child_id))
 
     def _send_thread_notification(
-        self, connection_id: str, method: str, params: dict[str, Any], *, subscription: object | None = None
+        self,
+        connection_id: str,
+        method: str,
+        params: dict[str, Any] | _ThreadStatusProjection,
+        *,
+        subscription: object | None = None,
     ) -> None:
-        if method == "thread/status/changed":
+        if isinstance(params, _ThreadStatusProjection):
             params = self._visible_thread_status(connection_id, params)
             if subscription is not None and not self._state_manager.is_subscribed(
                 params["threadId"], connection_id, subscription=subscription
@@ -1566,9 +1606,9 @@ class _KernelRunAdapter(RunAdapter):
         self._router.send_notification(connection_id, method, params)
 
     def _notify_subscribers(
-        self, thread_id: str, method: str, params: dict[str, Any], *, exclude: set[str] | None = None
+        self, thread_id: str, method: str, params: dict[str, Any] | _ThreadStatusProjection, *, exclude: set[str] | None = None
     ) -> None:
-        if method != "thread/status/changed":
+        if not isinstance(params, _ThreadStatusProjection):
             super()._notify_subscribers(thread_id, method, params, exclude=exclude)
             return
         subscribers = self._state_manager.reserve_notification_batch(thread_id, lambda: True) or {}
@@ -1790,7 +1830,7 @@ class _KernelRunAdapter(RunAdapter):
                     store=store,
                     runtime=self._store._runtime_view(sid, store=store),
                     snapshot=snapshot,
-                    approval_request_id=request_id,
+                    approval_route=(owner, request_id),
                 )
             if is_child and (
                 not self._can_read_child(owner, sid)
@@ -2016,7 +2056,7 @@ class _KernelRunAdapter(RunAdapter):
             self._notify_subscribers(
                 thread_id,
                 "thread/status/changed",
-                self.public_thread_status(thread_id),
+                self._thread_status_projection(thread_id),
             )
             try:
                 self.wake(thread_id)
@@ -2061,7 +2101,7 @@ class _KernelRunAdapter(RunAdapter):
         self._notify_subscribers(
             thread_id,
             "thread/status/changed",
-            self.public_thread_status(thread_id),
+            self._thread_status_projection(thread_id),
         )
         try:
             self.recover(connection_id, thread_id)
@@ -2293,7 +2333,11 @@ class _KernelRunAdapter(RunAdapter):
         self._start(connection_id, thread_id, None, request_id=request_id)
 
     def public_thread_status(self, thread_id, *, connection_id: str | None = None):
-        return thread_status(
+        status = self._thread_status_projection(thread_id, connection_id=connection_id)
+        return status.render() if connection_id is None else self._visible_thread_status(connection_id, status)
+
+    def _thread_status_projection(self, thread_id, *, connection_id: str | None = None) -> _ThreadStatusProjection:
+        return _capture_thread_status(
             self.kernel,
             thread_id,
             clock=self.clock,

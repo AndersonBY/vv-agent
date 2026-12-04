@@ -3772,6 +3772,7 @@ class SessionDriver:
         snapshot=None,
         store: SessionStore | None = None,
         can_read_child: Callable[[str], bool] | None = None,
+        child_paths: dict[str, tuple[str, ...]] | None = None,
     ) -> list[tuple[str, Runtime | _ProjectionRuntime | None, dict[str, Any]]]:
         selected_store = store or self.store
         state, _records, _ = snapshot or self._read_state(sid, selected_store)
@@ -3779,6 +3780,13 @@ class SessionDriver:
 
         found = []
         hydration = None
+
+        def visit_child(child_id: str) -> None:
+            if can_read_child is not None and not can_read_child(child_id):
+                return
+            if child_paths is not None:
+                child_paths[child_id] = (*child_paths.get(sid, ()), child_id)
+            found.extend(self._waits(child_id, store=selected_store, can_read_child=can_read_child, child_paths=child_paths))
 
         def hydrated_payload(record_id: str) -> dict[str, Any]:
             nonlocal hydration
@@ -3809,17 +3817,7 @@ class SessionDriver:
             handle = wait["handle"]
             if handle["kind"] == "child":
                 for child in child_handles(handle):
-                    child_id = child["session_id"]
-                    if can_read_child is not None and not can_read_child(child_id):
-                        continue
-                    found.extend(
-                        self._waits(
-                            child_id,
-                            None,
-                            store=selected_store,
-                            can_read_child=can_read_child,
-                        )
-                    )
+                    visit_child(child["session_id"])
             elif handle["kind"] in {"user", "approval"}:
                 public = {}
                 parked = next(
@@ -3853,13 +3851,7 @@ class SessionDriver:
                 for child in child_handles(admitted.child_handle):
                     child_id = child["session_id"]
                     if child["background"] and child_id not in seen:
-                        found.extend(
-                            self.waits(
-                                child_id,
-                                None,
-                                store=selected_store,
-                            )
-                        )
+                        visit_child(child_id)
                         seen.add(child_id)
         return found
 

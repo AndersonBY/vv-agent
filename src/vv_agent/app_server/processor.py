@@ -34,7 +34,13 @@ from vv_agent.app_server.thread_store import ThreadRecord, ThreadStore
 from vv_agent.app_server.transport import ChannelTransport
 from vv_agent.kernel._requirements import SessionRequirements
 from vv_agent.kernel._sql import UnsupportedFeatureLevel
-from vv_agent.session.app_server import SubmissionConflict, TurnMismatch, _KernelRunAdapter, _KernelThreadStore
+from vv_agent.session.app_server import (
+    SubmissionConflict,
+    TurnMismatch,
+    _KernelRunAdapter,
+    _KernelThreadStore,
+    _ThreadStatusProjection,
+)
 from vv_agent.session.interactions import InteractionError
 from vv_agent.session.runtime import static_session_requirements
 from vv_agent.session.store import Conflict
@@ -783,11 +789,11 @@ class MessageProcessor:
         if not self._closed_params(connection_id, request, params, {"threadId"}):
             return
         try:
-            snapshot = self._snapshot_to_dict(thread_id, connection_id=connection_id)
+            snapshot, status = self._snapshot_to_dict(thread_id, connection_id=connection_id)
         except KeyError:
             self._router.send_error(connection_id, request.id, AppServerError.thread_not_found())
             return
-        snapshot["state"] = self._run_adapter._visible_thread_status(connection_id, snapshot["state"])
+        snapshot["state"] = self._run_adapter._visible_thread_status(connection_id, status)
         self._router.send_response(connection_id, request.id, snapshot)
 
     def _handle_thread_status(self, connection_id: str, request: JsonRpcRequest) -> None:
@@ -803,13 +809,13 @@ class MessageProcessor:
         if not thread_id:
             return
         try:
-            payload = self._store.read_thread(
+            _, status = self._store._read_thread_projection(
                 thread_id, can_read_child=lambda child_id: self._run_adapter._can_read_child(connection_id, child_id)
-            ).state
+            )
         except KeyError:
             self._router.send_error(connection_id, request.id, AppServerError.thread_not_found())
             return
-        self._router.send_response(connection_id, request.id, self._run_adapter._visible_thread_status(connection_id, payload))
+        self._router.send_response(connection_id, request.id, self._run_adapter._visible_thread_status(connection_id, status))
 
     def _handle_thread_resume(self, connection_id: str, request: JsonRpcRequest) -> None:
         params = self._params_object(connection_id, request)
@@ -827,7 +833,7 @@ class MessageProcessor:
         try:
             while True:
                 generation = self._state_manager.notification_generation(thread_id) if subscribe else 0
-                snapshot = self._snapshot_to_dict(thread_id, connection_id=connection_id, read_only=subscribe)
+                snapshot, status = self._snapshot_to_dict(thread_id, connection_id=connection_id, read_only=subscribe)
                 if not subscribe:
                     break
                 thread = snapshot["thread"]
@@ -851,7 +857,7 @@ class MessageProcessor:
         except KeyError:
             self._router.send_error(connection_id, request.id, AppServerError.thread_not_found())
             return
-        snapshot["state"] = self._run_adapter._visible_thread_status(connection_id, snapshot["state"])
+        snapshot["state"] = self._run_adapter._visible_thread_status(connection_id, status)
         self._router.send_response(connection_id, request.id, snapshot)
 
         if subscribe:
@@ -914,7 +920,7 @@ class MessageProcessor:
             return
         self._state_manager.set_status(thread_id, "archived")
         payload = {"threadId": thread_id, "archived": True}
-        status_payload = self._run_adapter.public_thread_status(thread_id, connection_id=connection_id)
+        status_payload = self._run_adapter._thread_status_projection(thread_id, connection_id=connection_id)
         self._router.send_response(connection_id, request.id, payload)
         self._router.send_notification(connection_id, "thread/archived", payload)
         self._run_adapter._send_thread_notification(
@@ -1144,10 +1150,9 @@ class MessageProcessor:
         except TurnResumeError as exc:
             self._router.send_error(connection_id, request.id, AppServerError.invalid_params(str(exc)))
             return
-        status_payload = self._run_adapter.public_thread_status(action.thread_id)
+        status_payload = self._run_adapter._thread_status_projection(action.thread_id)
         self._router.send_response(connection_id, request.id, payload)
-        for subscriber in self._state_manager.subscribers(action.thread_id):
-            self._run_adapter._send_thread_notification(subscriber, "thread/status/changed", status_payload)
+        self._run_adapter._notify_subscribers(action.thread_id, "thread/status/changed", status_payload)
 
     def _handle_approval_resolve(
         self,
@@ -1207,9 +1212,14 @@ class MessageProcessor:
         params = request.params if isinstance(request.params, dict) else {}
         return str(params.get("threadId") or "")
 
-    def _snapshot_to_dict(self, thread_id: str, *, connection_id: str, read_only: bool = False) -> dict[str, Any]:
-        read = self._store.read_resume_snapshot if read_only else self._store.read_thread
-        snapshot = read(thread_id, can_read_child=lambda child_id: self._run_adapter._can_read_child(connection_id, child_id))
+    def _snapshot_to_dict(
+        self, thread_id: str, *, connection_id: str, read_only: bool = False
+    ) -> tuple[dict[str, Any], _ThreadStatusProjection]:
+        snapshot, status = self._store._read_thread_projection(
+            thread_id,
+            read_only=read_only,
+            can_read_child=lambda child_id: self._run_adapter._can_read_child(connection_id, child_id),
+        )
         result: dict[str, Any] = {
             "thread": self._thread_record_to_dict(snapshot.thread),
             "turns": [
@@ -1228,7 +1238,7 @@ class MessageProcessor:
             "items": [item.to_dict() for item in snapshot.items],
             "state": snapshot.state,
         }
-        return result
+        return result, status
 
     def _handle_events_list(self, connection_id, request):
         from vv_agent.session.replay import InvalidCursor, list_events
