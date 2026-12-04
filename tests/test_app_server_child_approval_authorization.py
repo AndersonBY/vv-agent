@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, call, sentinel
 
 import pytest
+from support.s1_fixture_values import content_ref, principal
 from test_app_server_distributed import eventually, node, request, submission
 from test_app_server_review_regressions import record_output
 
@@ -16,7 +17,8 @@ from vv_agent.events import ApprovalResolvedEvent
 from vv_agent.interaction import derive_controller_command_id
 from vv_agent.session import app_server as app_server_module
 from vv_agent.session.app_server import _KernelRunAdapter, _KernelThreadStore, _NotificationPosition
-from vv_agent.session.records import InboxItem
+from vv_agent.session.records import InboxItem, SessionSpec, make_record
+from vv_agent.session.store import StoredInput, StoredRecord
 from vv_agent.session.surfaces import SessionDriver
 from vv_agent.session.timing import SystemClock
 from vv_agent.types import LLMResponse, ToolCall
@@ -264,10 +266,45 @@ def test_retained_child_reply_requires_current_authority_before_hydration(monkey
     }
     params = {"threadId": "parent", "turnId": "parent-turn", "actionId": "reply", "action": action}
     input_id = "controller/" + derive_controller_command_id("parent", "parent-turn", "reply")
-    retained = InboxItem(input_id, "user", {}, "child-turn", 0)
-    created = sentinel.parent_creation
-    parked = SimpleNamespace(
-        record=SimpleNamespace(kind="op_parked", _payload={"handle": {"kind": "child", "session_id": "child"}})
+    retained = InboxItem(input_id, "user", {"content": content_ref("reply")}, "child-turn", 0, actor=principal())
+    created = StoredRecord(
+        SessionSpec("parent", principal(), content_ref("workspace"), attributes=content_ref("attributes")).record(),
+        seq=1,
+        commit_id="create",
+        writer_epoch=0,
+        created_ms=0,
+    )
+    parked = StoredRecord(
+        make_record(
+            "op_parked",
+            session_id="parent",
+            turn_id="parent-turn",
+            operation_id="delegate",
+            attempt=1,
+            payload={
+                "phase": "after_dispatch",
+                "handle": {
+                    "kind": "child",
+                    "session_id": "child",
+                    "turn_id": "child-turn",
+                    "generation": 0,
+                    "background": False,
+                    "delivery_target": {
+                        "session_id": "parent",
+                        "turn_id": "parent-turn",
+                        "generation": 0,
+                        "operation_id": "delegate",
+                        "attempt": 1,
+                    },
+                },
+                "poll_at_ms": None,
+                "deadline_ms": None,
+            },
+        ),
+        seq=2,
+        commit_id="park",
+        writer_epoch=1,
+        created_ms=1,
     )
     child = _status_state("child")
     store = Mock()
@@ -280,7 +317,8 @@ def test_retained_child_reply_requires_current_authority_before_hydration(monkey
     if consumed:
         child.applied_inputs[input_id] = SimpleNamespace(_payload={"input": retained.to_dict()})
     else:
-        store.peek_inbox.side_effect = {"parent": (), "child": (SimpleNamespace(item=retained),)}.__getitem__
+        pending = StoredInput(retained, input_seq=1, received_ms=1, consumed_seq=None)
+        store.peek_inbox.side_effect = {"parent": (), "child": (pending,)}.__getitem__
 
     adapter._store = thread_store = _KernelThreadStore(adapter.kernel)
     monkeypatch.setattr(thread_store, "_hydration", Mock(return_value=sentinel.parent_hydration))
@@ -302,6 +340,8 @@ def test_retained_child_reply_requires_current_authority_before_hydration(monkey
     host.resolve_principal = None
     host.authorize.side_effect = lambda _, _method, authorized: authorized["threadId"] == "parent"
     router = OutgoingRouter()
+    monkeypatch.setattr(router, "send_response", forbidden)
+    monkeypatch.setattr(router, "send_notification", forbidden)
     transport = ChannelTransport(connection_id="observer")
     router.register_transport(transport)
     processor = MessageProcessor(router=router, host=host, store=thread_store, run_adapter=adapter)
