@@ -909,7 +909,7 @@ def test_warm_peer_restores_second_turn_binding_after_cross_node_approval(tmp_pa
 
     class Host(DefaultAppServerHost):
         def resolve_agent(self, request):
-            return second_agent if request.metadata.get("phase") == "second" else first_agent
+            return second_agent if (request.metadata or {}).get("phase") == "second" else first_agent
 
     before = ScriptedModelProvider.new("test", "m", [LLMResponse("first done"), LLMResponse("second done")])
     during = ScriptedModelProvider.new("test", "m", [LLMResponse("", [ToolCall("protected-call", "protected", {})])])
