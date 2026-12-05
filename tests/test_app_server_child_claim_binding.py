@@ -249,7 +249,7 @@ def test_warm_peer_claims_old_background_child_with_owning_turn_binding(tmp_path
         assert old_epoch == 1 and remaining > 0
 
         now_ms += remaining
-        b.kernel._worker.wake(child_id)
+        # The peer's periodic scan rediscovers the child when its lease expires.
         _assert_claimed_child(store, handle, epoch=old_epoch + 1)
         assert b.kernel._registered_client_turn(sid, second) == binding
         assert store.read_state(sid)[0].active_turn_id == second

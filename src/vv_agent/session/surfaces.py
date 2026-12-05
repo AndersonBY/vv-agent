@@ -1949,8 +1949,6 @@ class SessionDriver:
             self._observer_cursors[sid] = max(self._observer_cursors.get(sid, 0), cursor)
 
     def _discover_child_runtimes(self, store: SessionStore, sid: str, *, allow_unbound: bool = False) -> tuple[str, ...]:
-        concrete = _tenant_bound_sql_store(store)
-        transaction_in_progress = isinstance(concrete, SQLStore) and concrete._transaction_in_progress()
         state, _, _ = store.read_state(sid)
         parent = None
         child_ids: list[str] = []
@@ -1985,10 +1983,8 @@ class SessionDriver:
                             self._trace_cursors.setdefault(child_sid, 0)
                         self._observer_cursors[child_sid] = page.head_seq
                     _DRIVERS[(self.tenant_id, child_sid)] = self
-                    wake = is_new or cursor < page.head_seq
-                    if not wake and self._worker.drive_available and not transaction_in_progress:
-                        wake = store.is_runnable(child_sid)
-                    if wake:
+                    # Periodic claims already revisit unchanged children whose work becomes ready.
+                    if is_new or cursor < page.head_seq:
                         self._worker.wake(child_sid)
         return tuple(dict.fromkeys(child_ids))
 

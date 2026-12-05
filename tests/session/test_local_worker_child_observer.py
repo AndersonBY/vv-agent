@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from concurrent.futures import Future
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
@@ -148,26 +147,55 @@ def test_observer_wakes_known_child_only_for_new_head_or_first_discovery(monkeyp
         assert wakes == ["child-one"]
 
         reads.runnable.add("child-one")
-        driver._worker._inflight = Future()
-        driver._observe_registered_handles(store)
-        assert wakes == ["child-one"]
+        for _ in range(3):
+            driver._observe_registered_handles(store)
+        assert wakes == ["child-one"], "Unchanged runnable child discovery must not wake another scan."
 
-        driver._worker._inflight = None
-        driver._observe_registered_handles(store)
-        assert wakes == ["child-one", "child-one"]
-
-        reads.runnable.remove("child-one")  # the scan claimed the child drive
         reads.heads["child-one"] = 5
         driver._observe_registered_handles(store)
-        assert wakes == ["child-one", "child-one", "child-one"]
+        assert wakes == ["child-one", "child-one"]
 
         driver._observer_cursors["child-one"] = 5  # projection drained the new prefix
         reads.states["root"] = _state("child-one", "child-two")
         reads.heads["child-two"] = 2
         driver._observe_registered_handles(store)
-        assert wakes == ["child-one", "child-one", "child-one", "child-two"]
+        assert wakes == ["child-one", "child-one", "child-two"]
     finally:
-        driver._worker._inflight = None
+        driver.close()
+
+
+def test_join_quiesces_when_unchanged_child_is_runnable_but_unclaimable(monkeypatch) -> None:
+    driver = SessionDriver()
+    store, worker = driver.store, driver._worker
+    reads = _ObserverReads(store, monkeypatch)
+    root = _registration()
+    joined: list[str] = []
+    passes = 0
+    try:
+        driver._runtimes["root"] = root
+        driver._observer_cursors["child"] = reads.heads["child"] = 4
+        reads.states.update(root=_state("child"), child=_state())
+        reads.runnable.add("child")
+        monkeypatch.setattr(driver, "_runtime_lineage", lambda _store, _sid: (root, ()))
+        monkeypatch.setattr(driver, "_registration_for_cursor", lambda _sid, store=None: None)
+        monkeypatch.setattr(driver, "_join_session", lambda sid, _clock: joined.append(sid))
+        due = SimpleNamespace(state=surface_module._JoinDriveState.DUE)
+        monkeypatch.setattr(driver, "_join_drive_plan", lambda _sid: due)
+        monkeypatch.setattr(worker, "_periodic_scan", driver._observe_registered_handles)
+
+        def post_observation(_observe):
+            nonlocal passes
+            passes += 1
+            assert passes <= 3, "Unclaimable child discovery must not keep join busy."
+            worker._scan_pass(store)
+
+        monkeypatch.setattr(worker, "post_observation", post_observation)
+        driver._join_client(
+            consumer="app_server", observed_sessions=lambda: ("root",), observe=lambda _store: None, clock=SystemClock()
+        )
+        assert joined == ["root", "child"]
+        assert passes == 3 and not worker.active_wake_sessions
+    finally:
         driver.close()
 
 
