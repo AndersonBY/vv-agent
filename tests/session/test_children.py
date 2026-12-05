@@ -13,6 +13,7 @@ from vv_agent.interaction import InteractionAnswer
 from vv_agent.kernel._child_store import completion_input
 from vv_agent.kernel._content_publication import link_declared_input_content
 from vv_agent.kernel._sql import SQLSessionTx
+from vv_agent.run_handle import RunHandle
 from vv_agent.session import children, tool_result_read
 from vv_agent.session.content_runtime import SessionContentWriter
 from vv_agent.session.interactions import InteractionError
@@ -326,6 +327,48 @@ def test_background_child_notification_at_safe_point(store, database):
     assert len([m for m in messages if m.role == "tool"]) == 1
     assert any(m.role == "user" and "child done" in m.content for m in messages)
     assert not rt.llm.steps
+
+
+def test_background_completion_keeps_parked_user_wait_observable(store, database):
+    def after_reply(request):
+        assert sum(m.role == "user" and "child done" in m.content for m in request.messages) == 1
+        return LLMResponse("parent done")
+
+    rt, state, _ = parked(
+        store,
+        database,
+        background=True,
+        steps=[
+            LLMResponse("", [ToolCall("child-call", "child_task", {})]),
+            LLMResponse("", [ToolCall("ask", "ask_user", {"question": "Continue?"})]),
+            after_reply,
+        ],
+    )
+    assert state.active_turn_id is not None
+    owner = SessionDriver(store=store)
+    try:
+        handle = RunHandle(owner, "s", state.active_turn_id, None, None)
+        assert handle.done()
+        (wait,) = (entry for sid, _, entry in owner.waits("s") if sid == "s")
+        assert wait["kind"] == "user"
+        complete_child(store, database)
+        delivered(store)
+        (pending,) = store.peek_inbox("s")
+        assert pending.item.kind == "child_result" and pending.consumed_seq is None
+        assert handle.done(), "A pending background completion must leave the parked user wait observable."
+
+        owner.answer("s", rt, target_of(wait["interaction"]), InteractionAnswer("text", text="Yes"), "reply")
+        assert not handle.done(), "A ready answer must keep the handle active until the worker applies it."
+        assert drive(store, "s", runtime=rt)
+        finished, records, _ = read_state(store, "s")
+        assert finished.turns[handle.run_id].ended
+        (completion,) = (
+            r for r in records if r.record.kind == "input_applied" and r.record._payload["input"]["kind"] == "child_result"
+        )
+        assert completion.record._payload["input"]["input_id"] == pending.item.input_id
+        assert completion.record._payload["disposition"] == "applied"
+    finally:
+        owner.close()
 
 
 @pytest.mark.parametrize(

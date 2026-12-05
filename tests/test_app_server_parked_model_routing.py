@@ -1,8 +1,10 @@
-"""A cold App Server needs the applicable model routes of a parked root turn."""
+"""The App Server retains model choices while a root turn is parked."""
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import replace
+from threading import Event
 
 import pytest
 from support.app_server_replay import app_server_replay
@@ -16,12 +18,77 @@ from vv_agent.kernel._requirements import normalize_requirements
 from vv_agent.kernel._sql import SQLStore
 from vv_agent.memory.token_utils import count_messages_tokens
 from vv_agent.model import ModelError
+from vv_agent.run_handle import RunHandle
 from vv_agent.session import surfaces as session_surfaces
 from vv_agent.session.records import InboxItem
 from vv_agent.session.result import project_result
 from vv_agent.session.store import Conflict
 from vv_agent.session.timing import SystemClock
-from vv_agent.types import LLMResponse, ToolCall
+from vv_agent.types import AgentStatus, LLMResponse, ToolCall
+
+
+def test_parked_model_selection_keeps_public_wait_quiescent(tmp_path, monkeypatch):
+    sid = "thread"
+    provider = ScriptedModelProvider.new(
+        "test",
+        "a",
+        [LLMResponse("", [ToolCall("ask", "ask_user", {"question": "Continue?"})]), LLMResponse("done")],
+    )
+    with ExitStack() as stack:
+        server = node(stack, tmp_path / "store", "A", provider, agent=Agent("test", "Ask before continuing.", model="a"))
+        kernel = server.kernel
+        # A failed wait assertion must stop the worker before the node fixture drains it.
+        stack.callback(kernel.close)
+        assert "result" in request(server, 1, "thread/start", {"inputId": sid})
+        turn_id = request(server, 2, "turn/start", submission(sid))["result"]["turnId"]
+        handle = RunHandle(kernel, sid, turn_id, None, None)
+        assert handle.result(timeout=20).status is AgentStatus.WAIT_USER
+        ((_, _, wait),) = kernel.waits(sid)
+        assert wait["kind"] == "user"
+
+        worker, store = kernel._worker, kernel.store
+        scan_paused = Event()
+        with monkeypatch.context() as pause:
+            # Capture the committed park and ready inbox before another claim can race the handle read.
+            pause.setattr(worker, "_periodic_scan", lambda _store: scan_paused.set())
+            worker.wake(sid)
+            assert scan_paused.wait(20)
+            park_head, park_epoch, remaining = store.lease_status(sid)
+            assert park_epoch > 0 and remaining == 0
+            choice = {"threadId": sid, "inputId": "select-b", "selection": {"model": "b", "route": {}}}
+            assert request(server, 3, "thread/model/select", choice)["result"]["accepted"]
+            (pending,) = store.peek_inbox(sid)
+            assert pending.item.input_id == "select-b" and pending.consumed_seq is None
+            assert handle.done(), "A pending model choice must leave the parked user wait observable."
+            assert handle.result(timeout=0).status is AgentStatus.WAIT_USER
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            joined = pool.submit(server.run_adapter.join)
+            try:
+                joined.result(timeout=20)
+            except TimeoutError:
+                worker.stop()
+                raise
+        assert store.lease_status(sid)[0] == park_head
+        retained_choice = store.read_input(sid, "select-b")
+        assert retained_choice is not None and retained_choice.consumed_seq is None
+
+        action_id = "reply"
+        reply = {"threadId": sid, "turnId": turn_id, "actionId": action_id, "action": text_action(wait["interaction"], "Yes")}
+        assert request(server, 4, "turn/action", reply)["result"]["accepted"]
+        result = handle.result(timeout=20)
+        assert result.run_id == turn_id and result.final_output == "done"
+        assert [call.model for call in result.token_usage.model_calls] == ["a", "b"]
+
+        _, records, _ = store.read_state(sid)
+        reply_id = "controller/" + derive_controller_command_id(sid, turn_id, action_id)
+        by_input = [row for row in records if row.record.kind == "input_applied"]
+        (answer,) = (row for row in by_input if row.record._payload["input"]["input_id"] == reply_id)
+        (selected,) = (row for row in by_input if row.record._payload["input"]["input_id"] == "select-b")
+        (terminal,) = (row for row in records if row.record.kind == "turn_ended")
+        assert answer.record._payload["disposition"] == selected.record._payload["disposition"] == "applied"
+        assert answer.seq < selected.seq < terminal.seq
+        assert park_epoch < answer.writer_epoch <= selected.writer_epoch <= terminal.writer_epoch
 
 
 @pytest.mark.parametrize("unavailable_model", [None, "b"], ids=["compatible", "unresolved"])
