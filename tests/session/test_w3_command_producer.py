@@ -27,7 +27,7 @@ from vv_agent.session.environments import (
     execution_id_for,
     stable_operation_key,
 )
-from vv_agent.session.providers import Definitive, Outcome, Unknown
+from vv_agent.session.providers import Definitive, Outcome, Provider, Unknown
 from vv_agent.session.records import InboxItem, Record, SessionSpec
 from vv_agent.session.runtime import EnvironmentProvider, Runtime, TrustedEnvironmentBinding, static_session_requirements
 from vv_agent.session.store import SessionStore
@@ -175,16 +175,18 @@ def open_w3_reader(database: Database, key_state: Path) -> Iterator[SessionStore
 def open_w3_driver(
     database: Database,
     key_state: Path,
-    provider: CommandProvider | None,
+    provider: Provider | None,
     *,
     resume: bool = False,
     on_hook: Callable[[Runtime, str, Record | None], None] | None = None,
     environment: EnvironmentProvider | None = None,
+    provider_factory: Callable[[SessionStore], Provider] | None = None,
+    command: dict | None = None,
 ) -> Iterator[tuple[SessionDriver, Agent, RunConfig]]:
     agent = _agent()
     steps = [LLMResponse("done")]
     if not resume:
-        steps.insert(0, LLMResponse("", [ToolCall("bash-1", "bash", dict(COMMAND))]))
+        steps.insert(0, LLMResponse("", [ToolCall("bash-1", "bash", dict(COMMAND if command is None else command))]))
     config = RunConfig(
         model_provider=ScriptedModelProvider.new("scripted", "scripted", steps),
         workspace="/workspace",
@@ -195,6 +197,8 @@ def open_w3_driver(
 
     def runtime_factory(drive_store, run_agent, run_config, task, sid):
         runtime = driver.runtime(run_agent, run_config, task, session_id=sid, store=drive_store)
+        if provider_factory is not None:
+            runtime.providers["bash"] = provider_factory(drive_store)
         frozen = _binding()
         runtime.trusted_environment_binding = frozen
         runtime.environment_provider = (

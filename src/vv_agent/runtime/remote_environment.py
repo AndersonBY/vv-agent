@@ -1,0 +1,307 @@
+"""Pull-only W3 command provider for an explicitly authorized Sandbox Host runtime."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from contextlib import AbstractContextManager
+from dataclasses import dataclass
+from typing import Any, Literal, Protocol, cast
+
+from vv_agent.kernel._canonical_json import canonical_json_bytes, validate_sha256
+from vv_agent.kernel._content import Principal
+from vv_agent.kernel._driver_planning import W3_COMMAND_BINDING, W3_COMMAND_TOOL
+from vv_agent.session.content_runtime import read_record_json
+from vv_agent.session.environments import (
+    CommandSpec,
+    InvalidProviderLookupResult,
+    LookupBinding,
+    LookupStatus,
+    ProviderLookupResult,
+)
+from vv_agent.session.providers import Accepted, Definitive, Outcome, Unknown
+from vv_agent.session.records import InboxItem, Record
+from vv_agent.session.store import SessionStore
+from vv_agent.tools.base import ToolContext
+from vv_agent.types import ToolExecutionResult, ToolResultStatus
+
+_Action = Literal["start", "lookup", "stop"]
+_POLICY_FIELDS = {"network_policy_digest", "isolation_policy_digest"}
+
+
+class W3HostTransport(Protocol):
+    """Authenticated Host client method with the runtime identity and grant issuer bound."""
+
+    def __call__(
+        self, *, execution_id: str, action: _Action, binding: dict[str, Any], command_spec: dict[str, Any] | None
+    ) -> object: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _CommittedCommand:
+    binding: LookupBinding
+    operational_policy: dict[str, str]
+    spec: CommandSpec
+    call_id: str
+
+    @property
+    def acceptance(self) -> str:
+        return f"sandbox-host:accepted:{self.binding.execution_id}"
+
+    def handle(self, *, bound: bool) -> dict[str, Any]:
+        binding = self.binding
+        handle = {
+            "kind": "provider",
+            "provider": binding.provider_id,
+            "job_id": binding.execution_id,
+            "operation_id": binding.operation_id,
+            "attempt": binding.attempt,
+            "request_digest": binding.request_digest,
+            "evidence": [self.acceptance],
+            "query_ref": binding.execution_id,
+            "cancel_ref": binding.execution_id,
+        }
+        if bound:
+            handle.update(
+                execution_id=binding.execution_id,
+                command_digest=binding.command_digest,
+                environment_id=binding.environment_id,
+                generation=binding.generation,
+            )
+        return handle
+
+
+class SandboxHostCommandProvider:
+    """Supply this provider as Runtime.providers["bash"] on an authorized level-3 route.
+
+    The host supplies one session principal, one Host runtime identity, a fresh
+    S1 store factory with key access, and the corresponding grant-bound transport.
+    """
+
+    def __init__(
+        self,
+        *,
+        principal: Principal,
+        session_id: str,
+        runtime_id: str,
+        generation: int,
+        open_store: Callable[[], AbstractContextManager[SessionStore]],
+        execute: W3HostTransport,
+    ) -> None:
+        self._principal = principal
+        self._session_id = session_id
+        self._runtime_id = runtime_id
+        self._generation = generation
+        self._open_store = open_store
+        self._execute = execute
+
+    def __deepcopy__(self, _memo: dict[int, Any]) -> SandboxHostCommandProvider:
+        return self
+
+    def _committed(self, operation_id: str, number: int, *, starting: Record | None = None) -> _CommittedCommand:
+        if type(operation_id) is not str or type(number) is not int:
+            raise ValueError("Invalid W3 attempt identity.")
+        tenant_id, session_id = self._principal.tenant_id, self._session_id
+        with self._open_store() as connection:
+            store = connection.for_tenant(tenant_id)
+            state, records, _ = store.read_state(session_id)
+            created = records[0].record if records else None
+            if (
+                created is None
+                or created.kind != "session_created"
+                or Principal.from_dict(created._payload["principal"]) != self._principal
+            ):
+                raise ValueError("The W3 session principal differs from the Host authorization.")
+            operation = state.operations[operation_id]
+            attempt = operation.attempts[number]
+            plan = attempt.execution_plan
+            if (
+                not attempt.started
+                or plan.feature_level != 3
+                or plan.session_id != session_id
+                or plan.turn_id != operation.turn_id
+                or plan._payload["op_kind"] != "tool"
+                or plan._payload["provider_binding"] != W3_COMMAND_TOOL
+            ):
+                raise ValueError("The W3 command dispatch has not committed.")
+            turn = state.turns[operation.turn_id]
+            if starting is not None and (
+                starting.record_id != plan.record_id
+                or starting.session_id != session_id
+                or attempt.state != "started"
+                or number != max(operation.attempts)
+                or state.active_turn_id != operation.turn_id
+                or turn.cancelled
+                or turn.suspended
+            ):
+                raise ValueError("The W3 start no longer matches the active dispatch.")
+            owners = {item.record.record_id: item.seq for item in records}
+
+            def read(owner: Record, slot: str, ref: Any) -> Any:
+                return read_record_json(
+                    store, tenant_id=tenant_id, session_id=session_id, record_seq=owners[owner.record_id], slot=slot, ref=ref
+                )
+
+            prepared = attempt.prepared or attempt.plan
+            request = read(prepared, "request", prepared._payload["request"])
+            if starting is not None and canonical_json_bytes(starting._payload["request"]) != canonical_json_bytes(request):
+                raise ValueError("The W3 start differs from the retained request.")
+            environment = dict(turn.start._payload["environment"])
+            descriptor = read(turn.start, "environment_descriptor", environment.pop("descriptor"))
+            policy = read(turn.start, "environment_operational_policy", environment.pop("operational_policy"))
+
+        identity = plan._payload["execution_identity"]
+        binding = LookupBinding(
+            tenant_id=tenant_id,
+            session_id=session_id,
+            operation_id=operation_id,
+            attempt=number,
+            request_digest=plan._payload["request_digest"],
+            idempotency_key=plan._payload["idempotency_key"],
+            execution_id=identity["execution_id"],
+            command_digest=plan._payload["command_digest"],
+            environment_id=environment["environment_id"],
+            generation=environment["generation"],
+            provider_id=plan._payload["provider_binding"],
+        )
+        envelope = request[W3_COMMAND_BINDING]
+        if (
+            binding.environment_id != self._runtime_id
+            or binding.generation != self._generation
+            or identity
+            != {
+                "tenant_id": tenant_id,
+                "session_id": session_id,
+                "operation_id": operation_id,
+                "environment_id": binding.environment_id,
+                "execution_id": binding.execution_id,
+                "operation_key": binding.idempotency_key,
+            }
+            or envelope["execution_identity"] != identity
+            or envelope["command_digest"] != binding.command_digest
+            or envelope["environment"] != environment
+            or envelope["descriptor"] != descriptor
+            or envelope["operational_policy"] != policy
+            or type(policy) is not dict
+            or set(policy) != _POLICY_FIELDS
+            or request["name"] != binding.provider_id
+            or type(request["id"]) is not str
+            or not request["id"]
+        ):
+            raise ValueError("The original W3 command differs from the Host authorization.")
+        for field in _POLICY_FIELDS:
+            validate_sha256(policy[field], field)
+        return _CommittedCommand(binding, policy, CommandSpec.from_dict(envelope["command_spec"]), request["id"])
+
+    def _observe(
+        self, action: _Action, command: _CommittedCommand, *, bound: bool
+    ) -> tuple[LookupStatus, Outcome | None, tuple[str, ...]]:
+        wire_binding = command.binding.to_dict() | {"operational_policy": dict(command.operational_policy)}
+        raw_reply = self._execute(
+            execution_id=command.binding.execution_id,
+            action=action,
+            binding=wire_binding,
+            command_spec=command.spec.to_dict() if action == "start" else None,
+        )
+        if type(raw_reply) is not dict:
+            raise ValueError("Invalid W3 Host receipt shape.")
+        reply = cast(dict[str, Any], raw_reply)
+        if type(reply.get("contract_version")) is not int or reply["contract_version"] != 1:
+            raise ValueError("Invalid W3 Host receipt version.")
+        status = LookupStatus(reply["status"])
+        fields = {"contract_version", "binding", "status", "evidence"}
+        if status is LookupStatus.EXITED:
+            fields.add("result")
+        if set(reply) != fields or type(reply["binding"]) is not dict:
+            raise ValueError("Invalid W3 Host receipt shape.")
+        echoed = dict(reply["binding"])
+        if echoed.pop("operational_policy") != command.operational_policy:
+            raise ValueError("The W3 Host receipt changed operational policy.")
+        LookupBinding.from_dict(echoed).assert_matches(command.binding)
+        values = reply["evidence"]
+        if type(values) is not list or not values or any(type(value) is not str or not value.strip() for value in values):
+            raise ValueError("Invalid W3 Host receipt evidence.")
+        evidence = tuple(values)
+        canonical_json_bytes(evidence)
+        if status is LookupStatus.NOT_STARTED:
+            return status, None, evidence
+        if status is LookupStatus.UNKNOWN:
+            return status, Unknown("Sandbox Host could not prove execution state"), evidence
+
+        # The Host's running and exited states both prove acceptance of this execution.
+        if command.acceptance not in evidence:
+            evidence += (command.acceptance,)
+        if status is LookupStatus.RUNNING:
+            return status, Accepted(command.handle(bound=bound)), evidence
+        result = reply["result"]
+        if type(result) is not dict or set(result) != {"exit_code", "output", "truncated"}:
+            raise ValueError("Invalid W3 Host terminal result shape.")
+        code, output, truncated = result["exit_code"], result["output"], result["truncated"]
+        if (
+            type(code) is not int
+            or not 0 <= code <= 255
+            or type(output) is not str
+            or len(output.encode("utf-8")) > command.spec.output_bytes
+            or type(truncated) is not bool
+        ):
+            raise ValueError("Invalid W3 Host terminal result values.")
+        tool_result = ToolExecutionResult(
+            tool_call_id=command.call_id,
+            content=output if output or code == 0 else f"command exited with code {code}",
+            status_code=ToolResultStatus.SUCCESS if code == 0 else ToolResultStatus.ERROR,
+            error_code=None if code == 0 else "command_failed",
+            metadata={"exit_code": code, "output_truncated": truncated},
+        ).to_dict()
+        canonical_json_bytes(tool_result)
+        return status, Definitive(tool_result, evidence), evidence
+
+    def submit(self, plan: Record, *, context: ToolContext) -> Outcome:
+        if context.principal != self._principal or plan.operation_id is None or plan.attempt is None:
+            return Unknown("W3 command submission lacks the authorized session principal")
+        try:
+            command = self._committed(plan.operation_id, plan.attempt, starting=plan)
+            token = context.ctx.cancellation_token if context.ctx is not None else None
+            if token is None or token.cancelled:
+                return Unknown("W3 command authorization expired before submission")
+            _, outcome, _ = self._observe("start", command, bound=False)
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+            return Unknown("Sandbox Host did not confirm command submission")
+        return outcome if outcome is not None else Unknown("Sandbox Host did not confirm command acceptance")
+
+    def lookup(self, execution_id: str, binding: LookupBinding) -> ProviderLookupResult:
+        if execution_id != binding.execution_id:
+            raise InvalidProviderLookupResult("execution ID differs from the original W3 binding")
+        try:
+            command = self._committed(binding.operation_id, binding.attempt)
+            binding.assert_matches(command.binding)
+            status, outcome, evidence = self._observe("lookup", command, bound=True)
+            return ProviderLookupResult(binding, status, outcome, evidence, feature_level=3)
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+            return ProviderLookupResult(
+                binding,
+                LookupStatus.UNKNOWN,
+                Unknown("Sandbox Host did not prove the original execution state"),
+                ("sandbox-host:lookup-unconfirmed",),
+                feature_level=3,
+            )
+
+    def _parked(self, handle: dict[str, Any], action: Literal["lookup", "stop"]) -> Outcome:
+        try:
+            command = self._committed(handle["operation_id"], handle["attempt"])
+            expected = command.handle(bound=True)
+            if handle != expected or type(handle["generation"]) is not int:
+                raise ValueError("The W3 handle differs from the original execution.")
+            _, outcome, _ = self._observe(action, command, bound=True)
+            if isinstance(outcome, Definitive) or (action == "lookup" and isinstance(outcome, Accepted)):
+                return outcome
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+            pass
+        return Unknown("Sandbox Host did not prove the parked execution outcome")
+
+    def query(self, handle: dict[str, Any]) -> Outcome:
+        return self._parked(handle, "lookup")
+
+    def cancel(self, handle: dict[str, Any]) -> Outcome:
+        return self._parked(handle, "stop")
+
+    def authenticate(self, item: InboxItem, plan: Record) -> bool:
+        return False

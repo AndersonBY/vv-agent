@@ -161,6 +161,22 @@ its own lower bound, even while another turn has a level-4 route.
 Workers configured at level 4 can replay a completed receipt without its
 tokenizer and run a later turn that has lower requirements. The active route
 still requires its original tokenizer. Level 4 does not enable W3 execution.
+
+An explicitly authorized level-3 Sandbox Host integration can install
+`SandboxHostCommandProvider` from `vv_agent.runtime.remote_environment` under
+`runtime.providers["bash"]` in the host's `runtime_factory`. Supply the S1
+session's retained principal and session ID, the authorized Sandbox Host runtime
+ID and generation, and a store factory that opens a new content-key-enabled
+connection on the calling thread. Configure the runtime's host
+`EnvironmentProvider` and frozen environment binding for that same runtime.
+
+Bind the transport to the Host runtime identity and the Host's action grant
+issuer. Start uses the existing live environment check before submission.
+Lookup and stop read the original operation and operational policy from S1 and
+send them to the bound transport. Restore the original runtime authorization
+when a fresh worker takes over. The worker polls accepted commands, and a
+terminal stop requires confirmed exit of the original execution.
+
 After a managed worker restarts, `driver.start(sid, agent, config, None)`
 reattaches to the active turn or the next ready or already-applied input. It
 matches the verified route's handler and capabilities against the trusted host
