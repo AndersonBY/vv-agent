@@ -8,10 +8,13 @@ import pytest
 
 from vv_agent.runtime import local_environment
 from vv_agent.runtime.context import ExecutionContext
-from vv_agent.tools import ToolContext
+from vv_agent.session.environments import EnvironmentCapabilities, IsolationMode, NetworkMode
+from vv_agent.tools import ToolContext, build_default_registry, dispatch_tool_call
+from vv_agent.tools.handlers import bash as bash_handler
 from vv_agent.tools.handlers.bash import run_bash_command
 from vv_agent.tools.handlers.search import search_files
 from vv_agent.tools.handlers.workspace_io import find_files
+from vv_agent.types import ToolCall, ToolExecutionResult, ToolResultStatus
 from vv_agent.workspace import LocalWorkspaceBackend, MemoryWorkspaceBackend
 from vv_agent.workspace.matching import RegexBudget
 
@@ -47,6 +50,53 @@ def test_explicit_environment_rejects_before_host_fallback(tmp_path: Path, key: 
     assert not (tmp_path / "ran.txt").exists()
     assert find_files(context, {"path": "."}).error_code == "local_environment_rejected"
     assert search_files(context, {"pattern": "needle"}).error_code == "local_environment_rejected"
+
+
+@pytest.mark.parametrize(
+    ("network", "isolation", "resource_limits"),
+    [
+        pytest.param(NetworkMode.NONE, IsolationMode.NONE, False, id="network-none"),
+        pytest.param(NetworkMode.ALLOWLIST, IsolationMode.NONE, False, id="network-allowlist"),
+        pytest.param(NetworkMode.OPEN, IsolationMode.CONTAINER, False, id="isolation"),
+        pytest.param(NetworkMode.OPEN, IsolationMode.NONE, True, id="resource-limits"),
+    ],
+)
+def test_host_tools_reject_unenforceable_environment_before_start(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    network: NetworkMode,
+    isolation: IsolationMode,
+    resource_limits: bool,
+) -> None:
+    context = _context(tmp_path)
+    context.task_metadata["local_environment_capabilities"] = EnvironmentCapabilities.create(
+        environment_id="required-environment",
+        generation=1,
+        isolation=isolation,
+        network=network,
+        enforces_network_policy=network is not NetworkMode.OPEN,
+        enforces_resource_limits=resource_limits,
+        persistent=False,
+        environment_capabilities=(),
+        network_policy_ref_digest=None,
+        isolation_policy_ref_digest=None,
+    ).to_dict()
+
+    def reject_local_start(*_args, **_kwargs):
+        pytest.fail("explicit environment requirements reached the host process path")
+
+    monkeypatch.setattr(bash_handler, "start_captured_process", reject_local_start)
+    monkeypatch.setattr(local_environment, "_resolve_rg_executable", reject_local_start)
+    registry = build_default_registry()
+    for call in (
+        ToolCall("shell", "bash", {"command": "echo blocked"}),
+        ToolCall("find", "find_files", {"path": "."}),
+        ToolCall("search", "search_files", {"pattern": "needle"}),
+    ):
+        result = dispatch_tool_call(registry=registry, context=context, call=call)
+        assert isinstance(result, ToolExecutionResult)
+        assert result.status_code is ToolResultStatus.ERROR
+        assert result.error_code == "local_environment_rejected"
 
 
 def test_remote_backend_root_cannot_select_native_discovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
