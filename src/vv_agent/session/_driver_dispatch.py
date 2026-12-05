@@ -33,7 +33,7 @@ from .children import ChildTool, SummaryChildTool
 from .compaction import manager_for, tokens
 from .delegation import admitted_result
 from .environments import CommandSpec, InvalidCommandSpec, StdinMode
-from .providers import Definitive, FunctionProvider, Provider, Unknown
+from .providers import Definitive, FunctionProvider, Outcome, Provider, Unknown
 from .records import Record
 from .reducer import Attempt
 from .runtime import EndpointUnavailable, InvalidTrustedEnvironmentBinding
@@ -261,14 +261,14 @@ class _DispatchHost:
                 command_spec = _normalize_w3_command_spec(driver, committed._payload["request"])
                 envelope = planning.validate_command_submit(driver, request.plan, request.started, command_spec)
                 try:
-                    attached = driver.runtime.turn_environment_binding()
+                    frozen = driver.runtime.turn_environment_binding()
                 except InvalidTrustedEnvironmentBinding:
-                    attached = None
+                    frozen = None
                 if (
-                    attached is None
-                    or attached.capabilities.to_dict() != envelope["environment"]
-                    or attached.operational_policy != envelope["operational_policy"]
-                    or canonical_json_bytes(attached.descriptor) != canonical_json_bytes(envelope["descriptor"])
+                    frozen is None
+                    or frozen.capabilities.to_dict() != envelope["environment"]
+                    or frozen.operational_policy != envelope["operational_policy"]
+                    or canonical_json_bytes(frozen.descriptor) != canonical_json_bytes(envelope["descriptor"])
                 ):
                     denied = builtin_error("The execution environment differs from the frozen turn binding.", "binding_mismatch")
                     denied.tool_call_id = committed._payload["request"]["id"]
@@ -321,6 +321,25 @@ class _DispatchHost:
             call = request.call
             self.after_tool_arguments = dict(
                 task=request.task,
+                runtime, context, session_id = driver.runtime, self.context, driver.sid
+                token = driver.scope.token
+                deadline = runtime.clock.monotonic() + runtime.tool_timeout
+
+                def submit_command() -> Outcome:
+                    if token.cancelled or runtime.clock.monotonic() >= deadline:
+                        return Unknown("command authorization expired before dispatch")
+                    try:
+                        attached = runtime.attach_turn_environment(frozen, principal=context.principal, session_id=session_id)
+                    except InvalidTrustedEnvironmentBinding as exc:
+                        denied = builtin_error(str(exc), exc.code)
+                        denied.tool_call_id = committed._payload["request"]["id"]
+                        return Definitive(denied.to_dict(), ("host:environment-attachment-rejected",))
+                    if token.cancelled or runtime.clock.monotonic() >= deadline:
+                        return Unknown("command authorization expired before dispatch")
+                    context.workspace_backend = attached.files
+                    return provider.submit(submission_plan, context=context)
+
+                return _invoke(driver.scope, submit_command, runtime.tool_timeout)
                 cycle_index=self.context.cycle_index,
                 call=call,
                 context=replace(self.context, tool_call_id=call.id, tool_name=call.name, arguments=dict(call.arguments)),

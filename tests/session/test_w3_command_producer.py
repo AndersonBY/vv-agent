@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,7 @@ import pytest
 from vv_agent import Agent, RunConfig, ScriptedModelProvider
 from vv_agent.kernel._boundary_hydration import SessionHydration, hydrate_session_records
 from vv_agent.kernel._canonical_json import canonical_json_sha256
+from vv_agent.kernel._content import Principal
 from vv_agent.kernel._driver_planning import InvalidW3CommandProvider
 from vv_agent.session.content_runtime import SessionContentWriter, bind_content_key_provider
 from vv_agent.session.content_store import LocalKeyProvider
@@ -27,12 +29,15 @@ from vv_agent.session.environments import (
 )
 from vv_agent.session.providers import Definitive, Outcome, Unknown
 from vv_agent.session.records import InboxItem, Record, SessionSpec
-from vv_agent.session.runtime import Runtime, TrustedEnvironmentBinding, static_session_requirements
+from vv_agent.session.runtime import EnvironmentProvider, Runtime, TrustedEnvironmentBinding, static_session_requirements
 from vv_agent.session.store import SessionStore
 from vv_agent.session.surfaces import SessionDriver
+from vv_agent.session.timing import SystemClock
 from vv_agent.tools import ToolRegistry, ToolSpec, build_default_registry
 from vv_agent.tools.metadata import ToolIdempotency, ToolMetadata
 from vv_agent.types import LLMResponse, ToolCall, ToolExecutionResult
+from vv_agent.workspace.base import WorkspaceBackend
+from vv_agent.workspace.local import LocalWorkspaceBackend
 
 from .conftest import Database, open_store
 
@@ -106,26 +111,50 @@ class CommandProvider:
         )
 
 
-def _binding(generation: int = 7) -> TrustedEnvironmentBinding:
+def _binding(generation: int = 7, *, network: NetworkMode = NetworkMode.NONE) -> TrustedEnvironmentBinding:
     return TrustedEnvironmentBinding(
         capabilities=EnvironmentCapabilities.create(
             environment_id="env-command-1",
             generation=generation,
             isolation=IsolationMode.CONTAINER,
-            network=NetworkMode.NONE,
-            enforces_network_policy=True,
+            network=network,
+            enforces_network_policy=network is not NetworkMode.OPEN,
             enforces_resource_limits=True,
             persistent=True,
-            environment_capabilities=("command.execute", "filesystem.workspace", "network.deny"),
+            environment_capabilities=("command.execute", "filesystem.workspace", "network.deny")
+            if network is NetworkMode.NONE
+            else ("command.execute", "filesystem.workspace"),
             network_policy_ref_digest="1" * 64,
             isolation_policy_ref_digest="2" * 64,
         ),
         descriptor={"provider": "bash", "workspace": "/workspace"},
         operational_policy={
-            "network_policy_digest": canonical_json_sha256({"network": "none"}),
+            "network_policy_digest": canonical_json_sha256({"network": network.value}),
             "isolation_policy_digest": canonical_json_sha256({"cpu_millis": 1000}),
         },
     )
+
+
+@dataclass
+class _Attachment:
+    capabilities: EnvironmentCapabilities
+    descriptor: dict
+    operational_policy: dict
+    principal: Principal
+    files: WorkspaceBackend
+
+
+class _CommandEnvironment:
+    def __init__(self, binding: TrustedEnvironmentBinding, files: WorkspaceBackend) -> None:
+        self.binding = binding
+        self.files = files
+        self.scopes: list[tuple[Principal, str]] = []
+
+    def attach(self, descriptor: dict, *, principal: Principal, session_id: str) -> _Attachment:
+        assert descriptor == self.binding.descriptor
+        assert (principal.tenant_id, principal.subject_id, session_id) == (TENANT_ID, "test-host", SESSION_ID)
+        self.scopes.append((principal, session_id))
+        return _Attachment(self.binding.capabilities, descriptor, self.binding.operational_policy, principal, self.files)
 
 
 def install_w3_store(database: Database) -> None:
@@ -150,6 +179,7 @@ def open_w3_driver(
     *,
     resume: bool = False,
     on_hook: Callable[[Runtime, str, Record | None], None] | None = None,
+    environment: EnvironmentProvider | None = None,
 ) -> Iterator[tuple[SessionDriver, Agent, RunConfig]]:
     agent = _agent()
     steps = [LLMResponse("done")]
@@ -165,7 +195,13 @@ def open_w3_driver(
 
     def runtime_factory(drive_store, run_agent, run_config, task, sid):
         runtime = driver.runtime(run_agent, run_config, task, session_id=sid, store=drive_store)
-        runtime.trusted_environment_binding = _binding()
+        frozen = _binding()
+        runtime.trusted_environment_binding = frozen
+        runtime.environment_provider = (
+            environment
+            if environment is not None
+            else _CommandEnvironment(frozen, LocalWorkspaceBackend(key_state.parent / "attached"))
+        )
         if on_hook is not None:
             runtime.hook = lambda point, record: on_hook(runtime, point, record)
         return runtime
@@ -210,14 +246,17 @@ def test_public_worker_dispatches_bound_command_after_s1_prepare(database: Datab
     install_w3_store(database)
     key_state = tmp_path / "keys.sqlite"
     observed: list[Record] = []
+    environment = _CommandEnvironment(_binding(), LocalWorkspaceBackend(tmp_path / "attached"))
 
     def submit(plan: Record) -> Definitive:
+        ((principal, session_id),) = environment.scopes
+        assert (principal.tenant_id, principal.subject_id, session_id) == (TENANT_ID, "test-host", SESSION_ID)
         with open_w3_reader(database, key_state) as observer:
             observed.extend(logical_records(observer))
         return _definitive(plan)
 
     provider = CommandProvider(submit)
-    with open_w3_driver(database, key_state, provider) as (driver, agent, config):
+    with open_w3_driver(database, key_state, provider, environment=environment) as (driver, agent, config):
         result = driver.start(SESSION_ID, agent, config, "run", input_id="initial").result(timeout=30)
         source = driver.store.read(SESSION_ID).records
 
@@ -292,6 +331,83 @@ def test_public_worker_rejects_changed_host_binding_before_submit(database: Data
     assert prepared.payload["request"]["_vv_command_binding"]["environment"]["generation"] == 7
     (rejected,) = [record for record in records if record.operation_id == prepared.operation_id and record.kind == "op_completed"]
     assert rejected.payload["evidence"] == ["host:environment-binding-mismatch"]
+
+
+@pytest.mark.persistent_store
+@pytest.mark.parametrize("scenario", ["missing", "weaker", "network_policy"])
+def test_public_worker_rejects_untrusted_live_command_environment(database: Database, tmp_path: Path, scenario: str) -> None:
+    install_w3_store(database)
+    provider = CommandProvider()
+    binding = _binding(network=NetworkMode.OPEN) if scenario == "weaker" else _binding()
+    if scenario == "network_policy":
+        binding = replace(binding, operational_policy=dict(binding.operational_policy, network_policy_digest="3" * 64))
+    environment = _CommandEnvironment(binding, LocalWorkspaceBackend(tmp_path / "attached"))
+
+    def remove_attachment(runtime: Runtime, point: str, plan: Record | None) -> None:
+        if (
+            scenario == "missing"
+            and point == "before_external_call"
+            and plan is not None
+            and plan.payload.get("op_kind") == "tool"
+        ):
+            runtime.environment_provider = None
+
+    with open_w3_driver(database, tmp_path / "keys.sqlite", provider, on_hook=remove_attachment, environment=environment) as (
+        driver,
+        agent,
+        config,
+    ):
+        result = driver.start(SESSION_ID, agent, config, "run", input_id="initial").result(timeout=30)
+        records = logical_records(driver.store)
+
+    assert len(environment.scopes) == (0 if scenario == "missing" else 1)
+    assert not provider.submissions and not provider.lookups
+    assert result.raw_result.cycles[0].tool_results[0].error_code == "invalid_trusted_environment_binding"
+    (prepared,) = [record for record in records if record.kind == "op_prepared"]
+    (rejected,) = [record for record in records if record.operation_id == prepared.operation_id and record.kind == "op_completed"]
+    assert rejected.payload["evidence"] == ["host:environment-attachment-rejected"]
+
+
+@pytest.mark.persistent_store
+def test_public_worker_never_submits_a_command_after_attachment_deadline(database: Database, tmp_path: Path) -> None:
+    install_w3_store(database)
+    provider = CommandProvider()
+
+    class AttachClock(SystemClock):
+        offset = 0
+
+        def monotonic(self) -> float:
+            return super().monotonic() + self.offset
+
+    clock = AttachClock()
+
+    class LateEnvironment(_CommandEnvironment):
+        def attach(self, descriptor: dict, *, principal: Principal, session_id: str) -> _Attachment:
+            result = super().attach(descriptor, principal=principal, session_id=session_id)
+            clock.offset = 3
+            return result
+
+    def set_attach_deadline(runtime: Runtime, point: str, plan: Record | None) -> None:
+        if point == "before_external_call" and plan is not None and plan.payload.get("op_kind") == "tool":
+            runtime.clock = clock
+            runtime.tool_timeout = 2
+
+    environment = LateEnvironment(_binding(), LocalWorkspaceBackend(tmp_path / "attached"))
+    with open_w3_driver(database, tmp_path / "keys.sqlite", provider, on_hook=set_attach_deadline, environment=environment) as (
+        driver,
+        agent,
+        config,
+    ):
+        driver.start(SESSION_ID, agent, config, "run", input_id="initial").result(timeout=30)
+        records = logical_records(driver.store)
+
+    assert len(environment.scopes) == 1
+    assert not provider.submissions
+    (prepared,) = [record for record in records if record.kind == "op_prepared"]
+    command = [record for record in records if record.operation_id == prepared.operation_id]
+    assert [record.kind for record in command] == ["op_planned", "op_prepared", "op_started", "op_unknown"]
+    assert command[-1].payload["reason"] in {"command authorization expired before dispatch", "external call timeout"}
+    assert command[-1].payload["retry"] == "stop"
 
 
 @pytest.mark.persistent_store
