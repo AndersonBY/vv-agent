@@ -4,7 +4,9 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
+from queue import Empty
 from threading import Event
+from time import monotonic
 
 import pytest
 from support.interactions import displayed_target
@@ -290,17 +292,23 @@ def test_child_approval_answer_from_b_wakes_a_while_a_stays_connected(tmp_path, 
 
         request(a, 1, "thread/start", {"inputId": "thread"})
         assert a.state_manager.is_subscribed("thread", "A")
+        start_requested_at = monotonic()
         response, outbound = request_with_outbound(a, 2, "turn/start", submission())
         tid = response["result"]["turnId"]
+        milestones = [("turn/start response", round(monotonic() - start_requested_at, 3))]
+        # The existing subscription can receive the approval before the response.
+        notice = next((message for message in outbound if message.get("method") == "approval/request"), None)
+        record_property("approval_request_before_turn_start_response", notice is not None)
         try:
-            # The subscribed node can send the approval while turn/start is returning.
-            notice, _ = _until(
-                a.transport, lambda message: message.get("method") == "approval/request", timeout=5, messages=outbound
-            )
-        except AssertionError:
+            # Each receive bounds silence between messages during the initial drive.
+            while notice is None or notice.get("method") != "approval/request":
+                notice = a.transport.receive_outbound(timeout=5)
+                outbound.append(notice)
+                milestones.append((notice.get("method"), round(monotonic() - start_requested_at, 3)))
+        except Empty as exc:
+            record_property("approval_wire_milestones_seconds", milestones)
             record_timeout("approval/request")
-            raise
-        record_property("approval_request_before_turn_start_response", outbound.index(notice) < outbound.index(response))
+            raise AssertionError(f"Timed out waiting for approval/request; got {outbound!r}") from exc
         rid = notice["params"]["requestId"]
         assert a.router.is_registered("A")
         assert a.run_adapter._turn_connections[("thread", tid)] == "A"
