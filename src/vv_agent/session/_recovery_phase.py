@@ -38,7 +38,7 @@ from . import output as output_host
 from ._driver_scope import _invoke
 from .delegation import result_for_children
 from .projection import project_records
-from .runtime import _is_vv_endpoint_client
+from .runtime import InvalidTrustedEnvironmentBinding, _is_vv_endpoint_client
 from .store import Conflict
 from .tool_results import prepare_tool_resources, project_tool_content
 
@@ -154,16 +154,24 @@ class _Host:
             self.provider = driver.provider(request.plan)
             return None
         if isinstance(request, core.ProviderCall):
-            from .providers import Outcome, ProviderResultInvalid, Unknown
+            from .environments import InvalidProviderLookupResult, LookupBinding
+            from .providers import Outcome, ProviderResultInvalid, Unknown, lookup_provider
 
             provider, handle = self.provider, request.handle
             assert provider is not None
             if request.method == "lookup":
-                raise UnsupportedFeatureLevel("execution-environment lookup requires worker feature level 3")
-            callback = partial(provider.query if request.method == "query" else provider.cancel, handle)
+                if getattr(driver.store, "worker_level", None) != 3:
+                    raise UnsupportedFeatureLevel("execution-environment lookup requires worker feature level 3")
+                if not isinstance(handle, LookupBinding):
+                    raise InvalidProviderLookupResult("lookup requires the committed execution binding")
+                callback = partial(lookup_provider, provider, handle.execution_id, handle, feature_level=3)
+            else:
+                callback = partial(provider.query if request.method == "query" else provider.cancel, handle)
             provider_callback = cast(Callable[[], Outcome], self._provider_callback(callback))
             result = cast(Outcome | _ProviderCallFailure, _invoke(driver.scope, provider_callback, request.timeout))
             if isinstance(result, _ProviderCallFailure):
+                if request.method == "lookup":
+                    raise result.error
                 if isinstance(result.error, TimeoutError):
                     return Unknown(f"{type(result.error).__name__}: external outcome unavailable")
                 raise ProviderResultInvalid() from result.error
@@ -183,6 +191,10 @@ class _Host:
 
             return _draft_message_counting_binding(request.model_binding)
         if isinstance(request, inputs.PublishTurnStarted):
+            requires_environment = request.requirements is not None and request.requirements["level"] == 3
+            environment = driver.runtime.turn_environment_binding()
+            if requires_environment != (environment is not None):
+                raise InvalidTrustedEnvironmentBinding("level-3 turn requirements and trusted environment binding must agree")
 
             def prepare_turn_started(tx):
                 writer = driver.content_writer(tx)
@@ -204,6 +216,12 @@ class _Host:
                 }
                 if request.requirements is not None:
                     payload["requirements"] = request.requirements
+                if environment is not None:
+                    payload["environment"] = environment.capabilities.to_dict() | {
+                        "descriptor": writer.put_json(environment.descriptor).to_dict(),
+                        "operational_policy": writer.put_json(environment.operational_policy).to_dict(),
+                    }
+                    return [driver.record("turn_started", payload, tid=request.tid, feature_level=3)]
                 return [driver.record("turn_started", payload, tid=request.tid)]
 
             return driver.commit([], guarded=True, prepare=prepare_turn_started)

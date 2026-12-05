@@ -15,6 +15,7 @@ from vv_agent.kernel import _child_summary as summary
 from vv_agent.kernel import _driver_dispatch as core
 from vv_agent.kernel import _driver_planning as planning
 from vv_agent.kernel import _tool_admission as admission
+from vv_agent.kernel._canonical_json import canonical_json_bytes
 from vv_agent.kernel._records import copy_json
 from vv_agent.kernel._token_count import TokenCount
 from vv_agent.memory.manager import MemoryManager
@@ -35,7 +36,7 @@ from .environments import CommandSpec, InvalidCommandSpec, StdinMode
 from .providers import Definitive, FunctionProvider, Provider
 from .records import Record
 from .reducer import Attempt
-from .runtime import EndpointUnavailable
+from .runtime import EndpointUnavailable, InvalidTrustedEnvironmentBinding
 
 if TYPE_CHECKING:
     from .kernel import _Driver
@@ -257,7 +258,20 @@ class _DispatchHost:
             if request.has_provider and planning.is_w3_command_plan(driver, request.plan):
                 committed = planning.committed_command_plan(driver, request.started)
                 command_spec = _normalize_w3_command_spec(driver, committed._payload["request"])
-                planning.validate_command_submit(driver, request.plan, request.started, command_spec)
+                envelope = planning.validate_command_submit(driver, request.plan, request.started, command_spec)
+                try:
+                    attached = driver.runtime.turn_environment_binding()
+                except InvalidTrustedEnvironmentBinding:
+                    attached = None
+                if (
+                    attached is None
+                    or attached.capabilities.to_dict() != envelope["environment"]
+                    or attached.operational_policy != envelope["operational_policy"]
+                    or canonical_json_bytes(attached.descriptor) != canonical_json_bytes(envelope["descriptor"])
+                ):
+                    denied = builtin_error("The execution environment differs from the frozen turn binding.", "binding_mismatch")
+                    denied.tool_call_id = committed._payload["request"]["id"]
+                    return Definitive(denied.to_dict(), ("host:environment-binding-mismatch",))
                 selected = _select_w3_command_provider(
                     driver,
                     request.plan._payload.get("provider_binding"),
