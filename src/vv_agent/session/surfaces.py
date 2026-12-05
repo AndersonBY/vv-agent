@@ -4220,7 +4220,7 @@ class SessionDriver:
         state, _, _ = captured[target.session_id]
         validate_reply(state, target.session_id, target, answer)
         with self.store.atomic() as tx:
-            self._input_admission_writer(tx, target.session_id)
+            writer = self._input_admission_writer(tx, target.session_id)
             # Prepare outside row locks; recheck the captured heads before mutation.
             # Child delivery locks from the child toward its parent. Keep this
             # freshness check on the same order while retaining every row lock.
@@ -4228,12 +4228,18 @@ class SessionDriver:
                 tx.lock_session(identity)
                 if self.store.lease_status(identity)[0] != captured[identity][1][-1].seq:
                     raise InteractionError("stale_interaction")
-            return self.push(
+            receipt = self._push_in_transaction(
+                tx,
                 target.session_id,
                 item,
                 actor=actor,
                 actor_subject_id="interaction-reply",
+                writer=writer,
             )
+        # A caller that owns an enclosing transaction also owns its wake.
+        if writer.tx._owns_commit and not receipt.replayed:
+            self._wake_session(target.session_id)
+        return receipt
 
     def approve(
         self,
