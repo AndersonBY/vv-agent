@@ -42,7 +42,7 @@ class _UnconfirmedCancelProvider(_RegistryLookupProvider):
         return Unknown("stop unconfirmed")
 
 
-def _late_exit(turn_id: str, binding: LookupBinding, *, evidence: list[str]) -> InboxItem:
+def _late_exit(turn_id: str, turn_generation: int, binding: LookupBinding, *, evidence: list[str]) -> InboxItem:
     lookup = {
         "schema_version": "vv-agent.provider-lookup.v1",
         "status": "exited",
@@ -66,7 +66,7 @@ def _late_exit(turn_id: str, binding: LookupBinding, *, evidence: list[str]) -> 
             "provider_lookup": lookup,
         },
         target_turn_id=turn_id,
-        generation=binding.generation,
+        generation=turn_generation,
         feature_level=3,
     )
 
@@ -99,6 +99,7 @@ def test_w3_unconfirmed_cancel_keeps_late_exit_audit_only(database: Database, tm
         handle.result(timeout=30)
 
         closed = logical_records(driver.store)
+        (turn,) = [record for record in closed if record.kind == "turn_started"]
         (terminal,) = [record for record in closed if record.kind == "turn_ended"]
         (unknown,) = [record for record in closed if record.operation_id == binding.operation_id and record.kind == "op_unknown"]
         (parked,) = [record for record in closed if record.operation_id == binding.operation_id and record.kind == "op_parked"]
@@ -115,16 +116,19 @@ def test_w3_unconfirmed_cancel_keeps_late_exit_audit_only(database: Database, tm
         assert provider.cancellations == [original_handle]
         assert all(query == original_handle for query in provider.queries)
 
+        turn_generation = turn.payload["generation"]
         exit_evidence = ["test-registry:exited"]
-        late = _late_exit(handle.run_id, binding, evidence=original_handle["evidence"] + exit_evidence)
-        missing_acceptance = _late_exit(handle.run_id, binding, evidence=exit_evidence)
-        wrong_generation = replace(
-            _late_exit(handle.run_id, replace(binding, generation=binding.generation + 1), evidence=original_handle["evidence"]),
-            generation=binding.generation,
+        late = _late_exit(handle.run_id, turn_generation, binding, evidence=original_handle["evidence"] + exit_evidence)
+        missing_acceptance = _late_exit(handle.run_id, turn_generation, binding, evidence=exit_evidence)
+        wrong_environment_generation = _late_exit(
+            handle.run_id,
+            turn_generation,
+            replace(binding, generation=binding.generation + 1),
+            evidence=original_handle["evidence"],
         )
         with pytest.raises(Conflict, match="requires trusted recovery ingress"):
             driver.push(SESSION_ID, late)
-        _publish_trusted_lookups(driver.store, missing_acceptance, wrong_generation, late)
+        _publish_trusted_lookups(driver.store, missing_acceptance, wrong_environment_generation, late)
         driver.start(SESSION_ID, agent, config, None)
 
         deadline = monotonic() + 20
@@ -135,7 +139,8 @@ def test_w3_unconfirmed_cancel_keeps_late_exit_audit_only(database: Database, tm
         receipts = {record.payload["input"]["input_id"]: record.payload for record in after if record.kind == "input_applied"}
         assert receipts[missing_acceptance.input_id]["disposition"] == "rejected"
         assert receipts[missing_acceptance.input_id]["reason"] == "provider_result_invalid"
-        assert receipts[wrong_generation.input_id]["disposition"] == "rejected"
+        assert receipts[wrong_environment_generation.input_id]["disposition"] == "rejected"
+        assert receipts[wrong_environment_generation.input_id]["reason"] == "provider_result_invalid"
         assert receipts[late.input_id]["disposition"] == "applied"
         (audit,) = [record for record in after if record.kind == "op_completed" and record.operation_id == binding.operation_id]
         assert audit.turn_id == handle.run_id and audit.attempt == 1
