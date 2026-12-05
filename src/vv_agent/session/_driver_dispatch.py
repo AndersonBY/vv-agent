@@ -281,6 +281,25 @@ class _DispatchHost:
                 if selected is not provider:
                     raise planning.InvalidW3CommandProvider("level-3 command provider changed after preparation")
                 submission_plan = replace(request.plan, payload=copy_json(request.plan._payload))
+                runtime, context, session_id = driver.runtime, self.context, driver.sid
+                token = driver.scope.token
+                deadline = runtime.clock.monotonic() + runtime.tool_timeout
+
+                def submit_command() -> Outcome:
+                    if token.cancelled or runtime.clock.monotonic() >= deadline:
+                        return Unknown("command authorization expired before dispatch")
+                    try:
+                        attached = runtime.attach_turn_environment(frozen, principal=context.principal, session_id=session_id)
+                    except InvalidTrustedEnvironmentBinding as exc:
+                        denied = builtin_error(str(exc), exc.code)
+                        denied.tool_call_id = committed._payload["request"]["id"]
+                        return Definitive(denied.to_dict(), ("host:environment-attachment-rejected",))
+                    if token.cancelled or runtime.clock.monotonic() >= deadline:
+                        return Unknown("command authorization expired before dispatch")
+                    context.workspace_backend = attached.files
+                    return provider.submit(submission_plan, context=context)
+
+                return _invoke(driver.scope, submit_command, runtime.tool_timeout)
             workspace_environment = frozen_workspace_environment(driver, request.plan)
             if request.has_provider and workspace_environment is not None:
                 runtime, context, session_id = driver.runtime, self.context, driver.sid
@@ -321,25 +340,6 @@ class _DispatchHost:
             call = request.call
             self.after_tool_arguments = dict(
                 task=request.task,
-                runtime, context, session_id = driver.runtime, self.context, driver.sid
-                token = driver.scope.token
-                deadline = runtime.clock.monotonic() + runtime.tool_timeout
-
-                def submit_command() -> Outcome:
-                    if token.cancelled or runtime.clock.monotonic() >= deadline:
-                        return Unknown("command authorization expired before dispatch")
-                    try:
-                        attached = runtime.attach_turn_environment(frozen, principal=context.principal, session_id=session_id)
-                    except InvalidTrustedEnvironmentBinding as exc:
-                        denied = builtin_error(str(exc), exc.code)
-                        denied.tool_call_id = committed._payload["request"]["id"]
-                        return Definitive(denied.to_dict(), ("host:environment-attachment-rejected",))
-                    if token.cancelled or runtime.clock.monotonic() >= deadline:
-                        return Unknown("command authorization expired before dispatch")
-                    context.workspace_backend = attached.files
-                    return provider.submit(submission_plan, context=context)
-
-                return _invoke(driver.scope, submit_command, runtime.tool_timeout)
                 cycle_index=self.context.cycle_index,
                 call=call,
                 context=replace(self.context, tool_call_id=call.id, tool_name=call.name, arguments=dict(call.arguments)),
