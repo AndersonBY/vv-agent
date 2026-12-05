@@ -119,6 +119,12 @@ class PostgresStore(CorePostgresStore, SQLStore):
         super().install_schema()
         self._ensure_settings_lock_view()
 
+    def enable_w3_writes(self) -> None:
+        """Explicitly raise an installed S1 store's write ceiling as the schema owner."""
+        with self._transaction():
+            self._require_schema_owner("W3 write activation")
+            super().enable_w3_writes()
+
     def _install_runtime_role(
         self,
         *,

@@ -30,8 +30,11 @@ new store major and the full boundary procedure below.
 
 For a rolling upgrade, install the same S1 schema, start workers configured for
 their maximum supported level, and keep the database `write_level` at its old
-value until every worker that can claim work has been upgraded. Then raise
-`write_level` transactionally. Acquire and claim filter work by the worker's
+value until every worker that can claim work has been upgraded. For W3, call
+`enable_w3_writes()` on the installed root `SQLiteStore` or `PostgresStore`
+using the database owner's connection. It transactionally raises the ceiling
+to at least 3. This operation leaves existing sessions, content bindings and
+worker declarations unchanged. Acquire and claim filter work by the worker's
 supported level, handler versions and capabilities before decoding inbox
 bodies, and turn admission derives and verifies the same routing requirements.
 Lease renewal performs only lease fencing: it checks the owner, epoch, expiry

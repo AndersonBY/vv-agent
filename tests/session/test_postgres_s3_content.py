@@ -310,6 +310,27 @@ def object_primary(database, postgres_admin_dsn, rustfs, tmp_path, request):
                 admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role)))
 
 
+def test_owner_w3_ceiling_activation_preserves_postgres_rustfs_binding(object_primary):
+    owner, dsn, _, provider, objects, _, _, _ = object_primary
+    installation = owner._object_installation()
+    assert installation is not None and installation[1] is not None
+    signer = Ed25519LedgerSigner("activation", Ed25519PrivateKey.generate())
+    with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as tenant:
+        assert tenant.max_feature_level == 1
+        with pytest.raises(ContentUnavailable, match="W3 write activation requires the PostgreSQL schema owner"):
+            tenant.enable_w3_writes()
+        owner.enable_w3_writes()
+        owner.enable_w3_writes()
+        assert tenant.max_feature_level == 3
+        assert owner._object_installation() == installation
+        tenant.configure_input_admission(signer)
+        with closing(SessionDriver(store=tenant)) as driver:
+            driver.create("legacy", "/fixture")
+            created = driver.store.read("legacy").records[0].record
+            assert created.feature_level == 1
+            assert driver.read_record_content("legacy", 1, created.payload["workspace"], slot=SESSION_WORKSPACE) == "/fixture"
+
+
 def test_signed_postgres_s3_root_publication_retained_read_and_failure_guards(object_primary, monkeypatch):
     owner, dsn, foreign_dsn, provider, objects, transport, inspector, bucket = object_primary
     journal = objects.journal

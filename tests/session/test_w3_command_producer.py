@@ -8,6 +8,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -17,8 +18,10 @@ from vv_agent.kernel._boundary_hydration import SessionHydration, hydrate_sessio
 from vv_agent.kernel._canonical_json import canonical_json_sha256
 from vv_agent.kernel._content import Principal
 from vv_agent.kernel._driver_planning import InvalidW3CommandProvider
+from vv_agent.kernel._requirements import SessionRequirements
+from vv_agent.kernel._sql import UnsupportedFeatureLevel
 from vv_agent.runtime.hooks import BaseRuntimeHook, BeforeToolCallEvent
-from vv_agent.session.content_runtime import SessionContentWriter, bind_content_key_provider
+from vv_agent.session.content_runtime import bind_content_key_provider
 from vv_agent.session.content_store import LocalKeyProvider
 from vv_agent.session.environments import (
     EnvironmentCapabilities,
@@ -33,8 +36,14 @@ from vv_agent.session.environments import (
 from vv_agent.session.ledger import Ed25519LedgerSigner
 from vv_agent.session.postgres import PostgresStore
 from vv_agent.session.providers import Definitive, Outcome, Provider, Unknown
-from vv_agent.session.records import InboxItem, Record, SessionSpec
-from vv_agent.session.runtime import EnvironmentProvider, Runtime, TrustedEnvironmentBinding, static_session_requirements
+from vv_agent.session.records import InboxItem, Record
+from vv_agent.session.runtime import (
+    EnvironmentProvider,
+    Runtime,
+    TrustedEnvironmentBinding,
+    static_session_requirements,
+    static_worker_supports,
+)
 from vv_agent.session.sqlite import SQLiteStore
 from vv_agent.session.store import SessionStore
 from vv_agent.session.surfaces import SessionDriver
@@ -179,7 +188,7 @@ def signed_w3_store(database: Database, *, signed: bool = False) -> Iterator[SQL
 def install_w3_store(database: Database, *, signed: bool = False) -> None:
     with signed_w3_store(database, signed=signed) as store:
         store.install_schema()
-        store._rows("UPDATE sk_settings SET write_level=3 WHERE singleton=1")
+        store.enable_w3_writes()
 
 
 @contextmanager
@@ -237,26 +246,24 @@ def open_w3_driver(
             content_key_provider=keys,
             runtime_factory=runtime_factory,
             worker_level=3,
-            capabilities=HOST_CAPABILITIES,
+            capabilities=static_worker_supports(agent, config, extra_capabilities=HOST_CAPABILITIES),
         )
         with closing(driver):
             if not resume:
                 requirements = static_session_requirements(
                     agent, config, level=3, handler_version="1", extra_capabilities=HOST_CAPABILITIES
                 )
-                with driver.store.atomic() as tx:
-                    writer = SessionContentWriter.bind(tx, tenant_id=TENANT_ID, session_id=SESSION_ID)
-                    writer.create_session(
-                        lambda content: SessionSpec(
-                            SESSION_ID,
-                            content.service_principal("test-host")[0],
-                            content.put_json("/workspace").to_dict(),
-                            attributes=content.put_json({}).to_dict(),
-                            feature_level=2,
-                            bootstrap=requirements,
-                        ),
-                        consumers=("events",),
-                    )
+                driver.create(
+                    SESSION_ID,
+                    "/workspace",
+                    principal={
+                        "tenant_id": TENANT_ID,
+                        "subject_id": "test-host",
+                        "subject_kind": "service",
+                        "attributes": {"role": "test-host"},
+                    },
+                    w3_bootstrap=requirements,
+                )
             yield driver, agent, config
 
 
@@ -264,6 +271,47 @@ def logical_records(store: SessionStore) -> list[Record]:
     source = store.read(SESSION_ID).records
     hydration = SessionHydration.from_store(store, tenant_id=TENANT_ID, session_id=SESSION_ID)
     return [row.record for row in hydrate_session_records(source, hydration)]
+
+
+@pytest.mark.persistent_store
+def test_public_w3_activation_preserves_legacy_routing(database: Database, tmp_path: Path) -> None:
+    key_state = tmp_path / "keys.sqlite"
+    requirements = SessionRequirements(level=3, handler_version="1", capabilities=HOST_CAPABILITIES)
+    with signed_w3_store(database, signed=True) as owner, closing(LocalKeyProvider(MASTER_KEY, state_path=key_state)) as keys:
+        owner.install_schema()
+        with closing(
+            SessionDriver(store=owner, content_key_provider=keys, worker_level=3, capabilities=HOST_CAPABILITIES)
+        ) as driver:
+            driver.create("legacy", "/workspace")
+            retained = driver.store.read("legacy").records[0].record
+            assert retained.feature_level == 1
+            assert owner.max_feature_level == 1
+            with pytest.raises(UnsupportedFeatureLevel, match="exceeds database write level 1"):
+                driver.create(SESSION_ID, "/workspace", w3_bootstrap=requirements)
+            assert driver.store.list_sessions() == ("legacy",)
+
+            with pytest.raises(ValueError, match="database owner store"):
+                cast(Any, owner.for_tenant("other")).enable_w3_writes()
+            owner.enable_w3_writes()
+            owner.enable_w3_writes()
+            assert owner.max_feature_level == 3
+            driver.create(SESSION_ID, "/workspace", w3_bootstrap=requirements)
+            driver.create(SESSION_ID, "/workspace", w3_bootstrap=requirements)
+            created = driver.store.read(SESSION_ID).records[0].record
+            assert created.feature_level == 2
+            assert created.payload["bootstrap"] == requirements.to_dict()
+            assert driver.store.read("legacy").records[0].record.encode() == retained.encode()
+
+        with signed_w3_store(database, signed=True) as older:
+            bind_content_key_provider(older, keys)
+            older.configure_worker(level=2, capabilities=HOST_CAPABILITIES)
+            assert older.max_feature_level == 3
+            assert older.acquire(SESSION_ID, owner="old-worker", ttl_ms=10_000) is None
+            legacy_lease = older.acquire("legacy", owner="old-worker", ttl_ms=10_000)
+            assert legacy_lease is not None
+            older.release(legacy_lease)
+        owner.verify_ledger("legacy")
+        owner.verify_ledger(SESSION_ID)
 
 
 @pytest.mark.persistent_store

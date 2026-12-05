@@ -989,8 +989,11 @@ class PostgresStore(SQLStore):
         return sha256(binding).hexdigest()
 
     def _require_object_schema_owner(self) -> str:
+        return self._require_schema_owner("object journal activation")
+
+    def _require_schema_owner(self, operation: str) -> str:
         if not _schema_is_current(self.connection):
-            raise ContentUnavailable("object journal activation requires a current PostgreSQL S1 installation")
+            raise ContentUnavailable(f"{operation} requires a current PostgreSQL S1 installation")
         (schema,) = self._one("SELECT pg_catalog.current_schema()")
         if self._rows(
             "SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace "
@@ -999,7 +1002,7 @@ class PostgresStore(SQLStore):
             "AND pg_catalog.pg_has_role(session_user,n.nspowner,'USAGE')",
             (schema,),
         ) != [(1,)]:
-            raise ContentUnavailable("object journal activation requires the PostgreSQL schema owner")
+            raise ContentUnavailable(f"{operation} requires the PostgreSQL schema owner")
         return schema
 
     def _provision_object_journal(

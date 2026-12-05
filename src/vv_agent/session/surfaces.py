@@ -3276,7 +3276,9 @@ class SessionDriver:
         attributes: dict[str, Any] | None = None,
         *,
         principal: PrincipalInput | None = None,
+        w3_bootstrap: SessionRequirements | None = None,
     ) -> None:
+        """Create a session, optionally declaring a trusted W3 pre-admission bound."""
         if attributes is not None:
             seed = attributes.get("seed") if isinstance(attributes, Mapping) else None
             if isinstance(seed, Mapping) and "messages" in seed:
@@ -3287,6 +3289,17 @@ class SessionDriver:
                     Message.from_dict(message)
         bootstrap = self._next_session_requirements
         self._next_session_requirements = None
+        if w3_bootstrap is not None:
+            bootstrap = normalize_requirements(w3_bootstrap)
+            if bootstrap.level != 3:
+                raise ValueError("w3_bootstrap requires feature level 3")
+            support = self._worker.support
+            self._require_session_support(
+                bootstrap,
+                level=support.level,
+                handler_version=self._handler_version(bootstrap.handler_version),
+                capabilities=support.capabilities,
+            )
         if bootstrap is not None:
             _require_inline_counting_content(self.store, bootstrap.level)
             if bootstrap.level == 1:

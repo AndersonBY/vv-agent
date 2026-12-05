@@ -179,6 +179,18 @@ ID and generation, and a store factory that opens a new content-key-enabled
 connection on the calling thread. Configure the runtime's host
 `EnvironmentProvider` and frozen environment binding for that same runtime.
 
+The database owner calls `store.enable_w3_writes()` during the
+[rolling upgrade](upgrading.md#session-data-and-upgrades). The host declares
+`SessionDriver(..., worker_level=3, handler_versions=..., capabilities=...)`
+with its complete trusted support set. For a new W3 session, use
+`driver.create(session_id, workspace, w3_bootstrap=requirements)`, where
+`static_session_requirements(..., level=3, handler_version=..., extra_capabilities=...)`
+derives the pre-admission bound from the trusted configuration. Creation
+validates that bound against the worker declaration and writes the usual
+level-2 creation envelope with a level-3 bootstrap. Existing `create` calls
+keep their current behavior. The private PostgreSQL object profile retains its
+existing [root publication limits](design/postgres-object-restore-authority.md).
+
 Bind the transport to the Host runtime identity and the Host's action grant
 issuer. Start uses the existing live environment check before submission.
 Lookup and stop read the original operation and operational policy from S1 and

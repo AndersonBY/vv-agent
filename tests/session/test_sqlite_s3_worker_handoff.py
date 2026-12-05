@@ -17,12 +17,24 @@ from vv_agent.session.kernel import drive
 from vv_agent.session.ledger import Ed25519LedgerSigner
 from vv_agent.session.records import InboxItem
 from vv_agent.session.result import project_result
+from vv_agent.session.runtime import static_session_requirements, static_worker_supports
 from vv_agent.session.s3_content import S3ProcessTransport
 from vv_agent.session.sqlite import SQLiteStore
 from vv_agent.session.surfaces import SessionDriver
-from vv_agent.types import AgentStatus, LLMResponse
+from vv_agent.tools import ToolRegistry
+from vv_agent.types import AgentStatus, LLMResponse, ToolCall
+from vv_agent.workspace.local import LocalWorkspaceBackend
 
 from .test_postgres_s3_content import _client
+from .test_w3_command_producer import (
+    COMMAND,
+    HOST_CAPABILITIES,
+    SESSION_ID,
+    CommandProvider,
+    _agent,
+    _binding,
+    _CommandEnvironment,
+)
 
 SESSION = "root"
 TURN = "root/turn/initial"
@@ -53,7 +65,7 @@ def rustfs_bucket():
 
 
 @contextmanager
-def _open_driver(path, endpoint, bucket, master_key, signing_key, *, provision=False):
+def _open_driver(path, endpoint, bucket, master_key, signing_key, *, provision=False, **driver_options):
     with (
         S3ProcessTransport(partial(_rustfs_client, endpoint), endpoint_url=endpoint) as transport,
         closing(LocalKeyProvider(master_key, state_path=path / "provider.sqlite")) as provider,
@@ -68,8 +80,8 @@ def _open_driver(path, endpoint, bucket, master_key, signing_key, *, provision=F
         ) as store,
     ):
         store.configure_input_admission(Ed25519LedgerSigner("handoff", Ed25519PrivateKey.from_private_bytes(signing_key)))
-        with closing(SessionDriver(store=store)) as driver:
-            yield driver
+        with closing(SessionDriver(store=store, **driver_options)) as driver:
+            yield driver, store
 
 
 def _drive_worker(store_args, *, cut=False, expected_head=None):
@@ -81,7 +93,7 @@ def _drive_worker(store_args, *, cut=False, expected_head=None):
         if point == "after_commit" and record is not None and record.kind == "op_completed":
             os._exit(RECEIPT_CUT)
 
-    with _open_driver(*store_args) as driver:
+    with _open_driver(*store_args) as (driver, _store):
         agent = Agent("handoff", "Answer the user.", model="m")
         config = RunConfig(model_provider=ScriptedModelProvider.from_callback("scripted", "m", model))
         runtime = driver.runtime(agent, config, session_id=SESSION, store=driver.store)
@@ -105,10 +117,57 @@ def _run_worker(store_args, *, exitcode=0, **kwargs):
         process.close()
 
 
+def test_public_w3_activation_drives_a_signed_sqlite_rustfs_session(tmp_path, rustfs_bucket):
+    provider = CommandProvider()
+    frozen = _binding()
+    environment = _CommandEnvironment(frozen, LocalWorkspaceBackend(tmp_path / "attached"))
+    agent = _agent()
+    config = RunConfig(
+        model_provider=ScriptedModelProvider.new(
+            "scripted", "scripted", [LLMResponse("", [ToolCall("bash-1", "bash", COMMAND)]), LLMResponse("done")]
+        ),
+        workspace="/workspace",
+        session_memory_enabled=False,
+        tool_providers={"bash": provider},
+        tool_registry_factory=ToolRegistry,
+    )
+    capabilities = static_worker_supports(agent, config, extra_capabilities=HOST_CAPABILITIES)
+    requirements = static_session_requirements(agent, config, level=3, handler_version="1", extra_capabilities=HOST_CAPABILITIES)
+
+    def runtime_factory(store, run_agent, run_config, task, sid):
+        runtime = driver.runtime(run_agent, run_config, task, session_id=sid, store=store)
+        runtime.trusted_environment_binding = frozen
+        runtime.environment_provider = environment
+        return runtime
+
+    store_args = (tmp_path, *rustfs_bucket, os.urandom(32), Ed25519PrivateKey.generate().private_bytes_raw())
+    with _open_driver(
+        *store_args, provision=True, worker_level=3, capabilities=capabilities, runtime_factory=runtime_factory
+    ) as (driver, store):
+        assert store.max_feature_level == 1
+        store.enable_w3_writes()
+        driver.create(
+            SESSION_ID,
+            "/workspace",
+            principal={"tenant_id": "default", "subject_id": "test-host", "subject_kind": "service", "attributes": {}},
+            w3_bootstrap=requirements,
+        )
+        assert driver.start(SESSION_ID, agent, config, "run", input_id="initial").result(timeout=30).final_output == "done"
+        assert len(provider.submissions) == 1
+        records = store.read(SESSION_ID).records
+        (prepared,) = [row for row in records if row.record.kind == "op_prepared" and row.record.feature_level == 3]
+        ref = prepared.record.payload["request"]
+        assert store._one(
+            "SELECT ciphertext IS NULL AND object_locator IS NOT NULL FROM sk_content WHERE content_id=%s",
+            (ref["content_id"],),
+        ) == (1,)
+        assert store.verify_ledger(SESSION_ID)[0] == records[-1].seq
+
+
 def test_signed_sqlite_s3_worker_recovers_committed_model_receipt(tmp_path, rustfs_bucket):
     # Each child starts its own SQL connections, transport and key provider.
     store_args = (tmp_path, *rustfs_bucket, os.urandom(32), Ed25519PrivateKey.generate().private_bytes_raw())
-    with _open_driver(*store_args, provision=True) as driver:
+    with _open_driver(*store_args, provision=True) as (driver, _store):
         driver.create(SESSION, str(tmp_path))
         initial = InboxItem("initial", "user", {"content": "original input"})
         driver.push(SESSION, initial)
