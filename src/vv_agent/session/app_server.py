@@ -48,7 +48,15 @@ from .runtime import (
     static_worker_supports,
 )
 from .store import Conflict, Lease, SessionStore, StoredRecord
-from .surfaces import PrincipalInput, SessionDriver, _LocalTurnBinding, _persisted_principal, _principal_payload, _read_snapshot
+from .surfaces import (
+    PrincipalInput,
+    SessionDriver,
+    _LocalTurnBinding,
+    _persisted_principal,
+    _principal_payload,
+    _read_input_snapshot,
+    _read_snapshot,
+)
 from .timing import Clock, SystemClock
 
 
@@ -1347,7 +1355,7 @@ class _KernelRunAdapter(RunAdapter):
     def _publish_child_wait(self, sid: str, store, position: _NotificationPosition) -> bool:
         if position.implicit_child or not position.child_wait_pending:
             return False
-        with _read_snapshot(store):
+        with _read_input_snapshot(store, sid) as held_children:
             snapshot = store.read_state(sid)
             state, records, _ = snapshot
             turn_id = state.active_turn_id
@@ -1362,7 +1370,9 @@ class _KernelRunAdapter(RunAdapter):
             if position.seq < records[-1].seq or state.phase != "parked":
                 return False
             # A descendant can open a user wait without advancing this cursor.
-            _, quiescent, error = self.kernel._snapshot_status(store, sid, state, turn_id, captured_head=position.seq)
+            _, quiescent, error = self.kernel._snapshot_status(
+                store, sid, state, turn_id, captured_head=position.seq, held_children=held_children
+            )
             if error is not None or not quiescent:
                 return False
         # Retained form and result reads perform external I/O outside the ledger snapshot.

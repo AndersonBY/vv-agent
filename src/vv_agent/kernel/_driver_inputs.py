@@ -13,6 +13,7 @@ from ._canonical_json import canonical_json_bytes
 from ._child_store import PENDING_CHILD_COMPLETION, ChildCompletion, child_handles, result_from_completions, verify_completion
 from ._content import ContentLifecycleError, ContentStoreError
 from ._content_publication import declared_content_ref, make_retained_record_before_publication
+from ._content_runtime import _root_store, _uses_postgres_objects, _uses_sqlite_objects
 from ._definition import DefinitionBindings, DefinitionCache
 from ._driver import ConfiguredChildResultProjector, CoreDriver
 from ._environment_values import LookupBinding, LookupStatus, ProviderLookupResult
@@ -471,19 +472,33 @@ def _model_selection_held_in_state(state: ExecutionState, item: InboxItem) -> bo
 def _input_held_in_state(store: SessionStore, sid: str, state: ExecutionState, item: InboxItem) -> bool:
     if item.kind != "child_result":
         return _model_selection_held_in_state(state, item) or _steer_held_in_state(state, item, one_turn=False)
+    handle = _held_child_result_handle(state, item)
+    return handle is not None and _verify_held_child_result(store, sid, handle, item) is not None
+
+
+def _held_child_result_handle(state: ExecutionState, item: InboxItem) -> dict[str, Any] | None:
     p = item.payload
     op = state.operations.get(p["operation_id"])
     attempt = op.attempts.get(p["attempt"]) if op is not None else None
     if op is None or attempt is None or attempt.child_handle is None:
-        return False
+        return None
     if _child_completion_disposition(state, item, op.turn_id, attempt) != ("pending", None):
-        return False
+        return None
+    return attempt.child_handle
+
+
+def _verify_held_child_result(store: SessionStore, sid: str, handle: dict[str, Any], item: InboxItem) -> ChildCompletion | None:
+    if _uses_sqlite_objects(store) or _uses_postgres_objects(store):
+        in_transaction = getattr(_root_store(store), "_transaction_in_progress", None)
+        if not callable(in_transaction) or in_transaction():
+            return None
     try:
         # A pending tombstone can unblock on its own. Only a verified result
         # that is waiting for the operation batch is held by this predicate.
-        return isinstance(verify_completion(store, sid, attempt.child_handle, item), ChildCompletion)
+        completion = verify_completion(store, sid, handle, item)
+        return completion if isinstance(completion, ChildCompletion) else None
     except (ContentLifecycleError, ContentStoreError, HydrationError):
-        return False
+        return None
 
 
 def _yieldable_batch_in_state(state, *, one_turn: bool, cancelled: bool) -> list[Attempt]:

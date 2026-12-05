@@ -6,7 +6,7 @@ import secrets
 import sqlite3
 import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
@@ -29,6 +29,7 @@ from vv_agent.events import (
     ReasoningDeltaEvent,
     RunEvent,
 )
+from vv_agent.kernel._child_store import _child_is_deleted
 from vv_agent.kernel._compaction_counting import _tokenizer_capability
 from vv_agent.kernel._content import (
     INPUT_ACTOR_ATTRIBUTES,
@@ -50,8 +51,14 @@ from vv_agent.kernel._content_runtime import (
     _supports_postgres_child_turns,
     _supports_postgres_root_turns,
     _uses_postgres_objects,
+    _uses_sqlite_objects,
 )
-from vv_agent.kernel._driver_inputs import _input_held_in_state, _steer_held_in_state
+from vv_agent.kernel._driver_inputs import (
+    _held_child_result_handle,
+    _input_held_in_state,
+    _steer_held_in_state,
+    _verify_held_child_result,
+)
 from vv_agent.kernel._postgres import PostgresStore as CorePostgresStore
 from vv_agent.kernel._postgres import _bind_tenant_context
 from vv_agent.kernel._provider_outcomes import ProviderResultInvalid
@@ -470,6 +477,91 @@ def _read_snapshot(store: SessionStore) -> Iterator[None]:
         return
     with store.atomic():
         yield
+
+
+def _uses_object_content(store: SessionStore) -> bool:
+    return _uses_sqlite_objects(store) or _uses_postgres_objects(store)
+
+
+@dataclass(frozen=True, slots=True)
+class _HeldChildResults:
+    head_seq: int
+    chain_digest: str
+    inbox_seq: int
+    ready: tuple[StoredInput, ...]
+    from_parent_copy: tuple[bool, ...]
+
+    def matches(self, store: SessionStore, sid: str, entries: Sequence[StoredInput]) -> bool:
+        page = store.read(sid, limit=1)
+        if (page.head_seq, page.inbox_seq) != (self.head_seq, self.inbox_seq) or tuple(entries) != self.ready:
+            return False
+        concrete = cast(SQLStore, _tenant_bound_sql_store(store))
+        if concrete._chain_anchor(sid, self.head_seq) != self.chain_digest:
+            return False
+        children = (entry.item.payload for entry in entries if entry.item.kind == "child_result")
+        for child, from_parent_copy in zip(children, self.from_parent_copy, strict=True):
+            child_sid = child["session_id"]
+            if from_parent_copy:
+                if not _child_is_deleted(store, child_sid):
+                    return False
+            else:
+                try:
+                    terminal = store.read(child_sid, after_seq=child["terminal_seq"] - 1, limit=1).records
+                except (KeyError, SessionNotLive):
+                    return False
+                if not terminal or terminal[0].record.digest != child["terminal_digest"]:
+                    return False
+        return True
+
+
+@contextmanager
+def _read_input_snapshot(store: SessionStore, *sessions: str) -> Iterator[dict[str, _HeldChildResults]]:
+    """Verify object-backed child copies between separate ledger snapshots."""
+
+    verified: dict[str, _HeldChildResults] = {}
+    concrete = _tenant_bound_sql_store(store)
+    if _uses_object_content(store) and isinstance(concrete, SQLStore) and not concrete._transaction_in_progress():
+        candidates = {}
+        with _read_snapshot(store):
+            for sid in sessions:
+                # Most captures have no ready child receipt and need no content verification.
+                if not concrete._rows(
+                    "SELECT 1 FROM sk_inbox WHERE tenant_id=%s AND session_id=%s AND kind='child_result' "
+                    f"AND consumed_seq IS NULL AND available_ms<={concrete.clock_sql} LIMIT 1",
+                    (concrete.tenant_id, sid),
+                ):
+                    continue
+                try:
+                    entries = SessionDriver._inbox_entries(store, sid)
+                    state, records, inbox_seq = store.read_state(sid)
+                except (KeyError, SessionNotLive):
+                    continue
+                children = []
+                for entry in entries:
+                    item = entry.item
+                    if item.kind == "child_result":
+                        handle = _held_child_result_handle(state, item)
+                        if handle is None:
+                            break
+                        children.append((handle, item))
+                    elif not _input_held_in_state(store, sid, state, item):
+                        break
+                else:
+                    if children:
+                        head_seq = records[-1].seq
+                        candidates[sid] = (head_seq, concrete._chain_anchor(sid, head_seq), inbox_seq, entries, children)
+        for sid, (head_seq, chain_digest, inbox_seq, entries, children) in candidates.items():
+            from_parent_copy = []
+            for handle, item in children:
+                completion = _verify_held_child_result(store, sid, handle, item)
+                if completion is None:
+                    break
+                from_parent_copy.append(completion.from_parent_copy)
+            else:
+                verified[sid] = _HeldChildResults(head_seq, chain_digest, inbox_seq, entries, tuple(from_parent_copy))
+
+    with _read_snapshot(store):
+        yield verified
 
 
 def _drive_flags_in_snapshot(store: SessionStore, sid: str) -> tuple[bool, bool]:
@@ -1709,13 +1801,13 @@ class SessionDriver:
         if self.store.is_runnable(session_id):
             if not isinstance(_tenant_bound_sql_store(self.store), SQLStore):
                 return _JoinDrivePlan(_JoinDriveState.DUE, head)
-            with _read_snapshot(self.store):
+            with _read_input_snapshot(self.store, session_id) as held_children:
                 runnable, schedule_due = _drive_flags_in_snapshot(self.store, session_id)
                 if runnable:
                     if schedule_due:
                         return _JoinDrivePlan(_JoinDriveState.DUE, head)
                     entries = self._inbox_entries(self.store, session_id)
-                    if not entries or self._has_consumable_input(self.store, session_id, entries):
+                    if not entries or self._has_consumable_input(self.store, session_id, entries, held_children=held_children):
                         return _JoinDrivePlan(_JoinDriveState.DUE, head)
         delay_ms = self.store.next_drive_delay_ms(session_id)
         if delay_ms is None:
@@ -2561,7 +2653,7 @@ class SessionDriver:
         """Allow a different session to run while this inbox waits for a reply."""
 
         sid = previous_lease.session_id
-        with _read_snapshot(store):
+        with _read_input_snapshot(store, sid) as held_children:
             runnable, schedule_due = _drive_flags_in_snapshot(store, sid)
             if not runnable or schedule_due:
                 return
@@ -2569,7 +2661,7 @@ class SessionDriver:
             if not entries:
                 return
             state, records, watermark = store.read_state(sid)
-            if self._has_consumable_input(store, sid, entries, state=state):
+            if self._has_consumable_input(store, sid, entries, state=state, held_children=held_children):
                 return
             expected_prefix = (records[-1].seq, watermark)
         retry_after_ms = max(1, round(self._worker.scan_interval * 1000))
@@ -2609,12 +2701,20 @@ class SessionDriver:
 
     @staticmethod
     def _has_consumable_input(
-        store: SessionStore, sid: str, entries: Sequence[StoredInput], *, state: ExecutionState | None = None
+        store: SessionStore,
+        sid: str,
+        entries: Sequence[StoredInput],
+        *,
+        state: ExecutionState | None = None,
+        held_children: dict[str, _HeldChildResults],
     ) -> bool:
         if any(entry.item.kind not in {"steer", "model_selection", "child_result"} for entry in entries):
             return True
         if not entries:
             return False
+        if any(entry.item.kind == "child_result" for entry in entries) and _uses_object_content(store):
+            proof = held_children.get(sid)
+            return proof is None or not proof.matches(store, sid, entries)
         if state is None:
             state, _, _ = store.read_state(sid)
         return any(not _input_held_in_state(store, sid, state, entry.item) for entry in entries)
@@ -2692,8 +2792,10 @@ class SessionDriver:
 
     @staticmethod
     def _provider_failure_has_consumable_input(store: SessionStore, sid: str, state) -> bool:
-        with _read_snapshot(store):
-            return SessionDriver._has_consumable_input(store, sid, SessionDriver._inbox_entries(store, sid), state=state)
+        with _read_input_snapshot(store, sid) as held_children:
+            return SessionDriver._has_consumable_input(
+                store, sid, SessionDriver._inbox_entries(store, sid), state=state, held_children=held_children
+            )
 
     def _provider_failure_still_fenced(
         self,
@@ -2719,8 +2821,10 @@ class SessionDriver:
         requested_turn_id: str,
         *,
         captured_head: int | None = None,
+        held_children: dict[str, _HeldChildResults] | None = None,
     ) -> tuple[str, bool, BaseException | None]:
-        with _read_snapshot(store):
+        snapshot = _read_input_snapshot(store, sid) if held_children is None else nullcontext(held_children)
+        with snapshot as held_children:
             tid = requested_turn_id
             failure = self._failure_after_progress(store, sid, self._errors.get(sid), state=state)
             failure = self._terminal_failure(sid, tid) if failure is not None else None
@@ -2730,7 +2834,9 @@ class SessionDriver:
                 failure is not None
                 and isinstance(failure.error, ProviderResultInvalid)
                 and state is not None
-                and self._provider_failure_has_consumable_input(store, sid, state)
+                and self._has_consumable_input(
+                    store, sid, self._inbox_entries(store, sid), state=state, held_children=held_children
+                )
             )
             error = failure.error if failure is not None and not pending_provider_input else None
             if error is not None and not isinstance(error, ProviderResultInvalid):
@@ -2752,7 +2858,7 @@ class SessionDriver:
                 # remains until the worker advances it, so a subscriber must not
                 # project a stale WAIT result from the terminal-looking prefix.
                 return tid, False, error
-            if self._has_consumable_input(store, sid, inbox_entries, state=state):
+            if self._has_consumable_input(store, sid, inbox_entries, state=state, held_children=held_children):
                 return tid, False, None
             if requested_turn_id in state.turns:
                 tid = requested_turn_id
@@ -2796,7 +2902,8 @@ class SessionDriver:
         while not self._closed:
             pending = False
             retain_owner = False
-            with self._open_drive_store() as store, _read_snapshot(store):
+            with self._open_drive_store() as store, ExitStack() as observation:
+                observation.enter_context(_read_snapshot(store))
                 concrete = cast(SQLStore, _tenant_bound_sql_store(store))
                 known_sessions = {root_session_id}
                 discovery_queue = list(known_sessions)
@@ -2808,8 +2915,19 @@ class SessionDriver:
                         known_sessions.add(child_id)
                         discovery_queue.append(child_id)
                 child_ids = known_sessions - {root_session_id}
+                held_children = {}
+                if child_ids and _uses_object_content(store):
+                    heads = {sid: store.lease_status(sid)[0] for sid in sorted(known_sessions)}
+                    observation.close()
+                    held_children = observation.enter_context(_read_input_snapshot(store, *heads))
+                    # Discovery already emitted its hints. If the tree changed
+                    # while proofs were read, retry the drain on its next pass.
+                    try:
+                        pending = any(store.lease_status(sid)[0] != head for sid, head in heads.items())
+                    except (KeyError, SessionNotLive):
+                        pending = True
 
-                for child_id in sorted(child_ids):
+                for child_id in () if pending else sorted(child_ids):
                     state, records, _ = self._read_observed_state(store, child_id)
                     requested_turn_id = state.active_turn_id if state is not None else None
                     if requested_turn_id is None and state is not None and state.turns:
@@ -2822,6 +2940,7 @@ class SessionDriver:
                         child_id,
                         state,
                         requested_turn_id,
+                        held_children=held_children,
                     )
                     if error is not None:
                         raise error
@@ -2841,7 +2960,9 @@ class SessionDriver:
                     if cursor != records[-1].seq:
                         pending = True
                 if child_ids and not pending:
-                    _, quiescent, error = self._snapshot_status(store, root_session_id, None, root_turn_id)
+                    _, quiescent, error = self._snapshot_status(
+                        store, root_session_id, None, root_turn_id, held_children=held_children
+                    )
                     if error is not None:
                         raise error
                     pending = not quiescent
@@ -2856,7 +2977,7 @@ class SessionDriver:
         sid: str,
         requested_turn_id: str,
     ) -> tuple[Any, tuple[Any, ...], int, str, bool, BaseException | None]:
-        with _read_snapshot(store):
+        with _read_input_snapshot(store, sid) as held_children:
             failure = self._failure_after_progress(store, sid, self._errors.get(sid))
             failure = self._terminal_failure(sid, requested_turn_id) if failure is not None else None
             if failure is not None and not isinstance(failure.error, ProviderResultInvalid):
@@ -2869,6 +2990,7 @@ class SessionDriver:
                 state,
                 requested_turn_id,
                 captured_head=captured_head,
+                held_children=held_children,
             )
             return state, records, inbox_seq, tid, quiescent, error
 
@@ -2899,7 +3021,7 @@ class SessionDriver:
         """Project one page from the exact caller store without retaining iterator state."""
 
         selected_store = store or self.store
-        with _read_snapshot(selected_store):
+        with _read_input_snapshot(selected_store, sid) as held_children:
             delivery = _projection_delivery(selected_store, sid)
             if delivery.prefix is None:
                 state, records, _ = self._read_observed_state(selected_store, sid)
@@ -2914,6 +3036,7 @@ class SessionDriver:
                 state,
                 requested_turn_id,
                 captured_head=captured_head,
+                held_children=held_children,
             )
             page, context = _capture_record_page(
                 selected_store,
