@@ -38,6 +38,7 @@ from .test_w3_command_producer import (
 )
 
 _COMMAND = {"command": "printf 'host-probe'", "timeout_seconds": 7}
+_NO_START = ["host_attempt_1_prohibited", "host_w3_no_start_sha256:" + "1" * 64]
 
 
 class _Host:
@@ -63,20 +64,30 @@ class _Host:
                 "secret_ref_names": [],
                 "limits": {"wall_time_ms": 7000, "output_bytes": 65536},
             }
-            with self.receipt.open("x") as result:
+            destination = self.receipt
+            if binding["attempt"] == 2:
+                assert self.status == "not_started"
+                assert json.loads(self.receipt.read_text()) | {"attempt": 2} == binding
+                destination = self.receipt.with_suffix(".retry")
+            with destination.open("x") as result:
                 json.dump(binding, result)
         else:
             assert command_spec is None
-            assert json.loads(self.receipt.read_text()) == binding
+            expected = self.receipt if binding["attempt"] == 1 else self.receipt.with_suffix(".retry")
+            assert json.loads(expected.read_text()) == binding
         status = "exited" if self.finish_after_queries and len(self.actions) >= 2 else self.status
         if action == "start" and status == "running":
             status = "accepted"
+        if action == "start" and binding["attempt"] == 2:
+            status = "exited"
         reply: dict[str, Any] = {
             "contract_version": 1,
             "binding": binding,
             "status": status,
             "evidence": ["host_original_admitted" if status == "accepted" else f"test-host:{status}"],
         }
+        if status == "not_started":
+            reply["evidence"] = list(_NO_START)
         if status == "exited":
             reply["result"] = {"exit_code": 0, "output": "host-probe", "truncated": False}
             if action == "lookup":
@@ -103,8 +114,9 @@ def _factory(database: Database, key_state: Path, host: W3HostTransport) -> Call
     return lambda store: _provider(database, key_state, host, store)
 
 
-def _await_terminal(driver: SessionDriver, handle: RunHandle, host: _Host) -> None:
-    assert host.queried.wait(20), "managed worker did not perform the due Host query"
+def _await_terminal(driver: SessionDriver, handle: RunHandle, host: _Host, *, query_expected: bool = True) -> None:
+    if query_expected:
+        assert host.queried.wait(20), "managed worker did not perform the due Host query"
     deadline = monotonic() + 20
     pause = Event()
     while monotonic() < deadline:
@@ -139,7 +151,8 @@ def _lose_worker(database: Database, key_state: Path, receipt: Path, pipe: Conne
 
 
 @pytest.mark.persistent_store
-def test_sandbox_host_worker_recovers_accepted_execution(database: Database, tmp_path: Path) -> None:
+@pytest.mark.parametrize("lookup_status", ["running", "not_started"])
+def test_sandbox_host_worker_recovers_accepted_execution(database: Database, tmp_path: Path, lookup_status: str) -> None:
     install_w3_store(database)
     key_state, receipt = tmp_path / "keys.sqlite", tmp_path / "host-acceptance"
     context = multiprocessing.get_context("spawn")
@@ -161,9 +174,11 @@ def test_sandbox_host_worker_recovers_accepted_execution(database: Database, tmp
         store._rows("UPDATE sk_session SET lease_until_ms=0 WHERE lease_owner IS NOT NULL")
 
     host = _Host(receipt)
-    host.finish_after_queries = True
+    host.status = lookup_status
+    host.finish_after_queries = lookup_status == "running"
     live = _binding()
-    live.operational_policy["network_policy_digest"] = "a" * 64
+    if lookup_status == "running":
+        live.operational_policy["network_policy_digest"] = "a" * 64
     environment = _CommandEnvironment(live, LocalWorkspaceBackend(tmp_path / "replacement"))
     with open_w3_driver(
         database, key_state, None, resume=True, provider_factory=_factory(database, key_state, host), environment=environment
@@ -173,12 +188,30 @@ def test_sandbox_host_worker_recovers_accepted_execution(database: Database, tmp
         config,
     ):
         handle = driver.start(SESSION_ID, agent, config, None)
-        _await_terminal(driver, handle, host)
+        _await_terminal(driver, handle, host, query_expected=lookup_status == "running")
         result = handle.result(timeout=30)
         records = logical_records(driver.store)
 
     assert result.final_output == "done"
     assert result.raw_result.cycles[0].tool_results[0].content == "host-probe"
+    if lookup_status == "not_started":
+        assert host.actions == ["lookup", "start"]
+        original = json.loads(receipt.read_text())
+        assert json.loads(receipt.with_suffix(".retry").read_text()) == original | {"attempt": 2}
+        operation = [record for record in records if record.operation_id == original["operation_id"]]
+        assert [record.attempt for record in operation if record.kind == "op_started"] == [1, 2]
+        (unknown,) = [record for record in operation if record.kind == "op_unknown"]
+        assert unknown.payload["retry"] == "retry"
+        assert unknown.payload["observation"]["lookup_evidence"] == _NO_START
+        (terminal,) = [record for record in operation if record.kind == "op_completed"]
+        assert terminal.attempt == 2
+        with open_w3_reader(database, key_state) as store:
+            provider = _provider(database, key_state, host, store)
+        original.pop("operational_policy")
+        retry_binding = LookupBinding.from_dict(original | {"attempt": 2})
+        assert provider.lookup(retry_binding.execution_id, retry_binding).status is LookupStatus.UNKNOWN
+        return
+
     assert host.actions == ["lookup", "lookup"]
     assert not environment.scopes
     execution_id = json.loads(receipt.read_text())["execution_id"]
@@ -234,6 +267,9 @@ def test_sandbox_host_binds_receipts_and_requires_terminal_stop(database: Databa
         lambda reply: reply.update(contract_version=True),
         lambda reply: reply.update(native_command_id="untrusted"),
         lambda reply: reply.update(evidence=[""]),
+        lambda reply: reply.update(evidence=["test-host:no-start"]),
+        lambda reply: reply.update(evidence=[*_NO_START, "host_w3_no_start_sha256:" + "2" * 64]),
+        lambda reply: reply.update(evidence=[_NO_START[0], "host_w3_no_start_sha256:" + "F" * 64]),
         lambda reply: reply.update(status="accepted", evidence=["host_original_admitted"]),
         lambda reply: reply["binding"].update(generation=float(binding.generation)),
         lambda reply: reply["binding"]["operational_policy"].update(network_policy_digest="a" * 64),

@@ -26,6 +26,7 @@ from vv_agent.types import ToolExecutionResult, ToolResultStatus
 
 _Action = Literal["start", "lookup", "stop"]
 _POLICY_FIELDS = {"network_policy_digest", "isolation_policy_digest"}
+_NO_START_PROOF_PREFIX = "host_w3_no_start_sha256:"
 
 
 class W3HostTransport(Protocol):
@@ -226,6 +227,17 @@ class SandboxHostCommandProvider:
         if admitted and "host_original_admitted" not in evidence:
             raise ValueError("The W3 Host did not prove the admitted start.")
         if status is LookupStatus.NOT_STARTED:
+            proofs = [
+                value.removeprefix(_NO_START_PROOF_PREFIX) for value in evidence if value.startswith(_NO_START_PROOF_PREFIX)
+            ]
+            if (
+                action != "lookup"
+                or command.binding.attempt != 1
+                or "host_attempt_1_prohibited" not in evidence
+                or len(proofs) != 1
+            ):
+                raise ValueError("The W3 Host did not prove the original attempt was prohibited.")
+            validate_sha256(proofs[0], "original no-start proof")
             return status, None, evidence
         if status is LookupStatus.UNKNOWN:
             return status, Unknown("Sandbox Host could not prove execution state"), evidence
