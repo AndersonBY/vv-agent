@@ -580,6 +580,7 @@ def test_public_local_worker_host_object_admission(object_primary, publication_a
     sign_parent = False
     admitted = []
     child_transactions = []
+    staged_inputs = {}
     appended = []
     cuts = []
 
@@ -590,7 +591,13 @@ def test_public_local_worker_host_object_admission(object_primary, publication_a
         child_deadline_ns, clock = persistence_deadline
         assert 0 < child_deadline_ns - clock() <= 15_000_000_000
         receipt = create_child(tx, child, plan, generation)
-        child_transactions.append((child.spec.session_id, _tx_evidence(tx)))
+        child_id = child.spec.session_id
+        child_transactions.append((child_id, _tx_evidence(tx)))
+        if cut == "success":
+            staged = _sql_tx(tx).store.read_input(child_id, "start")
+            assert staged is not None and staged.item.admission_proof is not None
+            assert staged.consumed_seq is None
+            staged_inputs[child_id] = staged
         return receipt
 
     def allocate_key(intent):
@@ -724,7 +731,13 @@ def test_public_local_worker_host_object_admission(object_primary, publication_a
             for child_id in CHILDREN:
                 created = observer.read(child_id).records[0].record
                 assert created.payload["parent_session_id"] == PARENT
-                assert [entry.item.input_id for entry in observer.peek_inbox(child_id)] == ["start"]
+                start = observer.read_input(child_id, "start")
+                assert start is not None
+                assert start == replace(staged_inputs[child_id], consumed_seq=start.consumed_seq)
+                if start.consumed_seq is not None:
+                    (applied,) = observer.read(child_id, after_seq=start.consumed_seq - 1, limit=1).records
+                    assert applied.record.kind == "input_applied"
+                    assert applied.record.payload["input"]["input_id"] == "start"
             observer.verify_ledger(PARENT)
         else:
             assert _admission_rows(observer) == baseline
