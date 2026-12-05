@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from threading import current_thread
 from typing import Any
@@ -10,11 +13,18 @@ import pytest
 
 from vv_agent import Agent, RunConfig
 from vv_agent.kernel import _driver_dispatch
+from vv_agent.kernel._content import SESSION_WORKSPACE, KeyUnavailable
+from vv_agent.kernel._driver import CoreDriver
+from vv_agent.kernel._external_content import _child_admission_id
+from vv_agent.kernel._postgres import SESSION_TABLES
 from vv_agent.model import ScriptedModelProvider
 from vv_agent.session import kernel
+from vv_agent.session._s3_transport import _S3TransportTimeout
 from vv_agent.session.children import ChildSession, InvalidChildBatch
 from vv_agent.session.content_store import LocalKeyProvider
+from vv_agent.session.postgres import PostgresStore
 from vv_agent.session.records import SessionSpec
+from vv_agent.session.s3_content import CiphertextTemporarilyUnavailable
 from vv_agent.session.sql import SQLSessionTx
 from vv_agent.session.store import LeaseLost, SequenceConflict
 from vv_agent.session.surfaces import SessionDriver
@@ -22,7 +32,12 @@ from vv_agent.tools.function import function_tool
 from vv_agent.types import LLMResponse, ToolCall
 
 from .conftest import open_store
-from .helpers import wrap_fixture_store
+from .helpers import fixture_child_spec, wrap_fixture_store
+from .test_aliyun_kms_ledger import _KmsEmulator, _signer
+from .test_postgres_s3_content import TENANT, _pending_publication, object_primary, publication_authority, rustfs, rustfs_policy
+from .test_sim_injection import ManualClock
+
+__all__ = ["object_primary", "publication_authority", "rustfs", "rustfs_policy"]
 
 PARENT = "parent"
 CHILDREN = ("child-0", "child-1")
@@ -527,3 +542,240 @@ def test_public_local_worker_exposes_runtime_factory_failure(
     assert sid == PARENT
     assert thread_name.startswith("session-local-worker-drive")
     assert worker_pid != host_pid
+
+
+def _admission_rows(store):
+    return {
+        "business_child": store._rows("SELECT * FROM business_child ORDER BY id"),
+        "sk_session": store._rows(
+            "SELECT session_id,parent_session_id,parent_operation_id,head_seq,inbox_seq,phase,active_turn_id "
+            "FROM sk_session ORDER BY session_id"
+        ),
+        **{
+            table: store._rows(f"SELECT row_to_json(entry)::text FROM {table} AS entry ORDER BY 1")
+            for table in sorted(SESSION_TABLES - {"sk_session"})
+        },
+    }
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("object_primary", ["terminal"], indirect=True)
+@pytest.mark.parametrize("cut", ["success", "key_timeout", "upload_timeout", "sign_timeout", "final_lease_expiry"])
+def test_public_local_worker_host_object_admission(object_primary, publication_authority, cut, tmp_path, monkeypatch):
+    from psycopg import sql
+
+    owner, dsn, _, provider, objects, upload, inspector, bucket = object_primary
+    journal = objects.journal._key_retirement_journal
+    assert journal is not None
+    path = publication_authority["path"]
+    _install_host_tables(owner)
+    kms = _KmsEmulator(ManualClock())
+    signer = _signer(kms)
+    allocate, execute, sign = provider._allocate_exact_key, upload.execute, kms.execute
+    create_child, append, commit = _driver_dispatch.create_child, SQLSessionTx.append, CoreDriver.commit
+    base_clock = objects.clock_ns
+    key_cutoff_ns = None
+    child_deadline_ns = None
+    objects = replace(objects, clock_ns=lambda: base_clock() if key_cutoff_ns is None else key_cutoff_ns)
+    sign_parent = False
+    admitted = []
+    child_transactions = []
+    appended = []
+    cuts = []
+
+    def create(tx, child, plan, generation):
+        nonlocal child_deadline_ns
+        persistence_deadline = _sql_tx(tx)._persistence_deadline
+        assert persistence_deadline is not None
+        child_deadline_ns, clock = persistence_deadline
+        assert 0 < child_deadline_ns - clock() <= 15_000_000_000
+        receipt = create_child(tx, child, plan, generation)
+        child_transactions.append((child.spec.session_id, _tx_evidence(tx)))
+        return receipt
+
+    def allocate_key(intent):
+        nonlocal key_cutoff_ns
+        wrapped = allocate(intent)
+        if cut == "key_timeout" and intent.session_id == CHILDREN[1]:
+            assert [sid for sid, _ in child_transactions] == [CHILDREN[0]]
+            cuts.append(wrapped.key_id)
+            # The exact key was allocated, but its reply arrives after the SDK cutoff.
+            key_cutoff_ns = child_deadline_ns
+        return wrapped
+
+    def upload_object(request, *, deadline_ns, authorize=None):
+        reply = execute(request, deadline_ns=deadline_ns, authorize=authorize)
+        if cut == "upload_timeout" and request.operation == "put_object" and request.if_match is not None:
+            allocation = journal.get(bytes.fromhex(request.key.rsplit("/", 1)[-1]))
+            assert allocation is not None and allocation.owner is not None
+            if allocation.owner.session_id == CHILDREN[1]:
+                assert [sid for sid, _ in child_transactions] == [CHILDREN[0]]
+                assert reply.status == 200
+                cuts.append(allocation.allocation_id)
+                raise _S3TransportTimeout(may_have_dispatched=True)
+        return reply
+
+    def sign_request(action, request, *, deadline_ns, clock_ns):
+        if sign_parent:
+            assert action == "AsymmetricSign"
+            assert 0 < deadline_ns - clock_ns() <= 15_000_000_000
+            cuts.append(action)
+            raise TimeoutError("fixture signing response timed out")
+        return sign(action, request, deadline_ns=deadline_ns, clock_ns=clock_ns)
+
+    def append_parent(tx, sid, *, records, **kwargs):
+        nonlocal sign_parent
+        if sid != PARENT or not any(record.kind == "op_parked" for record in records):
+            return append(tx, sid, records=records, **kwargs)
+        assert child_transactions == [(child_id, _tx_evidence(tx)) for child_id in CHILDREN]
+        assert tx.store._rows("SELECT * FROM business_child ORDER BY id") == [(0, 1), (1, 1)]
+        sign_parent = cut == "sign_timeout"
+        try:
+            receipt = append(tx, sid, records=records, **kwargs)
+        finally:
+            sign_parent = False
+        appended.append(_tx_evidence(tx))
+        if cut == "final_lease_expiry":
+            # Expire the real database lease after append, including its signed writes.
+            tx.store._rows("UPDATE sk_session SET lease_until_ms=0 WHERE tenant_id=%s AND session_id=%s", (TENANT, sid))
+        return receipt
+
+    def stop_after_admission(driver, records, *args, **kwargs):
+        nonlocal key_cutoff_ns
+        if not kwargs.get("child_admission"):
+            return commit(driver, records, *args, **kwargs)
+        try:
+            commit(driver, records, *args, **kwargs)
+        except (KeyUnavailable, LeaseLost) as exc:
+            # Let SQL rollback and publication recovery run before suppressing a retry.
+            raise AdmissionCut(cut) from exc
+        finally:
+            key_cutoff_ns = None
+        raise AdmissionCut("admission committed")
+
+    monkeypatch.setattr(_driver_dispatch, "create_child", create)
+    monkeypatch.setattr(provider, "_allocate_exact_key", allocate_key)
+    monkeypatch.setattr(upload, "execute", upload_object)
+    monkeypatch.setattr(kms, "execute", sign_request)
+    monkeypatch.setattr(SQLSessionTx, "append", append_parent)
+    monkeypatch.setattr(CoreDriver, "commit", stop_after_admission)
+
+    with (
+        PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store,
+        PostgresStore.tenant_standalone(dsn, tenant_id=TENANT) as observer,
+    ):
+        owner.connection.execute(
+            sql.SQL("GRANT SELECT, INSERT ON business_child TO {}").format(sql.Identifier(store.connection.info.user))
+        )
+        assert observer._one("SELECT inet_client_addr() IS NOT NULL") == (True,)
+        assert bool(observer.connection.info.password)
+        store.configure_input_admission(signer)
+        observer.configure_input_admission(signer)
+
+        def runtime_factory(drive_store, agent, config, task, sid):
+            adapter = HostAdapter(drive_store)
+
+            def admit(plan):
+                pid, xid = _callback_evidence(drive_store)
+                assert pid not in {observer.connection.info.backend_pid, store.connection.info.backend_pid}
+                assert current_thread().name.startswith("session-local-worker-drive")
+                assert plan.session_id == PARENT
+                assert ToolCall.from_dict(plan.payload["request"]).name == "child_task"
+                for index in range(2):
+                    adapter.execute("INSERT INTO business_child VALUES (%s,1)", (index,))
+                baseline = _admission_rows(observer)
+                assert baseline["business_child"] == []
+                assert baseline["sk_content"] and baseline["sk_content_link"]
+                head = observer.verify_ledger(PARENT)
+                epoch = drive_store._one("SELECT lease_epoch FROM sk_session WHERE session_id=%s", (PARENT,))[0]
+                retained = {row.allocation_id for row in journal.scoped_allocations(TENANT, (PARENT,))}
+                admitted.append((plan.record_id, pid, xid, head, epoch, retained, baseline))
+                return tuple(
+                    ChildSession(fixture_child_spec(drive_store, PARENT, child_id), f"work {child_id}") for child_id in CHILDREN
+                )
+
+            runtime = driver.runtime(agent, config, task, session_id=sid, store=drive_store)
+            runtime.children["child_task"] = admit
+            return runtime
+
+        with closing(SessionDriver(store=store, runtime_factory=runtime_factory)) as driver:
+            workspace = str(tmp_path / "parent")
+            driver.create(PARENT, workspace)
+            prestaged = observer.read(PARENT, limit=1).records[0].record.payload["workspace"]
+            handle = _start_handle(driver, tmp_path)
+            handle.start()
+            with pytest.raises(AdmissionCut) as stopped:
+                handle.result(timeout=100)
+            if cut == "success":
+                for child_id in CHILDREN:
+                    child_workspace = observer.read(child_id, limit=1).records[0].record.payload["workspace"]
+                    assert child_workspace["key_id"] != prestaged["key_id"]
+                    assert driver.read_record_content(child_id, 1, child_workspace, slot=SESSION_WORKSPACE) == workspace
+
+        ((plan_id, pid, xid, head, epoch, retained, baseline),) = admitted
+        committed = cut == "success"
+        assert observer._one("SELECT pg_xact_status(%s::xid8)", (xid,)) == (("committed" if committed else "aborted"),)
+        assert appended == ([(pid, xid)] if cut in {"success", "final_lease_expiry"} else [])
+        if committed:
+            assert stopped.value.__cause__ is None
+            assert observer._rows("SELECT * FROM business_child ORDER BY id") == [(0, 1), (1, 1)]
+            assert observer.list_sessions() == (*CHILDREN, PARENT)
+            assert [r.record.kind for r in observer.read(PARENT, after_seq=head[0]).records][-1] == "op_parked"
+            for child_id in CHILDREN:
+                created = observer.read(child_id).records[0].record
+                assert created.payload["parent_session_id"] == PARENT
+                assert [entry.item.input_id for entry in observer.peek_inbox(child_id)] == ["start"]
+            observer.verify_ledger(PARENT)
+        else:
+            assert _admission_rows(observer) == baseline
+            assert observer.verify_ledger(PARENT) == head
+            cause = stopped.value.__cause__
+            if cut == "final_lease_expiry":
+                assert isinstance(cause, LeaseLost) and str(cause) == "lease expired or fenced"
+            elif cut == "upload_timeout":
+                assert isinstance(cause, CiphertextTemporarilyUnavailable) and cause.may_have_dispatched
+            else:
+                assert isinstance(cause, KeyUnavailable)
+                assert (
+                    str(cause)
+                    == {
+                        "key_timeout": "external persistence deadline expired",
+                        "sign_timeout": "Aliyun KMS request unavailable",
+                    }[cut]
+                )
+
+        allocations = journal.scoped_allocations(TENANT, (PARENT,))
+        new = [row for row in allocations if row.allocation_id not in retained]
+        primary_ids = {
+            bytes(locator)[1:]
+            for (locator,) in observer._rows("SELECT object_locator FROM sk_content WHERE object_locator IS NOT NULL")
+        }
+        assert primary_ids <= {row.allocation_id for row in allocations if row.state == "bound" and row.put_confirmed}
+        assert {entry["Key"] for entry in inspector.list_objects_v2(Bucket=bucket)["Contents"]} == {
+            objects.objects._key(row.allocation_id) for row in allocations
+        }
+        pending = _pending_publication(path)
+        child_keys = journal.scoped_key_intents(TENANT, CHILDREN)
+        if committed or pending is not None:
+            assert {(key.intent.session_id, key.intent.admission_root_id, key.intent.admission_id) for key in child_keys} == {
+                (child_id, PARENT, _child_admission_id(plan_id)) for child_id in CHILDREN
+            }
+            assert all(key.state == "allocating" for key in child_keys)
+        if committed:
+            assert pending is None
+            assert {row.allocation_id for row in allocations} == primary_ids
+            assert {row.owner.session_id for row in new if row.owner is not None} >= set(CHILDREN)
+            assert not cuts
+        elif pending is None:
+            assert not child_keys and not new
+            assert cut in {"sign_timeout", "final_lease_expiry"}
+        else:
+            assert json.loads(pending) == ["session/append", PARENT, str(epoch), str(head[0])]
+            assert new and all(row.allocation_id not in primary_ids and row.owner is not None for row in new)
+            assert {row.owner.admission_session_id for row in new} == {PARENT}
+        if cut == "key_timeout":
+            assert cuts == [next(key.intent.key_id for key in child_keys if key.intent.session_id == CHILDREN[1])]
+        elif cut == "upload_timeout":
+            assert cuts == [row.allocation_id for row in new if not row.put_confirmed]
+        elif cut == "sign_timeout":
+            assert cuts == ["AsymmetricSign"]
