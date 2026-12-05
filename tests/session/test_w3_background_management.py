@@ -139,7 +139,7 @@ def test_w3_background_tools_reauthorize_the_original_execution(
             "truncated": True,
         }
 
-    def transport(*, execution_id, action, binding, command_spec, yield_time_ms):
+    def transport(*, execution_id, action, binding, command_spec, yield_time_ms=None):
         assert concrete_host and execution_id == start_ids[0] == binding["execution_id"]
         assert action in {"lookup", "stop"} and command_spec is None and yield_time_ms is None
         host_actions.append((action, binding))
