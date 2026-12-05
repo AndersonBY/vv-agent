@@ -179,9 +179,9 @@ def _recover_parked_root(tmp_path, monkeypatch, unavailable_model, record_proper
                 raise ModelError(f"model {model} is unavailable on this host")
             return super().resolve_model(request)
 
-    scenario = "cold_parked_root_model_page" if short_page else "cold_parked_root_model_routing"
+    scenario = "cold_parked_root_model_page_cutoff" if short_page else "cold_parked_root_model_routing"
     with app_server_replay(scenario) as replay, ExitStack() as stack:
-        mode = replay.choose("parked/pending-selection", ["switch"] if short_page else ["clear", "switch"])
+        mode = "switch" if short_page else replay.choose("parked/pending-selection", ["clear", "switch"])
         pending = None if mode == "clear" else {"model": "c", "route": {}}
         first_provider = ScriptedModelProvider.from_callback("test", "a", ask)
         first = node(stack, path, "A", first_provider, agent=agent, clock=clock)
@@ -285,17 +285,21 @@ def _recover_parked_root(tmp_path, monkeypatch, unavailable_model, record_proper
         stack.callback(stop_cold)
         assert selected_tag not in cold_worker.support.capabilities
         if short_page:
-            assert [entry.item.input_id for entry in store.peek_inbox(sid, limit=len(page_ids) + 1)] == [*page_ids, "later"]
+            ready_ids = [*page_ids, "later"]
+            assert [entry.item.input_id for entry in store.peek_inbox(sid, limit=len(ready_ids))] == ready_ids
+            page_size = int(replay.choose("parked/recovery-first-page-size", ["3", "2"]))
             peek = SQLStore.peek_inbox
 
             def short_unbounded_peek(sql, session_id, *, through_input_seq=None, limit=256, ready_only=True):
                 if session_id == sid and through_input_seq is None and limit == 256 and ready_only:
-                    limit = len(page_ids)
+                    limit = page_size
                 return peek(sql, session_id, through_input_seq=through_input_seq, limit=limit, ready_only=ready_only)
 
-            monkeypatch.setattr(session_surfaces, "_INBOX_PAGE_SIZE", len(page_ids), raising=False)
+            monkeypatch.setattr(session_surfaces, "_INBOX_PAGE_SIZE", page_size, raising=False)
             monkeypatch.setattr(SQLStore, "peek_inbox", short_unbounded_peek)
-            replay.record("The next model was behind two ready clear inputs")
+            first_page = [entry.item.input_id for entry in store.peek_inbox(sid)]
+            assert first_page == ready_ids[:page_size]
+            replay.record(f"Recovery first page contains {first_page}")
         action_id = "reply"
         params = {"threadId": sid, "turnId": turn_id, "actionId": action_id, "action": text_action(form, "Yes")}
         response = request(cold, 5, "turn/action", params)
@@ -327,6 +331,7 @@ def _recover_parked_root(tmp_path, monkeypatch, unavailable_model, record_proper
             accepted = store.read_input(sid, reply_id)
             assert accepted is not None and accepted.consumed_seq is None
             assert store.lease_status(sid)[1:] == (old_epoch, 0) and after == []
+            replay.record("B left the accepted reply pending without taking a lease or invoking a model")
         assert later_tags <= set(capabilities), "cold worker omitted a ready model beyond its first inbox page"
         try:
             eventually(lambda: store.read_state(sid)[0].turns[turn_id].ended, timeout=20)
