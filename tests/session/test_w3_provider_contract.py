@@ -141,8 +141,8 @@ def test_canonical_level_three_binding_and_outcome_validate_together(status: Loo
         case LookupStatus.RUNNING:
             outcome = Accepted(value["handle"], value["yield_on_steer"])
         case LookupStatus.EXITED:
-            # Encode the allocated terminal facts with the current producer's mandatory directive.
-            body = ToolExecutionResult(**value["result"]).to_dict()
+            body = value["result"]
+            assert ToolExecutionResult.from_dict(body).to_dict() == body
             outcome = Definitive(body, tuple(value["evidence"]), value["usage"], value["shared_state"])
         case LookupStatus.UNKNOWN:
             outcome = Unknown(value["reason"])

@@ -228,9 +228,19 @@ def test_canonical_counting_vectors():
         ("43.0.0", None, None),
         ("43.0.0", "support-matrix.json", None),
         ("43.0.0", "scripts/session_validation.py\nsupport-matrix.json", "outside adoption metadata"),
+        ("43.0.1", None, None),
+        ("43.0.2", None, "supported Contract 42 or 43 lock"),
         ("41.1.0", None, "supported Contract 42 or 43 lock"),
     ],
-    ids=("v42-release", "v43-release", "v43-adoption", "v43-validator-change", "historical-draft"),
+    ids=(
+        "v42-release",
+        "v43-release",
+        "v43-adoption",
+        "v43-validator-change",
+        "v43-w3-evidence-patch",
+        "unreviewed-patch",
+        "historical-draft",
+    ),
 )
 def test_a17_capture_binds_to_the_locked_release_and_execution_tree(monkeypatch, tmp_path, version, delta, error):
     release, python_head, source_tree, manifest = "a" * 40, "b" * 40, "c" * 40, "d" * 64

@@ -35,7 +35,8 @@ ROOT = Path(__file__).resolve().parents[1]
 MODES = ("summary", "emergency", "micro")
 SLOT = "counting_evidence"
 SCHEMA = "vv-agent.session-compaction-counting-producer-capture.v1"
-CAPTURE_CONTRACT_VERSIONS = frozenset({"42.0.0", "43.0.0"})
+# The 43.0.1 W3 evidence patch keeps the A17 vectors and receipt schemas byte-identical.
+CAPTURE_CONTRACT_VERSIONS = frozenset({"42.0.0", "43.0.0", "43.0.1"})
 KEY_ID = "vv-agent-a17-capture-fixture-ed25519-v1"
 PUBLIC_KEY = "TXinInq+fAvZvAI2Mc0jtcJsCNTjeQ2GAJ39k7VgC8E="
 FIXTURE_BLOCKS_PER_MODE = 1024
