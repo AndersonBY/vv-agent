@@ -11,6 +11,7 @@ from vv_agent import Agent, RunConfig, ScriptedModelProvider, SubAgentConfig
 from vv_agent.interaction import InteractionAnswer
 from vv_agent.kernel._content import ContentRef
 from vv_agent.kernel._content_runtime import content_runtime_binding_for
+from vv_agent.session import surfaces as session_surfaces
 from vv_agent.session.ledger import Ed25519LedgerSigner
 from vv_agent.session.postgres import PostgresStore
 from vv_agent.session.s3_content import S3CiphertextStore
@@ -77,11 +78,16 @@ def _exercise_parked_background_wait(driver, tmp_path, monkeypatch, record_prope
     config = RunConfig(model_provider=ScriptedModelProvider.from_callback("fixture", parent_model, respond), workspace=tmp_path)
     driver.create(parent_id, str(tmp_path))
     handle = driver.start(parent_id, parent, config, "Start the background task.")
-    first = handle.result(timeout=100)
-    assert first.status is AgentStatus.WAIT_USER
-    (wait,) = first.metadata["session_waits"]
-    assert wait["interaction"]["prompt"] == question
+    turn_id = handle.run_id
+    handle.join(timeout=100)
+    state, _, _ = store.read_state(parent_id)
+    if state.active_turn_id != turn_id or not any(wait["handle"]["kind"] == "user" for wait in state.waits.values()):
+        # Surface an early execution error without hydrating a healthy setup turn.
+        handle.result(timeout=0)
+        pytest.fail("The parent must commit its user wait before child delivery.")
+    assert handle.done()
     assert not store.peek_inbox(parent_id)
+    record_property("wait_probe_boundary", "parent_wait_committed")
 
     delivery_allowed.set()
     worker.wake(parent_id)
@@ -135,12 +141,34 @@ def _exercise_parked_background_wait(driver, tmp_path, monkeypatch, record_prope
             raise AssertionError(WAIT_ASSERTION) from None
         finally:
             record_property("wait_probe_get_count", len(reads_in_transaction))
-        assert parked.status is AgentStatus.WAIT_USER and parked.run_id == first.run_id
+        assert parked.status is AgentStatus.WAIT_USER and parked.run_id == turn_id
+        (wait,) = parked.metadata["session_waits"]
+        assert wait["session_id"] == parent_id and wait["interaction"]["prompt"] == question
         assert not any(reads_in_transaction)
         assert store.read_input(parent_id, pending.item.input_id) == pending
 
+        if can_reply:
+            verify = session_surfaces._verify_held_child_result
+            target = target_of(wait["interaction"])
+            receipts = []
+
+            def verify_then_publish_reply(observed_store, sid, child_handle, item):
+                completion = verify(observed_store, sid, child_handle, item)
+                if observed_store is store and sid == parent_id and item.input_id == pending.item.input_id:
+                    assert completion is not None and not scoped._transaction_in_progress()
+                    receipts.append(driver.answer(sid, handle.runtime, target, InteractionAnswer("text", text="Yes"), "reply"))
+                return completion
+
+            # The second snapshot must see a reply committed after proof verification.
+            pause.setattr(session_surfaces, "_verify_held_child_result", verify_then_publish_reply)
+            assert not handle.done(), "A reply committed before the second snapshot must keep the handle active."
+            (receipt,) = receipts
+            assert not receipt.replayed
+            accepted = store.read_input(parent_id, "reply")
+            assert accepted is not None and accepted.consumed_seq is None
+            record_property("wait_probe_boundary", "reply_observed_before_second_snapshot")
+
     if can_reply:
-        driver.answer(parent_id, handle.runtime, target_of(wait["interaction"]), InteractionAnswer("text", text="Yes"), "reply")
         result = handle.result(timeout=100)
         assert result.status is AgentStatus.COMPLETED and result.final_output == parent_output
         assert result.run_id == parked.run_id
