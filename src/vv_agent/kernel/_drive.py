@@ -9,6 +9,7 @@ from typing import Protocol
 from uuid import uuid4
 
 from vv_agent.kernel._content import KeyUnavailable
+from vv_agent.kernel._driver import CoreDriver
 from vv_agent.kernel._lease_scope import Clock, Signal
 from vv_agent.kernel._sql import SQLStore, UnsupportedFeatureLevel, UnsupportedWorkerCapabilities
 from vv_agent.kernel._store import Lease, LeaseLost, LeasePoll, SequenceConflict, SessionStore, StoredRecord
@@ -102,6 +103,29 @@ def _typed_heartbeat_failure(heartbeat: DriveHeartbeat) -> Exception | None:
 
 def _is_typed_heartbeat_failure(error: BaseException | None) -> bool:
     return isinstance(error, _TYPED_HEARTBEAT_FAILURES)
+
+
+def _only_held_inputs_after_release(store: SessionStore, driver: CoreDriver, lease: Lease) -> bool:
+    from ._driver_inputs import _input_held_in_state
+
+    # An inconclusive check must leave the wake available to the host.
+    try:
+        read_ready_prefix = getattr(store, "_ready_inputs_at_released_prefix", None)
+        if not callable(read_ready_prefix):
+            return False
+        inbox_seq = driver.watermark
+        entries = store.peek_inbox(lease.session_id, through_input_seq=inbox_seq, limit=max(1, inbox_seq))
+        if not entries or not all(
+            _input_held_in_state(driver.store, lease.session_id, driver.fold.state, entry.item) for entry in entries
+        ):
+            return False
+        # Recheck readiness, the released epoch and independently due work in
+        # one SQL read. An existing input can mature without changing the prefix.
+        return tuple(entry.input_seq for entry in entries) == read_ready_prefix(
+            lease, head_seq=driver.records[-1].seq, inbox_seq=inbox_seq
+        )
+    except Exception:
+        return False
 
 
 def drive_core(
@@ -217,6 +241,7 @@ def drive_core(
     scope = None
     scope_close_attempted = False
     scope_close_succeeded = False
+    idle_driver: CoreDriver | None = None
     try:
         scope = binding.make_scope(lease, runtime)
         if handoff_poll is not None and handoff_clock is not None and handoff_deadline is not None:
@@ -264,6 +289,13 @@ def drive_core(
                             )
                         else:
                             store.defer_idle_drive(latch.enter_context(scope.committing()), poll_ms=runtime.poll_ms)
+                    if (
+                        not key_unavailable
+                        and not one_turn
+                        and isinstance(driver, CoreDriver)
+                        and driver.fold.state.phase == "parked"
+                    ):
+                        idle_driver = driver
                     break
                 if one_turn and driver.records[-1].record.kind == "turn_ended":
                     break
@@ -306,6 +338,8 @@ def drive_core(
         with suppress(Exception):
             binding.after_drive(runtime)
         with suppress(Exception):
-            if store.is_runnable(session_id):
+            if store.is_runnable(session_id) and not (
+                scope_close_succeeded and idle_driver is not None and _only_held_inputs_after_release(store, idle_driver, lease)
+            ):
                 binding.wake_if_runnable(runtime)
     return True

@@ -2835,6 +2835,19 @@ class SQLStore:
             )
         )
 
+    def _ready_inputs_at_released_prefix(self, lease: Lease, *, head_seq: int, inbox_seq: int) -> tuple[int, ...]:
+        rows = self._rows(
+            f"WITH clock AS MATERIALIZED (SELECT {self.clock_sql} AS ms) "
+            "SELECT i.input_seq FROM sk_session s CROSS JOIN clock t JOIN sk_inbox i "
+            "ON i.tenant_id=s.tenant_id AND i.session_id=s.session_id "
+            "WHERE s.tenant_id=%s AND s.session_id=%s AND s.schema_version='S1' AND s.deletion_state='live' "
+            "AND s.lease_epoch=%s AND s.lease_owner IS NULL AND s.lease_until_ms IS NULL "
+            "AND s.head_seq=%s AND s.inbox_seq=%s AND (s.next_drive_ms IS NULL OR s.next_drive_ms>t.ms) "
+            "AND i.consumed_seq IS NULL AND i.available_ms<=t.ms ORDER BY i.input_seq",
+            (self.tenant_id, lease.session_id, lease.epoch, head_seq, inbox_seq),
+        )
+        return tuple(seq for (seq,) in rows)
+
     @contextmanager
     def _local_drive_claim_scope(self, roots: tuple[str, ...]) -> Iterator[None]:
         """Scope this coordinator's drive claims to bound roots and their descendants."""
