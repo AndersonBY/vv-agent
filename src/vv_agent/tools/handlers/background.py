@@ -41,11 +41,15 @@ def background_command_result(
     *,
     foreground_cwd: str | None = None,
     force_handle: bool = False,
+    capture_incomplete: bool = False,
 ) -> ToolExecutionResult:
     """Project a completed management operation without treating its process as a tool continuation."""
     metadata = select_metadata(payload, "status", "session_id", "elapsed_seconds", "exit_code", "shell")
     status = payload.get("status")
-    truncated = bool(payload.get("output_truncated"))
+    # A partial Host capture has no original-size accounting or local preview marker.
+    truncated = bool(payload.get("output_truncated")) and not capture_incomplete
+    if capture_incomplete:
+        metadata["output_truncated"] = True
     raw_artifact = payload.get("artifact")
     try:
         artifact = ToolArtifactRef.from_dict(raw_artifact) if isinstance(raw_artifact, dict) else None
@@ -56,7 +60,7 @@ def background_command_result(
     head = output[:PREVIEW_HEAD_CHARS]
     tail = output[PREVIEW_HEAD_CHARS + len(PREVIEW_MARKER) :] if truncated else output[PREVIEW_HEAD_CHARS:]
     marker = PREVIEW_MARKER
-    if payload.get("artifact_error") or payload.get("output_error") or (truncated and artifact is None):
+    if capture_incomplete or payload.get("artifact_error") or payload.get("output_error") or (truncated and artifact is None):
         retention = {"status": "unavailable", "reason": "artifact_persist_failed"}
         metadata["retention"] = retention
         payload = dict(payload)

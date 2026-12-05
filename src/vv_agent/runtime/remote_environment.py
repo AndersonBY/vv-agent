@@ -285,12 +285,20 @@ class SandboxHostCommandProvider:
             or type(truncated) is not bool
         ):
             raise ValueError("Invalid W3 Host terminal result values.")
+        metadata: dict[str, Any] = {"exit_code": code, "output_truncated": truncated}
+        if truncated:
+            projection = background_command_result(
+                {"status": "completed" if code == 0 else "failed", "exit_code": code, "output": output},
+                capture_incomplete=True,
+            )
+            output = projection.content
+            metadata["retention"] = projection.metadata["retention"]
         tool_result = ToolExecutionResult(
             tool_call_id=command.call_id,
             content=output if output or code == 0 else f"command exited with code {code}",
             status_code=ToolResultStatus.SUCCESS if code == 0 else ToolResultStatus.ERROR,
             error_code=None if code == 0 else "command_failed",
-            metadata={"exit_code": code, "output_truncated": truncated},
+            metadata=metadata,
         ).to_dict()
         canonical_json_bytes(tool_result)
         return tool_result
@@ -317,7 +325,8 @@ class SandboxHostCommandProvider:
                 "session_id": command.binding.execution_id,
                 "output": output,
                 "output_truncated": truncated,
-            }
+            },
+            capture_incomplete=truncated,
         )
         tool_result.tool_call_id = command.call_id
         return tool_result.to_dict()

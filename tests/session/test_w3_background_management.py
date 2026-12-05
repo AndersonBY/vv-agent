@@ -125,7 +125,7 @@ def test_w3_background_tools_reauthorize_the_original_execution(
 
     def read_output(**request):
         output_reads.append(request)
-        output = "current β".encode()
+        output = "current β".encode() + bytes([0xC3])
         return {
             "state": "UNKNOWN" if mode == "output-unknown" else "RUNNING",
             "output": output,
@@ -256,7 +256,9 @@ def test_w3_background_tools_reauthorize_the_original_execution(
         }
         body = json.loads(check.content)
         if mode == "output":
-            assert body["output"] == "current β" and check.metadata["output_truncated"] is True
+            assert "current β�" in body["output"] and "do not rerun" in body["output"]
+            assert check.metadata["output_truncated"] is True and check.metadata["retention"]["status"] == "unavailable"
+            assert check.artifact is None
             assert body["status"] == "running"
         else:
             assert body["status"] == "unknown" and "output" not in body and "exit_code" not in body

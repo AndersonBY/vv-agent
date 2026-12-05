@@ -267,6 +267,22 @@ def test_sandbox_host_binds_receipts_and_requires_terminal_stop(database: Databa
     assert initial.result["metadata"]["status"] == "running"
     assert initial.result["metadata"]["session_id"] == binding.execution_id
     assert set(handle["evidence"]).issubset(initial.evidence)
+    host.alter = lambda reply: reply["initial"].update(output="start β", truncated=True)
+    partial = provider.query(handle)
+    assert isinstance(partial, Definitive)
+    preview = json.loads(partial.result["content"])
+    assert preview["status"] == "running" and preview["session_id"] == binding.execution_id
+    assert "start β" in preview["output"] and "do not rerun" in preview["output"]
+    assert partial.result["metadata"]["retention"]["status"] == "unavailable"
+    assert partial.result.get("artifact") is None
+    host.status = "exited"
+    host.alter = lambda reply: reply["initial"].update(exit_code=7, output="head" + "x" * 13000 + "tail", truncated=True)
+    partial_exit = provider.query(handle)
+    assert isinstance(partial_exit, Definitive)
+    assert partial_exit.result["metadata"]["exit_code"] == 7 and partial_exit.result["status_code"] == "ERROR"
+    assert partial_exit.result["content"].startswith("head") and partial_exit.result["content"].endswith("tail")
+    assert len(partial_exit.result["content"]) <= 12_000 and partial_exit.result.get("artifact") is None
+    host.status = "running"
     host.alter = lambda reply: reply["initial"].update(yield_time_ms=0)
     assert isinstance(provider.query(handle), Unknown)
     host.alter = None

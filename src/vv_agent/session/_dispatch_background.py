@@ -135,17 +135,23 @@ def manage_background_execution(
             return observation("unknown", ("host:background-authorization-expired",))
         if page.state == "UNKNOWN":
             return observation("unknown", ("provider:background-output-unconfirmed",))
-        output = page.output.decode("utf-8", errors="ignore")
+        incomplete = page.truncated
+        try:
+            output = page.output.decode("utf-8")
+        except UnicodeDecodeError:
+            output = page.output.decode("utf-8", errors="replace")
+            incomplete = True
         projected = background_command_result(
             {
                 "session_id": binding.execution_id,
                 "status": {"RUNNING": "running", "SUCCEEDED": "completed", "FAILED": "failed"}[page.state],
                 "output": output,
                 "exit_code": page.exit_code,
-            }
+            },
+            capture_incomplete=incomplete,
         )
         projected.tool_call_id = request["id"]
-        projected.metadata["output_truncated"] = page.truncated or len(output.encode("utf-8")) != len(page.output)
+        projected.metadata["output_truncated"] = incomplete
         return Definitive(projected.to_dict(), ("provider:original-command-output",))
 
     if not callable(getattr(environment, "lookup", None)) or (stop and not callable(stop_execution)):
