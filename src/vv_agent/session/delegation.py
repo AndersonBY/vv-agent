@@ -457,15 +457,13 @@ def result_for_children(
     return result
 
 
-def admitted_result(store: SessionStore, plan: Record, handles: list[dict[str, Any]]) -> ToolExecutionResult:
-    created = _created_record(store, handles[0]["session_id"])
-    admission = created.payload["attributes"].get("child_admission")
-    if not admission:
+def admitted_result(plan: Record, handles: list[dict[str, Any]], delegation: dict[str, Any] | None) -> ToolExecutionResult:
+    if delegation is None:
         if len(handles) > 1:
             return ToolExecutionResult(plan._payload["request"]["id"], json.dumps(handles), metadata={"children": handles})
         return ToolExecutionResult(plan._payload["request"]["id"], json.dumps(handles[0]), metadata={"child": handles[0]})
-    name = admission["definition"]["agent_name"]
-    if admission["mode"] == "background_task":
+    name = delegation["agent_name"]
+    if delegation["mode"] == "background_task":
         payload = {
             "task_id": handles[0]["session_id"],
             "agent_name": name,

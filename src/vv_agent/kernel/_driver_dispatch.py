@@ -151,6 +151,7 @@ class CallChildAdmission:
 class BackgroundAdmissionResult:
     plan: Record
     handles: list[dict[str, Any]]
+    delegation: dict[str, Any] | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -355,7 +356,7 @@ def admit_children(driver: CoreDriver, tx: SessionTx, request: AdmitChildren) ->
             parked = replace(parked, payload=parked._payload | {"delegation": marker})
         records = [parked]
         if specs[0].background:
-            result = yield BackgroundAdmissionResult(plan, handles)
+            result = yield BackgroundAdmissionResult(plan, handles, parked._payload.get("delegation"))
             finalized = yield from finalize_tool(
                 driver, plan, Definitive(result.to_dict(), tuple(f"session/{h['session_id']}/created" for h in handles))
             )

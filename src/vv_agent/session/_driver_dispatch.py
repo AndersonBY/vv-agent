@@ -250,7 +250,7 @@ class _DispatchHost:
                 return binding.admit(request.plan)
             return binding(request.plan) if binding is not None else request.child_specs
         elif isinstance(request, core.BackgroundAdmissionResult):
-            return admitted_result(driver.store, request.plan, request.handles)
+            return admitted_result(request.plan, request.handles, request.delegation)
         elif isinstance(request, core.InvokeOperation):
             provider = cast(Provider, self.provider)
             submission_plan = request.plan
