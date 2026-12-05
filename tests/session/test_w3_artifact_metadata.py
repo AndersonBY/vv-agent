@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import os
 import secrets
 import subprocess
@@ -19,6 +20,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from vv_agent import Agent, RunConfig, ScriptedModelProvider
+from vv_agent.events import ToolCallCompletedEvent
 from vv_agent.session._artifact_metadata import ArtifactMetadataProvider, _ArtifactScope
 from vv_agent.session.content_runtime import SessionContentWriter
 from vv_agent.session.content_store import LocalKeyProvider
@@ -41,6 +43,7 @@ from .test_w3_command_producer import (
     _binding,
     _CommandEnvironment,
     install_w3_store,
+    logical_records,
 )
 
 
@@ -61,7 +64,12 @@ def artifact_service():
             elif self.path == "/artifact":
                 self.send_response(200)
                 self.send_header("Content-Length", "8")
-                self.send_header("X-Private-Context", bearer)
+                self.flush_headers()
+                split = len(bearer) // 2
+                self.wfile.write(f"X-Private-Context: {bearer[:split]}".encode("ascii"))
+                self.wfile.flush()
+                self.wfile.write(f"{bearer[split:]}\r\n\r\n".encode("ascii"))
+                return
             else:
                 self.send_response(404)
             self.end_headers()
@@ -110,13 +118,16 @@ def _unbound_tool(*_args):
 @pytest.mark.persistent_store
 @pytest.mark.parametrize("mode", ["allowed", "wrong-actor", "unattached", "unsigned", "wrong-credential", "redirect"])
 def test_public_artifact_metadata_checks_the_signed_turn_actor(
-    database: Database, tmp_path: Path, mode: str, artifact_service
+    database: Database, tmp_path: Path, mode: str, artifact_service, caplog: pytest.LogCaptureFixture
 ) -> None:
-    _check_host_mediation(database, tmp_path, mode, artifact_service)
+    _check_host_mediation(database, tmp_path, mode, artifact_service, caplog)
 
 
-def _check_host_mediation(database: Database, tmp_path: Path, mode: str, artifact_service) -> None:
+def _check_host_mediation(
+    database: Database, tmp_path: Path, mode: str, artifact_service, caplog: pytest.LogCaptureFixture
+) -> None:
     endpoint, bearer, visits = artifact_service
+    caplog.set_level(logging.DEBUG, logger="vv_agent.session.kernel")
     binding = _binding()
     capabilities = binding.capabilities
     environment = _CommandEnvironment(binding, LocalWorkspaceBackend(tmp_path / "attached"))
@@ -189,12 +200,20 @@ def _check_host_mediation(database: Database, tmp_path: Path, mode: str, artifac
                 "subject_id": "different-host" if mode == "wrong-actor" else "test-host",
                 "attributes": {"source": "authenticated-turn-ingress"},
             }
-            run = driver.start(SESSION_ID, agent, config, "inspect", input_id="initial", actor=actor).result(timeout=30)
+            handle = driver.start(SESSION_ID, agent, config, "inspect", input_id="initial", actor=actor)
+            stream = handle.events()
+            run = handle.result(timeout=30)
+            events = list(stream)
             result = run.raw_result.cycles[0].tool_results[0]
             retained_actor = driver.store.read_input(SESSION_ID, "initial")
             assert retained_actor is not None
             assert (retained_actor.item.admission_proof is not None) == (mode != "unsigned")
             rows = driver.store.read(SESSION_ID).records
+            (durable_result,) = [
+                record.payload["result"]
+                for record in logical_records(driver.store)
+                if record.kind == "op_completed" and record.payload["provider_binding"] == tool.name
+            ]
 
     if mode in {"wrong-actor", "unattached", "unsigned"}:
         assert result.error_code == "artifact_metadata_denied"
@@ -209,13 +228,21 @@ def _check_host_mediation(database: Database, tmp_path: Path, mode: str, artifac
             assert json.loads(result.content) == {"exists": True, "size_bytes": 8}
         else:
             assert result.error_code == "artifact_metadata_unavailable"
-    credential_withheld = all(bearer.encode() not in row.record.encode() for row in rows) and bearer not in str(result.content)
+    assert any(isinstance(event, ToolCallCompletedEvent) and event.tool_name == tool.name for event in events)
+    assert durable_result["content"] == result.content
+    assert any(record.msg == "session transaction phase" for record in caplog.records)
+    credential_withheld = (
+        all(bearer.encode() not in row.record.encode() for row in rows)
+        and bearer not in json.dumps(durable_result)
+        and bearer not in json.dumps([event.to_dict() for event in events])
+        and bearer not in caplog.text
+    )
     assert credential_withheld
 
 
 @pytest.mark.skipif(os.environ.get("VV_AGENT_W3_DOCKER_PROBE") != "1", reason="requires an isolated local Docker probe")
 def test_w3_artifact_metadata_credential_stays_outside_the_command_container(
-    tmp_path: Path, artifact_service, record_property
+    tmp_path: Path, artifact_service, record_property, caplog: pytest.LogCaptureFixture
 ) -> None:
     _, bearer, _ = artifact_service
     host_only = tmp_path / "host-only-credential"
@@ -312,4 +339,4 @@ def test_w3_artifact_metadata_credential_stays_outside_the_command_container(
         assert output.stdout.strip() == "isolated credential read probe passed"
     finally:
         subprocess.run(["docker", "rm", "--force", "--volumes", container], capture_output=True, check=True, timeout=10)
-    _check_host_mediation(tmp_path / "s1.sqlite", tmp_path, "allowed", artifact_service)
+    _check_host_mediation(tmp_path / "s1.sqlite", tmp_path, "allowed", artifact_service, caplog)
