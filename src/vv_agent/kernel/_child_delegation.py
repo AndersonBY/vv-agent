@@ -12,7 +12,7 @@ from ._budget_values import RunBudgetLimits
 from ._child_store import ChildSession
 from ._execution_values import AgentStatus, AgentTask, CompletionReason, SubAgentConfig, SubTaskOutcome, SubTaskRequest
 from ._records import CHILD_ADMISSION, Record, SessionSpec, copy_json, digest, validate
-from ._requirements import definition_requirements
+from ._requirements import SessionRequirements, definition_requirements, normalize_requirements
 from ._store import SessionStore
 from ._token_count import _StopIterationTransport
 from ._tool_values import ToolDirective, ToolExecutionResult, ToolResultStatus
@@ -27,6 +27,7 @@ class ChildRead(Enum):
     BUDGET_LIMITS = auto()
     HANDLER_VERSION = auto()
     TRANSFER_METADATA = auto()
+    ENVIRONMENT_AUTHORITY = auto()
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,12 +64,14 @@ class CompileChild:
     turn_id: str
     mode: str
     sub: SubAgentConfig | None
+    environment_bound: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class ChildPromptBundle:
     task: AgentTask
     sub: SubAgentConfig
+    environment_bound: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,8 +103,20 @@ def success(payload: dict[str, Any]) -> ToolExecutionResult:
     return ToolExecutionResult("", json.dumps(payload, ensure_ascii=False), metadata=payload)
 
 
+def child_environment_requirements(parent_turn: Record) -> SessionRequirements | None:
+    return normalize_requirements(parent_turn._payload["requirements"]) if parent_turn.feature_level == 3 else None
+
+
+def supports_parent_environment(child: SessionRequirements, parent: SessionRequirements) -> bool:
+    return (
+        child.level == 3
+        and child.handler_version == parent.handler_version
+        and set(parent.capabilities) <= set(child.capabilities)
+    )
+
+
 def assemble(
-    store: SessionStore, plan: Record, task: AgentTask
+    store: SessionStore, plan: Record, task: AgentTask, *, minimum_requirements: SessionRequirements | None = None
 ) -> Generator[ChildRequest, Any, list[ChildSession] | ToolExecutionResult | None]:
     try:
         name, args = plan._payload["request"]["name"], copy_json(plan._payload["request"]["arguments"])
@@ -158,6 +173,8 @@ def assemble(
         else:
             return None
         assert isinstance(mode, str)
+        if minimum_requirements is not None and not (yield ChildRead.ENVIRONMENT_AUTHORITY):
+            return error("child_environment_authorization_required", "The host must authorize the child's execution environment.")
         created = store.read(plan.session_id, limit=1).records[0].record
         parent_attributes = yield ChildRead.SESSION_ATTRIBUTES
         parent_admission = parent_attributes.get("child_admission", {})
@@ -182,7 +199,8 @@ def assemble(
             child_key = digest({"operation_id": plan.operation_id, "attempt": plan.attempt, "index": index})
             sid = f"{plan.session_id}/child/{child_key[:24]}"
             tid = f"{sid}/turn/start"
-            child_task = yield CompileChild(request, tid, mode, sub)
+            environment_bound = minimum_requirements is not None
+            child_task = yield CompileChild(request, tid, mode, sub, environment_bound)
             child_task.task_id = tid
             if sub:
                 metadata = (
@@ -210,12 +228,12 @@ def assemble(
                         "parent_tool_call_id": plan._payload["request"]["id"],
                         "session_id": sid,
                         "workspace": (yield ChildRead.WORKSPACE),
-                        "session_memory_enabled": sub.session_memory_enabled,
+                        "session_memory_enabled": sub.session_memory_enabled and not environment_bound,
                     }
                 )
                 # Do not allow configured metadata to erase the compiled policy.
                 metadata.update({k: v for k, v in child_task.metadata.items() if k.startswith("_vv_agent_")})
-                child_task.prompt_bundle = yield ChildPromptBundle(task, sub)
+                child_task.prompt_bundle = yield ChildPromptBundle(task, sub, environment_bound)
                 prompt = request.task_description
                 if request.output_requirements:
                     prompt += f"\n\n<Output Requirements>\n{request.output_requirements}\n</Output Requirements>"
@@ -249,6 +267,12 @@ def assemble(
             definition_digest = facts.definitions.definition_digest(child_task, facts.bindings, facts.catalog)
             handler_version = yield ChildRead.HANDLER_VERSION
             requirements = definition_requirements(definition, handler_version=handler_version)
+            if minimum_requirements is not None:
+                requirements = SessionRequirements.normalized(
+                    level=3,
+                    handler_version=handler_version,
+                    capabilities=(*requirements.capabilities, *minimum_requirements.capabilities),
+                )
             admission = {
                 "mode": mode,
                 "selector": selector,

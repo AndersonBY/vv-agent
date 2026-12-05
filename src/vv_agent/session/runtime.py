@@ -590,6 +590,7 @@ class Runtime:
             client,
             self.heartbeat_store,
             providers=dict(self.providers),
+            environment_provider=self.environment_provider,
             model_resolver=self.model_resolver,
             children=self.children,
             host_bindings=self.host_bindings,

@@ -2328,6 +2328,21 @@ class SQLStore:
         prefix = self._prefix(session_id, row, require_worker=False)
         return prefix.reducer.snapshot(), prefix.records, row[1]
 
+    def _verify_parent_operation_excludes_w3(self, session_id: str, operation_id: str | None) -> bool:
+        """Check signed record identities without raising the child worker's reader level."""
+
+        row = self._require_live(session_id)
+        records, _ = self._verified_records(session_id, row[0])
+        w3_turns = set()
+        operation_turns = set()
+        for body, *_ in records:
+            record = json.loads(body)
+            if record["kind"] == "turn_started" and record["feature_level"] == 3:
+                w3_turns.add(record["turn_id"])
+            if record["kind"] == "op_planned" and record["operation_id"] == operation_id:
+                operation_turns.add(record["turn_id"])
+        return not w3_turns or (len(operation_turns) == 1 and w3_turns.isdisjoint(operation_turns))
+
     def _head(self, session_id: str) -> tuple[Any, ...]:
         return self._one(
             "SELECT head_seq,inbox_seq,lease_epoch,level,handler_version,required_capabilities,active_turn_id "

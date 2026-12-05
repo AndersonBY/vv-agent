@@ -14,6 +14,7 @@ from vv_agent.tools.base import ToolContext
 from vv_agent.tools.handlers.sub_agents import create_sub_task
 from vv_agent.workspace import DiscoveryFilteredWorkspaceBackend
 
+from ._dispatch_context import _UNATTACHED_WORKSPACE
 from .delegation import child_agent_prompt, child_config, target_agent
 
 if TYPE_CHECKING:
@@ -51,9 +52,13 @@ class ChildCompilationHost:
             return self.agent.name
         elif request is core.ChildRead.SESSION_ATTRIBUTES:
             return self.session_attributes
+        elif request is core.ChildRead.ENVIRONMENT_AUTHORITY:
+            return runtime.environment_provider is not None
         elif isinstance(request, core.CompileChild):
             config = child_config(runtime, context, self.agent, request.mode, request.sub)
-            if request.request.exclude_files_pattern:
+            if request.environment_bound:
+                config = replace(config, workspace=None, workspace_backend=_UNATTACHED_WORKSPACE, session_memory_enabled=False)
+            elif request.request.exclude_files_pattern:
                 config = replace(
                     config,
                     workspace_backend=DiscoveryFilteredWorkspaceBackend(
@@ -77,7 +82,7 @@ class ChildCompilationHost:
                 enable_todo_management=True,
                 agent_type=task.agent_type,
                 available_skills=task.metadata.get("available_skills"),
-                workspace=context.workspace,
+                workspace=None if request.environment_bound else context.workspace,
             )
         elif request is core.ChildRead.TODO_LIST:
             return context.shared_state.get("todo_list")

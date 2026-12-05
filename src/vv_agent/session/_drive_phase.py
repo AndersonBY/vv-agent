@@ -113,6 +113,7 @@ def drive_with_runtime(
         def make_driver(
             selected_store: SessionStore, selected_session_id: str, selected: DriveRuntimeCore, scope: DriveLeaseScope
         ) -> DriveStep:
+            from .delegation import authorize_child_environment
             from .kernel import _Driver
 
             selected_runtime = cast(Runtime, selected)
@@ -146,6 +147,7 @@ def drive_with_runtime(
                 one_turn=one_turn,
                 expected_head=expected_head,
             )
+            authorize_child_environment(selected_store, driver.records[0], selected_runtime, driver.scope)
             driver.polled.update(initial_polled or ())
             return cast(DriveStep, driver)
 

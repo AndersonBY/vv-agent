@@ -31,6 +31,7 @@ from ._interactions import InteractionError, user_interaction
 from ._provider_outcomes import Accepted, Definitive, ProviderResultInvalid, Unknown, validate_acceptance
 from ._records import InboxItem, Record, copy_json, inherited_seed_policies
 from ._reducer import normalize_approval_decision
+from ._requirements import normalize_requirements
 from ._state import Attempt
 from ._store import SequenceConflict, SessionTx
 from ._token_count import _StopIterationTransport
@@ -319,7 +320,16 @@ def admit_children(driver: CoreDriver, tx: SessionTx, request: AdmitChildren) ->
         if any(type(c.yield_on_steer) is not bool or (c.background and c.yield_on_steer) for c in specs):
             raise InvalidChildBatch("Only foreground children may declare yield_on_steer=True")
         assert specs is not None
-        generation = driver.state.turns[plan.turn_id or ""].start._payload["generation"]
+        parent_turn = driver.state.turns[plan.turn_id or ""].start
+        minimum_requirements = delegation.child_environment_requirements(parent_turn)
+        if minimum_requirements is not None and any(
+            child.spec.feature_level != 2
+            or child.spec.bootstrap is None
+            or not delegation.supports_parent_environment(normalize_requirements(child.spec.bootstrap), minimum_requirements)
+            for child in specs
+        ):
+            raise InvalidChildBatch("A W3 child must declare the parent turn's handler and environment requirements")
+        generation = parent_turn._payload["generation"]
         inherited = inherited_seed_policies(driver.session_attributes())
         inherited_specs = []
         for child in specs:
@@ -579,7 +589,12 @@ def dispatch(driver: CoreDriver, attempt: Attempt) -> Generator[object, Any, Non
             if not ready:
                 return
         if kind != "model" and ((yield HasChild(name)) or (yield HasDelegation(name))):
-            child_specs = None if (yield HasChild(name)) else (yield from delegation.assemble(driver.store, plan, task))
+            minimum_requirements = delegation.child_environment_requirements(driver.state.turns[plan.turn_id or ""].start)
+            child_specs = (
+                None
+                if (yield HasChild(name))
+                else (yield from delegation.assemble(driver.store, plan, task, minimum_requirements=minimum_requirements))
+            )
             if isinstance(child_specs, ToolExecutionResult):
                 child_specs.tool_call_id = plan._payload["request"]["id"]
                 final = yield from finalize_tool(driver, plan, Definitive(child_specs.to_dict()))

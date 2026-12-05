@@ -15,12 +15,17 @@ from vv_agent.background_task import BackgroundAgentTask, BackgroundAgentTaskSna
 from vv_agent.budget import RunBudgetLimits
 from vv_agent.config import project_resolved_model_limits
 from vv_agent.constants import CREATE_SUB_TASK_TOOL_NAME, SUB_TASK_STATUS_TOOL_NAME
+from vv_agent.kernel._child_delegation import child_environment_requirements, supports_parent_environment
 from vv_agent.kernel._child_delegation import error as error
 from vv_agent.kernel._child_delegation import success as success
 from vv_agent.kernel._child_store import (
     _store_tenant_id,
     ordinary_result_for_children,
 )
+from vv_agent.kernel._content import Principal
+from vv_agent.kernel._content_runtime import read_record_json
+from vv_agent.kernel._requirements import normalize_requirements
+from vv_agent.kernel._sql import UnsupportedFeatureLevel
 from vv_agent.kernel._state import queued_input_starts_turn
 from vv_agent.model import ModelRef
 from vv_agent.model_settings import ModelSettings
@@ -53,8 +58,10 @@ from vv_agent.types import (
     ToolResultStatus,
 )
 from vv_agent.workspace import DiscoveryFilteredWorkspaceBackend
+from vv_agent.workspace.base import WorkspaceBackend
 from vv_agent.workspace.local import LocalWorkspaceBackend
 
+from ._dispatch_context import _UNATTACHED_WORKSPACE
 from .children import ChildSession
 from .content_runtime import (
     INPUT_ACTOR_ATTRIBUTES,
@@ -62,6 +69,7 @@ from .content_runtime import (
     SessionContentWriter,
     durable_content_reader,
 )
+from .environments import EnvironmentCapabilities
 from .projection import SessionHydration, hydrate_records
 from .providers import Accepted, Definitive, Outcome, Unknown
 from .records import CHILD_ADMISSION, InboxItem, Record, copy_json, validate
@@ -72,7 +80,8 @@ from .store import Conflict, SessionStore, StoredRecord
 if TYPE_CHECKING:
     from vv_agent.result import RunResult
 
-    from .runtime import Runtime
+    from ._driver_scope import _Scope
+    from .runtime import AttachedEnvironment, EnvironmentProvider, Runtime
 
 
 def _hydrated_records(store: SessionStore, sid: str, records):
@@ -320,6 +329,117 @@ def assemble(
     return ChildCompilationHost(runtime, context, session_attributes=attributes).run(assemble_steps(store, plan, task))
 
 
+def _w3_parent_turn(store: SessionStore, child: Record) -> StoredRecord | None:
+    from .runtime import InvalidTrustedEnvironmentBinding
+
+    parent_id = child._payload["parent_session_id"]
+    if parent_id is None:
+        return None
+    operation_id = child._payload["parent_operation_id"]
+    try:
+        state, records, _ = store.read_state(parent_id)
+    except UnsupportedFeatureLevel:
+        excludes_w3 = getattr(store, "_verify_parent_operation_excludes_w3", None)
+        if callable(excludes_w3) and excludes_w3(parent_id, operation_id):
+            return None
+        raise
+    operation = state.operations.get(operation_id)
+    if operation is None:
+        if any(turn.start.feature_level == 3 for turn in state.turns.values()):
+            raise InvalidTrustedEnvironmentBinding("The child is missing its authenticated parent operation.")
+        return None
+    start = state.turns[operation.turn_id].start
+    minimum = child_environment_requirements(start)
+    if minimum is None:
+        return None
+    if child.feature_level != 2 or not supports_parent_environment(normalize_requirements(child._payload["bootstrap"]), minimum):
+        raise InvalidTrustedEnvironmentBinding("The child does not retain its parent turn's environment requirements.")
+    return next(row for row in records if row.record.record_id == start.record_id)
+
+
+@dataclass(frozen=True, slots=True)
+class _ChildWorkspaceAttachment:
+    capabilities: EnvironmentCapabilities
+    descriptor: dict[str, Any]
+    operational_policy: dict[str, Any]
+    principal: Principal
+    files: WorkspaceBackend
+
+
+@dataclass(frozen=True, slots=True)
+class _ChildWorkspaceProvider:
+    provider: EnvironmentProvider
+    excluded: str
+
+    def attach(self, descriptor: dict[str, Any], *, principal: Principal, session_id: str) -> AttachedEnvironment:
+        attached = self.provider.attach(descriptor, principal=principal, session_id=session_id)
+        return _ChildWorkspaceAttachment(
+            attached.capabilities,
+            attached.descriptor,
+            attached.operational_policy,
+            attached.principal,
+            DiscoveryFilteredWorkspaceBackend(attached.files, self.excluded),
+        )
+
+
+def authorize_child_environment(store: SessionStore, stored_child: StoredRecord, runtime: Runtime, scope: _Scope) -> None:
+    """Authorize the child identity against its retained parent environment before driving."""
+    from ._driver_scope import _invoke
+    from .runtime import InvalidTrustedEnvironmentBinding, TrustedEnvironmentBinding
+
+    child = stored_child.record
+    sid = child.session_id
+    parent = _w3_parent_turn(store, child)
+    if parent is None:
+        return
+    tenant_id = _store_tenant_id(store)
+    environment = parent.record._payload["environment"]
+
+    def read_environment(field: str, slot: str) -> dict[str, Any]:
+        return read_record_json(
+            store,
+            tenant_id=tenant_id,
+            session_id=parent.record.session_id,
+            record_seq=parent.seq,
+            ref=environment[field],
+            slot=slot,
+        )
+
+    frozen = TrustedEnvironmentBinding(
+        EnvironmentCapabilities.from_dict(
+            {k: v for k, v in environment.items() if k not in {"descriptor", "operational_policy"}}
+        ),
+        read_environment("descriptor", "environment_descriptor"),
+        read_environment("operational_policy", "environment_operational_policy"),
+    )
+    declared = runtime.turn_environment_binding()
+    if declared is not None and declared != frozen:
+        raise InvalidTrustedEnvironmentBinding("The child's environment differs from the frozen parent turn.")
+
+    principal = Principal.from_dict(child._payload["principal"])
+    attributes = _hydrated_records(store, sid, (stored_child,))[0].record.payload["attributes"]
+    excluded = attributes.get("child_admission", {}).get("exclude_files_pattern")
+    provider = runtime.environment_provider
+    if (
+        excluded
+        and provider is not None
+        and not (isinstance(provider, _ChildWorkspaceProvider) and provider.excluded == excluded)
+    ):
+        runtime.environment_provider = _ChildWorkspaceProvider(provider, excluded)
+    attachments: list[AttachedEnvironment] = []
+
+    def attach() -> Outcome:
+        attachments.append(runtime.attach_turn_environment(frozen, principal=principal, session_id=sid))
+        return Definitive({})
+
+    outcome = _invoke(scope, attach, runtime.tool_timeout)
+    if not isinstance(outcome, Definitive) or not attachments or scope.token.cancelled or scope.lost:
+        raise InvalidTrustedEnvironmentBinding("The host did not authorize the child's execution environment.")
+    runtime.trusted_environment_binding = frozen
+    runtime.config = replace(runtime.config, workspace_backend=attachments[0].files, session_memory_enabled=False)
+    runtime.__dict__.pop("workspace_backend", None)
+
+
 def reconstruct(runtime: Runtime, store: SessionStore, sid: str) -> Runtime:
     created = _created_record(store, sid)
     attributes = created.payload["attributes"]
@@ -329,11 +449,12 @@ def reconstruct(runtime: Runtime, store: SessionStore, sid: str) -> Runtime:
         raise Conflict("child admission handler version mismatch")
     agent = target_agent(runtime, admission["selector"], admission["mode"], admission["sub_config"])
     task = AgentTask.from_dict(admission["definition"]["task"])
+    environment_bound = _w3_parent_turn(store, created) is not None
     # Reapply current host restrictions; the task keeps the frozen restrictions as well.
     context = SimpleNamespace(
         shared_state=runtime.bind_state(task.initial_shared_state, task),
         workspace=Path(created.payload["workspace"]),
-        workspace_backend=runtime.config.workspace_backend,
+        workspace_backend=_UNATTACHED_WORKSPACE if environment_bound else runtime.config.workspace_backend,
     )
     if context.workspace_backend is None:
         context.workspace_backend = LocalWorkspaceBackend(context.workspace)
@@ -341,12 +462,14 @@ def reconstruct(runtime: Runtime, store: SessionStore, sid: str) -> Runtime:
     config = child_config(runtime, cast(ToolContext, context), agent, admission["mode"], sub)
     if runtime.config.cancellation_token is not None:
         config = replace(config, cancellation_token=runtime.config.cancellation_token)
-    if admission["exclude_files_pattern"]:
+    if admission["exclude_files_pattern"] and not environment_bound:
         config = replace(
             config,
             workspace_backend=DiscoveryFilteredWorkspaceBackend(context.workspace_backend, admission["exclude_files_pattern"]),
         )
     config = replace(config, budget_limits=RunBudgetLimits.from_dict(admission["budget"]))
+    if environment_bound:
+        config = replace(config, session_memory_enabled=False)
     child_rt = runtime.for_agent(agent, config)
     child_rt.content_reader = durable_content_reader(
         store,
