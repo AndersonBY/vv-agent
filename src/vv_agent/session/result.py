@@ -20,10 +20,10 @@ from vv_agent.types import (
 
 from .context import project_context
 from .projection import (
+    _project_hydrated_records,
     fold_hydrated_records,
     hydrate_records,
     hydration_for_session_store,
-    project_records,
 )
 from .records import copy_json
 from .reducer import ExecutionState, _fold_factory_for
@@ -185,7 +185,7 @@ def project_result(
         final_output=output,
         status=status,
         raw_result=raw,
-        events=[e for e in project_records(records, hydration=hydration) if e.run_id == turn_id],
+        events=[e for e in _project_hydrated_records(records) if e.run_id == turn_id],
         token_usage=usage,
         run_id=turn_id,
         trace_id=turn_id,

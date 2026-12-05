@@ -158,6 +158,8 @@ def project_records(
 def _project_hydrated_records(
     records: Iterable[StoredRecord], *, approval_arguments: dict[str, dict[str, Any]] | None = None
 ) -> list[RunEvent]:
+    """Project records whose retained content links have already been verified and hydrated."""
+
     plans, events, turns = {}, [], {}
     delegations: dict[tuple[str, int], dict] = {}
     interactions: dict[tuple[str, int], HostInteractionRequest] = {}
@@ -165,9 +167,6 @@ def _project_hydrated_records(
     for stored in records:
         r = stored.record
         key = (r.session_id, stored.seq, r.record_id)
-        # projection_records_frame has already hydrated every selected record
-        # in one disposable frame.  Re-running the full hydrator without that
-        # frame would reject retained ContentRefs and undo the batch boundary.
         p = copy_json(r._payload)
         identity_digest = digest([r.session_id, r.record_id])
         common: dict[str, Any] = {
