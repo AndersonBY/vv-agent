@@ -27,6 +27,7 @@ from vv_agent.types import Message, ToolArtifactRef, ToolCall, ToolExecutionResu
 from vv_agent.workspace.artifacts import is_artifact_namespace_path
 from vv_agent.workspace.resources import ToolResultResourceRef
 
+from ._artifact_metadata import ArtifactMetadataProvider, invoke_artifact_metadata
 from ._dispatch_context import begin_context, finish_context, frozen_workspace_environment, requires_workspace_attachment
 from ._dispatch_delegation import ChildCompilationHost
 from ._dispatch_model import invoke_model
@@ -296,6 +297,10 @@ class _DispatchHost:
         elif isinstance(request, core.InvokeOperation):
             provider = cast(Provider, self.provider)
             submission_plan = request.plan
+            if request.has_provider and isinstance(provider, ArtifactMetadataProvider):
+                return invoke_artifact_metadata(
+                    driver, provider, request.plan, request.started, session_principal=self.context.principal
+                )
             if request.has_provider and planning.is_w3_command_plan(driver, request.plan):
                 committed = planning.committed_command_plan(driver, request.started)
                 command_spec = _normalize_w3_command_spec(driver, committed._payload["request"])
