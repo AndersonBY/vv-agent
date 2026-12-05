@@ -112,12 +112,15 @@ def test_public_worker_recovers_original_execution_after_process_loss(
         turn = next(record for record in records if record.kind == "turn_started")
         (prepared,) = [record for record in records if record.kind == "op_prepared"]
         operation_id = prepared.operation_id
-        assert execution_id == prepared.payload["execution_identity"]["execution_id"]
-        assert [record.kind for record in records if record.operation_id == operation_id] == [
-            "op_planned",
-            "op_prepared",
-            "op_started",
-        ]
+        assert operation_id is not None
+        plan, prepared, started = [record for record in records if record.operation_id == operation_id]
+        assert [plan.kind, prepared.kind, started.kind] == ["op_planned", "op_prepared", "op_started"]
+        identity = plan.payload["execution_identity"]
+        binding = prepared.payload["request"]["_vv_command_binding"]
+        assert execution_id == identity["execution_id"]
+        assert binding["execution_identity"] == identity
+        assert prepared.payload["idempotency_key"] == plan.payload["idempotency_key"] == identity["operation_key"]
+        assert binding["command_digest"] == prepared.payload["command_digest"] == plan.payload["command_digest"]
         start_epoch = next(
             row.writer_epoch for row in source if row.record.kind == "op_started" and row.record.operation_id == operation_id
         )
@@ -137,7 +140,6 @@ def test_public_worker_recovers_original_execution_after_process_loss(
         records = logical_records(driver.store)
 
     assert not provider.submissions
-    identity = prepared.payload["execution_identity"]
     assert provider.lookups == [
         (
             execution_id,

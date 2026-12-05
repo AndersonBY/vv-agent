@@ -25,7 +25,7 @@ from vv_agent.session.environments import (
     stable_operation_key,
 )
 from vv_agent.session.providers import Definitive, Outcome, Unknown
-from vv_agent.session.records import Record, SessionSpec
+from vv_agent.session.records import InboxItem, Record, SessionSpec
 from vv_agent.session.runtime import Runtime, TrustedEnvironmentBinding, static_session_requirements
 from vv_agent.session.store import SessionStore
 from vv_agent.session.surfaces import SessionDriver
@@ -86,13 +86,16 @@ class CommandProvider:
         self.submissions.append(plan)
         return self._submit(plan)
 
-    def query(self, _handle):
+    def query(self, handle):
+        del handle
         raise AssertionError("unexpected provider query")
 
-    def cancel(self, _handle):
+    def cancel(self, handle):
+        del handle
         raise AssertionError("unexpected provider cancel")
 
-    def authenticate(self, _item, _plan):
+    def authenticate(self, item: InboxItem, plan: Record) -> bool:
+        del item, plan
         return False
 
     def lookup(self, execution_id, binding):
@@ -254,7 +257,9 @@ def test_public_worker_dispatches_bound_command_after_s1_prepare(database: Datab
     assert envelope["descriptor"] == binding.descriptor
     assert envelope["environment"] == binding.capabilities.to_dict()
     assert envelope["operational_policy"] == binding.operational_policy
-    operation_key = stable_operation_key(SESSION_ID, plan.operation_id)
+    operation_id = plan.operation_id
+    assert operation_id is not None
+    operation_key = stable_operation_key(SESSION_ID, operation_id)
     assert submitted.payload["idempotency_key"] == operation_key
     assert envelope["execution_identity"]["execution_id"] == execution_id_for(
         TENANT_ID, binding.capabilities.environment_id, operation_key
