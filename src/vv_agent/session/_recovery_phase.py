@@ -38,7 +38,7 @@ from . import output as output_host
 from ._driver_scope import _invoke
 from .delegation import result_for_children
 from .projection import project_records
-from .runtime import InvalidTrustedEnvironmentBinding, _is_vv_endpoint_client
+from .runtime import InvalidTrustedEnvironmentBinding, RuntimeNotReady, _is_vv_endpoint_client
 from .store import Conflict
 from .tool_results import prepare_tool_resources, project_tool_content
 
@@ -192,7 +192,12 @@ class _Host:
             return _draft_message_counting_binding(request.model_binding)
         if isinstance(request, inputs.PublishTurnStarted):
             requires_environment = request.requirements is not None and request.requirements["level"] == 3
-            environment = driver.runtime.turn_environment_binding()
+            try:
+                environment = driver.runtime.turn_environment_binding(measure=requires_environment)
+            except RuntimeNotReady as exc:
+                with driver.scope.committing() as lease:
+                    driver.store.defer_drive(lease, retry_after_ms=exc.retry_after_ms)
+                raise _ReleaseDrive from None
             if requires_environment != (environment is not None):
                 raise InvalidTrustedEnvironmentBinding("level-3 turn requirements and trusted environment binding must agree")
 

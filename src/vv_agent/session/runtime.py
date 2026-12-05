@@ -364,6 +364,7 @@ class Runtime:
     )
     host_bindings: dict[str, Any] = field(default_factory=dict)
     trusted_environment_binding: TrustedEnvironmentBinding | None = field(default=None, kw_only=True)
+    measure_turn_environment: Callable[[], TrustedEnvironmentBinding] | None = field(default=None, kw_only=True)
     environment_provider: EnvironmentProvider | None = field(default=None, kw_only=True)
     model_resolver: Callable[[dict[str, Any]], tuple[LLMClient, ResolvedModelConfig]] | None = None
     frozen_task: AgentTask | None = None
@@ -488,9 +489,11 @@ class Runtime:
             )
         return self._requirements_bound
 
-    def turn_environment_binding(self) -> TrustedEnvironmentBinding | None:
+    def turn_environment_binding(self, *, measure: bool = False) -> TrustedEnvironmentBinding | None:
         """Snapshot the host-owned level-3 binding before turn publication."""
 
+        if measure and self.measure_turn_environment is not None:
+            self.trusted_environment_binding = self.measure_turn_environment()
         binding = self.trusted_environment_binding
         if binding is None:
             return None

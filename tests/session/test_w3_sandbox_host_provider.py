@@ -22,8 +22,8 @@ from vv_agent.runtime.remote_environment import SandboxHostCommandProvider, W3Ho
 from vv_agent.session.environments import LookupBinding, LookupStatus
 from vv_agent.session.providers import Accepted, Definitive, Provider, Unknown
 from vv_agent.session.records import Record
-from vv_agent.session.runtime import Runtime
-from vv_agent.session.store import SessionStore
+from vv_agent.session.runtime import Runtime, RuntimeNotReady, TrustedEnvironmentBinding
+from vv_agent.session.store import Lease, SessionStore
 from vv_agent.session.surfaces import SessionDriver
 from vv_agent.types import ToolCall, ToolResultStatus
 from vv_agent.workspace.local import LocalWorkspaceBackend
@@ -161,7 +161,7 @@ def _lose_worker(database: Database, key_state: Path, receipt: Path, pipe: Conne
 
 
 @pytest.mark.persistent_store
-@pytest.mark.parametrize("lookup_status", ["running", "not_started"])
+@pytest.mark.parametrize("lookup_status", ["running", "unknown", "not_started"])
 def test_sandbox_host_worker_recovers_accepted_execution(database: Database, tmp_path: Path, lookup_status: str) -> None:
     install_w3_store(database)
     key_state, receipt = tmp_path / "keys.sqlite", tmp_path / "host-acceptance"
@@ -190,6 +190,14 @@ def test_sandbox_host_worker_recovers_accepted_execution(database: Database, tmp
     if lookup_status == "running":
         live.operational_policy["network_policy_digest"] = "a" * 64
     environment = _CommandEnvironment(live, LocalWorkspaceBackend(tmp_path / "replacement"))
+
+    def measure_unavailable() -> TrustedEnvironmentBinding:
+        raise RuntimeNotReady(100)
+
+    def bind_recovery_only(_store: SessionStore, runtime: Runtime, _lease: Lease) -> None:
+        runtime.trusted_environment_binding = None
+        runtime.measure_turn_environment = measure_unavailable
+
     with open_w3_driver(
         database, key_state, None, resume=True, provider_factory=_factory(database, key_state, host), environment=environment
     ) as (
@@ -197,10 +205,22 @@ def test_sandbox_host_worker_recovers_accepted_execution(database: Database, tmp
         agent,
         config,
     ):
+        if lookup_status != "not_started":
+            driver.bind_runtime_claim = bind_recovery_only
         handle = driver.start(SESSION_ID, agent, config, None)
-        _await_terminal(driver, handle, host)
+        if lookup_status != "unknown":
+            _await_terminal(driver, handle, host)
         result = handle.result(timeout=30)
         records = logical_records(driver.store)
+
+    if lookup_status == "unknown":
+        assert host.actions == ["lookup"]
+        assert not environment.scopes
+        (unknown,) = [record for record in records if record.kind == "op_unknown"]
+        assert unknown.payload["retry"] == "stop"
+        assert unknown.payload["observation"]["lookup_status"] == "unknown"
+        assert not receipt.with_suffix(".retry").exists()
+        return
 
     assert result.final_output == "done"
     assert result.raw_result.cycles[0].tool_results[0].content == "host-probe"
@@ -231,6 +251,39 @@ def test_sandbox_host_worker_recovers_accepted_execution(database: Database, tmp
     assert parked.payload["handle"]["evidence"] == [acceptance]
     assert "execution_id" not in parked.payload["handle"]
     assert acceptance in terminal.payload["evidence"]
+
+
+@pytest.mark.persistent_store
+def test_sandbox_host_waits_for_a_fresh_measurement_before_starting_a_turn(database: Database, tmp_path: Path) -> None:
+    install_w3_store(database)
+    key_state, receipt = tmp_path / "keys.sqlite", tmp_path / "host-acceptance"
+    host = _Host(receipt)
+    attempted, ready = Event(), Event()
+
+    def measure() -> TrustedEnvironmentBinding:
+        if not ready.is_set():
+            attempted.set()
+            raise RuntimeNotReady(100)
+        return _binding()
+
+    def bind_claim(_store: SessionStore, runtime: Runtime, _lease: Lease) -> None:
+        runtime.trusted_environment_binding = None
+        runtime.measure_turn_environment = measure
+
+    with open_w3_driver(database, key_state, None, provider_factory=_factory(database, key_state, host), command=_COMMAND) as (
+        driver,
+        agent,
+        config,
+    ):
+        driver.bind_runtime_claim = bind_claim
+        handle = driver.start(SESSION_ID, agent, config, "run", input_id="initial")
+        assert attempted.wait(20)
+        assert not host.actions
+        assert all(row.record.kind != "turn_started" for row in driver.store.read(SESSION_ID).records)
+        ready.set()
+        _await_terminal(driver, handle, host)
+        assert handle.result(timeout=30).final_output == "done"
+    assert host.actions == ["start", "initial"]
 
 
 @pytest.mark.persistent_store

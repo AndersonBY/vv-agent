@@ -32,6 +32,8 @@ from .records import Record, copy_json
 from .runtime import TrustedEnvironmentBinding
 
 if TYPE_CHECKING:
+    from vv_agent.runtime.remote_environment import SandboxHostCommandProvider
+
     from .kernel import _Driver
     from .runtime import AttachedEnvironment
 
@@ -102,7 +104,7 @@ def background_denied(plan: Record, message: str, code: str = "background_execut
 
 
 def manage_background_execution(
-    environment: AttachedEnvironment,
+    environment: AttachedEnvironment | SandboxHostCommandProvider,
     original: OriginalBackgroundCommand,
     plan: Record,
     *,

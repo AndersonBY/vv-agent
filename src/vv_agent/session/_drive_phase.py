@@ -77,7 +77,8 @@ def drive_with_runtime(
     """Bind SDK Runtime, synchronization and the real Driver to the core lifecycle."""
 
     def require_supported_runtime(selected: Runtime) -> Runtime:
-        if selected.trusted_environment_binding is not None and getattr(store, "worker_level", None) != 3:
+        has_environment = selected.trusted_environment_binding is not None or selected.measure_turn_environment is not None
+        if has_environment and getattr(store, "worker_level", None) != 3:
             raise UnsupportedFeatureLevel("trusted execution environment bindings require worker feature level 3")
         return selected
 

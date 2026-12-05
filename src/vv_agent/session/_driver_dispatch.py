@@ -20,6 +20,7 @@ from vv_agent.kernel._canonical_json import canonical_json_bytes
 from vv_agent.kernel._records import copy_json
 from vv_agent.kernel._token_count import TokenCount
 from vv_agent.memory.manager import MemoryManager
+from vv_agent.runtime.remote_environment import SandboxHostCommandProvider
 from vv_agent.tools.base import ToolContext
 from vv_agent.tools.handlers.common import builtin_error
 from vv_agent.tools.orchestrator import ToolOrchestrator
@@ -37,11 +38,11 @@ from ._driver_scope import _invoke
 from .children import ChildTool, SummaryChildTool
 from .compaction import manager_for, tokens
 from .delegation import admitted_result
-from .environments import CommandSpec, InvalidCommandSpec, StdinMode
+from .environments import CommandSpec, EnvironmentCapabilities, InvalidCommandSpec, StdinMode
 from .providers import Definitive, FunctionProvider, Outcome, Provider, Unknown
 from .records import Record
 from .reducer import Attempt
-from .runtime import EndpointUnavailable, InvalidTrustedEnvironmentBinding
+from .runtime import EndpointUnavailable, InvalidTrustedEnvironmentBinding, TrustedEnvironmentBinding
 from .tool_results import resource_entries, result_owner
 
 if TYPE_CHECKING:
@@ -308,6 +309,13 @@ class _DispatchHost:
                 envelope = planning.validate_command_submit(driver, request.plan, request.started, command_spec)
                 try:
                     frozen = driver.runtime.turn_environment_binding()
+                    if frozen is None and driver.runtime.measure_turn_environment is not None:
+                        # A successor may only know the committed turn until it attaches.
+                        frozen = TrustedEnvironmentBinding(
+                            EnvironmentCapabilities.from_dict(envelope["environment"]),
+                            envelope["descriptor"],
+                            envelope["operational_policy"],
+                        )
                 except InvalidTrustedEnvironmentBinding:
                     frozen = None
                 if (
@@ -366,6 +374,9 @@ class _DispatchHost:
                     return not token.cancelled and runtime.clock.monotonic() < deadline
 
                 def submit_workspace_operation():
+                    commands = runtime.providers.get(planning.W3_COMMAND_TOOL)
+                    if background is not None and isinstance(commands, SandboxHostCommandProvider):
+                        return manage_background_execution(commands, background, submission_plan, authorized=authorized)
                     try:
                         attached = runtime.attach_turn_environment(
                             background.environment if background is not None else workspace_environment,
