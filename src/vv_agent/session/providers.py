@@ -11,6 +11,7 @@ from vv_agent.kernel._provider_outcomes import Outcome as Outcome
 from vv_agent.kernel._provider_outcomes import ProviderResultInvalid as ProviderResultInvalid
 from vv_agent.kernel._provider_outcomes import Unknown as Unknown
 from vv_agent.kernel._provider_outcomes import validate_acceptance as validate_acceptance
+from vv_agent.kernel._provider_outcomes import validate_lookup_provider_result
 from vv_agent.kernel._provider_outcomes import validate_provider_result as validate_provider_result
 from vv_agent.runtime.cancellation import CancelledError
 from vv_agent.tools.base import ToolContext
@@ -18,6 +19,7 @@ from vv_agent.tools.orchestrator import ToolOrchestrator
 from vv_agent.tools.outcomes import HostToolOutcome
 from vv_agent.types import ToolCall, ToolExecutionResult, ToolResultStatus
 
+from .environments import InvalidLookupBinding, InvalidProviderLookupResult, LookupBinding, LookupStatus, ProviderLookupResult
 from .records import InboxItem, Record
 
 
@@ -26,6 +28,50 @@ class Provider(Protocol):
     def query(self, handle: dict[str, Any]) -> Outcome: ...
     def cancel(self, handle: dict[str, Any]) -> Outcome: ...
     def authenticate(self, item: InboxItem, plan: Record) -> bool: ...
+
+
+def lookup_provider(
+    provider: object,
+    execution_id: str,
+    binding: LookupBinding,
+    *,
+    feature_level: int = 3,
+) -> ProviderLookupResult:
+    """Request evidence from a trusted adapter for the original, fully bound execution."""
+    if not isinstance(binding, LookupBinding):
+        raise InvalidProviderLookupResult("lookup requires a complete LookupBinding")
+    if not isinstance(execution_id, str) or execution_id != binding.execution_id:
+        raise InvalidProviderLookupResult("lookup execution_id does not match the authenticated binding")
+    if type(feature_level) is not int or feature_level not in {1, 2, 3}:
+        raise InvalidProviderLookupResult("lookup feature level is not supported")
+
+    lookup = getattr(provider, "lookup", None)
+    result = lookup(execution_id, binding) if callable(lookup) else None
+    if result is None:
+        return ProviderLookupResult(
+            binding,
+            LookupStatus.UNKNOWN,
+            Unknown("provider lookup could not prove execution state"),
+            ("provider-lookup-unavailable",),
+            feature_level=feature_level,
+        )
+    if not isinstance(result, ProviderLookupResult):
+        raise InvalidProviderLookupResult("provider lookup must return ProviderLookupResult")
+    try:
+        result.assert_matches(binding)
+    except InvalidLookupBinding as exc:
+        raise InvalidProviderLookupResult("provider lookup result does not match the authenticated binding") from exc
+    if result.feature_level != feature_level:
+        raise InvalidProviderLookupResult("provider lookup feature level does not match the caller")
+
+    # A typed result can still carry a mutable handle or terminal payload.
+    try:
+        validate_lookup_provider_result(
+            binding, result.status.value, result.outcome, result.evidence, feature_level=feature_level
+        )
+    except ProviderResultInvalid as exc:
+        raise InvalidProviderLookupResult("provider lookup result is invalid") from exc
+    return result
 
 
 class DispatchReady(BaseException):

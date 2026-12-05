@@ -1,12 +1,12 @@
-"""Contract 41 provider lookup keeps ordinary handles closed and binds W3 identity."""
+"""The locked W3 provider vectors exercise the authenticated lookup boundary."""
 
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -14,9 +14,9 @@ from vv_agent.kernel._provider_outcomes import (
     Accepted,
     Definitive,
     ProviderResultInvalid,
+    Unknown,
     validate_provider_handle,
     validate_provider_result,
-    validate_w3_provider_handle,
 )
 from vv_agent.session.environments import (
     InvalidProviderLookupResult,
@@ -26,11 +26,13 @@ from vv_agent.session.environments import (
     execution_id_for,
     stable_operation_key,
 )
+from vv_agent.session.providers import lookup_provider
 from vv_agent.types import ToolExecutionResult
 
 REQUEST_DIGEST = "5" * 64
 EXECUTION_ID = "1" * 64
 COMMAND_DIGEST = "3" * 64
+W3_FIXTURE = Path(__file__).resolve().parents[1] / "fixtures/parity/execution_worker_w3.json"
 
 
 def _plan(*, feature_level: int) -> Any:
@@ -92,13 +94,9 @@ def _binding() -> LookupBinding:
     )
 
 
-def _w3_result(name: str) -> dict[str, Any]:
-    source = os.environ.get("VV_AGENT_CONTRACT_SOURCE")
-    if not source:
-        pytest.skip("VV_AGENT_CONTRACT_SOURCE is not configured")
-    fixture = Path(source) / "fixtures/execution_worker_w3.json"
-    vectors = json.loads(fixture.read_text(encoding="utf-8"))["lookup_results"]
-    return next(vector["result"] for vector in vectors if vector["name"] == name)
+def _w3_result(status: LookupStatus) -> dict[str, Any]:
+    vectors = json.loads(W3_FIXTURE.read_text(encoding="utf-8"))["lookup_results"]
+    return next(vector["result"] for vector in vectors if vector["result"]["status"] == status.value)
 
 
 def test_contract_40_handle_stays_closed_and_level_three_is_explicitly_gated() -> None:
@@ -119,12 +117,48 @@ def test_contract_40_handle_stays_closed_and_level_three_is_explicitly_gated() -
         validate_provider_handle(_plan(feature_level=3), extended)
 
 
-def test_canonical_level_three_binding_and_handle_validate_together() -> None:
-    vector = _w3_result("running_reuses_original_execution")
+def test_canonical_execution_identity_stays_stable_across_attempts() -> None:
+    fixture = json.loads(W3_FIXTURE.read_text(encoding="utf-8"))
+    vector = fixture["identity_vectors"][0]
+    for context in vector["excluded_context_variants"]:
+        binding = LookupBinding.from_dict(
+            fixture["lookup_binding"] | {"attempt": context["attempt"], "request_digest": context["request_digest"]}
+        )
+        assert binding.idempotency_key == vector["identity"]["operation_key"]
+        assert binding.execution_id == vector["execution_id"]
+
+
+@pytest.mark.parametrize("status", list(LookupStatus))
+def test_canonical_level_three_binding_and_outcome_validate_together(status: LookupStatus) -> None:
+    vector = _w3_result(status)
+    binding = LookupBinding.from_dict(vector["binding"])
+    value = vector["outcome"]
+    outcome: Accepted | Definitive | Unknown | None
+    match status:
+        case LookupStatus.NOT_STARTED:
+            assert value is None
+            outcome = None
+        case LookupStatus.RUNNING:
+            outcome = Accepted(value["handle"], value["yield_on_steer"])
+        case LookupStatus.EXITED:
+            # Encode the allocated terminal facts with the current producer's mandatory directive.
+            body = ToolExecutionResult(**value["result"]).to_dict()
+            outcome = Definitive(body, tuple(value["evidence"]), value["usage"], value["shared_state"])
+        case LookupStatus.UNKNOWN:
+            outcome = Unknown(value["reason"])
+
+    expected = ProviderLookupResult(binding, status, outcome, tuple(vector["evidence"]), feature_level=3)
+    provider = SimpleNamespace(lookup=Mock(return_value=expected), submit=Mock())
+
+    assert lookup_provider(provider, binding.execution_id, binding) is expected
+    provider.lookup.assert_called_once_with(binding.execution_id, binding)
+    provider.submit.assert_not_called()
+
+
+def test_cross_execution_handle_is_rejected_at_the_lookup_boundary() -> None:
+    vector = _w3_result(LookupStatus.RUNNING)
     binding = LookupBinding.from_dict(vector["binding"])
     handle = vector["outcome"]["handle"]
-
-    validate_w3_provider_handle(binding, handle)
     result = ProviderLookupResult(
         binding,
         LookupStatus.RUNNING,
@@ -132,26 +166,33 @@ def test_canonical_level_three_binding_and_handle_validate_together() -> None:
         tuple(vector["evidence"]),
         feature_level=3,
     )
-    assert result.binding.to_dict() == vector["binding"]
-    assert result.status.value == vector["status"]
-    assert list(result.evidence) == vector["evidence"]
-
-
-def test_cross_execution_handle_is_rejected_at_the_lookup_boundary() -> None:
-    vector = _w3_result("running_reuses_original_execution")
-    binding = LookupBinding.from_dict(vector["binding"])
-    handle = dict(vector["outcome"]["handle"])
     handle["execution_id"] = "f" * 64
-    with pytest.raises(InvalidProviderLookupResult) as caught:
-        ProviderLookupResult(
-            binding,
-            LookupStatus.RUNNING,
-            Accepted(handle, vector["outcome"]["yield_on_steer"]),
-            tuple(vector["evidence"]),
-            feature_level=3,
-        )
+
+    with pytest.raises(InvalidProviderLookupResult, match="provider lookup result is invalid") as caught:
+        lookup_provider(SimpleNamespace(lookup=Mock(return_value=result)), binding.execution_id, binding)
 
     assert isinstance(caught.value.__cause__, ProviderResultInvalid)
+
+
+def test_mutated_terminal_usage_is_rejected_at_the_lookup_boundary() -> None:
+    binding = _binding()
+    evidence = ("provider-process:exited",)
+    usage: dict[str, Any] = {}
+    outcome = Definitive(ToolExecutionResult("call-1", "terminal").to_dict(), evidence, usage)
+    result = ProviderLookupResult(binding, LookupStatus.EXITED, outcome, evidence, feature_level=3)
+    usage["units"] = object()
+
+    with pytest.raises(InvalidProviderLookupResult, match="provider lookup result is invalid"):
+        lookup_provider(SimpleNamespace(lookup=Mock(return_value=result)), binding.execution_id, binding)
+
+
+def test_lookup_terminal_tool_result_requires_directive() -> None:
+    body = ToolExecutionResult("call-1", "terminal").to_dict()
+    del body["directive"]
+    evidence = ("provider-process:exited",)
+
+    with pytest.raises(InvalidProviderLookupResult, match=r"missing=\['directive'\]"):
+        ProviderLookupResult(_binding(), LookupStatus.EXITED, Definitive(body, evidence), evidence, feature_level=3)
 
 
 def test_terminal_result_must_keep_acceptance_evidence_and_tool_result_shape() -> None:
