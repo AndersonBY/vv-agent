@@ -18,7 +18,7 @@ from vv_agent.kernel._context import TOOL_OUTCOME_UNKNOWN_CONTENT
 from vv_agent.session.app_server import thread_status
 from vv_agent.session.environments import LookupBinding, LookupStatus, ProviderLookupResult
 from vv_agent.session.providers import Accepted, Definitive, Outcome, Unknown
-from vv_agent.session.records import InboxItem, Record
+from vv_agent.session.records import InboxItem, Record, RecordError
 from vv_agent.session.reducer import TransitionError, _fold_factory_for
 from vv_agent.session.runtime import Runtime
 from vv_agent.types import ToolExecutionResult
@@ -403,7 +403,7 @@ def _assert_retry_terminal_replay(observer, snapshot, operation_id):
     with pytest.raises(TransitionError, match="terminal unresolved operations mismatch"):
         replay_rows(historical_rows([operation_id, "unrelated-operation"]))
 
-    def remove_lookup_authority(rows, fields):
+    def with_lookup_fields(rows, fields):
         return tuple(
             replace(row, record=replace(row.record, payload=row.record.payload | fields))
             if row.record.kind == "input_applied" and row.record.payload["input"]["kind"] == "provider_evidence"
@@ -411,8 +411,10 @@ def _assert_retry_terminal_replay(observer, snapshot, operation_id):
             for row in rows
         )
 
-    for fields in ({"disposition": "rejected"}, {"input_proof": None}):
-        unproved = replay_rows(remove_lookup_authority(legacy, fields))
-        assert unproved.operations[operation_id].attempts[1].unconfirmed
-        with pytest.raises(TransitionError, match="terminal unresolved operations mismatch"):
-            replay_rows(remove_lookup_authority(source, fields))
+    rejected = {"disposition": "rejected"}
+    unproved = replay_rows(with_lookup_fields(legacy, rejected))
+    assert unproved.operations[operation_id].attempts[1].unconfirmed
+    with pytest.raises(TransitionError, match="terminal unresolved operations mismatch"):
+        replay_rows(with_lookup_fields(source, rejected))
+    with pytest.raises(RecordError, match=r"^input proof admission mismatch$"):
+        replay_rows(with_lookup_fields(source, {"input_proof": None}))
