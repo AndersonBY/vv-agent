@@ -22,9 +22,11 @@ from ._records import Record, _RetainedMessages, copy_json, digest, record_ident
 from ._reducer import Fold
 from ._state import ExecutionState
 from ._store import SessionTx, StoredRecord
+from ._tool_names import CHECK_BACKGROUND_COMMAND_TOOL_NAME, STOP_BACKGROUND_COMMAND_TOOL_NAME
 
 W3_COMMAND_BINDING = "_vv_command_binding"
 W3_COMMAND_TOOL = "bash"
+W3_BACKGROUND_TOOLS = frozenset({CHECK_BACKGROUND_COMMAND_TOOL_NAME, STOP_BACKGROUND_COMMAND_TOOL_NAME})
 W3_DEFAULT_OUTPUT_BYTES = 65_536
 W3_UNSUPPORTED_CONTEXT_KEYS = frozenset({"bash_env", "bash_shell", "windows_shell_priority"})
 W3_BASH_ARGUMENT_KEYS = frozenset({"auto_confirm", "command", "exec_dir", "stdin", "timeout_seconds", "yield_time_ms"})
@@ -170,7 +172,7 @@ def plan(
             retained = view.fold._messages.retain_array(request["messages"])
             request = request | {"messages": retained.value if isinstance(retained, _RetainedMessages) else retained}
         provider_available = None
-        if kind != "model":
+        if kind != "model" and not _is_w3_background_request(view, request):
             provider_available = yield ProviderAvailable(request["name"])
         binding = "model" if kind == "model" else request["name"] if provider_available else "function"
         feature_level = 1
@@ -396,6 +398,11 @@ def _is_w3_bash_request(view: PlanningView, request: dict[str, Any]) -> bool:
         return False
     start = view.state.turns[tid].start
     return start.feature_level == 3 and type(start._payload.get("environment")) is dict
+
+
+def _is_w3_background_request(view: PlanningView, request: dict[str, Any]) -> bool:
+    tid = view.state.active_turn_id
+    return tid is not None and request.get("name") in W3_BACKGROUND_TOOLS and view.state.turns[tid].start.feature_level == 3
 
 
 def _w3_command_plan_fields(

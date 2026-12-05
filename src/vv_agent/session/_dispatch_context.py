@@ -43,6 +43,7 @@ _WORKSPACE_TOOLS = frozenset(
         READ_IMAGE_TOOL_NAME,
         SEARCH_FILES_TOOL_NAME,
         WRITE_FILE_TOOL_NAME,
+        *planning.W3_BACKGROUND_TOOLS,
     }
 )
 

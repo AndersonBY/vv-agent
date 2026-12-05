@@ -28,6 +28,7 @@ from vv_agent.workspace.artifacts import is_artifact_namespace_path
 from vv_agent.workspace.resources import ToolResultResourceRef
 
 from ._artifact_metadata import ArtifactMetadataProvider, invoke_artifact_metadata
+from ._dispatch_background import background_denied, manage_background_execution, original_background_command
 from ._dispatch_context import begin_context, finish_context, frozen_workspace_environment, requires_workspace_attachment
 from ._dispatch_delegation import ChildCompilationHost
 from ._dispatch_model import invoke_model
@@ -350,22 +351,36 @@ class _DispatchHost:
                 runtime, context, session_id = driver.runtime, self.context, driver.sid
                 token = driver.scope.token
                 deadline = runtime.clock.monotonic() + runtime.tool_timeout
+                background = None
+                if submission_plan._payload["request"]["name"] in planning.W3_BACKGROUND_TOOLS:
+                    background = original_background_command(driver, submission_plan, workspace_environment)
+                    if background is None:
+                        return background_denied(
+                            submission_plan, "No authorized original background execution matches this handle."
+                        )
                 artifact = (
                     _retained_artifact_for_call(driver, submission_plan) if isinstance(provider, FunctionProvider) else None
                 )
 
+                def authorized() -> bool:
+                    return not token.cancelled and runtime.clock.monotonic() < deadline
+
                 def submit_workspace_operation():
                     try:
                         attached = runtime.attach_turn_environment(
-                            workspace_environment, principal=context.principal, session_id=session_id
+                            background.environment if background is not None else workspace_environment,
+                            principal=context.principal,
+                            session_id=session_id,
                         )
                     except InvalidTrustedEnvironmentBinding as exc:
                         result = builtin_error(str(exc), exc.code)
                         result.tool_call_id = submission_plan._payload["request"]["id"]
                         return Definitive(result.to_dict(), ("host:environment-attachment-rejected",))
-                    if token.cancelled or runtime.clock.monotonic() >= deadline:
+                    if not authorized():
                         return Unknown("workspace authorization expired before dispatch")
                     context.workspace_backend = attached.files
+                    if background is not None:
+                        return manage_background_execution(attached, background, submission_plan, authorized=authorized)
                     if artifact is not None:
                         expected, workspace_id = artifact
                         backend = runtime.workspace_backend

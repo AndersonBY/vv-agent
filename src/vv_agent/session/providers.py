@@ -55,6 +55,10 @@ def lookup_provider(
             ("provider-lookup-unavailable",),
             feature_level=feature_level,
         )
+    return validate_bound_provider_lookup(result, binding, feature_level=feature_level)
+
+
+def validate_bound_provider_lookup(result: object, binding: LookupBinding, *, feature_level: int = 3) -> ProviderLookupResult:
     if not isinstance(result, ProviderLookupResult):
         raise InvalidProviderLookupResult("provider lookup must return ProviderLookupResult")
     try:

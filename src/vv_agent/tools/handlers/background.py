@@ -4,7 +4,7 @@ from typing import Any
 
 from vv_agent.runtime.background_sessions import background_session_manager
 from vv_agent.tools.base import ToolContext
-from vv_agent.tools.handlers.common import builtin_error, select_metadata, to_json
+from vv_agent.tools.handlers.common import builtin_error, explicit_environment_requested, select_metadata, to_json
 from vv_agent.types import ToolArtifactRef, ToolExecutionResult, ToolResultStatus
 from vv_agent.workspace.artifacts import BOUNDED_TEXT_CHARS, PREVIEW_HEAD_CHARS, PREVIEW_MARKER
 
@@ -20,6 +20,8 @@ def stop_background_command(context: ToolContext, arguments: dict[str, Any]) -> 
 
 
 def _manage_background_command(context: ToolContext, arguments: dict[str, Any], *, stop: bool) -> ToolExecutionResult:
+    if explicit_environment_requested(context):
+        return builtin_error("Execution environment bindings are unavailable", "local_environment_rejected")
     session_id = str(arguments.get("session_id", "")).strip()
     if not session_id:
         return builtin_error("`session_id` is required", "session_id_required")
