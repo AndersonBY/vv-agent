@@ -10,17 +10,20 @@ from dataclasses import replace
 from multiprocessing.connection import Connection
 from pathlib import Path
 from threading import Event
+from time import monotonic
 from typing import Any
 
 import pytest
 
 from vv_agent.kernel._content import Principal
+from vv_agent.run_handle import RunHandle
 from vv_agent.runtime.remote_environment import SandboxHostCommandProvider, W3HostTransport
 from vv_agent.session.environments import LookupBinding, LookupStatus
 from vv_agent.session.providers import Accepted, Definitive, Provider, Unknown
 from vv_agent.session.records import Record
 from vv_agent.session.runtime import Runtime
 from vv_agent.session.store import SessionStore
+from vv_agent.session.surfaces import SessionDriver
 from vv_agent.workspace.local import LocalWorkspaceBackend
 
 from .conftest import Database, open_store
@@ -43,6 +46,7 @@ class _Host:
         self.actions: list[str] = []
         self.status = "running"
         self.finish_after_queries = False
+        self.queried = Event()
         self.alter: Callable[[dict[str, Any]], None] | None = None
 
     def __call__(self, *, execution_id, action, binding, command_spec):
@@ -75,6 +79,8 @@ class _Host:
         }
         if status == "exited":
             reply["result"] = {"exit_code": 0, "output": "host-probe", "truncated": False}
+            if action == "lookup":
+                self.queried.set()
         if self.alter is not None:
             self.alter(reply)
         return reply
@@ -95,6 +101,20 @@ def _provider(database: Database, key_state: Path, host: W3HostTransport, store:
 
 def _factory(database: Database, key_state: Path, host: W3HostTransport) -> Callable[[SessionStore], Provider]:
     return lambda store: _provider(database, key_state, host, store)
+
+
+def _await_terminal(driver: SessionDriver, handle: RunHandle, host: _Host) -> None:
+    assert host.queried.wait(20), "managed worker did not perform the due Host query"
+    deadline = monotonic() + 20
+    pause = Event()
+    while monotonic() < deadline:
+        if any(
+            item.record.kind == "turn_ended" and item.record.turn_id == handle.run_id
+            for item in driver.store.read(SESSION_ID).records
+        ):
+            return
+        pause.wait(0.02)
+    raise AssertionError("managed worker did not commit the queried turn result")
 
 
 def _lose_worker(database: Database, key_state: Path, receipt: Path, pipe: Connection) -> None:
@@ -152,7 +172,9 @@ def test_sandbox_host_worker_recovers_accepted_execution(database: Database, tmp
         agent,
         config,
     ):
-        result = driver.start(SESSION_ID, agent, config, None).result(timeout=30)
+        handle = driver.start(SESSION_ID, agent, config, None)
+        _await_terminal(driver, handle, host)
+        result = handle.result(timeout=30)
         records = logical_records(driver.store)
 
     assert result.final_output == "done"
@@ -179,7 +201,9 @@ def test_sandbox_host_binds_receipts_and_requires_terminal_stop(database: Databa
         agent,
         config,
     ):
-        result = driver.start(SESSION_ID, agent, config, "run", input_id="initial").result(timeout=30)
+        handle = driver.start(SESSION_ID, agent, config, "run", input_id="initial")
+        _await_terminal(driver, handle, host)
+        result = handle.result(timeout=30)
         records = logical_records(driver.store)
     assert result.raw_result.cycles[0].tool_results[0].content == "host-probe"
     assert host.actions == ["start", "lookup"]
