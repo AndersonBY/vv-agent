@@ -395,15 +395,23 @@ class SandboxHostCommandProvider:
     def _parked(self, handle: dict[str, Any], action: Literal["initial", "stop"]) -> Outcome:
         try:
             command = self._committed(handle["operation_id"], handle["attempt"])
-            expected = command.handle(bound=True)
-            if handle != expected or type(handle["generation"]) is not int:
-                raise ValueError("The W3 handle differs from the original execution.")
+            self._assert_parked_handle(command, handle)
             _, outcome, _ = self._observe(action, command, bound=True)
             if isinstance(outcome, Definitive):
                 return outcome
         except (KeyError, OSError, RuntimeError, TypeError, ValueError):
             pass
         return Unknown("Sandbox Host did not prove the parked execution outcome")
+
+    @staticmethod
+    def _assert_parked_handle(command: _CommittedCommand, handle: dict[str, Any]) -> None:
+        if (
+            type(handle) is not dict
+            or handle != command.handle(bound=True)
+            or type(handle["attempt"]) is not int
+            or type(handle["generation"]) is not int
+        ):
+            raise ValueError("The W3 handle differs from the original execution.")
 
     def query(self, handle: dict[str, Any]) -> Outcome:
         return self._parked(handle, "initial")
@@ -432,6 +440,23 @@ class SandboxHostCommandProvider:
 
     def cancel(self, handle: dict[str, Any]) -> Outcome:
         return self._parked(handle, "stop")
+
+    def stop(self, handle: dict[str, Any], binding: LookupBinding) -> ProviderLookupResult:
+        """Stop through the authorized attachment without treating acknowledgement as exit."""
+        try:
+            command = self._committed(binding.operation_id, binding.attempt)
+            binding.assert_matches(command.binding)
+            self._assert_parked_handle(command, handle)
+            status, outcome, evidence = self._observe("stop", command, bound=True)
+            return ProviderLookupResult(binding, status, outcome, evidence, feature_level=3)
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+            return ProviderLookupResult(
+                binding,
+                LookupStatus.UNKNOWN,
+                Unknown("Sandbox Host did not prove the original execution stopped"),
+                ("sandbox-host:stop-unconfirmed",),
+                feature_level=3,
+            )
 
     def authenticate(self, item: InboxItem, plan: Record) -> bool:
         return False

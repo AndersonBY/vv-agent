@@ -71,6 +71,9 @@ def _provider_handle(binding: LookupBinding) -> dict:
         "other-generation",
         "output",
         "output-unknown",
+        "host-stop-running",
+        "host-stop-exited",
+        "host-stop-wrong-handle",
     ],
 )
 def test_w3_background_tools_reauthorize_the_original_execution(
@@ -85,6 +88,8 @@ def test_w3_background_tools_reauthorize_the_original_execution(
     stops: list[LookupBinding] = []
     attaches: list[int] = []
     output_reads = []
+    host_actions = []
+    concrete_host = mode.startswith("host-stop")
     key_state = tmp_path / "keys.sqlite"
     workspace = MemoryWorkspaceBackend()
     started_followup = False
@@ -134,6 +139,19 @@ def test_w3_background_tools_reauthorize_the_original_execution(
             "truncated": True,
         }
 
+    def transport(*, execution_id, action, binding, command_spec, yield_time_ms):
+        assert concrete_host and execution_id == start_ids[0] == binding["execution_id"]
+        assert action in {"lookup", "stop"} and command_spec is None and yield_time_ms is None
+        host_actions.append((action, binding))
+        reply = {"contract_version": 1, "binding": binding, "status": "running", "evidence": ["host_original_running"]}
+        if action == "stop" and mode == "host-stop-exited":
+            return reply | {
+                "status": "exited",
+                "evidence": ["host_original_exit"],
+                "result": {"exit_code": 143, "output": "original stopped", "truncated": False},
+            }
+        return reply
+
     class Environment:
         def __init__(self, output_provider: SandboxHostCommandProvider) -> None:
             self.output_provider = output_provider
@@ -143,15 +161,23 @@ def test_w3_background_tools_reauthorize_the_original_execution(
             assert descriptor == frozen.descriptor
             assert (principal.tenant_id, principal.subject_id, session_id) == (TENANT_ID, "test-host", SESSION_ID)
             attaches.append(frozen.capabilities.generation)
+
+            def stop_from_attachment(handle, binding):
+                if not concrete_host:
+                    return stop(handle, binding)
+                if mode == "host-stop-wrong-handle":
+                    handle = handle | {"job_id": "foreign"}
+                return self.output_provider.stop(handle, binding)
+
             return SimpleNamespace(
                 capabilities=frozen.capabilities,
                 descriptor=descriptor,
                 operational_policy=frozen.operational_policy,
                 principal=principal,
                 files=workspace,
-                lookup=observe,
-                stop=None if mode == "unsupported" else stop,
-                observe_output=self.output_provider.observe_output if mode.startswith("output") else None,
+                lookup=self.output_provider.lookup if concrete_host else observe,
+                stop=None if mode == "unsupported" else stop_from_attachment,
+                observe_output=self.output_provider.observe_output if concrete_host or mode.startswith("output") else None,
             )
 
     model_steps = iter(("launch", "finish", "manage", "finish"))
@@ -196,7 +222,7 @@ def test_w3_background_tools_reauthorize_the_original_execution(
             runtime_id=capabilities.environment_id,
             generation=capabilities.generation,
             open_store=lambda: open_w3_reader(database, key_state),
-            execute=Mock(side_effect=AssertionError("output observation dispatched a W3 mutation or lookup")),
+            execute=transport if concrete_host else Mock(side_effect=AssertionError("unexpected W3 mutation or lookup")),
             read_output=read_output,
         )
         runtime.environment_provider = Environment(output_provider)
@@ -245,7 +271,22 @@ def test_w3_background_tools_reauthorize_the_original_execution(
     local_stop.assert_not_called()
     assert results["legacy"].error_code == results["guessed"].error_code == "background_execution_denied"
     check, stopped = results["check"], results["stop"]
-    if mode.startswith("output"):
+    if concrete_host:
+        assert not lookups and not stops and len(output_reads) == 1
+        original_binding = output_reads[0]["binding"]
+        assert original_binding["execution_id"] == start_ids[0]
+        assert check.metadata["status"] == "running"
+        if mode == "host-stop-wrong-handle":
+            assert host_actions == [("lookup", original_binding)]
+            assert stopped.metadata["status"] == "unknown" and stopped.metadata.get("exit_code") is None
+        else:
+            assert host_actions == [("lookup", original_binding), ("stop", original_binding)]
+            if mode == "host-stop-running":
+                assert stopped.metadata["status"] == "stopping" and stopped.metadata.get("exit_code") is None
+            else:
+                assert stopped.metadata["status"] == "failed" and stopped.metadata["exit_code"] == 143
+                assert stopped.content == "original stopped"
+    elif mode.startswith("output"):
         assert len(output_reads) == len(lookups) == 1 and stops == [lookups[0]]
         assert output_reads[0] == {
             "execution_id": start_ids[0],
