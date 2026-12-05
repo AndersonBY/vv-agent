@@ -17,10 +17,12 @@ from typing import Any, cast
 
 _SUPERVISOR_START_TIMEOUT_SECONDS = 5.0
 
+type LocalProcess = subprocess.Popen[str]
+
 
 @dataclass(slots=True, frozen=True)
 class CapturedProcess:
-    process: subprocess.Popen[str]
+    process: LocalProcess
     output_path: Path
     started_at: float
 
@@ -68,7 +70,7 @@ class _LinuxProcessTree:
         self.control.close()
 
 
-def _start_linux_supervisor(command: list[str], kwargs: dict[str, Any]) -> tuple[subprocess.Popen[str], float]:
+def _start_linux_supervisor(command: list[str], kwargs: dict[str, Any]) -> tuple[LocalProcess, float]:
     import fcntl
 
     def above_stdio(value: socket.socket) -> socket.socket:
@@ -92,7 +94,7 @@ def _start_linux_supervisor(command: list[str], kwargs: dict[str, Any]) -> tuple
                 "-I",
                 "-S",
                 "-B",
-                str(Path(__file__).with_name("processes_supervisor.py")),
+                str(Path(__file__).with_name("_processes_supervisor.py")),
                 str(child_control.fileno()),
                 *command,
             ],
@@ -267,7 +269,7 @@ def remove_captured_output(path: Path) -> None:
         path.unlink(missing_ok=True)
 
 
-def process_tree_is_running(process: subprocess.Popen[str]) -> bool | None:
+def process_tree_is_running(process: LocalProcess) -> bool | None:
     """Return None when the OS cannot establish whether the managed tree runs."""
     tree = getattr(process, "_vv_process_tree", None)
     if isinstance(tree, _LinuxProcessTree):
@@ -331,7 +333,7 @@ def _windows_tree_pids(root_pid: int) -> set[int]:
         family.update(descendants)
 
 
-def kill_process_tree(process: subprocess.Popen[str], *, wait_seconds: float = 0.5) -> bool:
+def kill_process_tree(process: LocalProcess, *, wait_seconds: float = 0.5) -> bool:
     """Attempt bounded termination, confirming the whole tree before success."""
     normalized_wait = max(float(wait_seconds), 0.1)
 

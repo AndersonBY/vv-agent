@@ -15,7 +15,7 @@ from support import require_tool_result
 
 from vv_agent.constants import BASH_TOOL_NAME, CHECK_BACKGROUND_COMMAND_TOOL_NAME
 from vv_agent.runtime import background_sessions as background_runtime
-from vv_agent.runtime import processes as process_runtime
+from vv_agent.runtime.local_environment import _processes as process_runtime
 from vv_agent.tools import ToolContext, build_default_registry
 from vv_agent.tools.handlers import bash as bash_handler
 from vv_agent.types import ToolCall, ToolResultStatus

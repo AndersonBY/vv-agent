@@ -1,4 +1,4 @@
-"""Host-local workspace discovery and its fixed ripgrep processes."""
+"""Host-local workspace discovery and managed command processes."""
 
 from __future__ import annotations
 

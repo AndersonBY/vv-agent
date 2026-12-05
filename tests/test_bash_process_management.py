@@ -4,6 +4,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import signal
 import socket
 import sys
@@ -31,6 +32,18 @@ from vv_agent.types import AgentStatus, LLMResponse, ToolCall, ToolExecutionResu
 from vv_agent.workspace import LocalWorkspaceBackend
 
 CONTRACT = json.loads((Path(__file__).parent / "fixtures/parity/bash_process_management.json").read_text())
+
+
+def test_subprocess_apis_are_confined_to_local_environment():
+    source = Path(__file__).resolve().parents[1] / "src" / "vv_agent"
+    owner = source / "runtime" / "local_environment"
+    process_api = re.compile(r"\b(?:subprocess|create_subprocess_exec|create_subprocess_shell)\b")
+    outside_owner = [
+        path.relative_to(source)
+        for path in sorted(source.rglob("*.py"))
+        if not path.is_relative_to(owner) and process_api.search(path.read_text(encoding="utf-8"))
+    ]
+    assert outside_owner == []
 
 
 @pytest.fixture
@@ -712,7 +725,7 @@ def test_supervisor_does_not_adopt_unrelated_children_or_inherit_host_sockets(tm
     import ctypes
     import subprocess
 
-    from vv_agent.runtime.processes import kill_process_tree, remove_captured_output, start_captured_process
+    from vv_agent.runtime.local_environment._processes import kill_process_tree, remove_captured_output, start_captured_process
 
     def subreaper_value():
         value = ctypes.c_int()
@@ -748,7 +761,7 @@ def test_supervisor_control_survives_closed_application_stdio(tmp_path):
     script.write_text(
         """import json, os, sys
 from pathlib import Path
-from vv_agent.runtime.processes import start_captured_process, kill_process_tree, remove_captured_output
+from vv_agent.runtime.local_environment._processes import start_captured_process, kill_process_tree, remove_captured_output
 for fd in (0, 1, 2): os.close(fd)
 try:
     captured = start_captured_process([sys.executable, '-c', "print('CLOSED_STDIO_OK')"], cwd=Path.cwd())
@@ -776,9 +789,9 @@ os._exit(0)
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux supervisor startup protocol")
 @pytest.mark.parametrize("phase", ["before_start", "partial_ready"])
 def test_supervisor_handshake_timeout_keeps_owned_handle_and_cleans_after_release(tmp_path, manager, monkeypatch, phase):
-    from vv_agent.runtime import processes as process_runtime
+    from vv_agent.runtime.local_environment import _processes as process_runtime
 
-    helper = Path(process_runtime.__file__).with_name("processes_supervisor.py")
+    helper = Path(process_runtime.__file__).with_name("_processes_supervisor.py")
     gate = tmp_path / "release-supervisor"
     wrapper = tmp_path / "delayed_supervisor.py"
     wrapper.write_text(
@@ -848,9 +861,9 @@ else:
 def test_supervisor_owner_disconnect_during_ready_still_reaps_detached_tree(tmp_path, root_exited):
     import subprocess
 
-    from vv_agent.runtime import processes as process_runtime
+    from vv_agent.runtime.local_environment import _processes as process_runtime
 
-    helper = Path(process_runtime.__file__).with_name("processes_supervisor.py")
+    helper = Path(process_runtime.__file__).with_name("_processes_supervisor.py")
     gate = tmp_path / "send-ready"
     wrapper = tmp_path / "disconnect_supervisor.py"
     wrapper.write_text(

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import subprocess
 import time
 import uuid
 from collections.abc import Callable, Mapping
@@ -9,7 +8,8 @@ from pathlib import Path
 from threading import Event, Lock, Thread
 from typing import TYPE_CHECKING, Any
 
-from vv_agent.runtime.processes import (
+from vv_agent.runtime.local_environment._processes import (
+    LocalProcess,
     kill_process_tree,
     process_tree_is_running,
     remove_captured_output,
@@ -40,7 +40,7 @@ class _SessionState:
     cwd: str
     started_at: float
     timeout_seconds: int | None
-    process: subprocess.Popen[str]
+    process: LocalProcess
     output_path: Path
     owner_task_id: str
     owner_workspace: str
@@ -74,7 +74,7 @@ class BackgroundSessionManager:
         command: str,
         cwd: Path,
         timeout_seconds: int | None,
-        process: subprocess.Popen[str],
+        process: LocalProcess,
         output_path: Path,
         shell: str | None = None,
         started_at: float | None = None,
@@ -167,7 +167,7 @@ class BackgroundSessionManager:
         command: str,
         cwd: Path,
         timeout_seconds: int | None,
-        process: subprocess.Popen[str],
+        process: LocalProcess,
         output_path: Path,
         shell: str | None = None,
         started_at: float | None = None,

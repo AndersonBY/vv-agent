@@ -4,7 +4,7 @@ import os
 from typing import Any
 
 from vv_agent.runtime.background_sessions import background_session_manager
-from vv_agent.runtime.processes import start_captured_process
+from vv_agent.runtime.local_environment._processes import start_captured_process
 from vv_agent.runtime.shell import prepare_shell_execution
 from vv_agent.tools.base import ToolContext
 from vv_agent.tools.handlers.background import background_command_result
