@@ -11,11 +11,13 @@ from ._boundary_hydration import hydrate_input, hydrate_record
 from ._budget_values import RunBudgetLimits
 from ._canonical_json import canonical_json_bytes
 from ._child_store import PENDING_CHILD_COMPLETION, ChildCompletion, child_handles, result_from_completions, verify_completion
+from ._content import ContentLifecycleError, ContentStoreError
 from ._content_publication import declared_content_ref, make_retained_record_before_publication
 from ._definition import DefinitionBindings, DefinitionCache
 from ._driver import ConfiguredChildResultProjector, CoreDriver
 from ._environment_values import LookupBinding, LookupStatus, ProviderLookupResult
 from ._execution_values import AgentStatus, AgentTask, SubTaskOutcome
+from ._hydration import HydrationError
 from ._message_values import Message
 from ._provider_outcomes import (
     Accepted,
@@ -35,8 +37,8 @@ from ._requirements import (
     normalize_requirements,
 )
 from ._sql import stored_input_proof
-from ._state import Attempt, queued_input_starts_turn, queued_turn_inputs
-from ._store import Conflict
+from ._state import Attempt, ExecutionState, queued_input_starts_turn, queued_turn_inputs
+from ._store import Conflict, SessionStore
 from ._summary_requests import compaction_request
 from ._token_count import _StopIterationTransport
 from ._tool_planner import ToolCatalog
@@ -462,6 +464,28 @@ def _pending_batch_in_state(state) -> bool:
     )
 
 
+def _model_selection_held_in_state(state: ExecutionState, item: InboxItem) -> bool:
+    return item.kind == "model_selection" and _pending_batch_in_state(state)
+
+
+def _input_held_in_state(store: SessionStore, sid: str, state: ExecutionState, item: InboxItem) -> bool:
+    if item.kind != "child_result":
+        return _model_selection_held_in_state(state, item) or _steer_held_in_state(state, item, one_turn=False)
+    p = item.payload
+    op = state.operations.get(p["operation_id"])
+    attempt = op.attempts.get(p["attempt"]) if op is not None else None
+    if op is None or attempt is None or attempt.child_handle is None:
+        return False
+    if _child_completion_disposition(state, item, op.turn_id, attempt) != ("pending", None):
+        return False
+    try:
+        # A pending tombstone can unblock on its own. Only a verified result
+        # that is waiting for the operation batch is held by this predicate.
+        return isinstance(verify_completion(store, sid, attempt.child_handle, item), ChildCompletion)
+    except (ContentLifecycleError, ContentStoreError, HydrationError):
+        return False
+
+
 def _yieldable_batch_in_state(state, *, one_turn: bool, cancelled: bool) -> list[Attempt]:
     """Return the whole remaining batch only when every observation can yield."""
 
@@ -734,7 +758,7 @@ def apply_input(self: CoreDriver, *, one_turn: bool) -> Generator[object, Any, b
             )
         ):
             continue
-        if logical_item.kind == "model_selection" and self.pending_batch():
+        if _model_selection_held_in_state(self.state, logical_item):
             continue
         yielding = []
         if logical_item.kind == "steer":
@@ -1113,6 +1137,28 @@ def apply_input(self: CoreDriver, *, one_turn: bool) -> Generator[object, Any, b
     return False
 
 
+def _child_completion_disposition(
+    state: ExecutionState, item: InboxItem, turn_id: str, attempt: Attempt
+) -> tuple[str, str | None] | None:
+    p = item.payload
+    turn = state.turns[turn_id]
+    if item.generation != turn.start._payload["generation"]:
+        return "rejected", "authenticated child completion: stale generation audit only"
+    cache = state.child_completions
+    prior = cache.get((p["operation_id"], p["attempt"], p["session_id"])) if cache else None
+    previous = prior._payload["input"]["payload"] if prior else None
+    if previous is not None:
+        return "noop" if digest(previous) == digest(p) else "rejected", "retained child completion"
+    assert attempt.child_handle is not None
+    if attempt.child_handle["background"] or attempt.yielded:
+        if turn.cancelled or turn.ended or turn_id != state.active_turn_id:
+            return "noop", "late background completion: audit only"
+        if _pending_batch_in_state(state):
+            return "pending", None
+        return "applied", "background child notification"
+    return None
+
+
 def apply_child(self: CoreDriver, item: InboxItem) -> Generator[object, Any, tuple[str, list[Record], str, str | None]]:
     p = item.payload
     target = p["operation_id"]
@@ -1125,20 +1171,11 @@ def apply_child(self: CoreDriver, item: InboxItem) -> Generator[object, Any, tup
     if a is None or op is None or handle is None or completion is None:
         return target, [], "rejected", "untrusted or mismatched child completion"
     assert isinstance(completion, ChildCompletion)
+    disposition = _child_completion_disposition(self.state, item, op.turn_id, a)
+    if disposition is not None:
+        return target, [], *disposition
     turn = self.state.turns[op.turn_id]
-    if item.generation != turn.start._payload["generation"]:
-        return target, [], "rejected", "authenticated child completion: stale generation audit only"
-    cache = self.fold.state.child_completions
-    prior = cache.get((target, p["attempt"], p["session_id"])) if cache else None
-    previous = prior._payload["input"]["payload"] if prior else None
-    if previous is not None:
-        return target, [], "noop" if digest(previous) == digest(p) else "rejected", "retained child completion"
-    if handle["background"] or a.yielded:
-        if turn.cancelled or turn.ended or op.turn_id != self.state.active_turn_id:
-            return target, [], "noop", "late background completion: audit only"
-        if self.pending_batch():
-            return target, [], "pending", None
-        return target, [], "applied", "background child notification"
+    cache = self.state.child_completions
     handles = child_handles(handle)
     delivered = {p["session_id"]: completion}
     for h in handles:

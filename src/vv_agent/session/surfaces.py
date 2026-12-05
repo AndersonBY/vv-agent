@@ -5,7 +5,7 @@ from __future__ import annotations
 import secrets
 import sqlite3
 import warnings
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
@@ -51,7 +51,7 @@ from vv_agent.kernel._content_runtime import (
     _supports_postgres_root_turns,
     _uses_postgres_objects,
 )
-from vv_agent.kernel._driver_inputs import _pending_batch_in_state, _steer_held_in_state
+from vv_agent.kernel._driver_inputs import _input_held_in_state, _steer_held_in_state
 from vv_agent.kernel._postgres import PostgresStore as CorePostgresStore
 from vv_agent.kernel._postgres import _bind_tenant_context
 from vv_agent.kernel._provider_outcomes import ProviderResultInvalid
@@ -1707,7 +1707,16 @@ class SessionDriver:
             state = _JoinDriveState.LOCAL_LEASE if session_id in worker.active_wake_sessions else _JoinDriveState.REMOTE_LEASE
             return _JoinDrivePlan(state, head)
         if self.store.is_runnable(session_id):
-            return _JoinDrivePlan(_JoinDriveState.DUE, head)
+            if not isinstance(_tenant_bound_sql_store(self.store), SQLStore):
+                return _JoinDrivePlan(_JoinDriveState.DUE, head)
+            with _read_snapshot(self.store):
+                runnable, schedule_due = _drive_flags_in_snapshot(self.store, session_id)
+                if runnable:
+                    if schedule_due:
+                        return _JoinDrivePlan(_JoinDriveState.DUE, head)
+                    entries = self._inbox_entries(self.store, session_id)
+                    if not entries or self._has_consumable_input(self.store, session_id, entries):
+                        return _JoinDrivePlan(_JoinDriveState.DUE, head)
         delay_ms = self.store.next_drive_delay_ms(session_id)
         if delay_ms is None:
             return _JoinDrivePlan(_JoinDriveState.NONE, head)
@@ -2342,7 +2351,7 @@ class SessionDriver:
                 elif after_failure is provider_failure:
                     self._errors.pop(session_id, None)
             if store.read(session_id, limit=1).head_seq == before_head:
-                self._defer_held_steer_claim(store, session_id)
+                self._defer_held_inbox(store, lease)
         except BaseException as exc:
             after_head = store.read(session_id, limit=1).head_seq
             state = None
@@ -2552,24 +2561,37 @@ class SessionDriver:
                     store.release(lease)
             self._notify_session(session_id)
 
-    def _defer_held_steer_claim(self, store: SessionStore, sid: str) -> None:
-        """Rotate past a waiting parent whose undeclared steer cannot be consumed yet."""
+    def _defer_held_inbox(self, store: SessionStore, previous_lease: Lease) -> None:
+        """Allow a different session to run while this inbox waits for a reply."""
 
-        state, _, _ = store.read_state(sid)
-        entries = self._inbox_entries(store, sid)
-        if not entries or not all(_steer_held_in_state(state, entry.item, one_turn=False) for entry in entries):
-            return
+        sid = previous_lease.session_id
+        with _read_snapshot(store):
+            runnable, schedule_due = _drive_flags_in_snapshot(store, sid)
+            if not runnable or schedule_due:
+                return
+            entries = self._inbox_entries(store, sid)
+            if not entries:
+                return
+            state, records, watermark = store.read_state(sid)
+            if self._has_consumable_input(store, sid, entries, state=state):
+                return
+            expected_prefix = (records[-1].seq, watermark)
         retry_after_ms = max(1, round(self._worker.scan_interval * 1000))
         with suppress(LeaseLost):
-            rotation_lease = store.acquire(
-                sid,
-                owner=f"local-rotation/{uuid4().hex}",
-                ttl_ms=self._worker.support.lease_ttl_ms,
-            )
+            acquire = cast(Any, store)._claim_object_root if _supports_postgres_root_turns(store) else store.acquire
+            rotation_lease = acquire(sid, owner=f"local-rotation/{uuid4().hex}", ttl_ms=self._worker.support.lease_ttl_ms)
             if rotation_lease is None:
                 return
             try:
-                store.defer_drive(rotation_lease, retry_after_ms=retry_after_ms)
+                if rotation_lease.epoch == previous_lease.epoch + 1:
+                    if isinstance(_tenant_bound_sql_store(store), SQLStore):
+                        cast(Any, store)._defer_drive(
+                            rotation_lease, retry_after_ms=retry_after_ms, expected_prefix=expected_prefix
+                        )
+                    else:
+                        page = store.read(sid, limit=1)
+                        if (page.head_seq, page.inbox_seq) == expected_prefix:
+                            store.defer_drive(rotation_lease, retry_after_ms=retry_after_ms)
             finally:
                 store.release(rotation_lease)
 
@@ -2588,6 +2610,18 @@ class SessionDriver:
             return entries
         inbox_seq = store.read(sid, limit=1).inbox_seq
         return store.peek_inbox(sid, through_input_seq=inbox_seq, limit=max(1, inbox_seq))
+
+    @staticmethod
+    def _has_consumable_input(
+        store: SessionStore, sid: str, entries: Sequence[StoredInput], *, state: ExecutionState | None = None
+    ) -> bool:
+        if any(entry.item.kind not in {"steer", "model_selection", "child_result"} for entry in entries):
+            return True
+        if not entries:
+            return False
+        if state is None:
+            state, _, _ = store.read_state(sid)
+        return any(not _input_held_in_state(store, sid, state, entry.item) for entry in entries)
 
     def _pending_child_work(self, store: SessionStore, state) -> bool:
         seen: set[str] = set()
@@ -2662,13 +2696,8 @@ class SessionDriver:
 
     @staticmethod
     def _provider_failure_has_consumable_input(store: SessionStore, sid: str, state) -> bool:
-        entries = SessionDriver._inbox_entries(store, sid)
-        pending_batch = _pending_batch_in_state(state)
-        return any(
-            not (entry.item.kind == "model_selection" and pending_batch)
-            and not (entry.item.kind == "steer" and _steer_held_in_state(state, entry.item, one_turn=False))
-            for entry in entries
-        )
+        with _read_snapshot(store):
+            return SessionDriver._has_consumable_input(store, sid, SessionDriver._inbox_entries(store, sid), state=state)
 
     def _provider_failure_still_fenced(
         self,
@@ -2722,15 +2751,12 @@ class SessionDriver:
             if state is None:
                 return tid, False, None
             captured_runnable, captured_schedule = _drive_flags_in_snapshot(store, sid)
-            held_steer = bool(inbox_entries) and all(
-                _steer_held_in_state(state, entry.item, one_turn=False) for entry in inbox_entries
-            )
-            if pending_provider_input or captured_schedule or (captured_runnable and not held_steer):
+            if pending_provider_input or captured_schedule or (captured_runnable and not inbox_entries):
                 # A captured schedule still owns the next drive. The durable wait
                 # remains until the worker advances it, so a subscriber must not
                 # project a stale WAIT result from the terminal-looking prefix.
                 return tid, False, error
-            if inbox_entries and not held_steer:
+            if self._has_consumable_input(store, sid, inbox_entries, state=state):
                 return tid, False, None
             if requested_turn_id in state.turns:
                 tid = requested_turn_id

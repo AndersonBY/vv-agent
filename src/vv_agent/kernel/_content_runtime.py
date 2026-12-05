@@ -1435,11 +1435,20 @@ class _ContentSessionStoreAdapter:
             return False
 
     def defer_drive(self, lease: Lease, *, retry_after_ms: int) -> None:
+        self._defer_drive(lease, retry_after_ms=retry_after_ms)
+
+    def _defer_drive(self, lease: Lease, *, retry_after_ms: int, expected_prefix: tuple[int, int] | None = None) -> None:
+        def defer() -> None:
+            if expected_prefix is None:
+                self._store.defer_drive(lease, retry_after_ms=retry_after_ms)
+            else:
+                cast(Any, self._store)._defer_drive(lease, retry_after_ms=retry_after_ms, expected_prefix=expected_prefix)
+
         if not _supports_postgres_root_turns(self):
-            return self._store.defer_drive(lease, retry_after_ms=retry_after_ms)
+            return defer()
         try:
             with self._object_lease_write(lease.session_id, "session/lease-defer", str(lease.epoch)):
-                self._store.defer_drive(lease, retry_after_ms=retry_after_ms)
+                defer()
         except (_ObjectPublicationBusy, ContentUnavailable) as exc:
             raise LeaseLost("drive deferral lost its object publication fence") from exc
 

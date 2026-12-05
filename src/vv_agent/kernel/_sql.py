@@ -2767,6 +2767,9 @@ class SQLStore:
 
     def defer_drive(self, lease: Lease, *, retry_after_ms: int) -> None:
         """Fence failure/readiness retry independently of due work and ready inbox."""
+        self._defer_drive(lease, retry_after_ms=retry_after_ms)
+
+    def _defer_drive(self, lease: Lease, *, retry_after_ms: int, expected_prefix: tuple[int, int] | None = None) -> None:
         self._require_configured_ledger("drive deferral")
         _positive(retry_after_ms, "retry_after_ms")
         with self._transaction():
@@ -2774,10 +2777,24 @@ class SQLStore:
             now = self._now()
             self._check_lease(lease.session_id, lease, row, now)
             self._require_worker_accepts_row(row)
+            retry_at = now + retry_after_ms
+            if expected_prefix is not None:
+                if row[:2] != expected_prefix:
+                    return
+                next_due, next_input = self._one(
+                    "SELECT s.next_drive_ms,(SELECT min(i.available_ms) FROM sk_inbox i "
+                    "WHERE i.tenant_id=s.tenant_id AND i.session_id=s.session_id "
+                    "AND i.consumed_seq IS NULL AND i.available_ms>%s) "
+                    "FROM sk_session s WHERE s.tenant_id=%s AND s.session_id=%s",
+                    (now, self.tenant_id, lease.session_id),
+                )
+                retry_at = min(due for due in (next_due, next_input, retry_at) if due is not None)
+                if retry_at <= now:
+                    return
             self._rows(
                 "UPDATE sk_session SET drive_retry_at_ms=CASE WHEN drive_retry_at_ms>%s "
                 "THEN drive_retry_at_ms ELSE %s END WHERE tenant_id=%s AND session_id=%s",
-                (now + retry_after_ms, now + retry_after_ms, self.tenant_id, lease.session_id),
+                (retry_at, retry_at, self.tenant_id, lease.session_id),
             )
 
     def defer_projection(self, session_id: str, consumer: str, *, retry_after_ms: int) -> None:
