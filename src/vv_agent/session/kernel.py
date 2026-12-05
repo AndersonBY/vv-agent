@@ -41,7 +41,7 @@ from vv_agent.kernel._record_codec import RecordError
 from vv_agent.kernel._reducer import Fold as CoreFold
 from vv_agent.kernel._reducer import logical_operation_payloads
 from vv_agent.kernel._requirements import normalize_requirements
-from vv_agent.kernel._sql import MAX_WORKER_FEATURE_LEVEL, UnsupportedFeatureLevel
+from vv_agent.kernel._sql import MAX_WORKER_FEATURE_LEVEL, UnsupportedFeatureLevel, _supports_required_level
 from vv_agent.kernel._state import child_handles
 from vv_agent.kernel._summary_requests import compaction_request
 from vv_agent.kernel._tool_values import ToolExecutionResult
@@ -241,7 +241,7 @@ class _Driver(CoreDriver):
         return callable(handoff) and handoff(self.sid)
 
     def _supports_execution_level(self, level: int) -> bool:
-        return level <= MAX_WORKER_FEATURE_LEVEL or (level == 4 and getattr(self.store, "worker_level", None) == 4)
+        return level <= MAX_WORKER_FEATURE_LEVEL or _supports_required_level(getattr(self.store, "worker_level", 1), level)
 
     def _require_executable_records(self, records: tuple[StoredRecord, ...]) -> None:
         for stored in records:

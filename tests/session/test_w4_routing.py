@@ -53,7 +53,7 @@ def _create_session(
     parent: str | None = None,
 ) -> Any:
     if bootstrap is not None:
-        store._rows("UPDATE sk_settings SET write_level=2 WHERE singleton=1")
+        store._rows("UPDATE sk_settings SET write_level=%s WHERE singleton=1", (max(2, bootstrap.level),))
     bound = store.for_tenant(tenant_id)
     with bound.atomic() as tx:
         tx.create(
@@ -492,6 +492,86 @@ def test_contract_format_floor_cases(store, case, monkeypatch) -> None:
     assert (lease is not None) == case["level2_executor_accepted"]
     assert lease is not None and lease.epoch == epoch + 1
     assert wrapped.release(lease)
+
+
+@pytest.mark.persistent_store
+@pytest.mark.parametrize(
+    "case",
+    json.loads((fixture_root() / "worker_compatibility.json").read_text(encoding="utf-8"))["level_three_cases"],
+    ids=lambda case: case["name"],
+)
+def test_contract_level_three_worker_routing(store, case, monkeypatch) -> None:
+    sid = "w3-route"
+    route = SessionRequirements.from_dict(case["routing_requirements"])
+    bound = _create_session(store, sid, bootstrap=route)
+    assert route.handler_version is not None
+    declaration = {"handler_versions": (route.handler_version,), "capabilities": route.capabilities}
+    bound.configure_worker(level=3, **declaration)
+    lease = bound.acquire(sid, owner="w3-direct-worker", ttl_ms=10_000)
+    assert lease is not None
+
+    w3 = json.loads((fixture_root() / "execution_worker_w3.json").read_text(encoding="utf-8"))
+    environment = w3["environment"] | {
+        "descriptor": content_ref("w3-descriptor"),
+        "operational_policy": content_ref("w3-policy"),
+    }
+    start = record("turn_started", sid=sid, handler_version=route.handler_version)
+    start = make_record(
+        "turn_started",
+        session_id=sid,
+        turn_id=start.turn_id,
+        payload=start.payload | {"requirements": route.to_dict(), "environment": environment},
+        feature_level=case["execution_record_feature_level"],
+    )
+    _append(bound, sid, lease, "w3-start", (start,))
+    _append(bound, sid, lease, "w3-end", (record("turn_ended", sid=sid),))
+    assert bound.release(lease)
+    _push(bound, sid, _level_one_input("next"))
+
+    history = bound.read(sid).records
+    assert history[0].record.feature_level == case["session_bootstrap_feature_level"]
+    assert history[1].record == start
+    expected = case["expected_cache"]
+    assert _cache(bound, sid) == (
+        expected["level"],
+        expected["handler_version"],
+        tuple(expected["required_capabilities"]),
+        expected["active_turn_id"],
+    )
+
+    def body_decode_must_not_run(*_args, **_kwargs):
+        pytest.fail("incompatible worker inspected a W3 body before lease admission")
+
+    def expect_no_lease():
+        assert bound.acquire(sid, owner="incompatible", ttl_ms=10_000) is None
+        assert bound.claim_runnable(owner="incompatible", ttl_ms=10_000, limit=1, work_kinds=("drive",)) == ()
+        assert _lease_row(bound, sid)[:2] == (lease.epoch, None)
+
+    assert not case["body_decoded"] and not case["epoch_granted"] and not case["level2_worker_accepted"]
+    with monkeypatch.context() as patch:
+        patch.setattr(bound, "_prefix", body_decode_must_not_run)
+        bound.configure_worker(level=2, **declaration)
+        expect_no_lease()
+        bound.configure_worker(level=4, **declaration)
+        expect_no_lease()
+        bound.configure_worker(level=3, handler_versions=(route.handler_version,))
+        expect_no_lease()
+
+    bound.configure_reader(level=2)
+    assert not case["level2_reader_accepted"]
+    with pytest.raises(UnsupportedFeatureLevel, match="exceeds reader feature level 2"):
+        bound.read(sid)
+    bound.configure_worker()
+    bound.configure_reader(level=3)
+    assert case["level3_reader_without_execution_supports_accepted"]
+    assert bound.read(sid).records == history
+
+    bound.configure_worker(level=3, **declaration)
+    claims = bound.claim_runnable(owner="w3-runnable-worker", ttl_ms=10_000, limit=1, work_kinds=("drive",))
+    assert bool(claims) == case["level3_worker_accepted"]
+    (claim,) = claims
+    assert claim.lease is not None and claim.lease.epoch == lease.epoch + 1
+    assert bound.release(claim.lease)
 
 
 @pytest.mark.sqlite_file

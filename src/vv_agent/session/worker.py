@@ -14,7 +14,6 @@ from typing import Any, Protocol, cast
 from uuid import uuid4
 
 from vv_agent.kernel._sql import (
-    MAX_WORKER_FEATURE_LEVEL,
     UnsupportedFeatureLevel,
     _supports_worker_level,
     _WorkerObservationProfiles,
@@ -89,7 +88,7 @@ class WorkerSupport:
         if type(self.level) is not int or self.level < 1:
             raise ValueError("worker level must be a positive integer")
         if not _supports_worker_level(self.level):
-            raise UnsupportedFeatureLevel(f"worker feature level {self.level} exceeds supported level {MAX_WORKER_FEATURE_LEVEL}")
+            raise UnsupportedFeatureLevel(f"unsupported worker feature level {self.level}")
 
 
 @dataclass(frozen=True, slots=True)

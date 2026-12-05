@@ -1,51 +1,53 @@
-from importlib.util import find_spec
+from contextlib import closing
 from inspect import signature
 from pathlib import Path
 
 import pytest
 
 from vv_agent import Agent, RunConfig, ScriptedModelProvider
+from vv_agent.kernel._requirements import SessionRequirements
 from vv_agent.kernel._sql import UnsupportedFeatureLevel
 from vv_agent.runtime.background_sessions import BackgroundSessionManager
 from vv_agent.session.kernel import drive
 from vv_agent.session.providers import FunctionProvider
-from vv_agent.session.runtime import Runtime
 from vv_agent.session.sqlite import SQLiteStore
 from vv_agent.session.surfaces import SessionDriver
 from vv_agent.session.worker import WorkerSupport
 
 
-@pytest.mark.parametrize(
-    "module",
-    ["container_environment", "execution_environment", "local_environment", "remote_environment", "secrets"],
-)
-def test_preparation_adapter_is_absent_from_installation(module: str) -> None:
-    assert find_spec(f"vv_agent.runtime.{module}") is None
-
-
-def test_release_does_not_export_preparation_methods() -> None:
-    assert "trusted_environment_binding" not in signature(Runtime).parameters
+def test_ordinary_local_function_provider_keeps_its_protocol() -> None:
     assert "binding" not in signature(BackgroundSessionManager.start).parameters
     assert not hasattr(BackgroundSessionManager, "lookup")
     assert not hasattr(FunctionProvider, "lookup")
 
 
-def test_level_three_reader_cannot_configure_a_level_three_worker(tmp_path: Path) -> None:
+def test_level_three_reader_and_worker_are_separate_declarations(tmp_path: Path) -> None:
     with SQLiteStore.standalone(str(tmp_path / "release-boundary.sqlite3")) as store:
         store.configure_reader(level=3)
-        with pytest.raises(UnsupportedFeatureLevel, match="level 3"):
-            store.configure_worker(level=3)
-        with pytest.raises(UnsupportedFeatureLevel, match="level 3"):
-            WorkerSupport(open_store=store.heartbeat_store, level=3)
-        with pytest.raises(UnsupportedFeatureLevel, match="level 3"):
-            SessionDriver(worker_level=3)
         store.configure_worker(level=2)
         assert store.reader_level == 3
         assert store.worker_level == 2
+        store.configure_worker(level=3, capabilities=("env:remote",))
+        assert store.worker_level == 3
+        assert store.worker_supports.capabilities == ("env:remote",)
+        assert WorkerSupport(open_store=store.heartbeat_store, level=3).level == 3
+
+    with closing(SessionDriver(worker_level=3, capabilities=("env:remote",))) as driver:
+        assert driver.store.worker_level == 3
 
 
-def test_direct_drive_rejects_explicit_unreleased_environment_binding(monkeypatch: pytest.MonkeyPatch) -> None:
-    driver = SessionDriver()
+@pytest.mark.parametrize("worker_level", [1, 2, 4])
+def test_static_bootstrap_does_not_promote_a_worker_to_w3(worker_level: int) -> None:
+    with closing(SessionDriver(worker_level=worker_level)) as driver:
+        requirements = SessionRequirements(3, "1", ("env:remote",))
+        with pytest.raises(UnsupportedFeatureLevel, match="explicitly configured level-3 worker"):
+            driver._configure_static_worker(level=3, requirements=requirements, capabilities=requirements.capabilities)
+        assert driver.store.worker_level == worker_level
+
+
+@pytest.mark.parametrize("worker_level", [1, 2, 4])
+def test_direct_drive_with_w3_binding_requires_w3_worker(monkeypatch: pytest.MonkeyPatch, worker_level: int) -> None:
+    driver = SessionDriver(worker_level=worker_level)
     try:
         driver.create("explicit-binding", ".")
         runtime = driver.runtime(

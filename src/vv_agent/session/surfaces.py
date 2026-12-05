@@ -77,6 +77,7 @@ from vv_agent.kernel._sql import (
     UnsupportedWorkerCapabilities,
     _Prefix,
     _RoutingCache,
+    _supports_required_level,
     _supports_worker_level,
     _TenantSQLStore,
 )
@@ -813,9 +814,7 @@ class SessionDriver:
         if isinstance(worker_level, bool) or not isinstance(worker_level, int) or worker_level < 1:
             raise ValueError("worker_level must be a positive integer")
         if not _supports_worker_level(worker_level):
-            raise UnsupportedFeatureLevel(
-                f"worker feature level {worker_level} exceeds supported level {MAX_WORKER_FEATURE_LEVEL}"
-            )
+            raise UnsupportedFeatureLevel(f"unsupported worker feature level {worker_level}")
         if store is not None:
             _require_inline_counting_content(store, worker_level)
         normalized_handlers = tuple(sorted(set(handler_versions)))
@@ -1034,6 +1033,8 @@ class SessionDriver:
 
         if requirements.level > level:
             raise UnsupportedFeatureLevel(f"session feature level {requirements.level} exceeds worker feature level {level}")
+        if not _supports_required_level(level, requirements.level):
+            raise UnsupportedFeatureLevel("draft compaction counting worker cannot execute W3 work")
         if requirements.level >= 2 and requirements.handler_version not in {None, handler_version}:
             raise Conflict("session requirements handler_version does not match RunHandle")
         missing = set(requirements.capabilities).difference(capabilities)
@@ -1052,8 +1053,12 @@ class SessionDriver:
         """Bind a session's complete static support to this worker before claims."""
 
         if not _supports_worker_level(level):
-            raise UnsupportedFeatureLevel(f"worker feature level {level} exceeds supported level {MAX_WORKER_FEATURE_LEVEL}")
+            raise UnsupportedFeatureLevel(f"unsupported worker feature level {level}")
         current = self._worker.support
+        if level == 3 and current.level != 3:
+            raise UnsupportedFeatureLevel("W3 work requires an explicitly configured level-3 worker")
+        if current.level == 3 and level == 4:
+            raise UnsupportedFeatureLevel("level-3 workers cannot enable retained compaction counting")
         support_level = max(current.level, level)
         active = self.store if store is None else store
         _require_inline_counting_content(active, support_level)
@@ -3386,7 +3391,7 @@ class SessionDriver:
     def _heartbeat_store(self):
         return self.store.heartbeat_store()
 
-    def _draft_resume_snapshot(self, sid: str) -> tuple[_RoutingCache, tuple[ExecutionState, tuple[StoredRecord, ...], int]]:
+    def _resume_route_snapshot(self, sid: str) -> tuple[_RoutingCache, tuple[ExecutionState, tuple[StoredRecord, ...], int]]:
         """Capture execution routing and the projection prefix at the same locked cut."""
         if not self._execution_capable:
             raise Conflict("this SessionDriver cannot resume execution")
@@ -3473,7 +3478,7 @@ class SessionDriver:
         selected_handler = self._handler_version(handler_version)
         if content is not None and existing_registration is not None and not existing_registration.armed:
             raise Conflict("session already has an active RunHandle")
-        draft_resume = content is None and self._worker.support.level == 4
+        routed_resume = content is None and self._worker.support.level in {3, 4}
         has_resume_work = False
         if content is not None:
             if state.active_turn_id is not None or any(
@@ -3482,9 +3487,9 @@ class SessionDriver:
                 raise Conflict("session already has an active RunHandle or pending input")
             identity = input_id or uuid4().hex
             tid = f"{sid}/turn/{identity}"
-        elif draft_resume:
+        elif routed_resume:
             identity = None
-            routing, _ = self._draft_resume_snapshot(sid)
+            routing, (state, source_records, inbox_seq) = self._resume_route_snapshot(sid)
             has_resume_work = routing.active_turn_id is not None or routing.next_input_id is not None
             tid = routing.active_turn_id or (
                 f"{sid}/turn/{routing.next_input_id}" if routing.next_input_id else next(reversed(state.turns), "")
@@ -3545,7 +3550,7 @@ class SessionDriver:
                 if has_resume_work:
 
                     def submission() -> None:
-                        routing, snapshot = self._draft_resume_snapshot(sid)
+                        routing, snapshot = self._resume_route_snapshot(sid)
                         if sid not in self._runtimes:
                             registration = self._static_registration(
                                 sid,

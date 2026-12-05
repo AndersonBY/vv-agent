@@ -125,11 +125,20 @@ class LedgerIntegrityError(Conflict):
     """Stored ledger bytes, chain positions, commit metadata or checkpoints do not agree."""
 
 
+# Static legacy registrations may infer levels 1 and 2. W3 execution is an explicit opt-in.
 MAX_WORKER_FEATURE_LEVEL = 2
 
 
 def _supports_worker_level(level: int) -> bool:
-    return level <= MAX_WORKER_FEATURE_LEVEL or level == 4
+    return 1 <= level <= 4
+
+
+def _supports_required_level(worker_level: int, required_level: int) -> bool:
+    """W3 execution and retained compaction counting are separate worker profiles."""
+
+    if required_level <= MAX_WORKER_FEATURE_LEVEL:
+        return required_level <= worker_level
+    return required_level == worker_level and worker_level in {3, 4}
 
 
 class UnsupportedFeatureLevel(Conflict):
@@ -548,9 +557,7 @@ class SQLStore:
             raise ValueError("cross-tenant worker policy must be configured on the root store")
         worker_level = _level(level, "worker level")
         if not _supports_worker_level(worker_level):
-            raise UnsupportedFeatureLevel(
-                f"worker feature level {worker_level} exceeds supported level {MAX_WORKER_FEATURE_LEVEL}"
-            )
+            raise UnsupportedFeatureLevel(f"unsupported worker feature level {worker_level}")
         supports = WorkerSupports(
             max_level=worker_level,
             handler_versions=handler_versions,
@@ -823,7 +830,7 @@ class SQLStore:
 
     def _worker_accepts_row(self, row: tuple[Any, ...]) -> bool:
         level, handler_version, capabilities = self._worker_requirements_from_row(row)
-        return self.worker_supports.accepts(
+        return _supports_required_level(self.worker_level, level) and self.worker_supports.accepts(
             level=level,
             handler_version=handler_version,
             capabilities=capabilities,
@@ -848,6 +855,8 @@ class SQLStore:
             raise UnsupportedFeatureLevel(
                 f"session feature level {level} exceeds worker feature level {self.worker_supports.max_level}"
             )
+        if not _supports_required_level(self.worker_level, level):
+            raise UnsupportedFeatureLevel("draft compaction counting worker cannot execute W3 work")
         if handler_version is not None and handler_version not in self.worker_supports.handler_versions:
             raise UnsupportedWorkerCapabilities(f"session handler_version {handler_version} is not supported by this worker")
         missing = set(capabilities).difference(self.worker_supports.capabilities)
@@ -915,6 +924,8 @@ class SQLStore:
             )
             sql = f"(({sql}) OR ({session_alias}.level=4 AND {session_alias}.active_turn_id IS NULL AND {ready}))"
             params += ready_params
+        elif supports.max_level == 4:
+            sql = f"({sql}) AND {session_alias}.level<>3"
         return sql, params
 
     def _worker_accepts_ready_inbox(self, session_id: str) -> bool:
@@ -1380,7 +1391,7 @@ class SQLStore:
                 return False
             raise
         requirements = routing.requirements
-        return self.worker_supports.accepts(
+        return _supports_required_level(self.worker_level, requirements.level) and self.worker_supports.accepts(
             level=requirements.level, handler_version=requirements.handler_version, capabilities=requirements.capabilities
         )
 
@@ -4371,8 +4382,10 @@ class SQLSessionTx:
                 )
             else:
                 prefix = s._prefix(session_id, row, require_worker=False)
-            if s._draft_worker_rejects_w3(prefix) or (s.worker_level == 4 and any(_w3_record(record) for record in records)):
+            if s._draft_worker_rejects_w3(prefix):
                 raise UnsupportedFeatureLevel("draft compaction counting worker cannot execute W3 work")
+            if s.worker_level != 3 and any(_w3_record(record) for record in records):
+                raise UnsupportedFeatureLevel("W3 record publication requires worker feature level 3")
             admission_now = None
             if counting_start is not None:
                 if len(turn_starts) != 1:

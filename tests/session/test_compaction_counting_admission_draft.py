@@ -128,8 +128,7 @@ def test_signed_selected_opt_in(store, bootstrap_level, explicit_level):
     with pytest.raises(TransitionError, match="requires the bound and actual tokenizer capability"):
         other_asset = _BINDING | {"asset_identity": "other"}
         _verify_turn_counting_authority(store, _turn("selected", _requirements(4), binding=other_asset))
-    with pytest.raises(UnsupportedFeatureLevel, match="worker feature level 3 exceeds supported level 2"):
-        store.configure_worker(level=3, capabilities=(_CAPABILITY,))
+    store.configure_worker(level=3, capabilities=(_CAPABILITY,))
     with pytest.raises(UnsupportedFeatureLevel):
         _append(store, lease, start)
 
