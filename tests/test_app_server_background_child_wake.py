@@ -1,8 +1,10 @@
 """A cold App Server can drive a durable reply for a background child."""
 
+import os
 from contextlib import ExitStack
 
 import pytest
+from support.app_server_replay import app_server_replay
 from support.interactions import target_of, text_action
 from test_app_server_distributed import node, request, submission
 
@@ -14,9 +16,22 @@ from vv_agent.session.records import InboxItem
 from vv_agent.session.result import project_result
 from vv_agent.types import LLMResponse, ToolCall
 
+COLD_INGRESSES = ["trusted-wake", "controller-replay"]
 
-@pytest.mark.parametrize("ingress", ["trusted-wake", "controller-replay"])
+
+@pytest.mark.parametrize("ingress", COLD_INGRESSES)
 def test_cold_app_server_recovers_background_child(tmp_path, monkeypatch, ingress):
+    if not any(name in os.environ for name in ("VV_AGENT_APP_SERVER_SEED", "VV_AGENT_APP_SERVER_REPLAY")):
+        _recover_background_child(tmp_path, monkeypatch, ingress)
+        return
+    with app_server_replay(
+        "cold_background_child_recovery",
+        probe_files=("tests/test_app_server_background_child_wake.py", "tests/sim/world.py"),
+    ) as replay:
+        _recover_background_child(tmp_path, monkeypatch, ingress, replay=replay)
+
+
+def _recover_background_child(tmp_path, monkeypatch, ingress, *, replay=None):
     count_messages_tokens([{"role": "user", "content": "tokenizer warmup"}], model="m")
     sid, path = "thread", tmp_path / "store"
     child = Agent("child", "Complete the delegated request.")
@@ -86,6 +101,13 @@ def test_cold_app_server_recovers_background_child(tmp_path, monkeypatch, ingres
         assert "result" in resumed, resumed
         assert_observation_only()
 
+        if replay is not None:
+            replay.record("Cold observation left the admitted reply and lease epoch unchanged.")
+            selected_ingress = replay.choose("cold-child/ingress", COLD_INGRESSES)
+            if selected_ingress != ingress:
+                pytest.skip(f"App Server seed selects {selected_ingress}")
+            ingress = selected_ingress
+
         if ingress == "trusted-wake":
             cold.wake(sid)
         else:
@@ -95,8 +117,8 @@ def test_cold_app_server_recovers_background_child(tmp_path, monkeypatch, ingres
                 rejected = request(cold, 4, "turn/action", params)
                 assert rejected["error"]["message"] == "permission_denied"
                 assert_observation_only()
-            replay = request(cold, 5, "turn/action", params)
-            assert replay["result"]["accepted"], replay
+            response = request(cold, 5, "turn/action", params)
+            assert response["result"]["accepted"], response
 
         drain_coordinator()
         assert store.lease_status(child_id)[1] > previous_epoch, f"{ingress}: cold child was not claimed"
@@ -116,3 +138,5 @@ def test_cold_app_server_recovers_background_child(tmp_path, monkeypatch, ingres
         assert parent_state.active_turn_id is None and list(parent_state.turns) == [parent_turn]
         assert [row for row in parent_records if row.record.kind == "turn_ended"] == [parent_terminal]
         assert not cold.kernel.handles
+        if replay is not None:
+            replay.record("The new child owner applied the reply once and the parent terminal stayed unchanged.")

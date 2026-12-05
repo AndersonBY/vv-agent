@@ -34,7 +34,7 @@ class AppServerReplay:
 
 
 @contextmanager
-def app_server_replay(scenario: str) -> Iterator[AppServerReplay]:
+def app_server_replay(scenario: str, *, probe_files: tuple[str, ...] = ()) -> Iterator[AppServerReplay]:
     replay_file = os.environ.get("VV_AGENT_APP_SERVER_REPLAY")
     report_file = os.environ.get("VV_AGENT_APP_SERVER_REPLAY_REPORT")
     prior = json.loads(Path(replay_file).read_bytes()) if replay_file else None
@@ -43,7 +43,7 @@ def app_server_replay(scenario: str) -> Iterator[AppServerReplay]:
     identity = {}
     if report_file or prior:
         digest = sha256()
-        for name in PROBES:
+        for name in (*PROBES, *probe_files):
             digest.update(name.encode() + b"\0" + sha256((ROOT / name).read_bytes()).digest())
         identity = {
             "scenario": scenario,
