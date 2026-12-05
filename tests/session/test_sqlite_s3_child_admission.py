@@ -4,6 +4,7 @@ import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import closing
+from itertools import groupby
 from threading import Event, local
 from time import monotonic_ns
 
@@ -112,17 +113,23 @@ def test_registered_rustfs_public_child_uses_the_signed_parent_admission(enrolle
 
 def test_registered_rustfs_app_server_foreground_child_wait_keeps_notification_pair(enrolled_bucket, monkeypatch):
     open_store, _, _, _ = enrolled_bucket
-    child = Agent("worker", "Ask the user.", model="m")
-    parent = Agent("parent", "Delegate to the worker.", model="m", tools=[child.as_tool()])
+    child_model, parent_model = "fixture-child", "fixture-parent"
+    child = Agent("worker", "Ask the user.", model=child_model)
+    parent = Agent("parent", "Delegate to the worker.", model=parent_model, tools=[child.as_tool()])
     question = "Foreground child question"
-    model = ScriptedModelProvider.from_steps(
-        "scripted",
-        "m",
-        [
-            LLMResponse("", [ToolCall("delegate", "worker", {"task_description": "Ask once"})]),
-            LLMResponse("", [ToolCall("ask", "ask_user", {"question": question})]),
-        ],
-    )
+    model_calls = []
+
+    def respond(request):
+        # The retry of an unrecorded model response keeps its original phase.
+        metadata = request.metadata
+        phase = (request.model, metadata["vv_session"]["cycle_index"])
+        model_calls.append((phase, metadata["operation_id"], metadata["attempt"]))
+        if phase == (parent_model, 1):
+            return LLMResponse("", [ToolCall("delegate", "worker", {"task_description": "Ask once"})])
+        assert phase == (child_model, 1)
+        return LLMResponse("", [ToolCall("ask", "ask_user", {"question": question})])
+
+    model = ScriptedModelProvider.from_callback("scripted", parent_model, respond)
     first_status, release_status, published = Event(), Event(), Event()
     observation = local()
     notifications = []
@@ -197,7 +204,7 @@ def test_registered_rustfs_app_server_foreground_child_wait_keeps_notification_p
                 {"threadId": "parent", "inputId": "ask", "expectedTurnId": None, "input": [{"type": "text", "text": "Ask"}]},
             )
             try:
-                assert first_status.wait(60)
+                assert first_status.wait(60), {"model_calls": model_calls, "wait_content_reads": len(gets)}
                 resumed = observer_rpc("resume", "thread/resume", {"threadId": "parent"})
                 assert server.state_manager.is_subscribed("parent", observer.connection_id)
                 status = notifications[0][2]
@@ -214,6 +221,20 @@ def test_registered_rustfs_app_server_foreground_child_wait_keeps_notification_p
             ]
             completion = notifications[-1][2]
             assert completion["turnId"] == receipt["turnId"] and completion["status"] == "interrupted"
+            phases = [(phase, list(calls)) for phase, calls in groupby(model_calls, key=lambda call: call[0])]
+            assert [phase for phase, _ in phases] == [(parent_model, 1), (child_model, 1)]
+            for ((model_name, _), calls), sid in zip(phases, ("parent", form["sessionId"]), strict=True):
+                (operation_id,) = {operation_id for _, operation_id, _ in calls}
+                attempts = [attempt for _, _, attempt in calls]
+                assert attempts in ([1], [2], [1, 2]), (model_name, attempts)
+                if attempts[-1] == 2:
+                    _, records, _ = store.read_state(sid)
+                    (unknown,) = (
+                        row.record
+                        for row in records
+                        if row.record.kind == "op_unknown" and row.record.operation_id == operation_id and row.record.attempt == 1
+                    )
+                    assert unknown._payload["retry"] == "retry" and unknown._payload["duplicate_cost_risk"] is True
 
 
 @pytest.mark.parametrize(
