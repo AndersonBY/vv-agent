@@ -14,7 +14,7 @@ from vv_agent.kernel._canonical_json import canonical_json_bytes
 from vv_agent.kernel._content import ContentRef
 from vv_agent.kernel._content_publication import make_record_before_publication
 from vv_agent.kernel._driver import CoreDriver
-from vv_agent.kernel._driver_planning import PlanningRequest
+from vv_agent.kernel._driver_planning import W3_COMMAND_TOOL, PlanningRequest
 from vv_agent.kernel._driver_planning import plan as plan_steps
 from vv_agent.kernel._provider_outcomes import (
     Accepted,
@@ -110,12 +110,22 @@ def parked_steps(
     try:
         timeout = (yield OutcomeRead.APPROVAL_TIMEOUT) if handle["kind"] == "approval" else None
         now = (yield OutcomeRead.POLL_LEASE).db_now_ms if handle["kind"] == "provider" or timeout is not None else 0
+        poll_at_ms = None
+        if handle["kind"] == "provider":
+            interval = yield OutcomeRead.POLL_INTERVAL
+            if after and plan.feature_level == 3 and plan._payload["provider_binding"] == W3_COMMAND_TOOL:
+                arguments = self.hydrate_plan(plan)._payload["request"]["arguments"]
+                window = arguments.get("yield_time_ms", 1000)
+                if type(window) is int and 0 <= window <= 10_000:
+                    # Schedule the first read only. The Host owns the original execution window.
+                    interval = min(interval, window)
+            poll_at_ms = now + interval
         return self.record(
             "op_parked",
             {
                 "phase": "after_dispatch" if after else "before_dispatch",
                 "handle": handle,
-                "poll_at_ms": now + (yield OutcomeRead.POLL_INTERVAL) if handle["kind"] == "provider" else None,
+                "poll_at_ms": poll_at_ms,
                 "deadline_ms": now + max(0, int(timeout * 1000)) if timeout is not None else None,
             },
             plan,

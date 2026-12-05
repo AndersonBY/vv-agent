@@ -322,6 +322,7 @@ def test_sandbox_host_publishes_prepared_window_handle_after_park(database: Data
         _await_terminal(driver, handle, host)
         result = handle.result(timeout=30)
         records = logical_records(driver.store)
+        stored = driver.store.read(SESSION_ID).records
 
     assert result.final_output == "done"
     assert host.actions == ["start", "initial"]
@@ -333,6 +334,8 @@ def test_sandbox_host_publishes_prepared_window_handle_after_park(database: Data
     assert [record.kind for record in operation] == ["op_planned", "op_prepared", "op_started", "op_parked", "op_completed"]
     assert operation[0].payload["request"]["arguments"]["yield_time_ms"] == 250
     assert operation[1].payload["request"]["arguments"]["yield_time_ms"] == 0
+    parked = next(record for record in stored if record.record.kind == "op_parked")
+    assert parked.record.payload["poll_at_ms"] <= parked.created_ms
     result = operation[-1].payload["result"]
     body = json.loads(result["content"])
     assert (body["status"], body["session_id"], body["output"]) == ("running", binding.execution_id, "host-probe")
