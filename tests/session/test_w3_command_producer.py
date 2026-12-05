@@ -12,6 +12,7 @@ import pytest
 from vv_agent import Agent, RunConfig, ScriptedModelProvider
 from vv_agent.kernel._boundary_hydration import SessionHydration, hydrate_session_records
 from vv_agent.kernel._canonical_json import canonical_json_sha256
+from vv_agent.kernel._driver_planning import InvalidW3CommandProvider
 from vv_agent.session.content_runtime import SessionContentWriter, bind_content_key_provider
 from vv_agent.session.content_store import LocalKeyProvider
 from vv_agent.session.environments import (
@@ -145,7 +146,7 @@ def open_w3_reader(database: Database, key_state: Path) -> Iterator[SessionStore
 def open_w3_driver(
     database: Database,
     key_state: Path,
-    provider: CommandProvider,
+    provider: CommandProvider | None,
     *,
     resume: bool = False,
     on_hook: Callable[[Runtime, str, Record | None], None] | None = None,
@@ -158,7 +159,7 @@ def open_w3_driver(
         model_provider=ScriptedModelProvider.new("scripted", "scripted", steps),
         workspace="/workspace",
         session_memory_enabled=False,
-        tool_providers={"bash": provider},
+        tool_providers={} if provider is None else {"bash": provider},
         tool_registry_factory=ToolRegistry,
     )
 
@@ -291,3 +292,17 @@ def test_public_worker_rejects_changed_host_binding_before_submit(database: Data
     assert prepared.payload["request"]["_vv_command_binding"]["environment"]["generation"] == 7
     (rejected,) = [record for record in records if record.operation_id == prepared.operation_id and record.kind == "op_completed"]
     assert rejected.payload["evidence"] == ["host:environment-binding-mismatch"]
+
+
+@pytest.mark.persistent_store
+def test_public_network_none_worker_refuses_local_command_fallback(database: Database, tmp_path: Path) -> None:
+    install_w3_store(database)
+    with open_w3_driver(database, tmp_path / "keys.sqlite", None) as (driver, agent, config):
+        handle = driver.start(SESSION_ID, agent, config, "run", input_id="initial")
+        with pytest.raises(InvalidW3CommandProvider, match="requires a registered trusted command provider"):
+            handle.result(timeout=30)
+        records = logical_records(driver.store)
+
+    (turn,) = [record for record in records if record.kind == "turn_started"]
+    assert turn.payload["environment"]["network"] == "none"
+    assert not any(record.kind == "op_planned" and record.payload["op_kind"] == "tool" for record in records)
