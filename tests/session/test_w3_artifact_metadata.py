@@ -214,7 +214,9 @@ def _check_host_mediation(database: Database, tmp_path: Path, mode: str, artifac
 
 
 @pytest.mark.skipif(os.environ.get("VV_AGENT_W3_DOCKER_PROBE") != "1", reason="requires an isolated local Docker probe")
-def test_w3_artifact_metadata_credential_stays_outside_the_command_container(tmp_path: Path, artifact_service) -> None:
+def test_w3_artifact_metadata_credential_stays_outside_the_command_container(
+    tmp_path: Path, artifact_service, record_property
+) -> None:
     _, bearer, _ = artifact_service
     host_only = tmp_path / "host-only-credential"
     host_only.write_text(bearer, encoding="ascii")
@@ -242,21 +244,26 @@ def test_w3_artifact_metadata_credential_stays_outside_the_command_container(tmp
             assert all(hashlib.sha256(content[i:i + size]).hexdigest() != expected for i in range(len(content) - size + 1))
         print('isolated credential read probe passed')
         """)
-    output = subprocess.run(
+    runtime = os.environ.get("VV_AGENT_W3_DOCKER_RUNTIME", "runc")
+    assert runtime in {"runc", "runsc"}
+    memory_mib, pids = (256, 256) if runtime == "runsc" else (64, 16)
+    created = subprocess.run(
         [
             "docker",
-            "run",
-            "--rm",
+            "create",
             "--pull=never",
             "--interactive",
+            f"--runtime={runtime}",
             "--network=none",
             "--read-only",
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges",
             "--user=65534:65534",
-            "--pids-limit=16",
-            "--memory=64m",
+            f"--pids-limit={pids}",
+            f"--memory={memory_mib}m",
+            f"--memory-swap={memory_mib}m",
             "--cpus=0.25",
+            "--log-driver=none",
             "--mount",
             f"type=bind,src={workspace},dst=/workspace,readonly",
             "python:3.14-slim",
@@ -265,11 +272,44 @@ def test_w3_artifact_metadata_credential_stays_outside_the_command_container(tmp
             hashlib.sha256(bearer.encode()).hexdigest(),
             str(len(bearer)),
         ],
-        input=script,
         capture_output=True,
         text=True,
         check=True,
         timeout=30,
     )
-    assert output.stdout.strip() == "isolated credential read probe passed"
+    container = created.stdout.strip()
+    try:
+        inspected = subprocess.run(["docker", "inspect", container], capture_output=True, text=True, check=True, timeout=10)
+        (state,) = json.loads(inspected.stdout)
+        expected = {
+            "Runtime": runtime,
+            "NetworkMode": "none",
+            "ReadonlyRootfs": True,
+            "Privileged": False,
+            "CapDrop": ["ALL"],
+            "SecurityOpt": ["no-new-privileges"],
+            "PidsLimit": pids,
+            "Memory": memory_mib << 20,
+            "MemorySwap": memory_mib << 20,
+            "NanoCpus": 250_000_000,
+            "LogConfig": {"Type": "none", "Config": {}},
+        }
+        policy = {key: state["HostConfig"][key] for key in expected}
+        assert policy == expected
+        assert state["Config"]["User"] == "65534:65534"
+        assert [(mount["Type"], mount["Source"], mount["Destination"], mount["RW"]) for mount in state["Mounts"]] == [
+            ("bind", str(workspace), "/workspace", False)
+        ]
+        record_property("docker_probe_policy", json.dumps(policy | {"Image": state["Image"]}, sort_keys=True))
+        output = subprocess.run(
+            ["docker", "start", "--attach", "--interactive", container],
+            input=script,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        )
+        assert output.stdout.strip() == "isolated credential read probe passed"
+    finally:
+        subprocess.run(["docker", "rm", "--force", "--volumes", container], capture_output=True, check=True, timeout=10)
     _check_host_mediation(tmp_path / "s1.sqlite", tmp_path, "allowed", artifact_service)
