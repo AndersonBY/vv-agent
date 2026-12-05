@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from threading import BoundedSemaphore
 from typing import TYPE_CHECKING
@@ -12,7 +13,9 @@ from urllib.parse import urlsplit
 from vv_agent.kernel._content import Principal
 from vv_agent.kernel._driver_planning import _frozen_environment
 from vv_agent.tools.base import ToolContext
+from vv_agent.tools.function import FunctionTool
 from vv_agent.tools.handlers.common import builtin_error
+from vv_agent.tools.metadata import ToolIdempotency, ToolMetadata, ToolSideEffect
 from vv_agent.types import ToolExecutionResult
 
 from ._driver_scope import _invoke
@@ -39,8 +42,11 @@ def _identity(principal: Principal) -> tuple[str, str, str]:
 @dataclass(frozen=True, slots=True)
 class _ArtifactScope:
     principal: Principal
+    session_principal: Principal
     session_id: str
     operation_id: str
+    attempt: int
+    input_id: str
     environment_id: str
     generation: int
     service: str = _SERVICE
@@ -53,8 +59,21 @@ def _error(plan: Record, message: str, code: str) -> Definitive:
     return Definitive(result.to_dict(), (f"host:{code}",))
 
 
+def artifact_metadata_tool() -> FunctionTool:
+    def denied(_context, _arguments):
+        return builtin_error(_DENIED, "artifact_metadata_denied")
+
+    return FunctionTool(
+        name=_TOOL,
+        description="Read the size and existence of the one artifact approved for this Task.",
+        params_json_schema={"type": "object", "properties": {}, "additionalProperties": False},
+        on_invoke=denied,
+        tool_metadata=ToolMetadata(side_effect=ToolSideEffect.NETWORK, idempotency=ToolIdempotency.SUPPORTED),
+    )
+
+
 class ArtifactMetadataProvider:
-    """Opt-in Provider with a fixed read-only HTTP destination and host credential."""
+    """Opt-in Provider for one fixed host-authorized artifact metadata operation."""
 
     def __init__(
         self,
@@ -63,13 +82,30 @@ class ArtifactMetadataProvider:
         session_id: str,
         environment_id: str,
         generation: int,
-        artifact_url: str,
-        bearer: str,
+        artifact_url: str | None = None,
+        bearer: str | None = None,
+        head: Callable[[_ArtifactScope, float], dict] | None = None,
     ) -> None:
         if len(principal) != 3 or any(not isinstance(part, str) or not part for part in principal):
             raise ValueError("artifact mediation requires a tenant and principal identity")
         if not session_id or not environment_id or type(generation) is not int or generation < 0:
             raise ValueError("artifact mediation requires a fixed session and environment generation")
+        self._principal = tuple(principal)
+        self._session_id = session_id
+        self._environment_id = environment_id
+        self._generation = generation
+        self._slot = BoundedSemaphore()
+        if head is not None:
+            if not callable(head) or artifact_url is not None or bearer is not None:
+                raise ValueError("artifact mediation requires exactly one fixed host operation")
+            self._head = head
+        elif artifact_url is not None and bearer is not None:
+            self._head = self._fixed_http_head(artifact_url, bearer)
+        else:
+            raise ValueError("artifact mediation requires a fixed host operation")
+
+    @staticmethod
+    def _fixed_http_head(artifact_url: str, bearer: str) -> Callable[[_ArtifactScope, float], dict]:
         try:
             parsed = urlsplit(artifact_url)
             port = parsed.port
@@ -90,16 +126,25 @@ class ArtifactMetadataProvider:
             raise ValueError("artifact mediation requires a fixed HTTPS artifact URL or a loopback test service")
         if not bearer or len(bearer) > 4096 or any(not 32 < ord(char) < 127 for char in bearer):
             raise ValueError("invalid host artifact service credential")
-        self._principal = tuple(principal)
-        self._session_id = session_id
-        self._environment_id = environment_id
-        self._generation = generation
-        self._connection = http.client.HTTPSConnection if secure else http.client.HTTPConnection
-        self._host = parsed.hostname
-        self._port = port
-        self._path = parsed.path
-        self._bearer = bearer
-        self._slot = BoundedSemaphore()
+        connect = http.client.HTTPSConnection if secure else http.client.HTTPConnection
+
+        def head(_scope: _ArtifactScope, timeout: float) -> dict:
+            connection = connect(parsed.hostname, port, timeout=timeout)
+            try:
+                connection.request("HEAD", parsed.path, headers={"Authorization": f"Bearer {bearer}"})
+                with connection.getresponse() as response:
+                    if response.status == 404:
+                        return {"exists": False}
+                    if response.status != 200:
+                        raise ValueError("artifact service rejected metadata access")
+                    (length,) = response.headers.get_all("Content-Length", [])
+                    if not length.isascii() or not length.isdecimal() or len(length) > 16:
+                        raise ValueError("invalid artifact size")
+                    return {"exists": True, "size_bytes": int(length)}
+            finally:
+                connection.close()
+
+        return head
 
     def __deepcopy__(self, memo: dict[int, object]) -> ArtifactMetadataProvider:
         del memo
@@ -125,9 +170,11 @@ class ArtifactMetadataProvider:
         request = plan._payload["request"]
         if (
             _identity(scope.principal) != self._principal
+            or _identity(scope.session_principal) != self._principal
             or scope.session_id != self._session_id
             or scope.session_id != plan.session_id
             or scope.operation_id != plan.operation_id
+            or scope.attempt != plan.attempt
             or scope.environment_id != self._environment_id
             or scope.generation != self._generation
             or (scope.service, scope.action) != (_SERVICE, _ACTION)
@@ -139,21 +186,17 @@ class ArtifactMetadataProvider:
         if not timeout > 0 or not self._slot.acquire(blocking=False):
             return _error(plan, "The host artifact service is unavailable.", "artifact_metadata_unavailable")
         try:
-            connection = self._connection(self._host, self._port, timeout=min(timeout, _HEAD_SECONDS))
-            try:
-                connection.request("HEAD", self._path, headers={"Authorization": f"Bearer {self._bearer}"})
-                with connection.getresponse() as response:
-                    if response.status == 404:
-                        metadata = {"exists": False}
-                    elif response.status == 200:
-                        (length,) = response.headers.get_all("Content-Length", [])
-                        if not length.isascii() or not length.isdecimal() or len(length) > 16 or int(length) >= 1 << 53:
-                            raise ValueError("invalid artifact size")
-                        metadata = {"exists": True, "size_bytes": int(length)}
-                    else:
-                        raise ValueError("artifact service rejected metadata access")
-            finally:
-                connection.close()
+            metadata = self._head(scope, min(timeout, _HEAD_SECONDS))
+            if type(metadata) is not dict:
+                raise ValueError("invalid artifact metadata")
+            size = metadata.get("size_bytes")
+            if metadata.get("exists") is True:
+                if set(metadata) != {"exists", "size_bytes"} or type(size) is not int or not 0 <= size < 1 << 53:
+                    raise ValueError("invalid artifact size")
+            elif metadata.get("exists") is not False or set(metadata) != {"exists"}:
+                raise ValueError("invalid artifact metadata")
+        except PermissionError:
+            return _error(plan, _DENIED, "artifact_metadata_denied")
         except (http.client.HTTPException, OSError, TypeError, ValueError):
             return _error(plan, "The host artifact service is unavailable.", "artifact_metadata_unavailable")
         finally:
@@ -183,6 +226,7 @@ def invoke_artifact_metadata(
         or attempt.dispatch is None
         or attempt.dispatch.record_id != started.record_id
         or plan.operation_id is None
+        or plan.attempt is None
     ):
         return _error(plan, _DENIED, "artifact_metadata_denied")
     input_ids = turn.start._payload["input_ids"]
@@ -199,6 +243,8 @@ def invoke_artifact_metadata(
     runtime = driver.runtime
     session_id = driver.sid
     operation_id = plan.operation_id
+    attempt_number = plan.attempt
+    input_id = input_ids[0]
     token = driver.scope.token
     deadline = runtime.clock.monotonic() + min(runtime.tool_timeout, _HEAD_SECONDS)
 
@@ -206,13 +252,15 @@ def invoke_artifact_metadata(
         if token.cancelled or runtime.clock.monotonic() >= deadline:
             return _error(plan, _DENIED, "artifact_metadata_denied")
         try:
-            attached = runtime.attach_turn_environment(frozen, principal=principal, session_id=session_id)
+            attached = runtime.attach_turn_environment(frozen, principal=session_principal, session_id=session_id)
         except InvalidTrustedEnvironmentBinding:
             return _error(plan, _DENIED, "artifact_metadata_denied")
         if token.cancelled or runtime.clock.monotonic() >= deadline:
             return _error(plan, _DENIED, "artifact_metadata_denied")
         scope = _ArtifactScope(
-            attached.principal, session_id, operation_id, attached.capabilities.environment_id, attached.capabilities.generation
+            principal=principal, session_principal=attached.principal, session_id=session_id,
+            operation_id=operation_id, attempt=attempt_number, input_id=input_id,
+            environment_id=attached.capabilities.environment_id, generation=attached.capabilities.generation,
         )
         return provider._submit_authorized(plan, scope, timeout=deadline - runtime.clock.monotonic())
 

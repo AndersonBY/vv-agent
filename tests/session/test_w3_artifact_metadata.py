@@ -97,8 +97,10 @@ class _ProbedMetadataProvider(ArtifactMetadataProvider):
             replace(scope, principal=replace(scope.principal, tenant_id="other-tenant")),
             replace(scope, principal=replace(scope.principal, subject_id="other-actor")),
             replace(scope, principal=replace(scope.principal, subject_kind="user")),
+            replace(scope, session_principal=replace(scope.session_principal, subject_id="other-session-owner")),
             replace(scope, session_id="other-session"),
             replace(scope, operation_id="other-operation"),
+            replace(scope, attempt=scope.attempt + 1),
             replace(scope, environment_id="other-environment"),
             replace(scope, generation=scope.generation + 1),
             replace(scope, service="other-service"),
@@ -222,7 +224,8 @@ def _check_host_mediation(
         assert provider.scope is not None
         assert provider.scope.principal.to_dict() == retained_actor.item.actor
         assert provider.scope.principal.to_dict() != rows[0].record.payload["principal"]
-        assert environment.scopes == [(provider.scope.principal, SESSION_ID)]
+        assert provider.scope.session_principal.to_dict() == rows[0].record.payload["principal"]
+        assert environment.scopes == [(provider.scope.session_principal, SESSION_ID)]
         assert visits == [("/redirect" if mode == "redirect" else "/artifact", mode != "wrong-credential")]
         if mode == "allowed":
             assert json.loads(result.content) == {"exists": True, "size_bytes": 8}
