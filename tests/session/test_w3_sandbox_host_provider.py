@@ -64,12 +64,14 @@ class _Host:
         else:
             assert command_spec is None
             assert json.loads(self.receipt.read_text()) == binding
-        status = "exited" if self.finish_after_queries and len(self.actions) >= 3 else self.status
+        status = "exited" if self.finish_after_queries and len(self.actions) >= 2 else self.status
+        if action == "start" and status == "running":
+            status = "accepted"
         reply: dict[str, Any] = {
             "contract_version": 1,
             "binding": binding,
             "status": status,
-            "evidence": [f"test-host:{status}"],
+            "evidence": ["host_original_admitted" if status == "accepted" else f"test-host:{status}"],
         }
         if status == "exited":
             reply["result"] = {"exit_code": 0, "output": "host-probe", "truncated": False}
@@ -155,7 +157,7 @@ def test_sandbox_host_worker_recovers_accepted_execution(database: Database, tmp
 
     assert result.final_output == "done"
     assert result.raw_result.cycles[0].tool_results[0].content == "host-probe"
-    assert host.actions == ["lookup", "lookup", "lookup"]
+    assert host.actions == ["lookup", "lookup"]
     assert not environment.scopes
     execution_id = json.loads(receipt.read_text())["execution_id"]
     (parked,) = [record for record in records if record.kind == "op_parked"]
@@ -171,20 +173,24 @@ def test_sandbox_host_binds_receipts_and_requires_terminal_stop(database: Databa
     install_w3_store(database)
     key_state, receipt = tmp_path / "keys.sqlite", tmp_path / "host-acceptance"
     host = _Host(receipt)
-    host.status = "exited"
+    host.finish_after_queries = True
     with open_w3_driver(database, key_state, None, provider_factory=_factory(database, key_state, host), command=_COMMAND) as (
         driver,
         agent,
         config,
     ):
-        driver.start(SESSION_ID, agent, config, "run", input_id="initial").result(timeout=30)
+        result = driver.start(SESSION_ID, agent, config, "run", input_id="initial").result(timeout=30)
+        records = logical_records(driver.store)
+    assert result.raw_result.cycles[0].tool_results[0].content == "host-probe"
+    assert host.actions == ["start", "lookup"]
+    assert any(record.kind == "op_parked" for record in records)
 
     with open_w3_reader(database, key_state) as store:
         provider = _provider(database, key_state, host, store)
     wire_binding = json.loads(receipt.read_text())
     wire_binding.pop("operational_policy")
     binding = LookupBinding.from_dict(wire_binding)
-    host.status = "running"
+    host.finish_after_queries = False
     observation = provider.lookup(binding.execution_id, binding)
     assert observation.status is LookupStatus.RUNNING
     assert isinstance(observation.outcome, Accepted)
@@ -204,6 +210,7 @@ def test_sandbox_host_binds_receipts_and_requires_terminal_stop(database: Databa
         lambda reply: reply.update(contract_version=True),
         lambda reply: reply.update(native_command_id="untrusted"),
         lambda reply: reply.update(evidence=[""]),
+        lambda reply: reply.update(status="accepted", evidence=["host_original_admitted"]),
         lambda reply: reply["binding"].update(generation=float(binding.generation)),
         lambda reply: reply["binding"]["operational_policy"].update(network_policy_digest="a" * 64),
     ):

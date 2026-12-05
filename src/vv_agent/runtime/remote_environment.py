@@ -207,7 +207,8 @@ class SandboxHostCommandProvider:
         reply = cast(dict[str, Any], raw_reply)
         if type(reply.get("contract_version")) is not int or reply["contract_version"] != 1:
             raise ValueError("Invalid W3 Host receipt version.")
-        status = LookupStatus(reply["status"])
+        admitted = action == "start" and reply["status"] == "accepted"
+        status = LookupStatus.RUNNING if admitted else LookupStatus(reply["status"])
         fields = {"contract_version", "binding", "status", "evidence"}
         if status is LookupStatus.EXITED:
             fields.add("result")
@@ -222,12 +223,14 @@ class SandboxHostCommandProvider:
             raise ValueError("Invalid W3 Host receipt evidence.")
         evidence = tuple(values)
         canonical_json_bytes(evidence)
+        if admitted and "host_original_admitted" not in evidence:
+            raise ValueError("The W3 Host did not prove the admitted start.")
         if status is LookupStatus.NOT_STARTED:
             return status, None, evidence
         if status is LookupStatus.UNKNOWN:
             return status, Unknown("Sandbox Host could not prove execution state"), evidence
 
-        # The Host's running and exited states both prove acceptance of this execution.
+        # The admitted, running and exited receipts all prove acceptance of this execution.
         if command.acceptance not in evidence:
             evidence += (command.acceptance,)
         if status is LookupStatus.RUNNING:
