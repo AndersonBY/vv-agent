@@ -6,9 +6,11 @@ import base64
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from vv_agent import Agent, RunConfig, ScriptedModelProvider
 from vv_agent.kernel._boundary_hydration import SessionHydration, hydrate_session_records
@@ -28,9 +30,12 @@ from vv_agent.session.environments import (
     execution_id_for,
     stable_operation_key,
 )
+from vv_agent.session.ledger import Ed25519LedgerSigner
+from vv_agent.session.postgres import PostgresStore
 from vv_agent.session.providers import Definitive, Outcome, Provider, Unknown
 from vv_agent.session.records import InboxItem, Record, SessionSpec
 from vv_agent.session.runtime import EnvironmentProvider, Runtime, TrustedEnvironmentBinding, static_session_requirements
+from vv_agent.session.sqlite import SQLiteStore
 from vv_agent.session.store import SessionStore
 from vv_agent.session.surfaces import SessionDriver
 from vv_agent.session.timing import SystemClock
@@ -161,15 +166,25 @@ class _CommandEnvironment:
         return _Attachment(self.binding.capabilities, descriptor, self.binding.operational_policy, principal, self.files)
 
 
-def install_w3_store(database: Database) -> None:
-    with open_store(database) as store:
+@contextmanager
+def signed_w3_store(database: Database, *, signed: bool = False) -> Iterator[SQLiteStore | PostgresStore]:
+    with open_store(database, allow_unsigned=not signed) as store:
+        if signed:
+            # Each spawned worker and cold reader opens with the same test-only key.
+            key = Ed25519PrivateKey.from_private_bytes(sha256(b"vv-agent W3 recovery test signer").digest())
+            store.configure_input_admission(Ed25519LedgerSigner("w3-recovery-test", key))
+        yield store
+
+
+def install_w3_store(database: Database, *, signed: bool = False) -> None:
+    with signed_w3_store(database, signed=signed) as store:
         store.install_schema()
         store._rows("UPDATE sk_settings SET write_level=3 WHERE singleton=1")
 
 
 @contextmanager
-def open_w3_reader(database: Database, key_state: Path) -> Iterator[SessionStore]:
-    with open_store(database) as store, closing(LocalKeyProvider(MASTER_KEY, state_path=key_state)) as keys:
+def open_w3_reader(database: Database, key_state: Path, *, signed: bool = False) -> Iterator[SessionStore]:
+    with signed_w3_store(database, signed=signed) as store, closing(LocalKeyProvider(MASTER_KEY, state_path=key_state)) as keys:
         store.configure_reader(level=3)
         bind_content_key_provider(store, keys)
         yield store
@@ -181,6 +196,7 @@ def open_w3_driver(
     key_state: Path,
     provider: Provider | None,
     *,
+    signed: bool = False,
     resume: bool = False,
     on_hook: Callable[[Runtime, str, Record | None], None] | None = None,
     environment: EnvironmentProvider | None = None,
@@ -215,7 +231,7 @@ def open_w3_driver(
             runtime.hook = lambda point, record: on_hook(runtime, point, record)
         return runtime
 
-    with open_store(database) as store, closing(LocalKeyProvider(MASTER_KEY, state_path=key_state)) as keys:
+    with signed_w3_store(database, signed=signed) as store, closing(LocalKeyProvider(MASTER_KEY, state_path=key_state)) as keys:
         driver = SessionDriver(
             store=store,
             content_key_provider=keys,

@@ -23,7 +23,7 @@ from vv_agent.session.reducer import TransitionError, _fold_factory_for
 from vv_agent.session.runtime import Runtime
 from vv_agent.types import ToolExecutionResult
 
-from .conftest import Database, open_store
+from .conftest import Database
 from .test_w3_command_producer import (
     SESSION_ID,
     TENANT_ID,
@@ -32,6 +32,7 @@ from .test_w3_command_producer import (
     logical_records,
     open_w3_driver,
     open_w3_reader,
+    signed_w3_store,
 )
 
 
@@ -131,7 +132,7 @@ class _RegistryLookupProvider(CommandProvider):
 
 
 def _worker_at_receipt(
-    database: Database, key_state: Path, registry: Path, status: LookupStatus, resume: bool, pipe: Connection
+    database: Database, key_state: Path, registry: Path, status: LookupStatus, resume: bool, signed: bool, pipe: Connection
 ) -> None:
     provider = _RegistryLookupProvider(registry, status, lose_receipt=True)
 
@@ -144,7 +145,11 @@ def _worker_at_receipt(
 
     with pipe:
         try:
-            with open_w3_driver(database, key_state, provider, resume=resume, on_hook=crash_cut) as (driver, agent, config):
+            with open_w3_driver(database, key_state, provider, resume=resume, signed=signed, on_hook=crash_cut) as (
+                driver,
+                agent,
+                config,
+            ):
                 driver.start(SESSION_ID, agent, config, None if resume else "run", input_id="initial").result(timeout=75)
             pipe.send(("terminal_before_cut", None))
         except Exception as error:
@@ -152,11 +157,11 @@ def _worker_at_receipt(
 
 
 def _kill_while_receipt_is_uncommitted(
-    database: Database, key_state: Path, registry: Path, status: LookupStatus, *, resume: bool = False
+    database: Database, key_state: Path, registry: Path, status: LookupStatus, *, signed: bool, resume: bool = False
 ) -> tuple[str, int]:
     context = multiprocessing.get_context("spawn")
     read, write = context.Pipe(duplex=False)
-    process = context.Process(target=_worker_at_receipt, args=(database, key_state, registry, status, resume, write))
+    process = context.Process(target=_worker_at_receipt, args=(database, key_state, registry, status, resume, signed, write))
     with read, write:
         process.start()
         write.close()
@@ -172,7 +177,7 @@ def _kill_while_receipt_is_uncommitted(
     process.close()
 
     # The process was killed with a live lease. Advance only the disposable DB's lease expiry.
-    with open_store(database) as owner, owner.atomic():
+    with signed_w3_store(database, signed=signed) as owner, owner.atomic():
         lease_owner, lease_epoch = owner._one("SELECT lease_owner,lease_epoch FROM sk_session")
         assert lease_owner is not None
         owner._rows("UPDATE sk_session SET lease_until_ms=0 WHERE lease_owner IS NOT NULL")
@@ -181,24 +186,25 @@ def _kill_while_receipt_is_uncommitted(
 
 @pytest.mark.persistent_store
 @pytest.mark.parametrize(
-    ("lookup_status", "lose_retry_receipt"),
+    ("lookup_status", "lose_retry_receipt", "signed"),
     [
-        pytest.param(LookupStatus.EXITED, False, id="exited"),
-        pytest.param(LookupStatus.UNKNOWN, False, id="unknown"),
-        pytest.param(LookupStatus.RUNNING, False, id="running"),
-        pytest.param(LookupStatus.NOT_STARTED, False, id="not-started"),
-        pytest.param(LookupStatus.NOT_STARTED, True, id="not-started-twice"),
+        pytest.param(LookupStatus.EXITED, False, True, id="exited"),
+        pytest.param(LookupStatus.UNKNOWN, False, True, id="unknown"),
+        pytest.param(LookupStatus.RUNNING, False, True, id="running"),
+        pytest.param(LookupStatus.NOT_STARTED, False, True, id="not-started"),
+        pytest.param(LookupStatus.NOT_STARTED, True, True, id="not-started-twice"),
+        pytest.param(LookupStatus.NOT_STARTED, False, False, id="not-started-hash-only"),
     ],
 )
 def test_public_worker_recovers_original_execution_after_process_loss(
-    database: Database, tmp_path: Path, lookup_status: LookupStatus, lose_retry_receipt: bool
+    database: Database, tmp_path: Path, lookup_status: LookupStatus, lose_retry_receipt: bool, signed: bool
 ) -> None:
-    install_w3_store(database)
+    install_w3_store(database, signed=signed)
     key_state = tmp_path / "keys.sqlite"
     registry = tmp_path / "registry-receipt"
-    execution_id, start_epoch = _kill_while_receipt_is_uncommitted(database, key_state, registry, lookup_status)
+    execution_id, start_epoch = _kill_while_receipt_is_uncommitted(database, key_state, registry, lookup_status, signed=signed)
 
-    with open_w3_reader(database, key_state) as before:
+    with open_w3_reader(database, key_state, signed=signed) as before:
         source = before.read(SESSION_ID).records
         records = logical_records(before)
         turn = next(record for record in records if record.kind == "turn_started")
@@ -233,11 +239,11 @@ def test_public_worker_recovers_original_execution_after_process_loss(
     latest_killed_epoch = start_epoch
     if lose_retry_receipt:
         retry_execution_id, latest_killed_epoch = _kill_while_receipt_is_uncommitted(
-            database, key_state, registry, lookup_status, resume=True
+            database, key_state, registry, lookup_status, signed=signed, resume=True
         )
         assert retry_execution_id == execution_id
         assert latest_killed_epoch > start_epoch
-        with open_w3_reader(database, key_state) as before:
+        with open_w3_reader(database, key_state, signed=signed) as before:
             retry_records = [
                 row
                 for row in before.read(SESSION_ID).records
@@ -247,20 +253,21 @@ def test_public_worker_recovers_original_execution_after_process_loss(
             assert retry_records[-1].writer_epoch == latest_killed_epoch
 
     provider = _RegistryLookupProvider(registry, lookup_status)
-    with open_w3_driver(database, key_state, provider, resume=True) as (driver, agent, config):
+    with open_w3_driver(database, key_state, provider, signed=signed, resume=True) as (driver, agent, config):
         handle = driver.start(SESSION_ID, agent, config, None)
         assert handle.run_id == turn.turn_id
         if lookup_status is LookupStatus.RUNNING:
             assert provider.queried.wait(20), "the worker did not query the retained provider handle when due"
         result = handle.result(timeout=30)
 
-    with open_w3_reader(database, key_state) as observer:
+    with open_w3_reader(database, key_state, signed=signed) as observer:
+        observer.verify_ledger(SESSION_ID)
         state, source, _ = snapshot = observer.read_state(SESSION_ID)
         retained_count = thread_status(None, SESSION_ID, store=observer, snapshot=snapshot, pending=False)["unconfirmedCount"]
         hydration = SessionHydration.from_store(observer, tenant_id=TENANT_ID, session_id=SESSION_ID)
         logical = hydrate_and_fold_records(source, _fold_factory_for(observer), hydration)
         records = [row.record for row in logical.hydrated_records]
-        if lookup_status is LookupStatus.NOT_STARTED and not lose_retry_receipt:
+        if signed and lookup_status is LookupStatus.NOT_STARTED and not lose_retry_receipt:
             _assert_retry_terminal_replay(observer, snapshot, operation_id)
 
     retry = lookup_status is LookupStatus.NOT_STARTED
@@ -302,6 +309,10 @@ def test_public_worker_recovers_original_execution_after_process_loss(
         assert evidence["status"] == lookup_status.value
         assert evidence["binding"] == expected.to_dict()
         retained = next(row.record for row in source if row.record.record_id == applied.record_id)
+        proof = retained.payload["input_proof"]
+        signed_admission = proof is not None and bool(proof["signature"])
+        assert signed_admission is signed
+        assert (retained.payload["input"]["admission_proof"] is not None) is signed
         assert retained.payload["input"]["payload"]["provider_lookup"]["content_id"]
 
         if lookup_status is LookupStatus.RUNNING:
@@ -345,13 +356,14 @@ def test_public_worker_recovers_original_execution_after_process_loss(
             }[lookup_status]
         )
         assert {"operation_id": operation_id, "attempt": latest_attempt} in terminal.payload["adopted_results"]
-        assert terminal.payload["unconfirmed_operations"] == []
-        assert retained_count == 0
+        unconfirmed = [operation_id] if retry and not signed else []
+        assert terminal.payload["unconfirmed_operations"] == unconfirmed
+        assert retained_count == len(unconfirmed)
         assert result.final_output == "done"
 
     for replay in (state, logical.state):
         attempts = replay.operations[operation_id].attempts
-        assert attempts[1].proved_not_started is retry
+        assert attempts[1].proved_not_started is (retry and signed)
         assert attempts[latest_attempt].unconfirmed is (lookup_status is LookupStatus.UNKNOWN or lose_retry_receipt)
     model_plans = [
         record

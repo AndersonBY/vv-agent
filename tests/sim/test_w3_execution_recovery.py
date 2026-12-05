@@ -9,7 +9,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.session.conftest import open_store
 from tests.session.test_w3_command_producer import (
     SESSION_ID,
     CommandProvider,
@@ -17,6 +16,7 @@ from tests.session.test_w3_command_producer import (
     logical_records,
     open_w3_driver,
     open_w3_reader,
+    signed_w3_store,
 )
 from tests.session.test_w3_recovery import _read_registry, _RegistryLookupProvider
 from vv_agent.session.environments import LookupStatus
@@ -89,7 +89,7 @@ def test_w3_sdk_recovery_cut_on_real_store(sim_database, tmp_path, cut, w3_sim_i
 
 
 def _run_cut(database, tmp_path, cut, schedule, trace):
-    install_w3_store(database)
+    install_w3_store(database, signed=True)
     keys = tmp_path / "keys.sqlite"
     registry = tmp_path / "registry"
     parked = cut == "parked-committed"
@@ -99,7 +99,7 @@ def _run_cut(database, tmp_path, cut, schedule, trace):
     status = LookupStatus.NOT_STARTED if retry else LookupStatus.RUNNING if parked else LookupStatus.EXITED
 
     first = _RecoveryProvider(registry, status, lose_receipt=parked or retry)
-    with open_w3_driver(database, keys, first) as (driver, agent, config):
+    with open_w3_driver(database, keys, first, signed=True) as (driver, agent, config):
         original_factory = driver.runtime_factory
         assert original_factory is not None
 
@@ -124,7 +124,7 @@ def _run_cut(database, tmp_path, cut, schedule, trace):
             driver.start(SESSION_ID, agent, config, "run", input_id="initial").result(timeout=30)
     assert len(schedule.events) == 1
 
-    with open_w3_reader(database, keys) as observer:
+    with open_w3_reader(database, keys, signed=True) as observer:
         trace["before"] = before = _tool_prefix(observer)
         observer.verify_ledger(SESSION_ID)
         _, before_epoch, remaining_ms = observer.lease_status(SESSION_ID)
@@ -142,7 +142,7 @@ def _run_cut(database, tmp_path, cut, schedule, trace):
     assert len(first.submissions) == int("op_started" in before_kinds and not before_send)
 
     second = _RecoveryProvider(registry, status, wrong_binding=invalid)
-    with open_w3_driver(database, keys, second, resume=True) as (driver, agent, config):
+    with open_w3_driver(database, keys, second, signed=True, resume=True) as (driver, agent, config):
         handle = driver.start(SESSION_ID, agent, config, None)
         worker = driver._worker
         assert worker.wait_for_coordinate_pass(worker.coordinate_pass, timeout=10)
@@ -150,14 +150,14 @@ def _run_cut(database, tmp_path, cut, schedule, trace):
         assert not second.submissions and not second.lookups and not second.queries
         trace["events"].append({"excluded_at_epoch": before_epoch, "participant": "second-worker"})
 
-        with open_store(database) as fault_writer, fault_writer.atomic():
+        with signed_w3_store(database, signed=True) as fault_writer, fault_writer.atomic():
             fault_writer._rows("UPDATE sk_session SET lease_until_ms=0 WHERE session_id=%s", (SESSION_ID,))
         trace["events"].append({"expired_epoch": before_epoch})
         if parked:
             assert second.queried.wait(20), "the resumed worker did not query the retained provider handle"
         result = handle.result(timeout=30)
 
-    with open_w3_reader(database, keys) as observer:
+    with open_w3_reader(database, keys, signed=True) as observer:
         trace["after"] = after = _tool_prefix(observer)
         observer.verify_ledger(SESSION_ID)
         source_records = observer.read(SESSION_ID).records
@@ -202,6 +202,9 @@ def _run_cut(database, tmp_path, cut, schedule, trace):
             if record.kind == "op_planned" and record.operation_id == operation.operation_id and record.attempt == 2
         ]
         retained = next(row.record for row in source_records if row.record.record_id == applied.record_id)
+        proof = retained.payload["input_proof"]
+        signed_admission = proof is not None and bool(proof["signature"])
+        assert signed_admission
         assert retained.payload["input"]["payload"]["provider_lookup"]["content_id"]
         assert (item["actor"]["subject_kind"], item["actor"]["subject_id"]) == ("service", "provider-recovery")
         assert applied.payload["disposition"] == "applied"
