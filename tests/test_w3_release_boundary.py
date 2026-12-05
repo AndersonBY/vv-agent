@@ -33,7 +33,9 @@ def test_level_three_reader_and_worker_are_separate_declarations(tmp_path: Path)
         assert WorkerSupport(open_store=store.heartbeat_store, level=3).level == 3
 
     with closing(SessionDriver(worker_level=3, capabilities=("env:remote",))) as driver:
-        assert driver.store.worker_level == 3
+        store = driver._root_store
+        assert isinstance(store, SQLiteStore)
+        assert store.worker_level == 3
 
 
 @pytest.mark.parametrize("worker_level", [1, 2, 4])
@@ -42,7 +44,9 @@ def test_static_bootstrap_does_not_promote_a_worker_to_w3(worker_level: int) -> 
         requirements = SessionRequirements(3, "1", ("env:remote",))
         with pytest.raises(UnsupportedFeatureLevel, match="explicitly configured level-3 worker"):
             driver._configure_static_worker(level=3, requirements=requirements, capabilities=requirements.capabilities)
-        assert driver.store.worker_level == worker_level
+        store = driver._root_store
+        assert isinstance(store, SQLiteStore)
+        assert store.worker_level == worker_level
 
 
 @pytest.mark.parametrize("worker_level", [1, 2, 4])
