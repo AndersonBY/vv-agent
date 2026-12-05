@@ -1,0 +1,288 @@
+"""Exercise the managed worker's W3 command producer against both S1 stores."""
+
+from __future__ import annotations
+
+import base64
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
+from pathlib import Path
+
+import pytest
+
+from vv_agent import Agent, RunConfig, ScriptedModelProvider
+from vv_agent.kernel._boundary_hydration import SessionHydration, hydrate_session_records
+from vv_agent.kernel._canonical_json import canonical_json_sha256
+from vv_agent.session.content_runtime import SessionContentWriter, bind_content_key_provider
+from vv_agent.session.content_store import LocalKeyProvider
+from vv_agent.session.environments import (
+    EnvironmentCapabilities,
+    IsolationMode,
+    LookupBinding,
+    LookupStatus,
+    NetworkMode,
+    ProviderLookupResult,
+    execution_id_for,
+    stable_operation_key,
+)
+from vv_agent.session.providers import Definitive, Outcome, Unknown
+from vv_agent.session.records import Record, SessionSpec
+from vv_agent.session.runtime import Runtime, TrustedEnvironmentBinding, static_session_requirements
+from vv_agent.session.store import SessionStore
+from vv_agent.session.surfaces import SessionDriver
+from vv_agent.tools import ToolRegistry, ToolSpec, build_default_registry
+from vv_agent.tools.metadata import ToolIdempotency, ToolMetadata
+from vv_agent.types import LLMResponse, ToolCall, ToolExecutionResult
+
+from .conftest import Database, open_store
+
+MASTER_KEY = b"w" * 32
+SESSION_ID = "w3-command"
+TENANT_ID = "default"
+HOST_CAPABILITIES = ("env:remote",)
+COMMAND = {
+    "command": "printf 'hello\\n'",
+    "exec_dir": "work",
+    "stdin": "input",
+    "timeout_seconds": 7,
+    "yield_time_ms": 0,
+}
+
+
+def _local_bash(*_args):
+    raise AssertionError("bound bash reached the local tool handler")
+
+
+def _agent() -> Agent:
+    registry = ToolRegistry()
+    registry.register_schema("bash", build_default_registry().get_schema("bash"))
+    registry.register(
+        ToolSpec(
+            name="bash",
+            handler=_local_bash,
+            tool_metadata=ToolMetadata(idempotency=ToolIdempotency.SUPPORTED),
+        )
+    )
+    registry._add_planner_extra_tool_name("bash")
+    return Agent("w3-command", "Run the bound command.", model="scripted", tools=[registry.get_executor("bash")])
+
+
+def _definitive(plan: Record) -> Definitive:
+    call_id = plan.payload["request"]["id"]
+    return Definitive(ToolExecutionResult(tool_call_id=call_id, content="provider-ok").to_dict(), ("test-registry",))
+
+
+class CommandProvider:
+    """A trusted operation-provider double that never runs the command."""
+
+    def __init__(self, submit: Callable[[Record], Outcome] = _definitive) -> None:
+        self._submit = submit
+        self.submissions: list[Record] = []
+        self.lookups: list[tuple[str, LookupBinding]] = []
+
+    def __deepcopy__(self, _memo):
+        return self
+
+    def submit(self, plan, *, context):
+        self.submissions.append(plan)
+        return self._submit(plan)
+
+    def query(self, _handle):
+        raise AssertionError("unexpected provider query")
+
+    def cancel(self, _handle):
+        raise AssertionError("unexpected provider cancel")
+
+    def authenticate(self, _item, _plan):
+        return False
+
+    def lookup(self, execution_id, binding):
+        self.lookups.append((execution_id, binding))
+        return ProviderLookupResult(
+            binding, LookupStatus.UNKNOWN, Unknown("registry unavailable"), ("test-registry",), feature_level=3
+        )
+
+
+def _binding(generation: int = 7) -> TrustedEnvironmentBinding:
+    return TrustedEnvironmentBinding(
+        capabilities=EnvironmentCapabilities.create(
+            environment_id="env-command-1",
+            generation=generation,
+            isolation=IsolationMode.CONTAINER,
+            network=NetworkMode.NONE,
+            enforces_network_policy=True,
+            enforces_resource_limits=True,
+            persistent=True,
+            environment_capabilities=("command.execute", "filesystem.workspace", "network.deny"),
+            network_policy_ref_digest="1" * 64,
+            isolation_policy_ref_digest="2" * 64,
+        ),
+        descriptor={"provider": "bash", "workspace": "/workspace"},
+        operational_policy={
+            "network_policy_digest": canonical_json_sha256({"network": "none"}),
+            "isolation_policy_digest": canonical_json_sha256({"cpu_millis": 1000}),
+        },
+    )
+
+
+def install_w3_store(database: Database) -> None:
+    with open_store(database) as store:
+        store.install_schema()
+        store._rows("UPDATE sk_settings SET write_level=3 WHERE singleton=1")
+
+
+@contextmanager
+def open_w3_reader(database: Database, key_state: Path) -> Iterator[SessionStore]:
+    with open_store(database) as store, closing(LocalKeyProvider(MASTER_KEY, state_path=key_state)) as keys:
+        store.configure_reader(level=3)
+        bind_content_key_provider(store, keys)
+        yield store
+
+
+@contextmanager
+def open_w3_driver(
+    database: Database,
+    key_state: Path,
+    provider: CommandProvider,
+    *,
+    resume: bool = False,
+    on_hook: Callable[[Runtime, str, Record | None], None] | None = None,
+) -> Iterator[tuple[SessionDriver, Agent, RunConfig]]:
+    agent = _agent()
+    steps = [LLMResponse("done")]
+    if not resume:
+        steps.insert(0, LLMResponse("", [ToolCall("bash-1", "bash", dict(COMMAND))]))
+    config = RunConfig(
+        model_provider=ScriptedModelProvider.new("scripted", "scripted", steps),
+        workspace="/workspace",
+        session_memory_enabled=False,
+        tool_providers={"bash": provider},
+        tool_registry_factory=ToolRegistry,
+    )
+
+    def runtime_factory(drive_store, run_agent, run_config, task, sid):
+        runtime = driver.runtime(run_agent, run_config, task, session_id=sid, store=drive_store)
+        runtime.trusted_environment_binding = _binding()
+        if on_hook is not None:
+            runtime.hook = lambda point, record: on_hook(runtime, point, record)
+        return runtime
+
+    with open_store(database) as store, closing(LocalKeyProvider(MASTER_KEY, state_path=key_state)) as keys:
+        driver = SessionDriver(
+            store=store,
+            content_key_provider=keys,
+            runtime_factory=runtime_factory,
+            worker_level=3,
+            capabilities=HOST_CAPABILITIES,
+        )
+        with closing(driver):
+            if not resume:
+                requirements = static_session_requirements(
+                    agent, config, level=3, handler_version="1", extra_capabilities=HOST_CAPABILITIES
+                )
+                with driver.store.atomic() as tx:
+                    writer = SessionContentWriter.bind(tx, tenant_id=TENANT_ID, session_id=SESSION_ID)
+                    writer.create_session(
+                        lambda content: SessionSpec(
+                            SESSION_ID,
+                            content.service_principal("test-host")[0],
+                            content.put_json("/workspace").to_dict(),
+                            attributes=content.put_json({}).to_dict(),
+                            feature_level=2,
+                            bootstrap=requirements,
+                        ),
+                        consumers=("events",),
+                    )
+            yield driver, agent, config
+
+
+def logical_records(store: SessionStore) -> list[Record]:
+    source = store.read(SESSION_ID).records
+    hydration = SessionHydration.from_store(store, tenant_id=TENANT_ID, session_id=SESSION_ID)
+    return [row.record for row in hydrate_session_records(source, hydration)]
+
+
+@pytest.mark.persistent_store
+def test_public_worker_dispatches_bound_command_after_s1_prepare(database: Database, tmp_path: Path) -> None:
+    install_w3_store(database)
+    key_state = tmp_path / "keys.sqlite"
+    observed: list[Record] = []
+
+    def submit(plan: Record) -> Definitive:
+        with open_w3_reader(database, key_state) as observer:
+            observed.extend(logical_records(observer))
+        return _definitive(plan)
+
+    provider = CommandProvider(submit)
+    with open_w3_driver(database, key_state, provider) as (driver, agent, config):
+        result = driver.start(SESSION_ID, agent, config, "run", input_id="initial").result(timeout=30)
+        source = driver.store.read(SESSION_ID).records
+
+    assert result.final_output == "done"
+    assert result.raw_result.cycles[0].tool_results[0].content == "provider-ok"
+    (submitted,) = provider.submissions
+    assert not provider.lookups
+
+    (turn,) = [record for record in observed if record.kind == "turn_started"]
+    (plan, prepared, started) = [record for record in observed if record.operation_id == submitted.operation_id]
+    assert [plan.kind, prepared.kind, started.kind] == ["op_planned", "op_prepared", "op_started"]
+    assert [turn.feature_level, plan.feature_level, prepared.feature_level] == [3, 3, 3]
+    assert plan.attempt == prepared.attempt == started.attempt == submitted.attempt == 1
+    assert plan.payload["tool"]["idempotency"] == "supported"
+    assert submitted.payload["provider_binding"] == "bash"
+
+    binding = _binding()
+    assert turn.payload["environment"] == binding.capabilities.to_dict() | {
+        "descriptor": binding.descriptor,
+        "operational_policy": binding.operational_policy,
+    }
+    retained_turn = next(row.record for row in source if row.record.record_id == turn.record_id)
+    assert retained_turn.payload["environment"]["descriptor"]["content_id"]
+    assert retained_turn.payload["environment"]["operational_policy"]["content_id"]
+
+    request = submitted.payload["request"]
+    envelope = request["_vv_command_binding"]
+    assert ToolCall.from_dict(request).to_dict() == {"id": "bash-1", "name": "bash", "arguments": COMMAND}
+    assert envelope["command_spec"] == {
+        "command_text": COMMAND["command"],
+        "argv": [],
+        "cwd": "/workspace/work",
+        "stdin_base64": base64.b64encode(b"input").decode("ascii"),
+        "stdin_mode": "provided",
+        "secret_ref_names": [],
+        "limits": {"wall_time_ms": 7000, "output_bytes": 65536},
+    }
+    assert envelope["descriptor"] == binding.descriptor
+    assert envelope["environment"] == binding.capabilities.to_dict()
+    assert envelope["operational_policy"] == binding.operational_policy
+    operation_key = stable_operation_key(SESSION_ID, plan.operation_id)
+    assert submitted.payload["idempotency_key"] == operation_key
+    assert envelope["execution_identity"]["execution_id"] == execution_id_for(
+        TENANT_ID, binding.capabilities.environment_id, operation_key
+    )
+    assert envelope["execution_identity"] == plan.payload["execution_identity"] == submitted.payload["execution_identity"]
+    assert envelope["command_digest"] == plan.payload["command_digest"] == submitted.payload["command_digest"]
+    assert submitted.payload["request"] == prepared.payload["request"]
+    assert submitted.payload["request_digest"] == prepared.payload["request_digest"]
+
+
+@pytest.mark.persistent_store
+def test_public_worker_rejects_changed_host_binding_before_submit(database: Database, tmp_path: Path) -> None:
+    install_w3_store(database)
+    provider = CommandProvider()
+
+    def change_generation(runtime: Runtime, point: str, plan: Record | None) -> None:
+        if point == "before_external_call" and plan is not None and plan.payload.get("op_kind") == "tool":
+            runtime.trusted_environment_binding = _binding(generation=8)
+
+    with open_w3_driver(database, tmp_path / "keys.sqlite", provider, on_hook=change_generation) as (driver, agent, config):
+        result = driver.start(SESSION_ID, agent, config, "run", input_id="initial").result(timeout=30)
+        records = logical_records(driver.store)
+
+    assert not provider.submissions
+    assert result.raw_result.cycles[0].tool_results[0].error_code == "binding_mismatch"
+    turn = next(record for record in records if record.kind == "turn_started")
+    assert turn.payload["environment"]["generation"] == 7
+    (prepared,) = [record for record in records if record.kind == "op_prepared"]
+    assert prepared.payload["request"]["_vv_command_binding"]["environment"]["generation"] == 7
+    (rejected,) = [record for record in records if record.operation_id == prepared.operation_id and record.kind == "op_completed"]
+    assert rejected.payload["evidence"] == ["host:environment-binding-mismatch"]
