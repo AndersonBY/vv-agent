@@ -28,6 +28,7 @@ from .world import Choices, FaultyStore, WorkerDeath, require
 CUTS = {
     "prepared-committed": ("postcommit", "op_prepared", "tool"),
     "started-before-send": None,
+    "not-started-before-receipt": None,
     "result-rolled-back": ("precommit", "op_completed", "tool"),
     "result-committed": ("postcommit", "op_completed", "tool"),
     "parked-committed": ("postcommit", "op_parked", "tool"),
@@ -42,8 +43,8 @@ def w3_sim_identity():
 
 
 class _RecoveryProvider(_RegistryLookupProvider):
-    def __init__(self, registry, status, *, parked=False, wrong_binding=False):
-        super().__init__(registry, status, lose_receipt=parked)
+    def __init__(self, registry, status, *, lose_receipt=False, wrong_binding=False):
+        super().__init__(registry, status, lose_receipt=lose_receipt)
         self.wrong_binding = wrong_binding
 
     def _submit_to_registry(self, plan):
@@ -94,9 +95,10 @@ def _run_cut(database, tmp_path, cut, schedule, trace):
     parked = cut == "parked-committed"
     invalid = cut == "wrong-terminal-binding"
     before_send = cut == "started-before-send"
-    status = LookupStatus.RUNNING if parked else LookupStatus.EXITED
+    retry = cut == "not-started-before-receipt"
+    status = LookupStatus.NOT_STARTED if retry else LookupStatus.RUNNING if parked else LookupStatus.EXITED
 
-    first = _RecoveryProvider(registry, status, parked=parked)
+    first = _RecoveryProvider(registry, status, lose_receipt=parked or retry)
     with open_w3_driver(database, keys, first) as (driver, agent, config):
         original_factory = driver.runtime_factory
         assert original_factory is not None
@@ -105,12 +107,14 @@ def _run_cut(database, tmp_path, cut, schedule, trace):
             runtime = original_factory(store, *args)
             fault = FaultyStore(store, schedule, "first-worker")
             fault.fault = CUTS[cut]
-            if before_send:
+            if before_send or retry:
+                point_to_cut = "after_external_call" if retry else "before_external_call"
 
                 def stop_after_start(point, record):
-                    if point == "before_external_call" and record is not None and record.payload.get("op_kind") == "tool":
-                        schedule.events.append({"fault": "after-start-before-send", "participant": "first-worker"})
-                        fault.die("before the external send")
+                    if point == point_to_cut and record is not None and record.payload.get("op_kind") == "tool":
+                        label = cut if retry else "after-start-before-send"
+                        schedule.events.append({"fault": label, "participant": "first-worker"})
+                        fault.die("before the external send" if before_send else "before the unstarted receipt commits")
 
                 runtime.hook = stop_after_start
             return runtime
@@ -156,6 +160,7 @@ def _run_cut(database, tmp_path, cut, schedule, trace):
     with open_w3_reader(database, keys) as observer:
         trace["after"] = after = _tool_prefix(observer)
         observer.verify_ledger(SESSION_ID)
+        source_records = observer.read(SESSION_ID).records
         records = logical_records(observer)
 
     trace["external"] = external = _read_registry(registry) if registry.exists() else []
@@ -163,17 +168,54 @@ def _run_cut(database, tmp_path, cut, schedule, trace):
     trace["lookups"] = [binding.to_dict() for _, binding in second.lookups]
     trace["queries"] = second.queries
     assert after[: len(before)] == before
-    assert all(entry["attempt"] == 1 for entry in after)
+    expected_attempts = [1, 2] if retry else [1]
+    assert {entry["attempt"] for entry in after} == set(expected_attempts)
+    assert [entry["attempt"] for entry in after if entry["kind"] == "op_started"] == expected_attempts
     operation = next(record for record in records if record.kind == "op_planned" and record.feature_level == 3)
     identity = operation.payload["execution_identity"]
     (prepared,) = [record for record in records if record.operation_id == operation.operation_id and record.kind == "op_prepared"]
-    require(len(first.submissions) + len(second.submissions) == len(external) <= 1, "I1", "duplicate send or hidden effect")
-    if external:
-        binding = external[0]["binding"]
-        assert external[0]["effect_started"]
+    require(len(first.submissions) + len(second.submissions) == len(external), "I1", "unrecorded submission")
+    require(sum(entry["effect_started"] for entry in external) <= 1, "I1", "duplicate external effect")
+    assert [entry["effect_started"] for entry in external] == ([False, True] if retry else [True] * len(external))
+    for entry in external:
+        binding = entry["binding"]
         assert binding["execution_id"] == identity["execution_id"]
         assert binding["idempotency_key"] == identity["operation_key"]
         assert binding["command_digest"] == prepared.payload["command_digest"]
+    if retry:
+        assert [entry["binding"]["attempt"] for entry in external] == [1, 2]
+        assert [plan.attempt for plan in second.submissions] == [2]
+        assert trace["lookups"] == [external[0]["binding"]]
+        (applied,) = [
+            record
+            for record in records
+            if record.kind == "input_applied" and record.payload["input"]["kind"] == "provider_evidence"
+        ]
+        item = applied.payload["input"]
+        receipt = item["payload"]["provider_lookup"]
+        (unknown,) = [
+            record for record in records if record.kind == "op_unknown" and record.operation_id == operation.operation_id
+        ]
+        (retry_plan,) = [
+            record
+            for record in records
+            if record.kind == "op_planned" and record.operation_id == operation.operation_id and record.attempt == 2
+        ]
+        retained = next(row.record for row in source_records if row.record.record_id == applied.record_id)
+        assert retained.payload["input"]["payload"]["provider_lookup"]["content_id"]
+        assert (item["actor"]["subject_kind"], item["actor"]["subject_id"]) == ("service", "provider-recovery")
+        assert applied.payload["disposition"] == "applied"
+        assert receipt["status"] == "not_started" and receipt["binding"] == external[0]["binding"]
+        assert unknown.attempt == 1 and unknown.payload["retry"] == "retry"
+        observation = unknown.payload["observation"]
+        assert observation["evidence_input_id"] == item["input_id"]
+        assert observation["evidence_owner"] == f"input:{item['input_id']}"
+        assert observation["evidence_slot"] == "provider_lookup"
+        require(records.index(applied) < records.index(unknown) < records.index(retry_plan), "I10", "retry preceded its evidence")
+        assert retry_plan.payload["execution_identity"] == identity
+        assert retry_plan.payload["idempotency_key"] == identity["operation_key"]
+        assert retry_plan.payload["command_digest"] == prepared.payload["command_digest"]
+        trace["retry_evidence"] = {"lookup_input_id": item["input_id"], "attempt": retry_plan.attempt}
 
     terminal = [record for record in records if record.kind == "turn_ended"]
     assert len(terminal) == 1
@@ -191,14 +233,14 @@ def _run_cut(database, tmp_path, cut, schedule, trace):
         assert after[-1]["kind"] == "op_completed"
         assert terminal[0].payload["unconfirmed_operations"] == []
         assert result.final_output == "done"
-        assert len(external) == 1
+        assert len(external) == (2 if retry else 1)
         assert result.raw_result.cycles[0].tool_results[0].content == ("queried output" if parked else "retained output")
 
     if cut == "result-committed":
         assert after == before
     else:
         assert after[-1]["epoch"] > before_epoch
-    assert len(second.lookups) == int(before_send or invalid or cut == "result-rolled-back")
+    assert len(second.lookups) == int(before_send or retry or invalid or cut == "result-rolled-back")
     if parked:
         (handle,) = second.queries
         assert handle["execution_id"] == identity["execution_id"]
