@@ -334,8 +334,9 @@ class SandboxHostCommandProvider:
         )
         if type(raw) is not dict or set(raw) != {"state", "output", "next_offset", "exit_code", "truncated"}:
             raise ValueError("Invalid W3 output page shape")
-        page = CommandOutputPage(command.binding, raw["state"], raw["output"], raw["exit_code"], raw["truncated"])
-        if type(raw["next_offset"]) is not int or raw["next_offset"] != len(page.output) or len(page.output) > budget:
+        reply = cast(dict[str, Any], raw)
+        page = CommandOutputPage(command.binding, reply["state"], reply["output"], reply["exit_code"], reply["truncated"])
+        if type(reply["next_offset"]) is not int or reply["next_offset"] != len(page.output) or len(page.output) > budget:
             raise ValueError("W3 output page exceeds the committed command budget")
         return page
 
