@@ -236,10 +236,18 @@ convenience entry requires a CPU-only counter; the default SDK drives
 `extend_steps` outside core. Model execution and other SDK effects remain on
 the host side. Local public surfaces enter the kernel through `SessionDriver`
 and its `LocalWorker`. Worker support tags select sessions a worker is allowed
-to claim. The Python 0.40.0 worker accepts feature levels 1 and 2. A store
-configured with `configure_reader(level=3)` can decode the Contract 41 level-3
-allocation for inspection. The execution-environment adapters and provider
-lookup belong to the W3 preparation branch.
+to claim. In the W3 development tree, a host opts into execution-environment
+turns with a level-3 worker, matching handler and capability tags, and an S1
+store configured to admit the records. Reader level 3 permits inspection.
+The level-4 counting profile retains its own admission rules.
+
+For a level-3 turn the runtime takes its environment binding from the host.
+Turn publication stores the descriptor and operational policy in encrypted
+content slots. Before invoking the command provider, the worker compares the
+current binding with the capabilities, policy and descriptor of the committed
+command. After a lost receipt, the provider lookup uses the committed tenant,
+session, attempt, execution identity and command digest. An unavailable
+provider or inconclusive response preserves the unknown outcome.
 
 Lease ownership, renewal confirmation, expiry checks, heartbeat error-budget
 decisions and control matching live in `kernel/_lease_scope.py`. Core uses the
