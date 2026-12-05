@@ -10,6 +10,7 @@ import pytest
 
 from vv_agent import is_task_artifact_path
 from vv_agent.memory import MemoryManager
+from vv_agent.runtime import local_environment
 from vv_agent.tools.base import ToolContext
 from vv_agent.tools.builtins import build_default_registry
 from vv_agent.tools.handlers.search import search_files
@@ -273,9 +274,8 @@ def test_sub_task_exclude_regex_has_interruptible_discovery(tmp_path):
 
 
 def test_local_find_glob_fallback_interrupts_pathological_matching(tmp_path, monkeypatch):
-    from vv_agent.tools.handlers import workspace_io
 
-    monkeypatch.setattr(workspace_io, "_resolve_rg_executable", lambda: None)
+    monkeypatch.setattr(local_environment, "_resolve_rg_executable", lambda: None)
     backend = LocalWorkspaceBackend(tmp_path)
     # ** spans a long path while each filename stays below the 255-byte limit.
     prefix = ("a" * 240 + "/") * 3 + "a" * 240

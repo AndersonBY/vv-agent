@@ -43,6 +43,7 @@ class ToolContext:
     session: Any | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
     principal: Principal | None = None
+    _allow_native_workspace_search: bool = field(default=True, kw_only=True, repr=False)
 
     def __post_init__(self) -> None:
         from vv_agent.kernel._content import Principal

@@ -17,9 +17,9 @@ from vv_agent.constants import (
     SEARCH_FILES_TOOL_NAME,
     WRITE_FILE_TOOL_NAME,
 )
+from vv_agent.runtime import local_environment
 from vv_agent.tools import ToolContext, build_default_registry
 from vv_agent.tools.handlers import search as search_handler
-from vv_agent.tools.handlers import workspace_io
 from vv_agent.tools.registry import ToolNotFoundError
 from vv_agent.types import ToolCall, ToolDirective, ToolExecutionResult, ToolResultStatus
 from vv_agent.workspace import LocalWorkspaceBackend, MemoryWorkspaceBackend
@@ -374,8 +374,8 @@ def test_find_files_prefers_ripgrep_when_available(registry, tool_context: ToolC
         assert args[0][0] == "rg"
         return _FakeProcess()
 
-    monkeypatch.setattr(workspace_io, "_resolve_rg_executable", lambda: "rg")
-    monkeypatch.setattr(workspace_io.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(local_environment, "_resolve_rg_executable", lambda: "rg")
+    monkeypatch.setattr(local_environment.subprocess, "Popen", _fake_popen)
 
     call = ToolCall(id="call_list", name=FIND_FILES_TOOL_NAME, arguments={"path": "."})
     result = registry.execute(call, tool_context)
@@ -406,8 +406,8 @@ def test_find_files_glob_matches_rg_dot_slash_paths(
         def kill(self) -> None:
             self.returncode = -9
 
-    monkeypatch.setattr(workspace_io, "_resolve_rg_executable", lambda: "rg")
-    monkeypatch.setattr(workspace_io.subprocess, "Popen", lambda *args, **kwargs: _FakeProcess())
+    monkeypatch.setattr(local_environment, "_resolve_rg_executable", lambda: "rg")
+    monkeypatch.setattr(local_environment.subprocess, "Popen", lambda *args, **kwargs: _FakeProcess())
 
     call = ToolCall(id="call_list", name=FIND_FILES_TOOL_NAME, arguments={"path": ".", "glob": "*.md"})
     result = registry.execute(call, tool_context)
@@ -436,8 +436,8 @@ def test_find_files_falls_back_when_ripgrep_errors(registry, tool_context: ToolC
         def kill(self) -> None:
             self.returncode = -9
 
-    monkeypatch.setattr(workspace_io, "_resolve_rg_executable", lambda: "rg")
-    monkeypatch.setattr(workspace_io.subprocess, "Popen", lambda *args, **kwargs: _FailingProcess())
+    monkeypatch.setattr(local_environment, "_resolve_rg_executable", lambda: "rg")
+    monkeypatch.setattr(local_environment.subprocess, "Popen", lambda *args, **kwargs: _FailingProcess())
 
     call = ToolCall(id="call_list", name=FIND_FILES_TOOL_NAME, arguments={"path": "."})
     result = registry.execute(call, tool_context)
@@ -729,8 +729,8 @@ def test_search_files_rg_excludes_sensitive_globs_before_scanning(
         assert "!**/*.pem" in command
         return _FakeProcess()
 
-    monkeypatch.setattr(search_handler, "_resolve_rg_executable", lambda: "rg")
-    monkeypatch.setattr(search_handler.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(local_environment, "_resolve_rg_executable", lambda: "rg")
+    monkeypatch.setattr(local_environment.subprocess, "Popen", _fake_popen)
 
     result = registry.execute(
         ToolCall(id="search_sensitive_rg", name=SEARCH_FILES_TOOL_NAME, arguments={"pattern": "TOKEN"}),
@@ -755,8 +755,8 @@ def test_search_files_hidden_config_sensitive_path_uses_fallback_not_rg(
     def _fail_if_rg_runs(*args, **kwargs):
         raise AssertionError("rg must not scan uncovered .config sensitive paths")
 
-    monkeypatch.setattr(search_handler, "_resolve_rg_executable", lambda: "rg")
-    monkeypatch.setattr(search_handler.subprocess, "Popen", _fail_if_rg_runs)
+    monkeypatch.setattr(local_environment, "_resolve_rg_executable", lambda: "rg")
+    monkeypatch.setattr(local_environment.subprocess, "Popen", _fail_if_rg_runs)
 
     result = registry.execute(
         ToolCall(
@@ -784,8 +784,8 @@ def test_search_files_uppercase_sensitive_suffix_uses_fallback_not_rg(
     def _fail_if_rg_runs(*args, **kwargs):
         raise AssertionError("rg must not scan case-variant sensitive suffixes")
 
-    monkeypatch.setattr(search_handler, "_resolve_rg_executable", lambda: "rg")
-    monkeypatch.setattr(search_handler.subprocess, "Popen", _fail_if_rg_runs)
+    monkeypatch.setattr(local_environment, "_resolve_rg_executable", lambda: "rg")
+    monkeypatch.setattr(local_environment.subprocess, "Popen", _fail_if_rg_runs)
 
     result = registry.execute(
         ToolCall(id="search_uppercase_sensitive", name=SEARCH_FILES_TOOL_NAME, arguments={"pattern": "TOKEN"}),
@@ -1138,8 +1138,8 @@ def test_search_files_prefers_ripgrep_when_available(
         assert "--json" in args[0]
         return _FakeProcess()
 
-    monkeypatch.setattr(search_handler, "_resolve_rg_executable", lambda: "rg")
-    monkeypatch.setattr(search_handler.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(local_environment, "_resolve_rg_executable", lambda: "rg")
+    monkeypatch.setattr(local_environment.subprocess, "Popen", _fake_popen)
 
     call = ToolCall(
         id="call_rg_files",
@@ -1162,7 +1162,7 @@ def test_search_files_rg_files_searched_uses_summary_searches_like_fallback(
     (tool_context.workspace / "hit.txt").write_text("token\n", encoding="utf-8")
     (tool_context.workspace / "miss.txt").write_text("nothing\n", encoding="utf-8")
 
-    monkeypatch.setattr(search_handler, "_resolve_rg_executable", lambda: None)
+    monkeypatch.setattr(local_environment, "_resolve_rg_executable", lambda: None)
     fallback = registry.execute(
         ToolCall(
             id="search_fallback_count",
@@ -1196,8 +1196,8 @@ def test_search_files_rg_files_searched_uses_summary_searches_like_fallback(
         def kill(self) -> None:
             self.returncode = -9
 
-    monkeypatch.setattr(search_handler, "_resolve_rg_executable", lambda: "rg")
-    monkeypatch.setattr(search_handler.subprocess, "Popen", lambda *args, **kwargs: _FakeProcess())
+    monkeypatch.setattr(local_environment, "_resolve_rg_executable", lambda: "rg")
+    monkeypatch.setattr(local_environment.subprocess, "Popen", lambda *args, **kwargs: _FakeProcess())
     rg_result = registry.execute(
         ToolCall(
             id="search_rg_count",
@@ -1242,8 +1242,8 @@ def test_search_files_accepts_ripgrep_returncode_2_with_results(
         def kill(self) -> None:
             self.returncode = -9
 
-    monkeypatch.setattr(search_handler, "_resolve_rg_executable", lambda: "rg")
-    monkeypatch.setattr(search_handler.subprocess, "Popen", lambda *args, **kwargs: _PartialErrorProcess())
+    monkeypatch.setattr(local_environment, "_resolve_rg_executable", lambda: "rg")
+    monkeypatch.setattr(local_environment.subprocess, "Popen", lambda *args, **kwargs: _PartialErrorProcess())
 
     call = ToolCall(id="call_rg_partial_error", name=SEARCH_FILES_TOOL_NAME, arguments={"pattern": "Agent"})
     result = registry.execute(call, tool_context)
@@ -1272,8 +1272,8 @@ def test_search_files_falls_back_when_ripgrep_errors(
         def kill(self) -> None:
             self.returncode = -9
 
-    monkeypatch.setattr(search_handler, "_resolve_rg_executable", lambda: "rg")
-    monkeypatch.setattr(search_handler.subprocess, "Popen", lambda *args, **kwargs: _FailingProcess())
+    monkeypatch.setattr(local_environment, "_resolve_rg_executable", lambda: "rg")
+    monkeypatch.setattr(local_environment.subprocess, "Popen", lambda *args, **kwargs: _FailingProcess())
 
     call = ToolCall(
         id="call_rg_fallback",

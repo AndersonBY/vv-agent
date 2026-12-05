@@ -1,16 +1,19 @@
 from __future__ import annotations
 
 import json
+from io import BytesIO
 from pathlib import Path
 
 import pytest
 
+from vv_agent.runtime import local_environment
 from vv_agent.runtime.context import ExecutionContext
 from vv_agent.tools import ToolContext
 from vv_agent.tools.handlers.bash import run_bash_command
 from vv_agent.tools.handlers.search import search_files
 from vv_agent.tools.handlers.workspace_io import find_files
-from vv_agent.workspace import LocalWorkspaceBackend
+from vv_agent.workspace import LocalWorkspaceBackend, MemoryWorkspaceBackend
+from vv_agent.workspace.matching import RegexBudget
 
 
 def _context(workspace: Path) -> ToolContext:
@@ -44,3 +47,61 @@ def test_explicit_environment_rejects_before_host_fallback(tmp_path: Path, key: 
     assert not (tmp_path / "ran.txt").exists()
     assert find_files(context, {"path": "."}).error_code == "local_environment_rejected"
     assert search_files(context, {"pattern": "needle"}).error_code == "local_environment_rejected"
+
+
+def test_remote_backend_root_cannot_select_native_discovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class VirtualWorkspace(MemoryWorkspaceBackend):
+        root = tmp_path
+
+    def unreachable():
+        raise AssertionError("virtual workspaces cannot start a host search")
+
+    monkeypatch.setattr(local_environment, "_resolve_rg_executable", unreachable)
+    context = _context(tmp_path)
+    (tmp_path / "worker-only.txt").write_text("needle", encoding="utf-8")
+    context.workspace_backend = VirtualWorkspace()
+    context.workspace_backend.write_text("authorized.txt", "needle")
+
+    assert json.loads(find_files(context, {"path": "."}).content)["files"] == ["authorized.txt"]
+    assert search_files(context, {"pattern": "needle"}).metadata["files"] == ["authorized.txt"]
+
+
+def test_local_discovery_uses_the_backend_root(tmp_path: Path) -> None:
+    worker = tmp_path / "worker"
+    worker.mkdir()
+    (worker / "worker-only.txt").write_text("needle", encoding="utf-8")
+    authorized = tmp_path / "authorized"
+    authorized.mkdir()
+    context = _context(worker)
+    context.workspace_backend = LocalWorkspaceBackend(authorized)
+    context.workspace_backend.write_text("allowed.txt", "needle")
+
+    assert json.loads(find_files(context, {"path": "."}).content)["files"] == ["allowed.txt"]
+    assert search_files(context, {"pattern": "needle"}).metadata["files"] == ["allowed.txt"]
+
+
+def test_native_discovery_kills_and_reaps_on_matching_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[str] = []
+
+    class SearchProcess:
+        stdout = BytesIO(b"candidate.txt\x00")
+
+        def kill(self) -> None:
+            events.append("kill")
+
+        def wait(self, timeout: float) -> int:
+            assert timeout == 1
+            events.append("wait")
+            return -9
+
+    def timeout(*_args):
+        raise TimeoutError("matcher deadline exceeded")
+
+    process = SearchProcess()
+    monkeypatch.setattr(local_environment, "_resolve_rg_executable", lambda: "rg")
+    monkeypatch.setattr(local_environment.subprocess, "Popen", lambda *_args, **_kwargs: process)
+    monkeypatch.setattr(RegexBudget, "match", timeout)
+
+    assert find_files(_context(tmp_path), {"path": "."}).error_code == "regex_timeout"
+    assert events == ["kill", "wait"]
+    assert process.stdout.closed

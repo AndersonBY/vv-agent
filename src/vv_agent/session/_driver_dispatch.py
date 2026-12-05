@@ -24,7 +24,7 @@ from vv_agent.tools.handlers.common import builtin_error
 from vv_agent.tools.orchestrator import ToolOrchestrator
 from vv_agent.types import Message, ToolCall, ToolExecutionResult
 
-from ._dispatch_context import begin_context, finish_context
+from ._dispatch_context import begin_context, finish_context, frozen_workspace_environment, requires_workspace_attachment
 from ._dispatch_delegation import ChildCompilationHost
 from ._dispatch_model import invoke_model
 from ._dispatch_tools import PreflightHost
@@ -33,7 +33,7 @@ from .children import ChildTool, SummaryChildTool
 from .compaction import manager_for, tokens
 from .delegation import admitted_result
 from .environments import CommandSpec, InvalidCommandSpec, StdinMode
-from .providers import Definitive, FunctionProvider, Provider
+from .providers import Definitive, FunctionProvider, Provider, Unknown
 from .records import Record
 from .reducer import Attempt
 from .runtime import EndpointUnavailable, InvalidTrustedEnvironmentBinding
@@ -160,6 +160,7 @@ class _DispatchHost:
                 shared_state=self.context_shared,
                 store=driver.store,
                 session_id=driver.sid,
+                workspace_attachment_required=requires_workspace_attachment(driver, self.context_plan),
             )
             return self.context.metadata
         if request is core.DispatchRead.HAS_HOOKS:
@@ -280,6 +281,27 @@ class _DispatchHost:
                 if selected is not provider:
                     raise planning.InvalidW3CommandProvider("level-3 command provider changed after preparation")
                 submission_plan = replace(request.plan, payload=copy_json(request.plan._payload))
+            workspace_environment = frozen_workspace_environment(driver, request.plan)
+            if request.has_provider and workspace_environment is not None:
+                runtime, context, session_id = driver.runtime, self.context, driver.sid
+                token = driver.scope.token
+                deadline = runtime.clock.monotonic() + runtime.tool_timeout
+
+                def submit_workspace_operation():
+                    try:
+                        attached = runtime.attach_turn_environment(
+                            workspace_environment, principal=context.principal, session_id=session_id
+                        )
+                    except InvalidTrustedEnvironmentBinding as exc:
+                        result = builtin_error(str(exc), exc.code)
+                        result.tool_call_id = submission_plan._payload["request"]["id"]
+                        return Definitive(result.to_dict(), ("host:environment-attachment-rejected",))
+                    if token.cancelled or runtime.clock.monotonic() >= deadline:
+                        return Unknown("workspace authorization expired before dispatch")
+                    context.workspace_backend = attached.files
+                    return provider.submit(submission_plan, context=context)
+
+                return _invoke(driver.scope, submit_workspace_operation, runtime.tool_timeout)
             return _invoke(
                 driver.scope,
                 (lambda: provider.submit(submission_plan, context=self.context))

@@ -23,6 +23,7 @@ from vv_agent.budget import (
 from vv_agent.config import ResolvedModelConfig
 from vv_agent.guardrails import GuardrailResult, apply_input_guardrails
 from vv_agent.kernel._canonical_json import canonical_json_bytes, validate_sha256
+from vv_agent.kernel._content import Principal
 from vv_agent.kernel._definition import DefinitionBindings, DefinitionCache
 from vv_agent.kernel._definition import model_identity as _model_identity
 from vv_agent.kernel._hydration import ContentReader
@@ -52,6 +53,7 @@ from vv_agent.tools.function import FunctionTool, adapt_tool
 from vv_agent.tools.orchestrator import ToolOrchestrator
 from vv_agent.tools.registry import ToolRegistry
 from vv_agent.types import AgentTask, LLMResponse, Message
+from vv_agent.workspace.base import WorkspaceBackend
 from vv_agent.workspace.local import LocalWorkspaceBackend
 
 from .bindings import bind_shared_state, durable_shared_state
@@ -93,6 +95,20 @@ class TrustedEnvironmentBinding:
     capabilities: EnvironmentCapabilities
     descriptor: dict[str, Any]
     operational_policy: dict[str, Any]
+
+
+class AttachedEnvironment(Protocol):
+    """Authorized access and current facts for a live environment resource."""
+
+    capabilities: EnvironmentCapabilities
+    descriptor: dict[str, Any]
+    operational_policy: dict[str, Any]
+    principal: Principal
+    files: WorkspaceBackend
+
+
+class EnvironmentProvider(Protocol):
+    def attach(self, descriptor: dict[str, Any], *, principal: Principal, session_id: str) -> AttachedEnvironment: ...
 
 
 class EndpointUnavailable(Exception):
@@ -348,6 +364,7 @@ class Runtime:
     )
     host_bindings: dict[str, Any] = field(default_factory=dict)
     trusted_environment_binding: TrustedEnvironmentBinding | None = field(default=None, kw_only=True)
+    environment_provider: EnvironmentProvider | None = field(default=None, kw_only=True)
     model_resolver: Callable[[dict[str, Any]], tuple[LLMClient, ResolvedModelConfig]] | None = None
     frozen_task: AgentTask | None = None
     handler_version: str = "1"
@@ -507,6 +524,28 @@ class Runtime:
             descriptor=descriptor,
             operational_policy=operational_policy,
         )
+
+    def attach_turn_environment(
+        self, frozen: TrustedEnvironmentBinding, *, principal: Principal | None, session_id: str
+    ) -> AttachedEnvironment:
+        """Attach through the host and match the resource, authorization and policy to the committed turn."""
+        if self.environment_provider is None or principal is None:
+            raise InvalidTrustedEnvironmentBinding("The turn has no authorized environment attachment.")
+        try:
+            attached = self.environment_provider.attach(copy_json(frozen.descriptor), principal=principal, session_id=session_id)
+            matches = (
+                attached.principal == principal
+                and type(attached.capabilities) is EnvironmentCapabilities
+                and attached.capabilities == frozen.capabilities
+                and canonical_json_bytes(attached.descriptor) == canonical_json_bytes(frozen.descriptor)
+                and canonical_json_bytes(attached.operational_policy) == canonical_json_bytes(frozen.operational_policy)
+                and attached.files is not None
+            )
+        except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as exc:
+            raise InvalidTrustedEnvironmentBinding("The authorized environment could not be attached.") from exc
+        if not matches:
+            raise InvalidTrustedEnvironmentBinding("The attached environment differs from the frozen turn binding.")
+        return attached
 
     def model_selection_requirements(self, selection: dict[str, Any]) -> SessionRequirements:
         """Resolve one logged selection into its exact model-only requirements."""

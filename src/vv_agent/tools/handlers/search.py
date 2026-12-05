@@ -4,16 +4,13 @@ import base64
 import json
 import os
 import re
-import shutil
-import subprocess
-import sysconfig
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 import regex as regex_engine
 
-from vv_agent.runtime.processes import start_local_search_process
+from vv_agent.runtime.local_environment import LocalEnvironment
 from vv_agent.tools.base import ToolContext
 from vv_agent.tools.handlers.common import builtin_error, explicit_environment_requested
 from vv_agent.tools.handlers.sensitive_paths import is_sensitive_path
@@ -82,7 +79,6 @@ _MAX_RESULT_LINES = 500
 _MAX_RESULT_CHARS = 30_000
 _MAX_STRUCTURED_ITEMS = 200
 _MAX_STRUCTURED_CHARS = 20_000
-_RG_EXECUTABLE_CACHE: str | None | bool = None
 
 _COMMON_IGNORED_ROOTS = frozenset(
     {
@@ -221,34 +217,6 @@ def _sensitive_path_is_covered_by_rg_excludes(path: str) -> bool:
     return False
 
 
-def _resolve_rg_executable() -> str | None:
-    global _RG_EXECUTABLE_CACHE
-
-    cached = _RG_EXECUTABLE_CACHE
-    if isinstance(cached, str):
-        return cached
-    if cached is False:
-        return None
-
-    script_names = ("rg.exe", "rg.cmd", "rg") if os.name == "nt" else ("rg",)
-    scripts_dir = sysconfig.get_path("scripts")
-    if scripts_dir:
-        scripts_root = Path(scripts_dir)
-        for script_name in script_names:
-            candidate = scripts_root / script_name
-            if candidate.exists():
-                _RG_EXECUTABLE_CACHE = str(candidate)
-                return _RG_EXECUTABLE_CACHE
-
-    resolved = shutil.which("rg")
-    if resolved:
-        _RG_EXECUTABLE_CACHE = resolved
-        return resolved
-
-    _RG_EXECUTABLE_CACHE = False
-    return None
-
-
 def _is_workspace_root(path: str) -> bool:
     normalized = path.strip()
     if not normalized:
@@ -294,20 +262,11 @@ def _decode_rg_field(field: Any) -> str:
         return ""
 
 
-def _format_output_path(context: ToolContext, candidate_path: Path) -> str:
-    resolved = candidate_path.resolve()
-    workspace_root = context.workspace.resolve()
-    try:
-        rel = resolved.relative_to(workspace_root).as_posix()
-        return rel or "."
-    except ValueError:
-        return str(resolved)
-
-
 def _search_files_local_rg(
-    context: ToolContext,
+    environment: LocalEnvironment,
     *,
     path: str,
+    base_path: Path,
     glob_pattern: str,
     pattern: str,
     output_mode: str,
@@ -321,60 +280,18 @@ def _search_files_local_rg(
     include_sensitive: bool,
     literal: bool,
 ) -> tuple[int, int, list[str], dict[str, int], list[dict[str, Any]]] | None:
-    rg_executable = _resolve_rg_executable()
-    if not rg_executable:
+    if not base_path.is_dir():
         return None
-
-    base_path = context.resolve_workspace_path(path)
-    if not base_path.exists() or not base_path.is_dir():
-        return None
-    base_is_workspace_root = _is_workspace_root(path)
-    ignored_root_names = _collect_ignored_root_names(base_path) if base_is_workspace_root and not include_ignored else []
-
-    command = [
-        rg_executable,
-        "--json",
-        "--line-number",
-        "--color",
-        "never",
-        "--no-messages",
-    ]
-    if include_hidden:
-        command.append("--hidden")
-    if include_ignored:
-        command.extend(["--no-ignore", "--no-ignore-vcs"])
-    if case_insensitive:
-        command.append("-i")
-    if multiline_mode:
-        command.extend(["--multiline", "--multiline-dotall"])
-    if literal:
-        command.append("--fixed-strings")
-    if context_before > 0:
-        command.extend(["--before-context", str(context_before)])
-    if context_after > 0:
-        command.extend(["--after-context", str(context_after)])
-    if glob_pattern and glob_pattern != "**/*":
-        command.extend(["--glob", glob_pattern])
+    glob_patterns = [glob_pattern] if glob_pattern and glob_pattern != "**/*" else []
     if not include_sensitive:
-        for sensitive_glob in _SENSITIVE_RG_EXCLUDE_GLOBS:
-            command.extend(["--glob", sensitive_glob])
-    if base_is_workspace_root and not include_ignored:
-        for ignored_name in ignored_root_names:
-            command.extend(["--glob", f"!{ignored_name}/**"])
-    if file_type:
-        for token in FILE_TYPE_EXTENSIONS[file_type]:
-            if token.startswith("."):
-                command.extend(["--iglob", f"**/*{token}"])
-            else:
-                command.extend(["--iglob", f"**/{token}"])
-    command.extend(["--regexp", pattern, "."])
-
-    try:
-        process = start_local_search_process(command, cwd=base_path, text=True, capture_stderr=False)
-    except OSError:
-        return None
-
-    assert process.stdout is not None
+        glob_patterns.extend(_SENSITIVE_RG_EXCLUDE_GLOBS)
+    if _is_workspace_root(path) and not include_ignored:
+        glob_patterns.extend(f"!{name}/**" for name in _collect_ignored_root_names(base_path))
+    type_globs = (
+        [f"**/*{token}" if token.startswith(".") else f"**/{token}" for token in FILE_TYPE_EXTENSIONS[file_type]]
+        if file_type
+        else []
+    )
 
     searched_files: set[str] = set()
     files_with_matches_set: set[str] = set()
@@ -383,14 +300,29 @@ def _search_files_local_rg(
     content_rows: list[dict[str, Any]] = []
     summary_searches: int | None = None
 
-    try:
-        for raw_line in process.stdout:
+    with environment.search_files(
+        base_path,
+        pattern=pattern,
+        glob_patterns=glob_patterns,
+        type_globs=type_globs,
+        case_insensitive=case_insensitive,
+        multiline=multiline_mode,
+        context_before=context_before,
+        context_after=context_after,
+        include_hidden=include_hidden,
+        include_ignored=include_ignored,
+        literal=literal,
+    ) as output:
+        if output is None:
+            return None
+        for raw_line in output.stdout:
             line = raw_line.strip()
             if not line:
                 continue
             try:
                 event = json.loads(line)
             except json.JSONDecodeError:
+                output.stop = True
                 return None
 
             event_type = event.get("type")
@@ -409,7 +341,9 @@ def _search_files_local_rg(
             if not rel_from_base:
                 continue
             normalized = rel_from_base.replace("\\", "/")
-            rel_workspace = _format_output_path(context, base_path / normalized)
+            rel_workspace = environment.output_path(base_path / normalized)
+            if rel_workspace is None:
+                continue
             if file_type and not _matches_file_type(rel_workspace, file_type):
                 continue
 
@@ -490,14 +424,7 @@ def _search_files_local_rg(
                     "text": _decode_rg_field(data.get("lines")).rstrip("\n"),
                     "is_match": False,
                 }
-    finally:
-        try:
-            process.wait(timeout=1)
-        except (subprocess.TimeoutExpired, TimeoutError):
-            process.kill()
-            process.wait(timeout=1)
-
-    if process.returncode not in (0, 1, 2):
+    if output.returncode not in (0, 1, 2):
         return None
 
     if output_mode == "content" and not multiline_mode:
@@ -587,7 +514,7 @@ def _cap_structured_items(
 
 
 def search_files(context: ToolContext, arguments: dict[str, Any]) -> ToolExecutionResult:
-    if explicit_environment_requested(context):
+    if context._allow_native_workspace_search and explicit_environment_requested(context):
         return builtin_error("Execution environment bindings are unavailable", "local_environment_rejected")
     with matching_request():
         try:
@@ -627,6 +554,12 @@ def _search_files(context: ToolContext, arguments: dict[str, Any]) -> ToolExecut
     path = str(arguments.get("path", "."))
     glob_pattern = str(arguments.get("glob", "**/*"))
     backend = context.workspace_backend
+    environment = (
+        LocalEnvironment.for_workspace(backend, allow_outside=context.allow_outside_workspace_paths())
+        if context._allow_native_workspace_search
+        else None
+    )
+    base_path = environment.resolve_path(path) if environment is not None else None
     include_hidden = bool(arguments.get("include_hidden", False))
     include_ignored = bool(arguments.get("include_ignored", False))
     include_sensitive = bool(arguments.get("include_sensitive", False))
@@ -672,14 +605,14 @@ def _search_files(context: ToolContext, arguments: dict[str, Any]) -> ToolExecut
         sensitive_files_omitted = len(set(sensitive_candidates))
 
     rg_result: tuple[int, int, list[str], dict[str, int], list[dict[str, Any]]] | None = None
-    local_root = getattr(backend, "root", None)
     can_exclude_sensitive_in_rg = include_sensitive or all(
         _sensitive_path_is_covered_by_rg_excludes(candidate) for candidate in sensitive_candidates
     )
-    if isinstance(local_root, Path) and not explicit_file_target and can_exclude_sensitive_in_rg:
+    if environment is not None and base_path is not None and not explicit_file_target and can_exclude_sensitive_in_rg:
         rg_result = _search_files_local_rg(
-            context,
+            environment,
             path=path,
+            base_path=base_path,
             glob_pattern=glob_pattern,
             pattern=pattern if literal else regex_pattern,
             output_mode=output_mode,

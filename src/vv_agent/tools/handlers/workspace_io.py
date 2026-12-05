@@ -3,13 +3,10 @@ from __future__ import annotations
 import hashlib
 import os
 import posixpath
-import shutil
-import subprocess
-import sysconfig
 from pathlib import Path
 from typing import Any
 
-from vv_agent.runtime.processes import start_local_search_process
+from vv_agent.runtime.local_environment import LocalEnvironment
 from vv_agent.tools.base import ToolContext
 from vv_agent.tools.handlers.common import explicit_environment_requested, to_json
 from vv_agent.tools.handlers.sensitive_paths import is_sensitive_path
@@ -53,7 +50,6 @@ LIST_FILES_IGNORED_ROOTS = frozenset(
         "vendor",
     }
 )
-_RG_EXECUTABLE_CACHE: str | None | bool = None
 
 
 def _is_workspace_root(path: str) -> bool:
@@ -70,16 +66,6 @@ def _normalize_relative_path(path: str) -> str:
     if normalized == ".":
         return ""
     return normalized
-
-
-def _format_output_path(context: ToolContext, candidate_path: Path) -> str:
-    resolved = candidate_path.resolve()
-    workspace_root = context.workspace.resolve()
-    try:
-        rel = resolved.relative_to(workspace_root).as_posix()
-        return rel or "."
-    except ValueError:
-        return str(resolved)
 
 
 def _baseline_key(path: str) -> str:
@@ -178,38 +164,9 @@ def _workspace_error(message: str, *, error_code: str, **details: Any) -> ToolEx
     )
 
 
-def _resolve_rg_executable() -> str | None:
-    """Locate ripgrep executable shipped by environment or available in PATH."""
-    global _RG_EXECUTABLE_CACHE
-
-    cached = _RG_EXECUTABLE_CACHE
-    if isinstance(cached, str):
-        return cached
-    if cached is False:
-        return None
-
-    script_names = ("rg.exe", "rg.cmd", "rg") if os.name == "nt" else ("rg",)
-    scripts_dir = sysconfig.get_path("scripts")
-    if scripts_dir:
-        scripts_root = Path(scripts_dir)
-        for script_name in script_names:
-            candidate = scripts_root / script_name
-            if candidate.exists():
-                _RG_EXECUTABLE_CACHE = str(candidate)
-                return _RG_EXECUTABLE_CACHE
-
-    resolved = shutil.which("rg")
-    if resolved:
-        _RG_EXECUTABLE_CACHE = resolved
-        return resolved
-
-    _RG_EXECUTABLE_CACHE = False
-    return None
-
-
 def _find_files_local_rg(
+    environment: LocalEnvironment,
     *,
-    context: ToolContext,
     base_path: Path,
     base_is_workspace_root: bool,
     glob_pattern: str,
@@ -220,33 +177,9 @@ def _find_files_local_rg(
     scan_limit: int,
     glob_regex: RegexBudget,
 ) -> tuple[list[str], int, bool, bool] | None:
-    rg_executable = _resolve_rg_executable()
-    if not rg_executable:
-        return None
-
-    command = [
-        rg_executable,
-        "--files",
-        "--null",
-        "--no-messages",
-        "--no-ignore",
-        "--no-ignore-vcs",
-    ]
-    if include_hidden:
-        command.append("--hidden")
-    if glob_pattern and glob_pattern != "**/*":
-        command.extend(["--glob", glob_pattern])
+    glob_patterns = [glob_pattern] if glob_pattern and glob_pattern != "**/*" else []
     if base_is_workspace_root and not include_ignored:
-        for ignored_name in ignored_root_names:
-            command.extend(["--glob", f"!{ignored_name}/**"])
-    command.append(".")
-
-    try:
-        process = start_local_search_process(command, cwd=base_path, text=False, capture_stderr=True)
-    except OSError:
-        return None
-
-    assert process.stdout is not None
+        glob_patterns.extend(f"!{name}/**" for name in ignored_root_names)
 
     matched_files: list[str] = []
     matched_count = 0
@@ -255,9 +188,11 @@ def _find_files_local_rg(
     should_stop = False
     remainder = b""
 
-    try:
+    with environment.find_files(base_path, glob_patterns=glob_patterns, include_hidden=include_hidden) as output:
+        if output is None:
+            return None
         while True:
-            chunk = process.stdout.read(64 * 1024)
+            chunk = output.stdout.read(64 * 1024)
             if not chunk:
                 break
 
@@ -282,7 +217,9 @@ def _find_files_local_rg(
                     continue
 
                 candidate_path = base_path / rel_from_base
-                rel_workspace = _format_output_path(context, candidate_path)
+                rel_workspace = environment.output_path(candidate_path)
+                if rel_workspace is None:
+                    continue
 
                 matched_count += 1
                 if len(matched_files) < max_results:
@@ -291,21 +228,9 @@ def _find_files_local_rg(
             if should_stop:
                 break
 
-    except TimeoutError:
-        process.kill()
-        process.wait(timeout=1)
-        raise
+        output.stop = should_stop
 
-    if should_stop:
-        process.terminate()
-
-    try:
-        process.wait(timeout=1)
-    except (subprocess.TimeoutExpired, TimeoutError):
-        process.kill()
-        process.wait(timeout=1)
-
-    if not scan_limited and process.returncode not in (0, 1):
+    if not scan_limited and output.returncode not in (0, 1):
         return None
 
     if remainder and not scan_limited:
@@ -313,10 +238,11 @@ def _find_files_local_rg(
         scanned_count += 1
         if scanned_count <= scan_limit and rel_from_base and glob_regex.match(rel_from_base):
             candidate_path = base_path / rel_from_base
-            rel_workspace = _format_output_path(context, candidate_path)
-            matched_count += 1
-            if len(matched_files) < max_results:
-                matched_files.append(rel_workspace)
+            rel_workspace = environment.output_path(candidate_path)
+            if rel_workspace is not None:
+                matched_count += 1
+                if len(matched_files) < max_results:
+                    matched_files.append(rel_workspace)
         elif scanned_count > scan_limit:
             scan_limited = True
 
@@ -326,7 +252,7 @@ def _find_files_local_rg(
 
 
 def _find_files_local_fast(
-    context: ToolContext,
+    environment: LocalEnvironment,
     *,
     path: str,
     glob_pattern: str,
@@ -335,7 +261,7 @@ def _find_files_local_fast(
     max_results: int,
     scan_limit: int,
 ) -> tuple[list[str], int, bool, bool, list[dict[str, Any]]]:
-    base_path = context.resolve_workspace_path(path)
+    base_path = environment.resolve_path(path)
     if not base_path.exists():
         raise ValueError(f"path not found: {path}")
     if not base_path.is_dir():
@@ -362,7 +288,7 @@ def _find_files_local_fast(
 
     glob_regex = RegexBudget(compile_glob(glob_pattern))
     rg_result = _find_files_local_rg(
-        context=context,
+        environment,
         base_path=base_path,
         base_is_workspace_root=root_listing,
         glob_pattern=glob_pattern,
@@ -412,7 +338,9 @@ def _find_files_local_fast(
             if not glob_regex.match(rel_from_base):
                 continue
 
-            rel_workspace = _format_output_path(context, current_path / filename)
+            rel_workspace = environment.output_path(current_path / filename)
+            if rel_workspace is None:
+                continue
 
             matched_count += 1
             if len(matched_files) < max_results:
@@ -426,13 +354,13 @@ def _find_files_local_fast(
     return matched_files, matched_count, truncated, scan_limited, ignored_roots_summary
 
 
-def _sort_find_files(context: ToolContext, files: list[str], sort: str) -> list[str]:
+def _sort_find_files(environment: LocalEnvironment, files: list[str], sort: str) -> list[str]:
     if sort == "path_asc":
         return sorted(files)
 
     def key(file_path: str) -> tuple[float, str]:
         try:
-            stat = context.resolve_workspace_path(file_path).stat()
+            stat = environment.resolve_path(file_path).stat()
             return (-stat.st_mtime, file_path)
         except OSError:
             return (0.0, file_path)
@@ -441,7 +369,7 @@ def _sort_find_files(context: ToolContext, files: list[str], sort: str) -> list[
 
 
 def find_files(context: ToolContext, arguments: dict[str, Any]) -> ToolExecutionResult:
-    if explicit_environment_requested(context):
+    if context._allow_native_workspace_search and explicit_environment_requested(context):
         return _workspace_error("Execution environment bindings are unavailable", error_code="local_environment_rejected")
     with matching_request():
         try:
@@ -490,11 +418,15 @@ def _find_files(context: ToolContext, arguments: dict[str, Any]) -> ToolExecutio
     ignored_roots_summary: list[dict[str, Any]] = []
     scan_limited = False
     effective_sort = sort
-    local_root = getattr(backend, "root", None)
-    if isinstance(local_root, Path):
+    environment = (
+        LocalEnvironment.for_workspace(backend, allow_outside=context.allow_outside_workspace_paths())
+        if context._allow_native_workspace_search
+        else None
+    )
+    if environment is not None:
         try:
             files, total_count, truncated, scan_limited, ignored_roots_summary = _find_files_local_fast(
-                context,
+                environment,
                 path=path,
                 glob_pattern=glob_pattern,
                 include_hidden=include_hidden,
@@ -542,7 +474,7 @@ def _find_files(context: ToolContext, arguments: dict[str, Any]) -> ToolExecutio
         files = kept_files
         total_count = max(0, total_count - sensitive_files_omitted)
 
-    files = _sort_find_files(context, files, effective_sort) if isinstance(local_root, Path) else sorted(files)
+    files = _sort_find_files(environment, files, effective_sort) if environment is not None else sorted(files)
     visible_files = files[offset : offset + max_results]
     truncated = offset + len(visible_files) < total_count or scan_limited
 
@@ -913,7 +845,10 @@ def file_info(context: ToolContext, arguments: dict[str, Any]) -> ToolExecutionR
     if is_artifact_namespace_path(path) and not context.is_task_artifact_path(path):
         return _workspace_error("Artifact is outside the current task.", error_code="artifact_read_denied", path=path)
     try:
-        context.resolve_workspace_path(path)
+        if context._allow_native_workspace_search:
+            environment = LocalEnvironment.for_workspace(backend, allow_outside=context.allow_outside_workspace_paths())
+            if environment is not None:
+                environment.resolve_path(path)
     except ValueError as exc:
         return _workspace_error(str(exc), error_code="path_escapes_workspace", path=path)
     try:

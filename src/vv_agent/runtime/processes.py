@@ -170,17 +170,6 @@ def _build_captured_process_platform_kwargs() -> dict[str, Any]:
     return kwargs
 
 
-def start_local_search_process(command: list[str], *, cwd: Path, text: bool, capture_stderr: bool) -> subprocess.Popen[Any]:
-    kwargs: dict[str, Any] = {
-        "cwd": cwd,
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.PIPE if capture_stderr else subprocess.DEVNULL,
-    }
-    if text:
-        kwargs.update(text=True, encoding="utf-8", errors="replace")
-    return subprocess.Popen(command, **kwargs)
-
-
 def start_captured_process(
     command: list[str],
     *,
