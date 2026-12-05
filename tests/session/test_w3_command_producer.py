@@ -15,6 +15,7 @@ from vv_agent.kernel._boundary_hydration import SessionHydration, hydrate_sessio
 from vv_agent.kernel._canonical_json import canonical_json_sha256
 from vv_agent.kernel._content import Principal
 from vv_agent.kernel._driver_planning import InvalidW3CommandProvider
+from vv_agent.runtime.hooks import BaseRuntimeHook, BeforeToolCallEvent
 from vv_agent.session.content_runtime import SessionContentWriter, bind_content_key_provider
 from vv_agent.session.content_store import LocalKeyProvider
 from vv_agent.session.environments import (
@@ -58,9 +59,12 @@ def _local_bash(*_args):
     raise AssertionError("bound bash reached the local tool handler")
 
 
-def _agent() -> Agent:
+def _agent(*, permissive_timing_schema: bool = False) -> Agent:
     registry = ToolRegistry()
-    registry.register_schema("bash", build_default_registry().get_schema("bash"))
+    schema = build_default_registry().get_schema("bash")
+    if permissive_timing_schema:
+        schema["function"]["parameters"]["properties"].update(yield_time_ms={}, timeout_seconds={})
+    registry.register_schema("bash", schema)
     registry.register(
         ToolSpec(
             name="bash",
@@ -182,8 +186,9 @@ def open_w3_driver(
     environment: EnvironmentProvider | None = None,
     provider_factory: Callable[[SessionStore], Provider] | None = None,
     command: dict | None = None,
+    permissive_timing_schema: bool = False,
 ) -> Iterator[tuple[SessionDriver, Agent, RunConfig]]:
-    agent = _agent()
+    agent = _agent(permissive_timing_schema=permissive_timing_schema)
     steps = [LLMResponse("done")]
     if not resume:
         steps.insert(0, LLMResponse("", [ToolCall("bash-1", "bash", dict(COMMAND if command is None else command))]))
@@ -312,6 +317,51 @@ def test_public_worker_dispatches_bound_command_after_s1_prepare(database: Datab
     assert envelope["command_digest"] == plan.payload["command_digest"] == submitted.payload["command_digest"]
     assert submitted.payload["request"] == prepared.payload["request"]
     assert submitted.payload["request_digest"] == prepared.payload["request_digest"]
+
+
+@pytest.mark.persistent_store
+@pytest.mark.parametrize(
+    ("field", "value", "patched"),
+    [
+        pytest.param("yield_time_ms", None, False, id="null-yield"),
+        pytest.param("yield_time_ms", -1, False, id="negative-yield"),
+        pytest.param("yield_time_ms", 10001, True, id="hook-excess-yield"),
+        pytest.param("timeout_seconds", None, True, id="hook-null-timeout"),
+    ],
+)
+def test_public_w3_worker_rejects_invalid_command_timing_before_submit(
+    database: Database, tmp_path: Path, field: str, value: int | None, patched: bool
+) -> None:
+    install_w3_store(database)
+    provider = CommandProvider()
+    environment = _CommandEnvironment(_binding(), LocalWorkspaceBackend(tmp_path / "attached"))
+
+    class TimingHook(BaseRuntimeHook):
+        def before_tool_call(self, event: BeforeToolCallEvent) -> ToolCall:
+            call = event.call
+            return ToolCall(call.id, call.name, call.arguments | {field: value})
+
+    command = COMMAND if patched else COMMAND | {field: value}
+    with open_w3_driver(
+        database,
+        tmp_path / "keys.sqlite",
+        provider,
+        environment=environment,
+        command=command,
+        permissive_timing_schema=True,
+    ) as (driver, agent, config):
+        if patched:
+            agent.hooks.append(TimingHook())
+        result = driver.start(SESSION_ID, agent, config, "run", input_id="initial").result(timeout=30)
+        records = logical_records(driver.store)
+
+    assert result.raw_result.cycles[0].tool_results[0].error_code == "invalid_tool_arguments"
+    assert not provider.submissions and not provider.lookups and not environment.scopes
+    (prepared,) = [record for record in records if record.kind == "op_prepared"]
+    operation = [record for record in records if record.operation_id == prepared.operation_id]
+    assert [record.kind for record in operation] == ["op_planned", "op_prepared", "op_completed"]
+    assert operation[0].payload["request"]["arguments"] == command
+    assert prepared.payload["request"]["arguments"] == command | {field: value}
 
 
 @pytest.mark.persistent_store

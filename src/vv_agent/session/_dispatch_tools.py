@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Generator
 from typing import Any, cast
 
 from vv_agent.approval import ApprovalError
+from vv_agent.constants import BASH_TOOL_NAME
+from vv_agent.constants.workspace import WORKSPACE_TOOLS_SCHEMAS
 from vv_agent.kernel import _driver_dispatch as dispatch
 from vv_agent.kernel import _tool_admission as admission
 from vv_agent.kernel._token_count import _StopIterationTransport
@@ -20,6 +23,11 @@ from vv_agent.types import ToolExecutionResult
 
 from .providers import DispatchReady, _ready
 
+_BASH_PARAMETERS = WORKSPACE_TOOLS_SCHEMAS[BASH_TOOL_NAME]["function"]["parameters"]
+_W3_BASH_TIMING_SCHEMA = json.dumps(
+    {"properties": {name: _BASH_PARAMETERS["properties"][name] for name in ("yield_time_ms", "timeout_seconds")}}
+)
+
 
 class PreflightHost:
     def __init__(self, orchestrator: ToolOrchestrator, context: ToolContext):
@@ -29,9 +37,11 @@ class PreflightHost:
         self.executor = None
         self.admission: _ToolAdmissionHost
         self.active = False
+        self.w3_bash = False
 
     def handle(self, request: object) -> Any:
         if isinstance(request, dispatch.PreflightHandler):
+            self.w3_bash = request.plan.feature_level == 3 and request.plan._payload["provider_binding"] == BASH_TOOL_NAME
             executor = self.orchestrator._resolve_executor(request.plan.payload["request"]["name"])
             return executor is not None and executor.metadata.get("policy_managed_by_handler")
         if isinstance(request, dispatch.BeginPreflight):
@@ -78,6 +88,10 @@ class PreflightHost:
             if not isinstance(result, ToolExecutionResult):
                 raise ValueError("preflight handler bypassed the dispatch boundary")
             return result
+        if self.w3_bash and isinstance(request, admission.SchemaCheck):
+            issues = self.admission.respond(request)
+            # Registered executors may narrow the schema, but the W3 adapter owns these clocks.
+            return issues or self.admission.respond(admission.SchemaCheck(_W3_BASH_TIMING_SCHEMA, request.arguments))
         return self.admission.respond(cast(admission.AdmissionRequest, request))
 
     def close(self) -> None:
