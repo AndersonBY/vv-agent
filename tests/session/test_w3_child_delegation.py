@@ -11,6 +11,7 @@ from vv_agent import Agent, RunConfig, ScriptedModelProvider
 from vv_agent.kernel._boundary_hydration import SessionHydration, hydrate_session_records
 from vv_agent.kernel._content import Principal
 from vv_agent.kernel._requirements import SessionRequirements
+from vv_agent.session.children import ChildSession, ChildTool, InvalidChildBatch
 from vv_agent.session.content_runtime import SessionContentWriter
 from vv_agent.session.content_store import LocalKeyProvider
 from vv_agent.session.kernel import drive
@@ -23,6 +24,22 @@ from vv_agent.workspace import LocalWorkspaceBackend
 
 from .conftest import Database, open_store
 from .test_w3_command_producer import HOST_CAPABILITIES, MASTER_KEY, SESSION_ID, TENANT_ID, _binding, install_w3_store
+
+
+def _create_parent(driver: SessionDriver, workspace: Path, requirements: SessionRequirements) -> None:
+    with driver.store.atomic() as tx:
+        writer = SessionContentWriter.bind(tx, tenant_id=TENANT_ID, session_id=SESSION_ID)
+        writer.create_session(
+            lambda content: SessionSpec(
+                SESSION_ID,
+                content.service_principal("test-parent")[0],
+                content.put_json(str(workspace)).to_dict(),
+                attributes=content.put_json({}).to_dict(),
+                feature_level=2,
+                bootstrap=requirements,
+            ),
+            consumers=("events",),
+        )
 
 
 @pytest.mark.persistent_store
@@ -80,19 +97,7 @@ def test_w3_child_does_not_inherit_the_parents_workspace(database: Database, tmp
             runtime_factory=runtime_factory,
         )
         with closing(driver):
-            with driver.store.atomic() as tx:
-                writer = SessionContentWriter.bind(tx, tenant_id=TENANT_ID, session_id=SESSION_ID)
-                writer.create_session(
-                    lambda content: SessionSpec(
-                        SESSION_ID,
-                        content.service_principal("test-parent")[0],
-                        content.put_json(str(host_files.root)).to_dict(),
-                        attributes=content.put_json({}).to_dict(),
-                        feature_level=2,
-                        bootstrap=requirements,
-                    ),
-                    consumers=("events",),
-                )
+            _create_parent(driver, host_files.root, requirements)
             result = driver.start(SESSION_ID, parent, config, "run", input_id="initial").result(timeout=30)
             records = [entry.record for entry in driver.store.read(SESSION_ID).records]
             children = [sid for sid in store.list_sessions() if sid != SESSION_ID]
@@ -147,3 +152,64 @@ def test_w3_child_does_not_inherit_the_parents_workspace(database: Database, tmp
         if row.kind == "op_completed" and row.payload["result"].get("tool_call_id") == "find-1"
     ]
     assert json.loads(find_result["content"])["files"] == ["child-only.txt"]
+
+
+@pytest.mark.persistent_store
+def test_w3_parent_rolls_back_a_host_callback_admitting_a_lower_child(database: Database, tmp_path: Path) -> None:
+    child = Agent("child", "Answer.", model="scripted")
+    parent = Agent("parent", "Delegate the task.", model="scripted", tools=[child.as_tool(name="delegate")])
+    config = RunConfig(
+        model_provider=ScriptedModelProvider.new(
+            "scripted",
+            "scripted",
+            [LLMResponse("", [ToolCall("delegate-1", "delegate", {"task_description": "Do the work."})])],
+        ),
+        tool_registry_factory=ToolRegistry,
+        workspace=str(tmp_path),
+        session_memory_enabled=False,
+    )
+    requirements = static_session_requirements(parent, config, level=3, handler_version="1", extra_capabilities=HOST_CAPABILITIES)
+    called: list[str] = []
+
+    def runtime_factory(drive_store, agent, run_config, task, sid):
+        runtime = driver.runtime(agent, run_config, task, session_id=sid, store=drive_store)
+        runtime.trusted_environment_binding = _binding()
+
+        def admit(plan):
+            called.append(plan.session_id)
+            drive_store._rows("INSERT INTO child_admission_probe (parent_id) VALUES (%s)", (plan.session_id,))
+            created = drive_store.read(plan.session_id, limit=1).records[0].record.payload
+            return ChildSession(
+                SessionSpec(
+                    "unsafe-child",
+                    created["principal"],
+                    created["workspace"],
+                    feature_level=2,
+                    bootstrap=SessionRequirements(2, "1", ()),
+                ),
+                "Do the work.",
+            )
+
+        runtime.children["delegate"] = ChildTool(admit)
+        return runtime
+
+    install_w3_store(database)
+    with open_store(database) as store, closing(LocalKeyProvider(MASTER_KEY, state_path=tmp_path / "keys.sqlite")) as keys:
+        store._rows("CREATE TABLE child_admission_probe (parent_id TEXT NOT NULL)")
+        with closing(
+            SessionDriver(
+                store=store,
+                content_key_provider=keys,
+                worker_level=3,
+                capabilities=HOST_CAPABILITIES,
+                runtime_factory=runtime_factory,
+            )
+        ) as driver:
+            _create_parent(driver, tmp_path, requirements)
+            handle = driver.start(SESSION_ID, parent, config, "run", input_id="initial")
+            with pytest.raises(InvalidChildBatch, match="parent turn's handler and environment requirements"):
+                handle.result(timeout=30)
+            assert called == [SESSION_ID]
+            assert store._rows("SELECT parent_id FROM child_admission_probe") == []
+            assert tuple(store.list_sessions()) == (SESSION_ID,)
+            assert all(row.record.kind != "op_parked" for row in driver.store.read(SESSION_ID).records)
