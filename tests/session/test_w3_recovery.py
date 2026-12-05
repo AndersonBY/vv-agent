@@ -42,6 +42,7 @@ class _RegistryLookupProvider(CommandProvider):
         self.status = status
         self.lose_receipt = lose_receipt
         self.queries: list[dict[str, Any]] = []
+        self.queried = Event()
 
     @staticmethod
     def _handle(binding: LookupBinding) -> dict[str, Any]:
@@ -117,10 +118,12 @@ class _RegistryLookupProvider(CommandProvider):
         (entry,) = _read_registry(self.registry)
         assert self.status is LookupStatus.RUNNING and entry["effect_started"]
         assert handle["execution_id"] == entry["binding"]["execution_id"]
-        return Definitive(
+        outcome = Definitive(
             ToolExecutionResult(tool_call_id="bash-1", content="queried output").to_dict(),
             ("test-registry:accepted", "test-registry:queried"),
         )
+        self.queried.set()
+        return outcome
 
 
 def _worker_at_receipt(
@@ -243,6 +246,8 @@ def test_public_worker_recovers_original_execution_after_process_loss(
     with open_w3_driver(database, key_state, provider, resume=True) as (driver, agent, config):
         handle = driver.start(SESSION_ID, agent, config, None)
         assert handle.run_id == turn.turn_id
+        if lookup_status is LookupStatus.RUNNING:
+            assert provider.queried.wait(20), "the worker did not query the retained provider handle when due"
         result = handle.result(timeout=30)
         source = driver.store.read(SESSION_ID).records
         records = logical_records(driver.store)
