@@ -9,6 +9,7 @@ from threading import Event
 import pytest
 from support.interactions import displayed_target
 from test_app_server_distributed import eventually, node, request, submission
+from test_app_server_observer_lifecycle import _until
 
 from vv_agent import Agent, RunConfig, ScriptedModelProvider, function_tool
 from vv_agent.app_server import AppServer, AppServerHost, ChannelTransport, DefaultAppServerHost
@@ -240,7 +241,7 @@ def test_client_ids_cannot_squat_internal_sessions_or_inputs(tmp_path, identity)
         assert server.kernel.store.peek_inbox("thread") == ()
 
 
-def test_child_approval_answer_from_b_wakes_a_while_a_stays_connected(tmp_path):
+def test_child_approval_answer_from_b_wakes_a_while_a_stays_connected(tmp_path, record_property):
     effects = []
 
     @function_tool(needs_approval=True)
@@ -281,6 +282,36 @@ def test_child_approval_answer_from_b_wakes_a_while_a_stays_connected(tmp_path):
         assert a.state_manager.is_subscribed("thread", "A")
         assert not b.state_manager.is_subscribed("thread", "B")
         assert not b.run_adapter._turn_connections
+        store = a.kernel.store
+        # Observe natural recovery before either node's local join can cue a scan.
+        try:
+            completed, _ = _until(
+                a.transport,
+                lambda message: (
+                    message.get("method") == "turn/completed"
+                    and message["params"]["threadId"] == "thread"
+                    and message["params"]["turnId"] == tid
+                    and message["params"]["status"] in {"completed", "failed", "cancelled"}
+                ),
+                timeout=15,
+            )
+        except AssertionError:
+            record_property("protected_effect_count_at_timeout", len(effects))
+            record_property(
+                "durable_progress_at_timeout",
+                {
+                    sid: {
+                        "lease": store.lease_status(sid),
+                        "records": [(row.seq, row.record.kind) for row in store.read_state(sid)[1]],
+                        "ready_inbox": [entry.item.kind for entry in store.peek_inbox(sid)],
+                    }
+                    for sid in store.list_sessions(limit=100)
+                },
+            )
+            raise
+        assert completed["params"]["status"] == "completed"
+        assert a.state_manager.is_subscribed("thread", "A")
+        record_property("subscribed_parent_completion", completed["params"]["status"])
         a.run_adapter.join()
         b.run_adapter.join()
         assert effects == ["once"], {
@@ -291,6 +322,27 @@ def test_child_approval_answer_from_b_wakes_a_while_a_stays_connected(tmp_path):
             ]
             for sid in a.kernel.store.list_sessions(limit=100)
         }
+        state, records, _ = store.read_state("thread")
+        assert state.turns[tid].ended and state.active_turn_id is None
+        (parent_ended,) = (row for row in records if row.record.kind == "turn_ended" and row.record.turn_id == tid)
+        assert parent_ended.record.payload["status"] == "completed"
+        (delivery,) = (
+            row for row in records if row.record.kind == "input_applied" and row.record.payload["input"]["kind"] == "child_result"
+        )
+        assert delivery.record.payload["disposition"] == "applied"
+        receipt = store.read_input("thread", delivery.record.payload["input"]["input_id"])
+        assert receipt is not None and receipt.consumed_seq == delivery.seq
+        actor = receipt.item.actor
+        assert actor is not None and (actor["subject_kind"], actor["subject_id"]) == ("service", "child-delivery")
+        child_result = receipt.item.payload
+        child_records = store.read_state(child_result["session_id"])[1]
+        (child_ended,) = (
+            row for row in child_records if row.record.kind == "turn_ended" and row.record.turn_id == child_result["turn_id"]
+        )
+        assert (child_result["terminal_seq"], child_result["terminal_digest"]) == (child_ended.seq, child_ended.record.digest)
+        assert child_result["status"] == child_ended.record.payload["status"] == "completed"
+        record_property("verified_child_result_count", 1)
+        record_property("protected_effect_count", len(effects))
         assert a.store.read_thread("thread").turns[0].result["finalOutput"] == "parent done"
         assert a.router.pending_server_request_count() == 0
         assert request(b, 4, "approval/resolve", params)["result"] == {}
