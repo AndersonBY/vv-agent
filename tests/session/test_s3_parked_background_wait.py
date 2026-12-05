@@ -11,6 +11,7 @@ from vv_agent import Agent, RunConfig, ScriptedModelProvider, SubAgentConfig
 from vv_agent.interaction import InteractionAnswer
 from vv_agent.kernel._content import ContentRef
 from vv_agent.kernel._content_runtime import content_runtime_binding_for
+from vv_agent.kernel._sql import SQLStore
 from vv_agent.session import surfaces as session_surfaces
 from vv_agent.session.ledger import Ed25519LedgerSigner
 from vv_agent.session.postgres import PostgresStore
@@ -121,6 +122,7 @@ def _exercise_parked_background_wait(driver, tmp_path, monkeypatch, record_prope
         transport = objects._transport
         execute = transport.execute
         scoped = _tenant_bound_sql_store(store)
+        assert isinstance(scoped, SQLStore)
         observer_thread = get_ident()
         reads_in_transaction = []
 
