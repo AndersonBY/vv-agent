@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
-from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
@@ -13,25 +12,49 @@ from uuid import uuid4
 
 from vv_agent.kernel._canonical_json import canonical_json_sha256
 from vv_agent.kernel._content import Principal
-from vv_agent.runtime.local_environment._processes import (
-    CapturedProcess,
-    kill_process_tree,
-    read_captured_output,
-    remove_captured_output,
-    start_captured_process,
-)
-from vv_agent.session.environments import EnvironmentCapabilities, IsolationMode, NetworkMode
+from vv_agent.kernel._driver_planning import W3_DEFAULT_OUTPUT_BYTES
+from vv_agent.runtime.local_environment._processes import run_bounded_process
+from vv_agent.session.environments import CommandSpec, EnvironmentCapabilities, IsolationMode, NetworkMode, StdinMode
 from vv_agent.session.runtime import TrustedEnvironmentBinding
 from vv_agent.workspace.base import WorkspaceBackend
 from vv_agent.workspace.local import LocalWorkspaceBackend
 
 _WORKSPACE = PurePosixPath("/workspace")
-_ISOLATION_ARGS = ("--privileged=false", "--cap-drop=ALL", "--security-opt=no-new-privileges")
+_ISOLATION_ARGS = (
+    "--privileged=false",
+    "--cap-drop=ALL",
+    "--security-opt=no-new-privileges",
+    "--read-only",
+    "--pids-limit=32",
+    "--cpus=0.5",
+    "--memory=256m",
+    "--memory-swap=256m",
+    "--log-driver=none",
+)
+_EXPECTED_ISOLATION = {
+    "Privileged": False,
+    "CapDrop": ["ALL"],
+    "SecurityOpt": ["no-new-privileges"],
+    "ReadonlyRootfs": True,
+    "PidsLimit": 32,
+    "NanoCpus": 500_000_000,
+    "Memory": 268_435_456,
+    "MemorySwap": 268_435_456,
+    "LogConfig": {"Type": "none", "Config": {}},
+}
+_ENGINE_LIMITS = "{{.MemoryLimit}} {{.SwapLimit}} {{.CPUCfsPeriod}} {{.CPUCfsQuota}} {{.PidsLimit}}"
 _ENGINE_TIMEOUT = 10
+_ENGINE_OUTPUT_BYTES = 16_384
 
 
 class ContainerEnvironmentError(ValueError):
     """The configured container cannot satisfy the authorized execution binding."""
+
+
+@dataclass(frozen=True, slots=True)
+class ContainerCommandResult:
+    exit_code: int
+    output: bytes
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -109,35 +132,34 @@ class ContainerEnvironment:
             raise ContainerEnvironmentError("the caller is not authorized for this container workspace")
         return self
 
-    @contextmanager
-    def start_process(
+    def run(
         self,
-        command: Sequence[str],
+        command: CommandSpec,
         *,
         binding: TrustedEnvironmentBinding,
         principal: Principal,
         session_id: str,
-        cwd: str = "/workspace",
-    ) -> Iterator[CapturedProcess]:
+    ) -> ContainerCommandResult:
         self.attach(binding.descriptor, principal=principal, session_id=session_id)
         if binding != self.turn_binding():
             raise ContainerEnvironmentError("the container differs from the frozen turn binding")
-        if isinstance(command, str) or not command or any(not isinstance(arg, str) or "\x00" in arg for arg in command):
-            raise ContainerEnvironmentError("command must be an argv vector")
-        if not command[0]:
-            raise ContainerEnvironmentError("command requires a non-empty executable")
-        directory = PurePosixPath(cwd)
+        if command.stdin_mode is not StdinMode.NONE or command.secret_ref_names:
+            raise ContainerEnvironmentError("this Docker adapter does not supply stdin or secret references")
+        if command.output_bytes > W3_DEFAULT_OUTPUT_BYTES or command.wall_time_ms > 86_400_000:
+            raise ContainerEnvironmentError("command requests limits beyond this Docker adapter's supported bounds")
+        directory = PurePosixPath(command.cwd)
         if not directory.is_relative_to(_WORKSPACE) or ".." in directory.parts:
             raise ContainerEnvironmentError("command directory is outside the mounted workspace")
+        command_argv = command.argv or ("/bin/sh", "-c", command.command_text)
 
         # Avoid applying the host user's Docker proxy, credential or context configuration to this command.
         with TemporaryDirectory(prefix="vv-agent-docker-") as config:
             client = [str(self.docker), "--host", f"unix://{self.socket}", "--config", config]
+            if self._engine(client, "info", "--format", _ENGINE_LIMITS).split() != [b"true"] * 5:
+                raise ContainerEnvironmentError("Docker cannot enforce the configured CPU, memory, swap and PID limits")
             name = f"vv-agent-{uuid4().hex}"
-            argv = [
-                *client,
-                "run",
-                "--rm",
+            create = (
+                "create",
                 "--pull=never",
                 "--name",
                 name,
@@ -149,31 +171,58 @@ class ContainerEnvironment:
                 "--workdir",
                 str(directory),
                 f"--user={os.getuid()}:{os.getgid()}",
-                f"--entrypoint={command[0]}",
+                f"--entrypoint={command_argv[0]}",
                 self.image_id,
-                *command[1:],
-            ]
-            capture = start_captured_process(argv, cwd=self.workspace, env={})
+                *command_argv[1:],
+            )
             try:
-                yield capture
+                container_id = self._engine(client, *create).decode("ascii").strip()
+                if re.fullmatch(r"[0-9a-f]{64}", container_id) is None:
+                    raise ContainerEnvironmentError("Docker did not confirm the new container identity")
+                environment = self._engine(
+                    client,
+                    "inspect",
+                    "--format",
+                    "{{json .HostConfig}}\n{{json .Mounts}}\n{{json .Image}}",
+                    container_id,
+                )
+                host, mounts, image = (json.loads(value) for value in environment.splitlines())
+                if (
+                    host["NetworkMode"] != self.network.value
+                    or any(host.get(key) != value for key, value in _EXPECTED_ISOLATION.items())
+                    or image != self.image_id
+                    or len(mounts) != 1
+                    or (mounts[0]["Type"], mounts[0]["Source"], mounts[0]["Destination"])
+                    != ("bind", str(self.workspace), str(_WORKSPACE))
+                ):
+                    raise ContainerEnvironmentError("Docker did not install the frozen container policy")
+                exit_code, output = run_bounded_process(
+                    [*client, "start", "--attach", container_id],
+                    cwd=self.workspace,
+                    timeout_seconds=command.wall_time_ms / 1000,
+                    output_bytes=command.output_bytes,
+                )
+                state = json.loads(self._engine(client, "inspect", "--format", "{{json .State}}", container_id))
+                if state["Status"] != "exited" or state["ExitCode"] != exit_code or state["Error"]:
+                    raise ContainerEnvironmentError("Docker did not confirm the command's terminal outcome")
+                return ContainerCommandResult(exit_code, output)
             finally:
-                try:
-                    if capture.process.poll() is None and not kill_process_tree(capture.process):
-                        raise ContainerEnvironmentError("the Docker client did not confirm termination")
-                finally:
-                    try:
-                        self._remove_container(client, name)
-                    finally:
-                        remove_captured_output(capture.output_path)
+                self._remove_container(client, name)
+
+    def _engine(self, client: list[str], *arguments: str) -> bytes:
+        code, output = run_bounded_process(
+            [*client, *arguments], cwd=self.workspace, timeout_seconds=_ENGINE_TIMEOUT, output_bytes=_ENGINE_OUTPUT_BYTES
+        )
+        if code:
+            raise ContainerEnvironmentError(f"Docker {arguments[0]} did not complete")
+        return output
 
     def _remove_container(self, client: list[str], name: str) -> None:
-        cleanup = start_captured_process([*client, "rm", "--force", name], cwd=self.workspace, env={})
-        try:
-            if cleanup.process.wait(timeout=_ENGINE_TIMEOUT) != 0:
-                response = read_captured_output(cleanup.output_path, limit_chars=1024)
-                if response.strip() != f"Error response from daemon: No such container: {name}":
-                    raise ContainerEnvironmentError("Docker did not confirm container removal")
-        finally:
-            if cleanup.process.poll() is None:
-                kill_process_tree(cleanup.process)
-            remove_captured_output(cleanup.output_path)
+        code, _ = run_bounded_process(
+            [*client, "rm", "--force", "--volumes", name],
+            cwd=self.workspace,
+            timeout_seconds=_ENGINE_TIMEOUT,
+            output_bytes=_ENGINE_OUTPUT_BYTES,
+        )
+        if code and self._engine(client, "container", "ls", "--all", "--filter", f"name=^/{name}$", "--quiet").strip():
+            raise ContainerEnvironmentError("Docker did not confirm container removal")

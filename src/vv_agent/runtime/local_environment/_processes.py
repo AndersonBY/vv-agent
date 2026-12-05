@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import codecs
 import os
+import selectors
 import signal
 import socket
 import struct
@@ -18,6 +19,42 @@ from typing import Any, cast
 _SUPERVISOR_START_TIMEOUT_SECONDS = 5.0
 
 type LocalProcess = subprocess.Popen[str]
+
+
+class ProcessOutputLimitExceeded(RuntimeError):
+    """Captured output exceeded its caller's byte budget."""
+
+
+def run_bounded_process(command: list[str], *, cwd: Path, timeout_seconds: float, output_bytes: int) -> tuple[int, bytes]:
+    """Read trusted engine-client output without writing an unbounded capture file."""
+    deadline = time.monotonic() + timeout_seconds
+    process = subprocess.Popen(
+        command, cwd=cwd, env={}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+    )
+    assert process.stdout is not None
+    output = bytearray()
+    try:
+        with selectors.DefaultSelector() as reader:
+            reader.register(process.stdout, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not reader.select(remaining):
+                    raise TimeoutError("process exceeded its wall-time limit")
+                chunk = os.read(process.stdout.fileno(), min(65_536, output_bytes + 1 - len(output)))
+                if not chunk:
+                    break
+                output.extend(chunk)
+                if len(output) > output_bytes:
+                    raise ProcessOutputLimitExceeded("process exceeded its output byte limit")
+        try:
+            return process.wait(timeout=max(0, deadline - time.monotonic())), bytes(output)
+        except subprocess.TimeoutExpired as exc:
+            raise TimeoutError("process exceeded its wall-time limit") from exc
+    finally:
+        process.stdout.close()
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=1)
 
 
 @dataclass(slots=True, frozen=True)

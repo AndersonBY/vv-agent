@@ -15,7 +15,8 @@ from uuid import uuid4
 
 from vv_agent.kernel._content import ContentLabels, ContentRef, Principal
 from vv_agent.runtime.container_environment import ContainerEnvironment, ContainerEnvironmentError
-from vv_agent.session.environments import IsolationMode, NetworkMode
+from vv_agent.runtime.local_environment._processes import ProcessOutputLimitExceeded
+from vv_agent.session.environments import CommandSpec, IsolationMode, NetworkMode, StdinMode
 from vv_agent.session.runtime import EnvironmentProvider, InvalidTrustedEnvironmentBinding, Runtime
 
 _SERVER = """
@@ -32,7 +33,7 @@ HTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
 """
 
 _PROBE = """
-import http.client, json, os, sys, time
+import http.client, json, os, sys
 from pathlib import Path
 
 connection = http.client.HTTPConnection(sys.argv[1], 8080, timeout=1)
@@ -46,15 +47,13 @@ except OSError as error:
 finally:
     connection.close()
 
-print(json.dumps({"outcome": outcome, "interfaces": sorted(os.listdir("/sys/class/net"))}), flush=True)
+receipt = {"outcome": outcome, "interfaces": sorted(os.listdir("/sys/class/net"))}
 if len(sys.argv) > 2:
-    Path("ready").touch()
-    for _ in range(100):
-        if Path("release").exists():
-            break
-        time.sleep(0.1)
-    else:
-        raise SystemExit("waiting for host inspection timed out")
+    cgroup = Path("/sys/fs/cgroup")
+    receipt["cgroup"] = {
+        name: (cgroup / name).read_text().strip() for name in ("cpu.max", "memory.max", "memory.swap.max", "pids.max")
+    }
+print(json.dumps(receipt), flush=True)
 """
 
 
@@ -107,10 +106,16 @@ def main() -> None:
             else:
                 raise AssertionError("runtime attached outside the frozen policy or session")
             try:
-                with environment.start_process(("python", "-V"), binding=candidate, principal=principal, session_id=session):
-                    raise AssertionError("environment started outside the frozen policy or session")
+                environment.run(
+                    CommandSpec("python -V", ("python", "-V"), "/workspace", None, StdinMode.NONE, (), 5000, 128),
+                    binding=candidate,
+                    principal=principal,
+                    session_id=session,
+                )
             except ContainerEnvironmentError:
                 pass
+            else:
+                raise AssertionError("environment started outside the frozen policy or session")
         try:
             replace(environment, network=NetworkMode.ALLOWLIST)
         except ContainerEnvironmentError as exc:
@@ -119,7 +124,6 @@ def main() -> None:
             raise AssertionError("adapter accepted an unenforceable allowlist")
 
         docker("network", "create", "--internal", network)
-        isolated_name = ""
         try:
             docker(
                 "run",
@@ -168,38 +172,63 @@ def main() -> None:
             else:
                 raise AssertionError("the control container could not reach the fixed test service")
 
-            with environment.start_process(
-                ("python", "-c", _PROBE, target, "inspect"), binding=binding, principal=principal, session_id="probe"
-            ) as captured:
-                deadline = time.monotonic() + 8
-                while not (workspace / "ready").is_file():
-                    assert captured.process.poll() is None, captured.output_path.read_text()
-                    assert time.monotonic() < deadline, "isolated container did not reach inspection cut"
-                    time.sleep(0.02)
-                candidates = docker("container", "ls", "--filter", "name=^/vv-agent-", "--quiet").splitlines()
-                containers = json.loads(docker("inspect", *candidates))
-                (actual,) = (
-                    container
-                    for container in containers
-                    if any(mount["Source"] == str(workspace) for mount in container["Mounts"])
+            def run(*command: str, wall_time_ms: int = 5000, output_bytes: int = 2048):
+                return environment.run(
+                    CommandSpec(command[0], command, "/workspace", None, StdinMode.NONE, (), wall_time_ms, output_bytes),
+                    binding=binding,
+                    principal=principal,
+                    session_id="probe",
                 )
-                isolated_name = actual["Name"].lstrip("/")
-                settings = actual["HostConfig"]
-                assert settings["NetworkMode"] == binding.capabilities.network.value
-                assert settings["Privileged"] is False
-                assert settings["CapDrop"] == ["ALL"] and settings["SecurityOpt"] == ["no-new-privileges"]
-                assert actual["Image"] == args.image_id
-                (mount,) = actual["Mounts"]
-                assert (mount["Type"], mount["Source"], mount["Destination"]) == ("bind", str(workspace), "/workspace")
-                (workspace / "release").touch()
-                assert captured.process.wait(timeout=8) == 0, captured.output_path.read_text()
-                isolated = json.loads(captured.output_path.read_text())
-                assert isolated["interfaces"] == ["lo"] and isolated["outcome"].startswith("blocked:")
-            assert docker("container", "ls", "--all", "--filter", f"name=^/{isolated_name}$", "--quiet") == ""
+
+            result = run("python", "-c", _PROBE, target, "inspect")
+            assert result.exit_code == 0, result.output
+            isolated = json.loads(result.output)
+            assert isolated["interfaces"] == ["lo"] and isolated["outcome"].startswith("blocked:")
+            limits = isolated["cgroup"]
+            quota, period = map(int, limits["cpu.max"].split())
+            assert quota * 2 == period
+            assert limits["memory.max"] == "268435456" and limits["memory.swap.max"] == "0" and limits["pids.max"] == "32"
+            result = run("python", "-c", "import sys; sys.stdout.buffer.write(b'x' * 16); sys.exit(7)", output_bytes=16)
+            assert (result.exit_code, result.output) == (7, b"x" * 16)
+            try:
+                run("python", "-c", "import sys; sys.stdout.buffer.write(b'x' * 1048576)", output_bytes=16)
+            except ProcessOutputLimitExceeded:
+                pass
+            else:
+                raise AssertionError("oversize output was accepted")
+            try:
+                run(
+                    "python",
+                    "-c",
+                    "import pathlib, time; pathlib.Path('wall-started').touch(); time.sleep(30)",
+                    wall_time_ms=1000,
+                )
+            except TimeoutError:
+                pass
+            else:
+                raise AssertionError("command survived its wall-time budget")
+            assert (workspace / "wall-started").is_file()
+            candidates = docker("container", "ls", "--all", "--filter", "name=^/vv-agent-", "--quiet").splitlines()
+            if candidates:
+                containers = json.loads(docker("inspect", *candidates))
+                assert not any(mount["Source"] == str(workspace) for container in containers for mount in container["Mounts"])
         finally:
             docker("container", "rm", "--force", service, control_name, check=False)
             docker("network", "rm", network)
-        print(json.dumps({"image_id": args.image_id, "control": control, "isolated": isolated, "cleaned": True}, sort_keys=True))
+        print(
+            json.dumps(
+                {
+                    "image_id": args.image_id,
+                    "control": control,
+                    "isolated": isolated,
+                    "cleaned": True,
+                    "exact_output_and_exit": {"bytes": 16, "exit_code": 7},
+                    "overflow_rejected": True,
+                    "running_command_timed_out": True,
+                },
+                sort_keys=True,
+            )
+        )
 
 
 if __name__ == "__main__":
