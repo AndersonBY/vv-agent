@@ -18,6 +18,7 @@ from vv_agent.app_server import AppServer, AppServerHost, ChannelTransport, Defa
 from vv_agent.app_server.processor import CLIENT_METHODS
 from vv_agent.app_server.protocol import ModelListResponse
 from vv_agent.interaction import derive_controller_command_id
+from vv_agent.memory.token_utils import count_messages_tokens
 from vv_agent.types import LLMResponse, ToolCall
 
 
@@ -263,6 +264,8 @@ def test_child_approval_answer_from_b_wakes_a_while_a_stays_connected(tmp_path, 
             LLMResponse("parent done"),
         ],
     )
+    # Load the SDK and tokenizer before measuring cross-node approval delivery.
+    count_messages_tokens([{"role": "user", "content": "tokenizer warmup"}], model=provider.default_model)
 
     class WriteOnlyApprover(DefaultAppServerHost):
         def authorize(self, connection_id, method, params):
