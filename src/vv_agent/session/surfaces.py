@@ -157,6 +157,8 @@ store or connection are unsupported and must be rebuilt by this factory. Any
 host capabilities it adds must be declared through ``SessionDriver.capabilities``
 so pre-admission requirements and LocalWorker support use the same trusted tags.
 """
+RuntimeClaimBinder = Callable[[SessionStore, Runtime, Lease], None]
+"""Configure the final claimed runtime with host authority for its current drive."""
 
 
 class _RetainedObjectSubmission(Exception):
@@ -802,6 +804,7 @@ class SessionDriver:
         model_resolver=None,
         content_key_provider: KeyProvider | None = None,
         runtime_factory: RuntimeFactory | None = None,
+        bind_runtime_claim: RuntimeClaimBinder | None = None,
         open_store: Callable[[], AbstractContextManager[SessionStore]] | None = None,
         worker_level: int = 1,
         handler_versions: tuple[str, ...] = ("1",),
@@ -809,6 +812,8 @@ class SessionDriver:
     ) -> None:
         if runtime_factory is not None and not callable(runtime_factory):
             raise TypeError("runtime_factory must be callable or None")
+        if bind_runtime_claim is not None and not callable(bind_runtime_claim):
+            raise TypeError("bind_runtime_claim must be callable or None")
         if open_store is not None and not callable(open_store):
             raise TypeError("open_store must be callable or None")
         if isinstance(worker_level, bool) or not isinstance(worker_level, int) or worker_level < 1:
@@ -827,6 +832,7 @@ class SessionDriver:
             raise ValueError("SessionDriver derives tokenizer capabilities from its trusted model configuration")
         self.model_resolver = model_resolver
         self.runtime_factory = runtime_factory
+        self.bind_runtime_claim = bind_runtime_claim
         self.open_store = open_store
         self.handler_versions = normalized_handlers
         self.default_handler_version = normalized_handlers[0]
@@ -2414,7 +2420,20 @@ class SessionDriver:
 
             def make_runtime(selected_session_id: str) -> Runtime:
                 nonlocal runtime
-                runtime = self._build_runtime_for_claim(store, selected_session_id)
+                selected = self._build_runtime_for_claim(store, selected_session_id)
+                bind_claim = self.bind_runtime_claim
+                if bind_claim is not None:
+                    if (
+                        selected_session_id != lease.session_id
+                        or lease.tenant_id != self.tenant_id
+                        or getattr(store, "tenant_id", None) != lease.tenant_id
+                    ):
+                        raise Conflict("Runtime claim does not match the selected tenant and session")
+                    _, epoch, remaining_ms = store.lease_status(selected_session_id)
+                    if epoch != lease.epoch or remaining_ms <= 0:
+                        raise LeaseLost("Runtime claim expired before host binding")
+                    bind_claim(store, selected, lease)
+                runtime = selected
                 return runtime
 
             # Once drive receives the claimed lease, DriveCore owns its release

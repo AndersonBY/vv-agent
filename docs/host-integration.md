@@ -117,6 +117,15 @@ heartbeat binding and final stream/hook are rebound to the child drive. Host
 callbacks must take the active session from their operation context instead of
 capturing the factory's root `session_id` as a child identity.
 
+A trusted host can supply `SessionDriver(..., bind_runtime_claim=...)` to
+configure the final runtime for a particular worker claim. The driver calls
+`bind_runtime_claim(store, runtime, lease)` after resolving the actual root or
+child runtime and before dispatch or workspace attachment. The store and
+`Lease` describe the same tenant and session. The host can bind its own grant
+transport to this claim. The signer still verifies current ownership and
+authenticates the peer when issuing a grant. Session admission has its own
+authority, independent of this worker callback.
+
 A custom `Runtime.children` child has no durable `child_admission`. Its
 workspace is recorded on the child session, while its agent and configuration
 come from the inherited root runtime. After rebuilding the root template,

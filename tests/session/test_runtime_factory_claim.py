@@ -17,7 +17,7 @@ from vv_agent.session.projection import SessionHydration, hydrate_records
 from vv_agent.session.providers import Provider
 from vv_agent.session.records import InboxItem, SessionSpec
 from vv_agent.session.runtime import Runtime
-from vv_agent.session.store import Conflict, SessionStore
+from vv_agent.session.store import Conflict, Lease, SessionStore
 from vv_agent.session.surfaces import SessionDriver
 from vv_agent.session.timing import SystemClock, ThreadInvoker, ThreadLeaseKeeper
 from vv_agent.tools.function import function_tool
@@ -102,6 +102,7 @@ def test_factory_rebuilds_after_claim_and_fences_the_old_definition() -> None:
 def test_worker_factory_gets_a_fresh_store_and_runtime_for_each_claim() -> None:
     holder: dict[str, SessionDriver] = {}
     calls: list[tuple[int, int, int, SessionStore, Runtime]] = []
+    bound_claims: list[Lease] = []
 
     def runtime_factory(
         store: SessionStore,
@@ -117,7 +118,18 @@ def test_worker_factory_gets_a_fresh_store_and_runtime_for_each_claim() -> None:
         calls.append((epoch, id(store), id(runtime), store, runtime))
         return runtime
 
-    driver = SessionDriver(runtime_factory=runtime_factory)
+    def bind_runtime_claim(store: SessionStore, runtime: Runtime, lease: Lease) -> None:
+        assert lease.tenant_id == "claim-tenant"
+        assert lease.session_id == "factory-claims"
+        assert calls[-1][3] is store and calls[-1][4] is runtime
+        owner, epoch = cast(Any, store)._one(
+            "SELECT lease_owner,lease_epoch FROM sk_session WHERE tenant_id=? AND session_id=?",
+            (lease.tenant_id, lease.session_id),
+        )
+        assert (lease.owner, lease.epoch) == (owner, epoch)
+        bound_claims.append(lease)
+
+    driver = SessionDriver(tenant_id="claim-tenant", runtime_factory=runtime_factory, bind_runtime_claim=bind_runtime_claim)
     holder["driver"] = driver
     session_id = "factory-claims"
     provider = ScriptedModelProvider.new("scripted", "model", [LLMResponse("first"), LLMResponse("second")])
@@ -139,10 +151,42 @@ def test_worker_factory_gets_a_fresh_store_and_runtime_for_each_claim() -> None:
 
         assert len(calls) == 2
         assert [epoch for epoch, *_ in calls] == [1, 2]
+        assert [lease.epoch for lease in bound_claims] == [1, 2]
         assert calls[0][1] != calls[1][1]
         assert calls[0][2] != calls[1][2]
         assert calls[0][4]._definitions is not calls[1][4]._definitions
         assert all(store is not driver.store for _, _, _, store, _ in calls)
+    finally:
+        driver.close()
+
+
+def test_worker_claim_binding_failure_prevents_dispatch() -> None:
+    model_calls = 0
+    attempted: list[Lease] = []
+
+    def reject_claim(_store: SessionStore, _runtime: Runtime, lease: Lease) -> None:
+        attempted.append(lease)
+        raise Conflict("host rejected claim")
+
+    def model(_request) -> LLMResponse:
+        nonlocal model_calls
+        model_calls += 1
+        return LLMResponse("unexpected")
+
+    driver = SessionDriver(bind_runtime_claim=reject_claim)
+    provider = ScriptedModelProvider.from_callback("scripted", "model", model)
+    try:
+        driver.create("unauthorized-claim", ".")
+        handle = driver.start(
+            "unauthorized-claim",
+            Agent("assistant", "Answer.", model="model"),
+            RunConfig(model_provider=provider),
+            "go",
+        )
+        with pytest.raises(Conflict, match="host rejected claim"):
+            handle.result(timeout=8)
+        assert len(attempted) == 1 and attempted[0].session_id == "unauthorized-claim"
+        assert model_calls == 0
     finally:
         driver.close()
 
@@ -302,20 +346,19 @@ def test_child_claim_uses_root_only_factory_and_rebinds_child_runtime(tmp_path: 
         factory_calls.append((session_id, agent.name, claim_store, runtime))
         return runtime
 
+    def bind_runtime_claim(claim_store: SessionStore, runtime: Runtime, lease: Lease) -> None:
+        _, epoch, remaining_ms = claim_store.lease_status(lease.session_id)
+        assert lease.tenant_id == holder["driver"].tenant_id
+        assert epoch == lease.epoch and remaining_ms > 0
+        claimed_runtimes.append((lease.session_id, claim_store, runtime))
+
     driver = SessionDriver(
         runtime_factory=runtime_factory,
+        bind_runtime_claim=bind_runtime_claim,
         worker_level=2,
         handler_versions=("handler/v2",),
     )
     holder["driver"] = driver
-    original_build = driver._build_runtime_for_claim
-
-    def build_runtime(claim_store: SessionStore, session_id: str) -> Runtime:
-        runtime = original_build(claim_store, session_id)
-        claimed_runtimes.append((session_id, claim_store, runtime))
-        return runtime
-
-    cast(Any, driver)._build_runtime_for_claim = build_runtime
     provider = ScriptedModelProvider.new(
         "scripted",
         "m",
