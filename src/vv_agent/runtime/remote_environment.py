@@ -23,9 +23,10 @@ from vv_agent.session.providers import Accepted, Definitive, Outcome, Unknown
 from vv_agent.session.records import InboxItem, Record
 from vv_agent.session.store import SessionStore
 from vv_agent.tools.base import ToolContext
+from vv_agent.tools.handlers.background import background_command_result
 from vv_agent.types import ToolExecutionResult, ToolResultStatus
 
-_Action = Literal["start", "lookup", "stop"]
+_Action = Literal["start", "lookup", "stop", "initial"]
 _POLICY_FIELDS = {"network_policy_digest", "isolation_policy_digest"}
 _NO_START_PROOF_PREFIX = "host_w3_no_start_sha256:"
 
@@ -34,7 +35,13 @@ class W3HostTransport(Protocol):
     """Authenticated Host client method with the runtime identity and grant issuer bound."""
 
     def __call__(
-        self, *, execution_id: str, action: _Action, binding: dict[str, Any], command_spec: dict[str, Any] | None
+        self,
+        *,
+        execution_id: str,
+        action: _Action,
+        binding: dict[str, Any],
+        command_spec: dict[str, Any] | None,
+        yield_time_ms: int | None = None,
     ) -> object: ...
 
 
@@ -44,6 +51,7 @@ class _CommittedCommand:
     operational_policy: dict[str, str]
     spec: CommandSpec
     call_id: str
+    yield_time_ms: int
 
     @property
     def acceptance(self) -> str:
@@ -194,7 +202,10 @@ class SandboxHostCommandProvider:
             raise ValueError("The original W3 command differs from the Host authorization.")
         for field in _POLICY_FIELDS:
             validate_sha256(policy[field], field)
-        return _CommittedCommand(binding, policy, CommandSpec.from_dict(envelope["command_spec"]), request["id"])
+        yield_time_ms = request["arguments"].get("yield_time_ms", 1000)
+        if type(yield_time_ms) is not int or not 0 <= yield_time_ms <= 10_000:
+            raise ValueError("Invalid original W3 observation window.")
+        return _CommittedCommand(binding, policy, CommandSpec.from_dict(envelope["command_spec"]), request["id"], yield_time_ms)
 
     def _observe(
         self, action: _Action, command: _CommittedCommand, *, bound: bool
@@ -205,6 +216,7 @@ class SandboxHostCommandProvider:
             action=action,
             binding=wire_binding,
             command_spec=command.spec.to_dict() if action == "start" else None,
+            yield_time_ms=command.yield_time_ms if action == "start" else None,
         )
         if type(raw_reply) is not dict:
             raise ValueError("Invalid W3 Host receipt shape.")
@@ -213,8 +225,12 @@ class SandboxHostCommandProvider:
             raise ValueError("Invalid W3 Host receipt version.")
         admitted = action == "start" and reply["status"] == "accepted"
         status = LookupStatus.RUNNING if admitted else LookupStatus(reply["status"])
+        if action == "start" and not admitted and status is not LookupStatus.UNKNOWN:
+            raise ValueError("The W3 Host did not admit the original observation window.")
         fields = {"contract_version", "binding", "status", "evidence"}
-        if status is LookupStatus.EXITED:
+        if action == "initial" and status in {LookupStatus.RUNNING, LookupStatus.EXITED}:
+            fields.add("initial")
+        elif status is LookupStatus.EXITED:
             fields.add("result")
         if set(reply) != fields or type(reply["binding"]) is not dict:
             raise ValueError("Invalid W3 Host receipt shape.")
@@ -248,11 +264,18 @@ class SandboxHostCommandProvider:
         # The admitted, running and exited receipts all prove acceptance of this execution.
         if command.acceptance not in evidence:
             evidence += (command.acceptance,)
+        if action == "initial":
+            return status, Definitive(self._initial_result(command, status, reply["initial"], evidence), evidence), evidence
         if status is LookupStatus.RUNNING:
             return status, Accepted(command.handle(bound=bound)), evidence
         result = reply["result"]
         if type(result) is not dict or set(result) != {"exit_code", "output", "truncated"}:
             raise ValueError("Invalid W3 Host terminal result shape.")
+        tool_result = self._terminal_result(command, result)
+        return status, Definitive(tool_result, evidence), evidence
+
+    @staticmethod
+    def _terminal_result(command: _CommittedCommand, result: dict[str, Any]) -> dict[str, Any]:
         code, output, truncated = result["exit_code"], result["output"], result["truncated"]
         if (
             type(code) is not int
@@ -270,7 +293,34 @@ class SandboxHostCommandProvider:
             metadata={"exit_code": code, "output_truncated": truncated},
         ).to_dict()
         canonical_json_bytes(tool_result)
-        return status, Definitive(tool_result, evidence), evidence
+        return tool_result
+
+    def _initial_result(
+        self, command: _CommittedCommand, status: LookupStatus, initial: object, evidence: tuple[str, ...]
+    ) -> dict[str, Any]:
+        if type(initial) is not dict or "host_original_initial_observation" not in evidence:
+            raise ValueError("The W3 Host did not prove an original initial observation.")
+        result = cast(dict[str, Any], initial)
+        fields = {"yield_time_ms", "output", "truncated"}
+        if status is LookupStatus.EXITED:
+            fields.add("exit_code")
+        if set(result) != fields or type(result["yield_time_ms"]) is not int or result["yield_time_ms"] != command.yield_time_ms:
+            raise ValueError("The W3 Host returned a different initial observation window.")
+        if status is LookupStatus.EXITED:
+            return self._terminal_result(command, result)
+        output, truncated = result["output"], result["truncated"]
+        if type(output) is not str or len(output.encode("utf-8")) > command.spec.output_bytes or type(truncated) is not bool:
+            raise ValueError("Invalid W3 Host initial preview.")
+        tool_result = background_command_result(
+            {
+                "status": "running",
+                "session_id": command.binding.execution_id,
+                "output": output,
+                "output_truncated": truncated,
+            }
+        )
+        tool_result.tool_call_id = command.call_id
+        return tool_result.to_dict()
 
     def submit(self, plan: Record, *, context: ToolContext) -> Outcome:
         if context.principal != self._principal or plan.operation_id is None or plan.attempt is None:
@@ -302,21 +352,21 @@ class SandboxHostCommandProvider:
                 feature_level=3,
             )
 
-    def _parked(self, handle: dict[str, Any], action: Literal["lookup", "stop"]) -> Outcome:
+    def _parked(self, handle: dict[str, Any], action: Literal["initial", "stop"]) -> Outcome:
         try:
             command = self._committed(handle["operation_id"], handle["attempt"])
             expected = command.handle(bound=True)
             if handle != expected or type(handle["generation"]) is not int:
                 raise ValueError("The W3 handle differs from the original execution.")
             _, outcome, _ = self._observe(action, command, bound=True)
-            if isinstance(outcome, Definitive) or (action == "lookup" and isinstance(outcome, Accepted)):
+            if isinstance(outcome, Definitive):
                 return outcome
         except (KeyError, OSError, RuntimeError, TypeError, ValueError):
             pass
         return Unknown("Sandbox Host did not prove the parked execution outcome")
 
     def query(self, handle: dict[str, Any]) -> Outcome:
-        return self._parked(handle, "lookup")
+        return self._parked(handle, "initial")
 
     def observe_output(self, execution_id: str, binding: LookupBinding) -> CommandOutputPage:
         """Read one bounded prefix through the currently authorized attachment."""

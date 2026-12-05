@@ -17,6 +17,7 @@ import pytest
 
 from vv_agent.kernel._content import Principal
 from vv_agent.run_handle import RunHandle
+from vv_agent.runtime.hooks import BaseRuntimeHook, BeforeToolCallEvent
 from vv_agent.runtime.remote_environment import SandboxHostCommandProvider, W3HostTransport
 from vv_agent.session.environments import LookupBinding, LookupStatus
 from vv_agent.session.providers import Accepted, Definitive, Provider, Unknown
@@ -24,6 +25,7 @@ from vv_agent.session.records import Record
 from vv_agent.session.runtime import Runtime
 from vv_agent.session.store import SessionStore
 from vv_agent.session.surfaces import SessionDriver
+from vv_agent.types import ToolCall
 from vv_agent.workspace.local import LocalWorkspaceBackend
 
 from .conftest import Database, open_store
@@ -50,7 +52,7 @@ class _Host:
         self.queried = Event()
         self.alter: Callable[[dict[str, Any]], None] | None = None
 
-    def __call__(self, *, execution_id, action, binding, command_spec):
+    def __call__(self, *, execution_id, action, binding, command_spec, yield_time_ms=None):
         self.actions.append(action)
         assert execution_id == binding["execution_id"]
         if action == "start":
@@ -71,14 +73,15 @@ class _Host:
                 destination = self.receipt.with_suffix(".retry")
             with destination.open("x") as result:
                 json.dump(binding, result)
+            destination.with_suffix(destination.suffix + ".window").write_text(str(yield_time_ms))
         else:
-            assert command_spec is None
+            assert command_spec is None and yield_time_ms is None
             expected = self.receipt if binding["attempt"] == 1 else self.receipt.with_suffix(".retry")
             assert json.loads(expected.read_text()) == binding
         status = "exited" if self.finish_after_queries and len(self.actions) >= 2 else self.status
-        if action == "start" and status == "running":
+        if action == "start":
             status = "accepted"
-        if action == "start" and binding["attempt"] == 2:
+        if action == "initial" and binding["attempt"] == 2:
             status = "exited"
         reply: dict[str, Any] = {
             "contract_version": 1,
@@ -88,10 +91,18 @@ class _Host:
         }
         if status == "not_started":
             reply["evidence"] = list(_NO_START)
-        if status == "exited":
+        if action == "initial" and status in {"running", "exited"}:
+            result = {
+                "yield_time_ms": int(expected.with_suffix(expected.suffix + ".window").read_text()),
+                "output": "host-probe",
+                "truncated": False,
+            }
+            if status == "exited":
+                result["exit_code"] = 0
+            reply.update(initial=result, evidence=["host_original_initial_observation"])
+            self.queried.set()
+        elif status == "exited":
             reply["result"] = {"exit_code": 0, "output": "host-probe", "truncated": False}
-            if action == "lookup":
-                self.queried.set()
         if self.alter is not None:
             self.alter(reply)
         return reply
@@ -114,9 +125,8 @@ def _factory(database: Database, key_state: Path, host: W3HostTransport) -> Call
     return lambda store: _provider(database, key_state, host, store)
 
 
-def _await_terminal(driver: SessionDriver, handle: RunHandle, host: _Host, *, query_expected: bool = True) -> None:
-    if query_expected:
-        assert host.queried.wait(20), "managed worker did not perform the due Host query"
+def _await_terminal(driver: SessionDriver, handle: RunHandle, host: _Host) -> None:
+    assert host.queried.wait(20), "managed worker did not perform the due Host query"
     deadline = monotonic() + 20
     pause = Event()
     while monotonic() < deadline:
@@ -188,14 +198,14 @@ def test_sandbox_host_worker_recovers_accepted_execution(database: Database, tmp
         config,
     ):
         handle = driver.start(SESSION_ID, agent, config, None)
-        _await_terminal(driver, handle, host, query_expected=lookup_status == "running")
+        _await_terminal(driver, handle, host)
         result = handle.result(timeout=30)
         records = logical_records(driver.store)
 
     assert result.final_output == "done"
     assert result.raw_result.cycles[0].tool_results[0].content == "host-probe"
     if lookup_status == "not_started":
-        assert host.actions == ["lookup", "start"]
+        assert host.actions == ["lookup", "start", "initial"]
         original = json.loads(receipt.read_text())
         assert json.loads(receipt.with_suffix(".retry").read_text()) == original | {"attempt": 2}
         operation = [record for record in records if record.operation_id == original["operation_id"]]
@@ -212,7 +222,7 @@ def test_sandbox_host_worker_recovers_accepted_execution(database: Database, tmp
         assert provider.lookup(retry_binding.execution_id, retry_binding).status is LookupStatus.UNKNOWN
         return
 
-    assert host.actions == ["lookup", "lookup"]
+    assert host.actions == ["lookup", "initial"]
     assert not environment.scopes
     execution_id = json.loads(receipt.read_text())["execution_id"]
     (parked,) = [record for record in records if record.kind == "op_parked"]
@@ -239,7 +249,7 @@ def test_sandbox_host_binds_receipts_and_requires_terminal_stop(database: Databa
         result = handle.result(timeout=30)
         records = logical_records(driver.store)
     assert result.raw_result.cycles[0].tool_results[0].content == "host-probe"
-    assert host.actions == ["start", "lookup"]
+    assert host.actions == ["start", "initial"]
     assert any(record.kind == "op_parked" for record in records)
 
     with open_w3_reader(database, key_state) as store:
@@ -252,7 +262,14 @@ def test_sandbox_host_binds_receipts_and_requires_terminal_stop(database: Databa
     assert observation.status is LookupStatus.RUNNING
     assert isinstance(observation.outcome, Accepted)
     handle = observation.outcome.handle
-    assert provider.query(handle) == observation.outcome
+    initial = provider.query(handle)
+    assert isinstance(initial, Definitive)
+    assert initial.result["metadata"]["status"] == "running"
+    assert initial.result["metadata"]["session_id"] == binding.execution_id
+    assert set(handle["evidence"]).issubset(initial.evidence)
+    host.alter = lambda reply: reply["initial"].update(yield_time_ms=0)
+    assert isinstance(provider.query(handle), Unknown)
+    host.alter = None
     assert isinstance(provider.cancel(handle), Unknown)
     assert host.actions[-1] == "stop"
 
@@ -284,3 +301,46 @@ def test_sandbox_host_binds_receipts_and_requires_terminal_stop(database: Databa
     assert provider.lookup(binding.execution_id, binding).status is LookupStatus.UNKNOWN
     assert isinstance(provider.cancel(dict(handle, cancel_ref="untrusted")), Unknown)
     assert host.actions == previous
+
+
+@pytest.mark.persistent_store
+def test_sandbox_host_publishes_prepared_window_handle_after_park(database: Database, tmp_path: Path) -> None:
+    install_w3_store(database)
+    key_state, receipt = tmp_path / "keys.sqlite", tmp_path / "host-acceptance"
+    host = _Host(receipt)
+
+    class ImmediateObservation(BaseRuntimeHook):
+        def before_tool_call(self, event: BeforeToolCallEvent) -> ToolCall:
+            call = event.call
+            return ToolCall(call.id, call.name, call.arguments | {"yield_time_ms": 0})
+
+    with open_w3_driver(
+        database, key_state, None, provider_factory=_factory(database, key_state, host), command=_COMMAND | {"yield_time_ms": 250}
+    ) as (driver, agent, config):
+        agent.hooks.append(ImmediateObservation())
+        handle = driver.start(SESSION_ID, agent, config, "run", input_id="initial")
+        _await_terminal(driver, handle, host)
+        result = handle.result(timeout=30)
+        records = logical_records(driver.store)
+
+    assert result.final_output == "done"
+    assert host.actions == ["start", "initial"]
+    assert receipt.with_suffix(".window").read_text() == "0"
+    wire_binding = json.loads(receipt.read_text())
+    wire_binding.pop("operational_policy")
+    binding = LookupBinding.from_dict(wire_binding)
+    operation = [record for record in records if record.operation_id == binding.operation_id]
+    assert [record.kind for record in operation] == ["op_planned", "op_prepared", "op_started", "op_parked", "op_completed"]
+    assert operation[0].payload["request"]["arguments"]["yield_time_ms"] == 250
+    assert operation[1].payload["request"]["arguments"]["yield_time_ms"] == 0
+    result = operation[-1].payload["result"]
+    body = json.loads(result["content"])
+    assert (body["status"], body["session_id"], body["output"]) == ("running", binding.execution_id, "host-probe")
+    assert result["directive"] == "continue"
+    assert result["status_code"] == "SUCCESS"
+
+    host.status = "exited"
+    with open_w3_reader(database, key_state) as store:
+        provider = _provider(database, key_state, host, store)
+        assert provider.lookup(binding.execution_id, binding).status is LookupStatus.EXITED
+        assert logical_records(store) == records
