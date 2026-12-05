@@ -181,6 +181,28 @@ wider/deeper descendant trees, model late-result races, and remote process start
 multi-session ordering coverage. L2-L4 evidence belongs to
 `test_lease_gap_evidence.py`, owned separately; L5 classification remains W4 work.
 
+### Directed W3 SDK cuts
+
+`test_w3_execution_recovery.py` uses `Choices` and `FaultyStore` through public
+`SessionDriver` runs on the disposable SQLite and PostgreSQL databases. The
+directed schedules cover committed preparation, a committed start marker
+before send, rolled-back and committed results, a retained provider wait, and
+a terminal lookup with the wrong environment generation. Independent reads
+check the S1 ledger, the before/after receipt identities and lease epochs. The
+stand-in registry records external submissions and effects under the original
+execution ID, stable key and command digest.
+
+```bash
+uv run --no-sync pytest -q tests/sim/test_w3_execution_recovery.py --junitxml=/tmp/w3-cuts.xml
+```
+
+The JUnit properties retain the seed, explicit cut, backend, source and
+contract identities, observed ledger records and registry operations for each
+case. These are bounded fault-injection tests with an in-process worker stop
+and disposable lease expiry. Remote process, network and agent-crash evidence
+require the separate execution-agent tests. The 22-case core-only seed campaign
+and its import guard retain their existing inventory.
+
 ## Mutation evidence and failures
 
 The mutation tests recompile and patch the actual shared-core functions in memory:
