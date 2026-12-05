@@ -160,14 +160,8 @@ def test_event_page_uses_one_captured_head_and_observer_cursor(database, monkeyp
             captured = first.read("event-page", limit=1).head_seq
             original_status = driver._snapshot_status
 
-            def paused_status(store, sid, state, requested_turn_id, *, captured_head=None):
-                result = original_status(
-                    store,
-                    sid,
-                    state,
-                    requested_turn_id,
-                    captured_head=captured_head,
-                )
+            def paused_status(*args, **kwargs):
+                result = original_status(*args, **kwargs)
                 entered.set()
                 assert released.wait(5)
                 return result
@@ -219,7 +213,7 @@ def test_event_page_uses_one_captured_head_and_observer_cursor(database, monkeyp
             monkeypatch.setattr(driver, "_snapshot_status", paused_status)
             thread = Thread(target=read_event_page)
             thread.start()
-            assert entered.wait(5)
+            assert entered.wait(5), writer_errors
             resume_from_second_store()
             released.set()
             thread.join(8)
