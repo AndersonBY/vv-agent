@@ -10,6 +10,7 @@ from typing import Any, Literal, Protocol, cast
 from vv_agent.kernel._canonical_json import canonical_json_bytes, validate_sha256
 from vv_agent.kernel._content import Principal
 from vv_agent.kernel._driver_planning import W3_COMMAND_BINDING, W3_COMMAND_TOOL
+from vv_agent.runtime.remote_output import MAX_W3_OUTPUT_BYTES, CommandOutputPage, W3HostOutputTransport
 from vv_agent.session.content_runtime import read_record_json
 from vv_agent.session.environments import (
     CommandSpec,
@@ -87,6 +88,7 @@ class SandboxHostCommandProvider:
         generation: int,
         open_store: Callable[[], AbstractContextManager[SessionStore]],
         execute: W3HostTransport,
+        read_output: W3HostOutputTransport | None = None,
     ) -> None:
         self._principal = principal
         self._session_id = session_id
@@ -94,6 +96,7 @@ class SandboxHostCommandProvider:
         self._generation = generation
         self._open_store = open_store
         self._execute = execute
+        self._read_output = read_output
 
     def __deepcopy__(self, _memo: dict[int, Any]) -> SandboxHostCommandProvider:
         return self
@@ -314,6 +317,27 @@ class SandboxHostCommandProvider:
 
     def query(self, handle: dict[str, Any]) -> Outcome:
         return self._parked(handle, "lookup")
+
+    def observe_output(self, execution_id: str, binding: LookupBinding) -> CommandOutputPage:
+        """Read one bounded prefix through the currently authorized attachment."""
+        if self._read_output is None or execution_id != binding.execution_id:
+            raise PermissionError("W3 command output is not authorized")
+        command = self._committed(binding.operation_id, binding.attempt)
+        binding.assert_matches(command.binding)
+        budget = min(command.spec.output_bytes, MAX_W3_OUTPUT_BYTES)
+        raw = self._read_output(
+            execution_id=execution_id,
+            binding=command.binding.to_dict() | {"operational_policy": dict(command.operational_policy)},
+            offset=0,
+            limit=budget,
+            max_output_bytes=budget,
+        )
+        if type(raw) is not dict or set(raw) != {"state", "output", "next_offset", "exit_code", "truncated"}:
+            raise ValueError("Invalid W3 output page shape")
+        page = CommandOutputPage(command.binding, raw["state"], raw["output"], raw["exit_code"], raw["truncated"])
+        if type(raw["next_offset"]) is not int or raw["next_offset"] != len(page.output) or len(page.output) > budget:
+            raise ValueError("W3 output page exceeds the committed command budget")
+        return page
 
     def cancel(self, handle: dict[str, Any]) -> Outcome:
         return self._parked(handle, "stop")

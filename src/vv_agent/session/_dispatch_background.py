@@ -14,6 +14,7 @@ from vv_agent.kernel._provider_outcomes import _provider_evidence
 from vv_agent.kernel._state import queued_input_starts_turn
 from vv_agent.kernel._tool_names import STOP_BACKGROUND_COMMAND_TOOL_NAME
 from vv_agent.kernel._tool_result_checks import provider_result_identity
+from vv_agent.runtime.remote_output import CommandOutputPage
 from vv_agent.tools.handlers.background import background_command_result
 from vv_agent.tools.handlers.common import builtin_error
 from vv_agent.types import ToolExecutionResult, ToolResultStatus
@@ -111,15 +112,46 @@ def manage_background_execution(
     binding = original.binding
     stop = request["name"] == STOP_BACKGROUND_COMMAND_TOOL_NAME
     stop_execution = getattr(environment, "stop", None)
-    if not callable(getattr(environment, "lookup", None)) or (stop and not callable(stop_execution)):
-        return background_denied(
-            plan, "The attached environment cannot manage this execution.", "background_execution_unsupported"
-        )
 
     def observation(status: str, evidence: tuple[str, ...]) -> Definitive:
         projected = background_command_result({"session_id": binding.execution_id, "status": status})
         projected.tool_call_id = request["id"]
         return Definitive(projected.to_dict(), evidence)
+
+    read_output = getattr(environment, "observe_output", None)
+    if not stop and callable(read_output):
+        if not authorized():
+            return observation("unknown", ("host:background-authorization-expired",))
+        try:
+            page = read_output(binding.execution_id, binding)
+            if not isinstance(page, CommandOutputPage):
+                raise ValueError("Invalid provider command output")
+            page.binding.assert_matches(binding)
+        except PermissionError:
+            return background_denied(plan, "Background execution output is no longer authorized.")
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+            return observation("unknown", ("provider:background-output-unconfirmed",))
+        if not authorized():
+            return observation("unknown", ("host:background-authorization-expired",))
+        if page.state == "UNKNOWN":
+            return observation("unknown", ("provider:background-output-unconfirmed",))
+        output = page.output.decode("utf-8", errors="ignore")
+        projected = background_command_result(
+            {
+                "session_id": binding.execution_id,
+                "status": {"RUNNING": "running", "SUCCEEDED": "completed", "FAILED": "failed"}[page.state],
+                "output": output,
+                "exit_code": page.exit_code,
+            }
+        )
+        projected.tool_call_id = request["id"]
+        projected.metadata["output_truncated"] = page.truncated or len(output.encode("utf-8")) != len(page.output)
+        return Definitive(projected.to_dict(), ("provider:original-command-output",))
+
+    if not callable(getattr(environment, "lookup", None)) or (stop and not callable(stop_execution)):
+        return background_denied(
+            plan, "The attached environment cannot manage this execution.", "background_execution_unsupported"
+        )
 
     try:
         lookup = lookup_provider(environment, binding.execution_id, binding)

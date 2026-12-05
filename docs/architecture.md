@@ -249,6 +249,12 @@ command. After a lost receipt, the provider lookup uses the committed tenant,
 session, attempt, execution identity and command digest. An unavailable
 provider or inconclusive response preserves the unknown outcome.
 
+When a turn has exposed a background execution, `check_background_command`
+resolves that handle to the original committed S1 command and reattaches for
+the same Principal. A Sandbox Host attachment can supply the original output
+reader. It obtains a current Host read grant for a byte snapshot within the
+original command budget. Ambiguous receipts never authorize another start.
+
 Lease ownership, renewal confirmation, expiry checks, heartbeat error-budget
 decisions and control matching live in `kernel/_lease_scope.py`. Core uses the
 supplied clock and signals; it does not read system time or construct threads.

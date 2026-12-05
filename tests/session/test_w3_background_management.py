@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
@@ -11,7 +12,9 @@ from unittest.mock import Mock
 import pytest
 
 from vv_agent import Agent, RunConfig, ScriptedModelProvider
+from vv_agent.kernel._content import Principal
 from vv_agent.llm.base import LlmRequest
+from vv_agent.runtime.remote_environment import SandboxHostCommandProvider
 from vv_agent.session.content_runtime import SessionContentWriter
 from vv_agent.session.content_store import LocalKeyProvider
 from vv_agent.session.environments import LookupBinding, LookupStatus, ProviderLookupResult
@@ -33,6 +36,7 @@ from .test_w3_command_producer import (
     CommandProvider,
     _binding,
     install_w3_store,
+    open_w3_reader,
 )
 
 
@@ -56,7 +60,18 @@ def _provider_handle(binding: LookupBinding) -> dict:
 
 @pytest.mark.persistent_store
 @pytest.mark.parametrize(
-    "mode", ["confirmed", "ack", "missing", "wrong-binding", "unsupported", "other-principal", "other-generation"]
+    "mode",
+    [
+        "confirmed",
+        "ack",
+        "missing",
+        "wrong-binding",
+        "unsupported",
+        "other-principal",
+        "other-generation",
+        "output",
+        "output-unknown",
+    ],
 )
 def test_w3_background_tools_reauthorize_the_original_execution(
     database: Database, tmp_path: Path, mode: str, monkeypatch: pytest.MonkeyPatch
@@ -69,6 +84,8 @@ def test_w3_background_tools_reauthorize_the_original_execution(
     lookups: list[LookupBinding] = []
     stops: list[LookupBinding] = []
     attaches: list[int] = []
+    output_reads = []
+    key_state = tmp_path / "keys.sqlite"
     workspace = MemoryWorkspaceBackend()
     started_followup = False
 
@@ -106,7 +123,21 @@ def test_w3_background_tools_reauthorize_the_original_execution(
             binding, LookupStatus.EXITED, Definitive(terminal.to_dict(), evidence), evidence, feature_level=3
         )
 
+    def read_output(**request):
+        output_reads.append(request)
+        output = "current β".encode()
+        return {
+            "state": "UNKNOWN" if mode == "output-unknown" else "RUNNING",
+            "output": output,
+            "next_offset": len(output),
+            "exit_code": None,
+            "truncated": True,
+        }
+
     class Environment:
+        def __init__(self, output_provider: SandboxHostCommandProvider) -> None:
+            self.output_provider = output_provider
+
         def attach(self, descriptor, *, principal, session_id):
             frozen = _binding(generation=8 if started_followup and mode == "other-generation" else 7)
             assert descriptor == frozen.descriptor
@@ -120,6 +151,7 @@ def test_w3_background_tools_reauthorize_the_original_execution(
                 files=workspace,
                 lookup=observe,
                 stop=None if mode == "unsupported" else stop,
+                observe_output=self.output_provider.observe_output if mode.startswith("output") else None,
             )
 
     model_steps = iter(("launch", "finish", "manage", "finish"))
@@ -156,11 +188,22 @@ def test_w3_background_tools_reauthorize_the_original_execution(
     def runtime_factory(store, run_agent, run_config, task, sid):
         runtime = driver.runtime(run_agent, run_config, task, session_id=sid, store=store)
         runtime.trusted_environment_binding = _binding(generation=8 if started_followup and mode == "other-generation" else 7)
-        runtime.environment_provider = Environment()
+        created = store.read(sid, limit=1).records[0].record
+        capabilities = _binding().capabilities
+        output_provider = SandboxHostCommandProvider(
+            principal=Principal.from_dict(created.payload["principal"]),
+            session_id=sid,
+            runtime_id=capabilities.environment_id,
+            generation=capabilities.generation,
+            open_store=lambda: open_w3_reader(database, key_state),
+            execute=Mock(side_effect=AssertionError("output observation dispatched a W3 mutation or lookup")),
+            read_output=read_output,
+        )
+        runtime.environment_provider = Environment(output_provider)
         return runtime
 
     install_w3_store(database)
-    with open_store(database) as store, closing(LocalKeyProvider(MASTER_KEY, state_path=tmp_path / "keys.sqlite")) as keys:
+    with open_store(database) as store, closing(LocalKeyProvider(MASTER_KEY, state_path=key_state)) as keys:
         driver = SessionDriver(
             store=store,
             content_key_provider=keys,
@@ -202,7 +245,22 @@ def test_w3_background_tools_reauthorize_the_original_execution(
     local_stop.assert_not_called()
     assert results["legacy"].error_code == results["guessed"].error_code == "background_execution_denied"
     check, stopped = results["check"], results["stop"]
-    if mode in {"other-principal", "other-generation"}:
+    if mode.startswith("output"):
+        assert len(output_reads) == len(lookups) == 1 and stops == [lookups[0]]
+        assert output_reads[0] == {
+            "execution_id": start_ids[0],
+            "binding": lookups[0].to_dict() | {"operational_policy": _binding().operational_policy},
+            "offset": 0,
+            "limit": 65536,
+            "max_output_bytes": 65536,
+        }
+        body = json.loads(check.content)
+        if mode == "output":
+            assert body["output"] == "current β" and check.metadata["output_truncated"] is True
+            assert body["status"] == "running"
+        else:
+            assert body["status"] == "unknown" and "output" not in body and "exit_code" not in body
+    elif mode in {"other-principal", "other-generation"}:
         assert check.error_code == stopped.error_code == "background_execution_denied"
         assert attaches == [7] and not lookups and not stops
     elif mode == "wrong-binding":
