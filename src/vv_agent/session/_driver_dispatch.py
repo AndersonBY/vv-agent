@@ -10,6 +10,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
+from vv_agent.constants import FILE_INFO_TOOL_NAME, READ_FILE_TOOL_NAME, SEARCH_FILES_TOOL_NAME
 from vv_agent.kernel import _child_delegation as delegation
 from vv_agent.kernel import _child_summary as summary
 from vv_agent.kernel import _driver_dispatch as core
@@ -22,7 +23,9 @@ from vv_agent.memory.manager import MemoryManager
 from vv_agent.tools.base import ToolContext
 from vv_agent.tools.handlers.common import builtin_error
 from vv_agent.tools.orchestrator import ToolOrchestrator
-from vv_agent.types import Message, ToolCall, ToolExecutionResult
+from vv_agent.types import Message, ToolArtifactRef, ToolCall, ToolExecutionResult
+from vv_agent.workspace.artifacts import is_artifact_namespace_path
+from vv_agent.workspace.resources import ToolResultResourceRef
 
 from ._dispatch_context import begin_context, finish_context, frozen_workspace_environment, requires_workspace_attachment
 from ._dispatch_delegation import ChildCompilationHost
@@ -37,9 +40,46 @@ from .providers import Definitive, FunctionProvider, Outcome, Provider, Unknown
 from .records import Record
 from .reducer import Attempt
 from .runtime import EndpointUnavailable, InvalidTrustedEnvironmentBinding
+from .tool_results import resource_entries, result_owner
 
 if TYPE_CHECKING:
     from .kernel import _Driver
+
+
+def _retained_artifact_for_call(driver: _Driver, plan: Record) -> tuple[ToolArtifactRef, str | None] | None:
+    request = plan._payload["request"]
+    if request["name"] not in (READ_FILE_TOOL_NAME, SEARCH_FILES_TOOL_NAME, FILE_INFO_TOOL_NAME):
+        return None
+    path = request["arguments"].get("path")
+    if not isinstance(path, str) or not is_artifact_namespace_path(path):
+        return None
+
+    for operation in reversed(driver.state.operations.values()):
+        if operation.turn_id != plan.turn_id or operation.kind != "tool":
+            continue
+        for attempt in reversed(operation.attempts.values()):
+            receipt = attempt.result
+            if receipt is None or receipt._payload["context"] not in ("normal", "correction"):
+                continue
+            # Dispatch already runs over the authenticated logical fold for this turn.
+            raw = receipt._payload["result"]
+            artifact_value = raw.get("artifact")
+            if not isinstance(artifact_value, dict) or artifact_value.get("path") != path:
+                continue
+            result = ToolExecutionResult.from_dict(raw)
+            artifact = result.artifact
+            assert artifact is not None
+            for entry in resource_entries(result):
+                if entry.get("artifact") is True and entry["status"] == "retained" and "ref" in entry:
+                    try:
+                        ref = ToolResultResourceRef.from_dict(entry["ref"])
+                    except (TypeError, ValueError):
+                        return artifact, None
+                    if (ref.owner, ref.size_bytes, ref.sha256) != (result_owner(receipt), artifact.size_bytes, artifact.sha256):
+                        return artifact, None
+                    return artifact, ref.workspace_id
+            return artifact, None
+    return None
 
 
 def _select_w3_command_provider(driver: _Driver, binding: object, request: object) -> Provider:
@@ -305,6 +345,9 @@ class _DispatchHost:
                 runtime, context, session_id = driver.runtime, self.context, driver.sid
                 token = driver.scope.token
                 deadline = runtime.clock.monotonic() + runtime.tool_timeout
+                artifact = (
+                    _retained_artifact_for_call(driver, submission_plan) if isinstance(provider, FunctionProvider) else None
+                )
 
                 def submit_workspace_operation():
                     try:
@@ -318,6 +361,14 @@ class _DispatchHost:
                     if token.cancelled or runtime.clock.monotonic() >= deadline:
                         return Unknown("workspace authorization expired before dispatch")
                     context.workspace_backend = attached.files
+                    if artifact is not None:
+                        expected, workspace_id = artifact
+                        backend = runtime.workspace_backend
+                        if workspace_id is None or workspace_id != getattr(backend, "retained_workspace_id", None):
+                            result = builtin_error("The original artifact workspace is unavailable.", "artifact_unavailable")
+                            result.tool_call_id = submission_plan._payload["request"]["id"]
+                            return Definitive(result.to_dict(), ("host:artifact-workspace-mismatch",))
+                        context._retained_tool_artifact = (backend, expected)
                     return provider.submit(submission_plan, context=context)
 
                 return _invoke(driver.scope, submit_workspace_operation, runtime.tool_timeout)

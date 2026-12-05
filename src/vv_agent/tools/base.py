@@ -11,6 +11,7 @@ from vv_agent.tools.outcomes import HostToolOutcome
 from vv_agent.types import (
     SubTaskOutcome,
     SubTaskRequest,
+    ToolArtifactRef,
     ToolExecutionResult,
 )
 
@@ -44,6 +45,7 @@ class ToolContext:
     metadata: dict[str, Any] = field(default_factory=dict)
     principal: Principal | None = None
     _allow_native_workspace_search: bool = field(default=True, kw_only=True, repr=False)
+    _retained_tool_artifact: tuple[WorkspaceBackend, ToolArtifactRef] | None = field(default=None, kw_only=True, repr=False)
 
     def __post_init__(self) -> None:
         from vv_agent.kernel._content import Principal
@@ -79,12 +81,19 @@ class ToolContext:
     def is_task_artifact_path(self, path: str) -> bool:
         from vv_agent.workspace.artifacts import is_task_artifact_path
 
+        backend, _ = self._artifact_reader(path)
         return is_task_artifact_path(
             path,
-            task_id=str(getattr(self.workspace_backend, "task_id", self.task_id)),
+            task_id=str(getattr(backend, "task_id", self.task_id)),
             session_id=self.metadata.get("session_id"),
             session_task_id=self.task_id,
         )
+
+    def _artifact_reader(self, path: str) -> tuple[WorkspaceBackend, ToolArtifactRef | None]:
+        artifact = self._retained_tool_artifact
+        if artifact is not None and artifact[1].path == path:
+            return artifact
+        return self.workspace_backend, None
 
     @property
     def app_state(self) -> Any | None:

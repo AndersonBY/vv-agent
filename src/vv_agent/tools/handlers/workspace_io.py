@@ -515,7 +515,6 @@ def _find_files(context: ToolContext, arguments: dict[str, Any]) -> ToolExecutio
 
 
 def read_file(context: ToolContext, arguments: dict[str, Any]) -> ToolExecutionResult:
-    backend = context.workspace_backend
     if "path" not in arguments:
         return _workspace_error(
             "`path` is required.",
@@ -525,6 +524,7 @@ def read_file(context: ToolContext, arguments: dict[str, Any]) -> ToolExecutionR
     path = str(arguments["path"])
     if is_artifact_namespace_path(path) and not context.is_task_artifact_path(path):
         return _workspace_error("Artifact is outside the current task.", error_code="artifact_read_denied", path=path)
+    backend, expected_artifact = context._artifact_reader(path)
 
     raw_cursor = arguments.get("cursor")
     cursor: ToolResultCursor | None = None
@@ -593,7 +593,7 @@ def read_file(context: ToolContext, arguments: dict[str, Any]) -> ToolExecutionR
         start_char=start_char,
     )
     try:
-        scanned = scan_text(backend, path, page.consume)
+        scanned = scan_text(backend, path, page.consume, expected=expected_artifact)
     except (OSError, ValueError) as exc:
         return _workspace_error(str(exc), error_code="workspace_backend_error", path=path)
     source_digest = scanned.sha256
@@ -834,7 +834,6 @@ def write_file(context: ToolContext, arguments: dict[str, Any]) -> ToolExecution
 
 
 def file_info(context: ToolContext, arguments: dict[str, Any]) -> ToolExecutionResult:
-    backend = context.workspace_backend
     if "path" not in arguments:
         return _workspace_error(
             "`path` is required.",
@@ -844,6 +843,7 @@ def file_info(context: ToolContext, arguments: dict[str, Any]) -> ToolExecutionR
     path = str(arguments["path"])
     if is_artifact_namespace_path(path) and not context.is_task_artifact_path(path):
         return _workspace_error("Artifact is outside the current task.", error_code="artifact_read_denied", path=path)
+    backend, expected_artifact = context._artifact_reader(path)
     try:
         if context._allow_native_workspace_search:
             environment = LocalEnvironment.for_workspace(backend, allow_outside=context.allow_outside_workspace_paths())
@@ -853,6 +853,8 @@ def file_info(context: ToolContext, arguments: dict[str, Any]) -> ToolExecutionR
         return _workspace_error(str(exc), error_code="path_escapes_workspace", path=path)
     try:
         info = backend.file_info(path)
+        if info is not None and expected_artifact is not None:
+            scan_text(backend, path, lambda _text: None, expected=expected_artifact)
     except (OSError, ValueError) as exc:
         return _workspace_error(str(exc), error_code="workspace_backend_error", path=path)
 

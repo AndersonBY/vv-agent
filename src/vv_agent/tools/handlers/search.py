@@ -878,6 +878,7 @@ def _artifact_search_error(message: str, code: str) -> ToolExecutionResult:
 def _search_artifact(context: ToolContext, arguments: dict[str, Any], path: str) -> ToolExecutionResult:
     if not context.is_task_artifact_path(path):
         return _artifact_search_error("Artifact search requires one valid file in the current task.", "artifact_search_denied")
+    backend, expected_artifact = context._artifact_reader(path)
     pattern = str(arguments.get("pattern", "")).strip()
     mode = str(arguments.get("output_mode", "files_with_matches"))
     if not pattern or mode not in _OUTPUT_MODES:
@@ -901,9 +902,9 @@ def _search_artifact(context: ToolContext, arguments: dict[str, Any], path: str)
 
     page = _ArtifactSearch(regex, path, mode, offset, head_limit)
     try:
-        if not context.workspace_backend.is_file(path):
+        if not backend.is_file(path):
             return _artifact_search_error("Artifact is unavailable.", "artifact_unavailable")
-        scanned = scan_text(context.workspace_backend, path, page.consume)
+        scanned = scan_text(backend, path, page.consume, expected=expected_artifact)
         if not scanned.valid_utf8:
             return _artifact_search_error("Artifact is not readable UTF-8.", "artifact_unavailable")
     except (OSError, ValueError):
