@@ -871,6 +871,8 @@ def apply_input(self: CoreDriver, *, one_turn: bool) -> Generator[object, Any, b
                                 extra = [parked]
                         elif lookup_result.status is LookupStatus.EXITED:
                             operation = self.state.operations[lookup_result.binding.operation_id]
+                            turn = self.state.turns[operation.turn_id]
+                            audit_unknown = attempt.state == "unknown" and (turn.cancelled or turn.ended)
                             if max(operation.attempts) != lookup_result.binding.attempt:
                                 disposition, reason = "rejected", "provider_lookup_recovery_unavailable"
                             elif attempt.result is not None:
@@ -895,17 +897,15 @@ def apply_input(self: CoreDriver, *, one_turn: bool) -> Generator[object, Any, b
                                         break
                                 disposition = "noop" if equal else "rejected"
                                 reason = "retained provider lookup result" if equal else "result conflict"
-                            elif attempt.state not in {"started", "parked"}:
+                            elif attempt.state not in {"started", "parked"} and not audit_unknown:
                                 disposition, reason = "rejected", "provider_lookup_recovery_unavailable"
-                            elif attempt.state == "parked":
+                            else:
                                 try:
                                     _check_provider_result(self, attempt.execution_plan, lookup_result.outcome)
                                 except ProviderResultInvalid:
                                     disposition, reason = "rejected", "provider_result_invalid"
                                 else:
                                     extra = yield CompleteResult(attempt.execution_plan, lookup_result.outcome)
-                            else:
-                                extra = yield CompleteResult(attempt.execution_plan, lookup_result.outcome)
                         else:
                             disposition, reason = "rejected", "provider_lookup_recovery_unavailable"
                     elif not (yield AuthenticateProvider(logical_item, item, attempt.execution_plan)):
