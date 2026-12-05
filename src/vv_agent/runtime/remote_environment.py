@@ -24,11 +24,13 @@ from vv_agent.session.records import InboxItem, Record
 from vv_agent.session.store import SessionStore
 from vv_agent.tools.base import ToolContext
 from vv_agent.tools.handlers.background import background_command_result
+from vv_agent.tools.handlers.common import builtin_error
 from vv_agent.types import ToolExecutionResult, ToolResultStatus
 
 _Action = Literal["start", "lookup", "stop", "initial"]
 _POLICY_FIELDS = {"network_policy_digest", "isolation_policy_digest"}
 _NO_START_PROOF_PREFIX = "host_w3_no_start_sha256:"
+_REJECTION_PROOF_PREFIX = "host_w3_rejection_sha256:"
 
 
 class W3HostTransport(Protocol):
@@ -224,11 +226,14 @@ class SandboxHostCommandProvider:
         if type(reply.get("contract_version")) is not int or reply["contract_version"] != 1:
             raise ValueError("Invalid W3 Host receipt version.")
         admitted = action == "start" and reply["status"] == "accepted"
-        status = LookupStatus.RUNNING if admitted else LookupStatus(reply["status"])
-        if action == "start" and not admitted and status is not LookupStatus.UNKNOWN:
+        rejected = action == "start" and reply["status"] == "rejected"
+        status = LookupStatus.UNKNOWN if rejected else (LookupStatus.RUNNING if admitted else LookupStatus(reply["status"]))
+        if action == "start" and not (admitted or rejected) and status is not LookupStatus.UNKNOWN:
             raise ValueError("The W3 Host did not admit the original observation window.")
         fields = {"contract_version", "binding", "status", "evidence"}
-        if action == "initial" and status in {LookupStatus.RUNNING, LookupStatus.EXITED}:
+        if rejected:
+            fields.add("rejection")
+        elif action == "initial" and status in {LookupStatus.RUNNING, LookupStatus.EXITED}:
             fields.add("initial")
         elif status is LookupStatus.EXITED:
             fields.add("result")
@@ -243,6 +248,9 @@ class SandboxHostCommandProvider:
             raise ValueError("Invalid W3 Host receipt evidence.")
         evidence = tuple(values)
         canonical_json_bytes(evidence)
+        if rejected:
+            # Only submit can receive this receipt, and it consumes the outcome directly.
+            return status, self._start_rejection(command, reply["rejection"], evidence), evidence
         if admitted and "host_original_admitted" not in evidence:
             raise ValueError("The W3 Host did not prove the admitted start.")
         if status is LookupStatus.NOT_STARTED:
@@ -273,6 +281,29 @@ class SandboxHostCommandProvider:
             raise ValueError("Invalid W3 Host terminal result shape.")
         tool_result = self._terminal_result(command, result)
         return status, Definitive(tool_result, evidence), evidence
+
+    @staticmethod
+    def _start_rejection(command: _CommittedCommand, rejection: Any, evidence: tuple[str, ...]) -> Definitive:
+        if (
+            type(rejection) is not dict
+            or set(rejection) != {"code", "action", "body_sha256"}
+            or rejection["action"] != "start"
+            or rejection["code"] != "binding_mismatch"
+            or len(evidence) != 2
+            or evidence[0] != "host_start_prohibited"
+            or not evidence[1].startswith(_REJECTION_PROOF_PREFIX)
+        ):
+            raise ValueError("Invalid permanent W3 Host start rejection.")
+        # The authenticated transport verifies this digest against the actual signed request bytes.
+        validate_sha256(rejection["body_sha256"], "original start body")
+        validate_sha256(evidence[1].removeprefix(_REJECTION_PROOF_PREFIX), "original start prohibition proof")
+        result = builtin_error(
+            "Sandbox Host rejected the frozen execution environment before command admission.",
+            "binding_mismatch",
+            details={"retryable": False},
+        )
+        result.tool_call_id = command.call_id
+        return Definitive(result.to_dict(), evidence)
 
     @staticmethod
     def _terminal_result(command: _CommittedCommand, result: dict[str, Any]) -> dict[str, Any]:

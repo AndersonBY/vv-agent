@@ -248,6 +248,11 @@ current binding with the capabilities, policy and descriptor of the committed
 command. After a lost receipt, the provider lookup uses the committed tenant,
 session, attempt, execution identity and command digest. An unavailable
 provider or inconclusive response preserves the unknown outcome.
+For a Sandbox Host start, a permanent pre-admission rejection requires an
+authenticated receipt for the original binding and exact signed request bytes.
+The worker reports a non-retryable `binding_mismatch` and retains the
+prohibition proof in encrypted session content. A lost rejection remains
+unknown on lookup.
 
 When a turn has exposed a background execution, `check_background_command`
 resolves that handle to the original committed S1 command and reattaches for

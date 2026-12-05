@@ -25,7 +25,7 @@ from vv_agent.session.records import Record
 from vv_agent.session.runtime import Runtime
 from vv_agent.session.store import SessionStore
 from vv_agent.session.surfaces import SessionDriver
-from vv_agent.types import ToolCall
+from vv_agent.types import ToolCall, ToolResultStatus
 from vv_agent.workspace.local import LocalWorkspaceBackend
 
 from .conftest import Database, open_store
@@ -317,6 +317,85 @@ def test_sandbox_host_binds_receipts_and_requires_terminal_stop(database: Databa
     assert provider.lookup(binding.execution_id, binding).status is LookupStatus.UNKNOWN
     assert isinstance(provider.cancel(dict(handle, cancel_ref="untrusted")), Unknown)
     assert host.actions == previous
+
+
+@pytest.mark.persistent_store
+@pytest.mark.parametrize(
+    "case",
+    ["valid", "wrong_binding", "wrong_action", "bad_proof", "bad_body_digest", "extra_field", "lost"],
+)
+def test_sandbox_host_routes_only_proven_start_rejection(database: Database, tmp_path: Path, case: str) -> None:
+    install_w3_store(database)
+    key_state = tmp_path / "keys.sqlite"
+    evidence = ["host_start_prohibited", "host_w3_rejection_sha256:" + "a" * 64]
+    body_digest = "b" * 64
+    actions: list[str] = []
+    bindings: list[LookupBinding] = []
+
+    def execute(*, execution_id, action, binding, command_spec, yield_time_ms=None):
+        # The transport double starts after authentication and exact signed-byte verification.
+        actions.append(action)
+        bindings.append(LookupBinding.from_dict({key: value for key, value in binding.items() if key != "operational_policy"}))
+        assert execution_id == bindings[-1].execution_id
+        if case == "lost":
+            raise OSError("lost response")
+        reply: dict[str, Any] = {
+            "contract_version": 1,
+            "binding": binding,
+            "status": "rejected",
+            "evidence": evidence,
+            "rejection": {"action": "start", "code": "binding_mismatch", "body_sha256": body_digest},
+        }
+        if case == "wrong_binding":
+            reply["binding"] = binding | {"generation": binding["generation"] + 1}
+        elif case == "wrong_action":
+            reply["rejection"]["action"] = "lookup"
+        elif case == "bad_proof":
+            reply["evidence"] = [evidence[0], evidence[1].upper()]
+        elif case == "bad_body_digest":
+            reply["rejection"]["body_sha256"] = body_digest.upper()
+        elif case == "extra_field":
+            reply["retryable"] = False
+        return reply
+
+    with open_w3_driver(database, key_state, None, provider_factory=_factory(database, key_state, execute), command=_COMMAND) as (
+        driver,
+        agent,
+        config,
+    ):
+        result = driver.start(SESSION_ID, agent, config, "run", input_id="initial").result(timeout=30)
+        records = logical_records(driver.store)
+        stored = [row.record for row in driver.store.read(SESSION_ID).records]
+
+    assert actions == ["start"]
+    (binding,) = bindings
+    operation = [record for record in records if record.operation_id == binding.operation_id]
+    terminal_kind = "op_completed" if case == "valid" else "op_unknown"
+    assert [record.kind for record in operation] == ["op_planned", "op_prepared", "op_started", terminal_kind]
+    assert all(record.attempt == 1 for record in operation)
+    terminal = operation[-1]
+    if case != "valid":
+        assert terminal.payload["retry"] == "stop"
+        return
+
+    (tool_result,) = result.raw_result.cycles[0].tool_results
+    assert tool_result.tool_call_id == "bash-1"
+    assert tool_result.status_code is ToolResultStatus.ERROR
+    assert tool_result.error_code == "binding_mismatch"
+    assert json.loads(tool_result.content)["retryable"] is False
+    public_result = json.dumps(tool_result.to_dict())
+    assert body_digest not in public_result and evidence[1] not in public_result
+    assert terminal.payload["evidence"] == evidence
+    (stored_terminal,) = [
+        record for record in stored if record.operation_id == binding.operation_id and record.kind == "op_completed"
+    ]
+    assert type(stored_terminal.payload["evidence"]) is dict
+    assert evidence[1] not in json.dumps(stored_terminal.payload)
+
+    with open_w3_reader(database, key_state) as store:
+        provider = _provider(database, key_state, execute, store)
+        assert provider.lookup(binding.execution_id, binding).status is LookupStatus.UNKNOWN
+    assert actions == ["start", "lookup"]
 
 
 @pytest.mark.persistent_store
