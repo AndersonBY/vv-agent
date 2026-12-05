@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Generator, Iterable
+from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
@@ -299,7 +299,89 @@ def _input(state: ExecutionState, record: Record, consumed: dict[str, InboxItem]
         attempt.approval_answer = record
 
 
-def _plan(state: ExecutionState, record: Record, *, tenant_id: str) -> None:
+def _proved_w3_no_start(turn: Turn, previous: Attempt, retry: Record, history: Sequence[StoredRecord]) -> bool:
+    unknown = previous.unknown
+    if (
+        retry.feature_level != 3
+        or retry.attempt != 2
+        or previous.plan.feature_level != 3
+        or previous.prepared is None
+        or unknown is None
+        or previous.state != "unknown"
+        or len(history) < 2
+        or history[-1].record.record_id != unknown.record_id
+    ):
+        return False
+    receipt = history[-2].record
+    if receipt.kind != "input_applied" or receipt.turn_id != retry.turn_id:
+        return False
+    p = receipt._payload
+    proof = p["input_proof"]
+    if p["disposition"] != "applied" or proof is None or p["target_operation_id"] != retry.operation_id:
+        return False
+    retained_item = InboxItem(**p["input"])
+    item = (_LOGICAL_INPUTS.get() or {}).get(receipt.record_id, retained_item)
+    actor = item.actor or {}
+    binding = previous.execution_plan
+    if (
+        item.feature_level != 3
+        or item.kind != "provider_evidence"
+        or retained_item.admission_proof
+        != {
+            "admission_key_id": proof["key_id"],
+            "admission_signature": proof["signature"],
+            "admission_signed_ms": proof["signed_ms"],
+        }
+        or retained_item.digest != p["input_digest"]
+        or item.target_turn_id != retry.turn_id
+        or item.generation != turn.start._payload["generation"]
+        or actor.get("subject_kind") != "service"
+        or actor.get("subject_id") != "provider-recovery"
+        or actor.get("tenant_id") != binding._payload["execution_identity"]["tenant_id"]
+        or item.payload["operation_id"] != retry.operation_id
+        or item.payload["attempt"] != 1
+        or item.payload["request_digest"] != binding._payload["request_digest"]
+        or unknown._payload["retry"] != "retry"
+        or unknown._payload["retry_at_ms"] != 0
+        or unknown._payload["duplicate_cost_risk"]
+        or any(
+            retry._payload[key] != binding._payload[key]
+            for key in ("execution_identity", "idempotency_key", "command_digest", "request_digest")
+        )
+    ):
+        return False
+
+    from ._driver_inputs import _PROVIDER_RECOVERY_LOOKUP_PREFIX, _decoded_provider_lookup
+    from ._provider_outcomes import ProviderResultInvalid
+
+    if not item.input_id.startswith(_PROVIDER_RECOVERY_LOOKUP_PREFIX):
+        return False
+    unknown_payload = (_LOGICAL_OPERATION_PAYLOADS.get() or {}).get(unknown.record_id, unknown._payload)
+    observation = unknown_payload["observation"]
+    if not isinstance(observation, dict) or (
+        declared_content_ref(observation) is None
+        and (
+            observation.get("code") != "lookup_not_started"
+            or observation.get("lookup_status") != "not_started"
+            or observation.get("evidence_input_id") != item.input_id
+            or observation.get("evidence_owner") != f"input:{item.input_id}"
+            or observation.get("evidence_slot") != "provider_lookup"
+        )
+    ):
+        return False
+    # The raw fold sees the signed application and retry authorization. The logical
+    # fold additionally checks the encrypted outcome against the original binding.
+    if declared_content_ref(item.payload["provider_lookup"]) is None:
+        try:
+            lookup = _decoded_provider_lookup(item, binding, turn)
+        except ProviderResultInvalid:
+            return False
+        if lookup.status.value != "not_started" or observation.get("lookup_evidence") != list(lookup.evidence):
+            return False
+    return True
+
+
+def _plan(state: ExecutionState, record: Record, *, tenant_id: str, history: Sequence[StoredRecord]) -> None:
     logical_payloads = _LOGICAL_OPERATION_PAYLOADS.get() or {}
     p, oid, tid, number = (
         logical_payloads.get(record.record_id, record._payload),
@@ -383,6 +465,8 @@ def _plan(state: ExecutionState, record: Record, *, tenant_id: str) -> None:
         require(due is None or (p["not_before_ms"] or 0) >= due, "retry before not-before")
         if rejection_retry:
             op.selected_attempt = None
+        if _proved_w3_no_start(turn, previous, record, history):
+            previous.proved_not_started = True
     for dependency in p["dependencies"]:
         require(dependency in state.operations and state.operations[dependency].turn_id == tid, "unknown dependency")
         require(dependency != oid, "operation depends on itself")
@@ -392,7 +476,8 @@ def _plan(state: ExecutionState, record: Record, *, tenant_id: str) -> None:
         assert source is not None
         source_attempt = source.attempts[ref["attempt"]]
         require(source.turn_id == tid and source_attempt.state == "unknown", "request did not consume an unknown")
-        source_attempt.unknown_consumed = True
+        if not source_attempt.proved_not_started:
+            source_attempt.unknown_consumed = True
     retained_request = _is_retained(p["request"], "operation request contains a malformed ContentRef")
     order = None if retained_request else p["request"].get("metadata", {}).get("vv_session", {}).get("endpoint_order")
     if order is not None:
@@ -1095,7 +1180,7 @@ class Fold:
                 self._own_operation(record.operation_id)
                 for ref in p["consumed_unknowns"]:
                     self._own_operation(ref["operation_id"])
-                _plan(state, record, tenant_id=history[0].record._payload["principal"]["tenant_id"])
+                _plan(state, record, tenant_id=history[0].record._payload["principal"]["tenant_id"], history=history)
             elif kind.startswith("op_"):
                 self._own_operation(record.operation_id)
                 _operation(state, record)
@@ -1193,8 +1278,12 @@ class Fold:
                     or not any(a.child_handle and not a.child_handle["background"] for _, a in attempts),
                     "HasLiveDescendants: waiting child has no terminal evidence",
                 )
-                unresolved = {oid for oid, _ in attempts}
-                require(set(p["unconfirmed_operations"]) == unresolved, "terminal unresolved operations mismatch")
+                unresolved = {oid for oid, attempt in attempts if attempt.unconfirmed}
+                historical_unresolved = {oid for oid, _ in attempts}
+                require(
+                    set(p["unconfirmed_operations"]) in (unresolved, historical_unresolved),
+                    "terminal unresolved operations mismatch",
+                )
                 for ref in p["adopted_results"]:
                     op = state.operations.get(ref["operation_id"])
                     require(

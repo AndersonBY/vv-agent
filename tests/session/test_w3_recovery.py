@@ -13,9 +13,13 @@ from typing import Any
 
 import pytest
 
+from vv_agent.kernel._boundary_hydration import SessionHydration, hydrate_and_fold_records
+from vv_agent.kernel._context import TOOL_OUTCOME_UNKNOWN_CONTENT
+from vv_agent.session.app_server import thread_status
 from vv_agent.session.environments import LookupBinding, LookupStatus, ProviderLookupResult
 from vv_agent.session.providers import Accepted, Definitive, Outcome, Unknown
-from vv_agent.session.records import Record
+from vv_agent.session.records import InboxItem, Record
+from vv_agent.session.reducer import TransitionError, _fold_factory_for
 from vv_agent.session.runtime import Runtime
 from vv_agent.types import ToolExecutionResult
 
@@ -249,8 +253,15 @@ def test_public_worker_recovers_original_execution_after_process_loss(
         if lookup_status is LookupStatus.RUNNING:
             assert provider.queried.wait(20), "the worker did not query the retained provider handle when due"
         result = handle.result(timeout=30)
-        source = driver.store.read(SESSION_ID).records
-        records = logical_records(driver.store)
+
+    with open_w3_reader(database, key_state) as observer:
+        state, source, _ = snapshot = observer.read_state(SESSION_ID)
+        retained_count = thread_status(None, SESSION_ID, store=observer, snapshot=snapshot, pending=False)["unconfirmedCount"]
+        hydration = SessionHydration.from_store(observer, tenant_id=TENANT_ID, session_id=SESSION_ID)
+        logical = hydrate_and_fold_records(source, _fold_factory_for(observer), hydration)
+        records = [row.record for row in logical.hydrated_records]
+        if lookup_status is LookupStatus.NOT_STARTED and not lose_retry_receipt:
+            _assert_retry_terminal_replay(observer, snapshot, operation_id)
 
     retry = lookup_status is LookupStatus.NOT_STARTED
     latest_attempt = 2 if retry else 1
@@ -321,6 +332,7 @@ def test_public_worker_recovers_original_execution_after_process_loss(
         assert receipt.payload["observation"]["lookup_status"] == lookup_status.value
         assert receipt.payload["observation"]["lookup_evidence"] == [f"test-registry:{lookup_status.value}"]
         assert terminal.payload["unconfirmed_operations"] == [operation_id]
+        assert retained_count == 1
     else:
         assert receipt.kind == "op_completed"
         assert receipt.payload["execution_started"] is True
@@ -333,6 +345,62 @@ def test_public_worker_recovers_original_execution_after_process_loss(
             }[lookup_status]
         )
         assert {"operation_id": operation_id, "attempt": latest_attempt} in terminal.payload["adopted_results"]
-        if not retry:
-            assert terminal.payload["unconfirmed_operations"] == []
+        assert terminal.payload["unconfirmed_operations"] == []
+        assert retained_count == 0
         assert result.final_output == "done"
+
+    for replay in (state, logical.state):
+        attempts = replay.operations[operation_id].attempts
+        assert attempts[1].proved_not_started is retry
+        assert attempts[latest_attempt].unconfirmed is (lookup_status is LookupStatus.UNKNOWN or lose_retry_receipt)
+    model_plans = [
+        record
+        for record in records
+        if record.kind == "op_planned" and record.payload["op_kind"] == "model" and record.payload["purpose"] == "primary"
+    ]
+    model_payload = model_plans[-1].payload
+    unknown = lookup_status is LookupStatus.UNKNOWN or lose_retry_receipt
+    (tool_message,) = [message for message in model_payload["request"]["messages"] if message.get("tool_call_id") == "bash-1"]
+    assert (tool_message["content"] == TOOL_OUTCOME_UNKNOWN_CONTENT) is unknown
+    assert model_payload["consumed_unknowns"] == ([{"operation_id": operation_id, "attempt": latest_attempt}] if unknown else [])
+
+
+def _assert_retry_terminal_replay(observer, snapshot, operation_id):
+    state, source, inbox_seq = snapshot
+    terminal = source[state.terminal_seq - 1].record
+
+    def historical_rows(unconfirmed):
+        return tuple(
+            replace(row, record=replace(terminal, payload=terminal.payload | {"unconfirmed_operations": unconfirmed}))
+            if row.record.record_id == terminal.record_id
+            else row
+            for row in source
+        )
+
+    def replay_rows(rows):
+        consumed = [InboxItem(**row.record.payload["input"]) for row in rows if row.record.kind == "input_applied"]
+        return _fold_factory_for(observer)().extend((row.record for row in rows), consumed_inputs=consumed)
+
+    legacy = historical_rows([operation_id])
+    historical_state = replay_rows(legacy)
+    assert historical_state.operations[operation_id].attempts[1].proved_not_started
+    historical_status = thread_status(
+        None, SESSION_ID, store=observer, snapshot=(historical_state, legacy, inbox_seq), pending=False
+    )
+    assert historical_status["unconfirmedCount"] == 1
+    with pytest.raises(TransitionError, match="terminal unresolved operations mismatch"):
+        replay_rows(historical_rows([operation_id, "unrelated-operation"]))
+
+    def remove_lookup_authority(rows, fields):
+        return tuple(
+            replace(row, record=replace(row.record, payload=row.record.payload | fields))
+            if row.record.kind == "input_applied" and row.record.payload["input"]["kind"] == "provider_evidence"
+            else row
+            for row in rows
+        )
+
+    for fields in ({"disposition": "rejected"}, {"input_proof": None}):
+        unproved = replay_rows(remove_lookup_authority(legacy, fields))
+        assert unproved.operations[operation_id].attempts[1].unconfirmed
+        with pytest.raises(TransitionError, match="terminal unresolved operations mismatch"):
+            replay_rows(remove_lookup_authority(source, fields))

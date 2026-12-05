@@ -1107,17 +1107,9 @@ def close(
                     if op.turn_id == tid and op.selected_attempt is not None
                 ],
                 "budget": evaluator.snapshot().to_dict() if evaluator else {},
-                "unconfirmed_operations": list(
-                    dict.fromkeys(
-                        (
-                            oid
-                            for oid, op in self.state.operations.items()
-                            if op.turn_id == tid
-                            for a in op.attempts.values()
-                            if a.state != "completed"
-                        )
-                    )
-                ),
+                "unconfirmed_operations": [
+                    oid for oid, op in self.state.operations.items() if op.turn_id == tid and op.unconfirmed
+                ],
             },
         )
         yield Hook("before_turn_end", terminal)

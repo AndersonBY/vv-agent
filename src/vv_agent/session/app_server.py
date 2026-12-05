@@ -201,6 +201,13 @@ def _capture_thread_status(
                 }
             )
             interactions.append((() if sid == thread_id else child_paths[sid], interaction))
+    turn_id = state.active_turn_id or next(reversed(state.turns), None)
+    turn = state.turns.get(turn_id) if turn_id is not None else None
+    if turn is not None and turn.ended and turn.start.feature_level == 3:
+        # A terminal projection preserves the signed report of its own turn.
+        unconfirmed_count = len(set(records[state.terminal_seq - 1].record._payload["unconfirmed_operations"]))
+    else:
+        unconfirmed_count = sum(op.unconfirmed for op in state.operations.values() if op.turn_id == turn_id)
     payload = {
         "threadId": thread_id,
         "status": status.value,
@@ -208,11 +215,7 @@ def _capture_thread_status(
         "waitKind": wait_kind,
         "nextDriveAt": state.next_drive_ms,
         "pendingInteraction": None,
-        "unconfirmedCount": sum(
-            any(a.state != "completed" for a in op.attempts.values())
-            for op in state.operations.values()
-            if op.turn_id == (state.active_turn_id or next(reversed(state.turns), None))
-        ),
+        "unconfirmedCount": unconfirmed_count,
         "projectionWatermark": records[-1].seq,
     }
     return _ThreadStatusProjection(payload, tuple(interactions))

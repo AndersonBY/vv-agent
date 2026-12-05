@@ -21,6 +21,8 @@ from vv_agent.kernel._tool_values import ToolExecutionResult
 if TYPE_CHECKING:
     from vv_agent.kernel._state import ExecutionState
 
+TOOL_OUTCOME_UNKNOWN_CONTENT = json.dumps({"error": "tool_outcome_unknown", "retryable": False})
+
 
 def _business_payload(record) -> dict:
     """Return hydrated fields without changing the retained value used for validation."""
@@ -184,8 +186,7 @@ def project_context(
                 elif a.wait and "interaction_result" in a.wait:
                     messages.append(ToolExecutionResult.from_dict(copy_json(a.wait["interaction_result"])).to_tool_message())
                 else:
-                    content = json.dumps({"error": "tool_outcome_unknown", "retryable": False})
-                    messages.append(Message("tool", content, tool_call_id=call["id"], name=call["name"]))
+                    messages.append(Message("tool", TOOL_OUTCOME_UNKNOWN_CONTENT, tool_call_id=call["id"], name=call["name"]))
             messages.extend(images)
             if (
                 not calls

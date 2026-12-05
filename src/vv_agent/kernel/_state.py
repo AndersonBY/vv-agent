@@ -27,6 +27,11 @@ class Attempt:
     superseded: bool = False
     prepared: Record | None = None
     approval_answer: Record | None = None
+    proved_not_started: bool = False
+
+    @property
+    def unconfirmed(self) -> bool:
+        return self.state != "completed" and not self.proved_not_started
 
     @property
     def yielded(self) -> bool:
@@ -63,6 +68,10 @@ class Operation:
     @property
     def state(self) -> str:
         return self.attempts[max(self.attempts)].state
+
+    @property
+    def unconfirmed(self) -> bool:
+        return any(attempt.unconfirmed for attempt in self.attempts.values())
 
 
 @dataclass

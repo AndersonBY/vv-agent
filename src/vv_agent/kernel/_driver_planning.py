@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Generator, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -10,7 +11,7 @@ from typing import Any, Protocol
 
 from ._compaction_text import is_microcompacted_tool_content
 from ._content_publication import declared_content_ref, make_record_before_publication
-from ._context import protected_start
+from ._context import TOOL_OUTCOME_UNKNOWN_CONTENT, protected_start
 from ._context_messages import retained_start
 from ._cycle_values import read_after_cycle_disallowed_tools
 from ._execution_values import AgentTask, execution_id_for_values
@@ -138,6 +139,38 @@ PlanningRequest = (
 )
 
 
+def _consumed_unknowns(view: PlanningView, request: dict[str, Any]) -> list[dict[str, Any]]:
+    if request["metadata"].get("mode") == "child_summary":
+        return []
+    unknown_calls = None
+    consumed = []
+    for key, op in view.state.operations.items():
+        if op.turn_id != view.state.active_turn_id or op.kind == "model":
+            continue
+        for number, attempt in op.attempts.items():
+            if attempt.state != "unknown" or not attempt.unconfirmed:
+                continue
+            if attempt.plan.feature_level == 3:
+                if number != (op.selected_attempt or max(op.attempts)):
+                    continue
+                if unknown_calls is None:
+                    tool_messages = [message for message in request.get("messages", ()) if message.get("role") == "tool"]
+                    call_counts = Counter(message.get("tool_call_id") for message in tool_messages)
+                    unknown_calls = {
+                        message.get("tool_call_id")
+                        for message in tool_messages
+                        if message.get("content") == TOOL_OUTCOME_UNKNOWN_CONTENT
+                        and call_counts[message.get("tool_call_id")] == 1
+                    }
+                if not unknown_calls:
+                    continue
+                tool = view.hydrate_plan(attempt.execution_plan)._payload["request"]
+                if not tool.get("id") or tool["id"] not in unknown_calls:
+                    continue
+            consumed.append({"operation_id": key, "attempt": number})
+    return consumed
+
+
 def plan(
     view: PlanningView,
     oid: str,
@@ -211,16 +244,7 @@ def plan(
                 "budget_admission": {},
                 "not_before_ms": None,
                 "provider_binding": binding,
-                "consumed_unknowns": [
-                    {"operation_id": key, "attempt": n}
-                    for key, op in view.state.operations.items()
-                    for n, a in op.attempts.items()
-                    if kind == "model"
-                    and request["metadata"].get("mode") != "child_summary"
-                    and op.turn_id == view.state.active_turn_id
-                    and a.state == "unknown"
-                    and op.kind != "model"
-                ],
+                "consumed_unknowns": _consumed_unknowns(view, request) if kind == "model" else [],
                 **command_fields,
             },
             feature_level=feature_level,
