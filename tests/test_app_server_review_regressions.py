@@ -8,7 +8,7 @@ from threading import Event
 
 import pytest
 from support.interactions import displayed_target
-from test_app_server_distributed import eventually, node, request, submission
+from test_app_server_distributed import eventually, node, request, request_with_outbound, submission
 from test_app_server_observer_lifecycle import _until
 
 from vv_agent import Agent, RunConfig, ScriptedModelProvider, function_tool
@@ -270,10 +270,37 @@ def test_child_approval_answer_from_b_wakes_a_while_a_stays_connected(tmp_path, 
     with ExitStack() as stack:
         a = node(stack, tmp_path / "store", "A", provider, agent=parent)
         b = node(stack, tmp_path / "store", "B", provider, host=approver)
+        store = a.kernel.store
+
+        def record_timeout(phase):
+            record_property("outbound_timeout_phase", phase)
+            record_property("pending_server_requests_at_timeout", a.router.pending_server_request_count())
+            record_property("protected_effect_count_at_timeout", len(effects))
+            record_property(
+                "durable_progress_at_timeout",
+                {
+                    sid: {
+                        "lease": store.lease_status(sid),
+                        "records": [(row.seq, row.record.kind) for row in store.read_state(sid)[1]],
+                        "ready_inbox": [entry.item.kind for entry in store.peek_inbox(sid)],
+                    }
+                    for sid in store.list_sessions(limit=100)
+                },
+            )
+
         request(a, 1, "thread/start", {"inputId": "thread"})
-        tid = request(a, 2, "turn/start", submission())["result"]["turnId"]
-        while (notice := a.transport.receive_outbound(timeout=5)).get("method") != "approval/request":
-            pass
+        assert a.state_manager.is_subscribed("thread", "A")
+        response, outbound = request_with_outbound(a, 2, "turn/start", submission())
+        tid = response["result"]["turnId"]
+        try:
+            # The subscribed node can send the approval while turn/start is returning.
+            notice, _ = _until(
+                a.transport, lambda message: message.get("method") == "approval/request", timeout=5, messages=outbound
+            )
+        except AssertionError:
+            record_timeout("approval/request")
+            raise
+        record_property("approval_request_before_turn_start_response", outbound.index(notice) < outbound.index(response))
         rid = notice["params"]["requestId"]
         assert a.router.is_registered("A")
         assert a.run_adapter._turn_connections[("thread", tid)] == "A"
@@ -282,7 +309,6 @@ def test_child_approval_answer_from_b_wakes_a_while_a_stays_connected(tmp_path, 
         assert a.state_manager.is_subscribed("thread", "A")
         assert not b.state_manager.is_subscribed("thread", "B")
         assert not b.run_adapter._turn_connections
-        store = a.kernel.store
         # Observe natural recovery before either node's local join can cue a scan.
         try:
             completed, _ = _until(
@@ -296,18 +322,7 @@ def test_child_approval_answer_from_b_wakes_a_while_a_stays_connected(tmp_path, 
                 timeout=15,
             )
         except AssertionError:
-            record_property("protected_effect_count_at_timeout", len(effects))
-            record_property(
-                "durable_progress_at_timeout",
-                {
-                    sid: {
-                        "lease": store.lease_status(sid),
-                        "records": [(row.seq, row.record.kind) for row in store.read_state(sid)[1]],
-                        "ready_inbox": [entry.item.kind for entry in store.peek_inbox(sid)],
-                    }
-                    for sid in store.list_sessions(limit=100)
-                },
-            )
+            record_timeout("turn/completed")
             raise
         assert completed["params"]["status"] == "completed"
         assert a.state_manager.is_subscribed("thread", "A")
