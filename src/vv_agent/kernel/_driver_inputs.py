@@ -482,7 +482,8 @@ def _held_child_result_handle(state: ExecutionState, item: InboxItem) -> dict[st
     attempt = op.attempts.get(p["attempt"]) if op is not None else None
     if op is None or attempt is None or attempt.child_handle is None:
         return None
-    if _child_completion_disposition(state, item, op.turn_id, attempt) != ("pending", None):
+    disposition = _child_completion_disposition(state, item, op.turn_id, attempt, retained_completions=state.child_completions)
+    if disposition != ("pending", None):
         return None
     return attempt.child_handle
 
@@ -1153,14 +1154,18 @@ def apply_input(self: CoreDriver, *, one_turn: bool) -> Generator[object, Any, b
 
 
 def _child_completion_disposition(
-    state: ExecutionState, item: InboxItem, turn_id: str, attempt: Attempt
+    state: ExecutionState,
+    item: InboxItem,
+    turn_id: str,
+    attempt: Attempt,
+    *,
+    retained_completions: dict[tuple[str, int, str], Record] | None,
 ) -> tuple[str, str | None] | None:
     p = item.payload
     turn = state.turns[turn_id]
     if item.generation != turn.start._payload["generation"]:
         return "rejected", "authenticated child completion: stale generation audit only"
-    cache = state.child_completions
-    prior = cache.get((p["operation_id"], p["attempt"], p["session_id"])) if cache else None
+    prior = retained_completions.get((p["operation_id"], p["attempt"], p["session_id"])) if retained_completions else None
     previous = prior._payload["input"]["payload"] if prior else None
     if previous is not None:
         return "noop" if digest(previous) == digest(p) else "rejected", "retained child completion"
@@ -1186,15 +1191,16 @@ def apply_child(self: CoreDriver, item: InboxItem) -> Generator[object, Any, tup
     if a is None or op is None or handle is None or completion is None:
         return target, [], "rejected", "untrusted or mismatched child completion"
     assert isinstance(completion, ChildCompletion)
-    disposition = _child_completion_disposition(self.state, item, op.turn_id, a)
+    # Compare and reverify retained deliveries against the wire input's content references.
+    retained_completions = self.fold.state.child_completions
+    disposition = _child_completion_disposition(self.state, item, op.turn_id, a, retained_completions=retained_completions)
     if disposition is not None:
         return target, [], *disposition
     turn = self.state.turns[op.turn_id]
-    cache = self.state.child_completions
     handles = child_handles(handle)
     delivered = {p["session_id"]: completion}
     for h in handles:
-        prior = cache.get((target, p["attempt"], h["session_id"])) if cache else None
+        prior = retained_completions.get((target, p["attempt"], h["session_id"])) if retained_completions else None
         if prior:
             old = InboxItem(**prior._payload["input"])
             verified = verify_completion(self.store, self.sid, handle, old)
