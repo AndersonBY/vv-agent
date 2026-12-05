@@ -36,6 +36,7 @@ def test_public_workspace_tools_use_only_the_frozen_attachment(
     monkeypatch.setattr(local_environment, "_resolve_rg_executable", unexpected_native_search)
     fallback = LocalWorkspaceBackend(tmp_path / "worker")
     fallback.write_text("worker-only.txt", "needle")
+    fallback.write_text("worker-only.png", "private worker bytes")
     authorized = LocalWorkspaceBackend(tmp_path / "authorized")
     authorized.write_text("authorized.txt", "needle")
     other_task_artifact = f".vv-agent/artifacts/other-task/capture-{'1' * 32}.txt"
@@ -63,6 +64,7 @@ def test_public_workspace_tools_use_only_the_frozen_attachment(
     calls = [
         ToolCall("find", "find_files", {"path": "."}),
         ToolCall("search", "search_files", {"pattern": "needle"}),
+        ToolCall("image", "read_image", {"path": "worker-only.png"}),
         ToolCall("foreign", "read_file", {"path": other_task_artifact}),
     ]
     registry = build_default_registry()
@@ -117,6 +119,8 @@ def test_public_workspace_tools_use_only_the_frozen_attachment(
     if scenario == "attached":
         assert json.loads(tool_results["find"].content)["files"] == ["authorized.txt"]
         assert tool_results["search"].metadata["files"] == ["authorized.txt"]
+        assert tool_results["image"].error_code == "image_not_found"
+        assert tool_results["image"].image_url is None
         assert tool_results["foreign"].error_code == "artifact_read_denied"
     else:
         assert {item.status_code for item in tool_results.values()} == {ToolResultStatus.ERROR}
