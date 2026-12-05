@@ -111,11 +111,12 @@ class ArtifactMetadataProvider:
             port = parsed.port
         except ValueError:
             raise ValueError("invalid host artifact service destination") from None
+        hostname = parsed.hostname
         secure = parsed.scheme == "https"
-        local = parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "::1"}
+        local = parsed.scheme == "http" and hostname in {"127.0.0.1", "::1"}
         if (
             not (secure or local)
-            or not parsed.hostname
+            or not hostname
             or parsed.username is not None
             or parsed.query
             or parsed.fragment
@@ -129,7 +130,7 @@ class ArtifactMetadataProvider:
         connect = http.client.HTTPSConnection if secure else http.client.HTTPConnection
 
         def head(_scope: _ArtifactScope, timeout: float) -> dict:
-            connection = connect(parsed.hostname, port, timeout=timeout)
+            connection = connect(hostname, port, timeout=timeout)
             try:
                 connection.request("HEAD", parsed.path, headers={"Authorization": f"Bearer {bearer}"})
                 with connection.getresponse() as response:
@@ -258,9 +259,14 @@ def invoke_artifact_metadata(
         if token.cancelled or runtime.clock.monotonic() >= deadline:
             return _error(plan, _DENIED, "artifact_metadata_denied")
         scope = _ArtifactScope(
-            principal=principal, session_principal=attached.principal, session_id=session_id,
-            operation_id=operation_id, attempt=attempt_number, input_id=input_id,
-            environment_id=attached.capabilities.environment_id, generation=attached.capabilities.generation,
+            principal=principal,
+            session_principal=attached.principal,
+            session_id=session_id,
+            operation_id=operation_id,
+            attempt=attempt_number,
+            input_id=input_id,
+            environment_id=attached.capabilities.environment_id,
+            generation=attached.capabilities.generation,
         )
         return provider._submit_authorized(plan, scope, timeout=deadline - runtime.clock.monotonic())
 
