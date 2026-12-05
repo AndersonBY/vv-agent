@@ -14,7 +14,7 @@ from vv_agent.model import ScriptedModelProvider
 from vv_agent.run_handle import RunHandle, RunHandleState
 from vv_agent.runner import Runner
 from vv_agent.session.kernel import _Driver, drive, read_state
-from vv_agent.session.records import SessionSpec
+from vv_agent.session.records import InboxItem, SessionSpec
 from vv_agent.session.sqlite import SQLiteStore
 from vv_agent.session.store import LeaseLost
 from vv_agent.session.surfaces import SessionDriver
@@ -344,6 +344,103 @@ def test_child_terminal_projection_wakes_only_parent(transport):
     transport.drain()
     assert len(records(transport.store, kind="turn_ended")) == 1
     assert transport.queue == []
+
+
+def _parked_user_reply(store):
+    state, hydrated, _ = read_fixture_state(store, "s")
+    assert state.phase == "parked"
+    (park,) = (
+        row.record for row in hydrated if row.record.kind == "op_parked" and row.record.payload["handle"]["kind"] == "user"
+    )
+    return InboxItem(
+        "reply",
+        "user",
+        {"content": {"interaction_id": park.payload["handle"]["interaction_id"], "text": "Yes"}},
+        park.turn_id,
+        state.turns[park.turn_id].start.payload["generation"],
+    )
+
+
+@pytest.mark.parametrize("deferred_kind", ["model-selection", "background-child"])
+def test_parked_deferred_input_does_not_requeue_direct_delivery(transport, deferred_kind):
+    store = transport.store
+    steps = [LLMResponse("", [ToolCall("ask", "ask_user", {"question": "Continue?"})]), LLMResponse("done")]
+    transport.create(steps=steps)
+    if deferred_kind == "background-child":
+        launch = LLMResponse("", [ToolCall("child-call", "child_task", {})])
+        parent = parent_runtime(store, transport.database, background=True, steps=[launch, *steps])
+        parent.wake = transport.wake
+        transport.runtimes["s"] = parent
+    transport.push("s", prompt())
+    transport.deliver()
+    reply = _parked_user_reply(store)
+    assert transport.queue == []
+
+    if deferred_kind == "background-child":
+        transport.runtimes["child"] = runtime(
+            transport.database,
+            [LLMResponse("child done")],
+            wake=transport.wake,
+            content_reader=fixture_content_reader(store, "child"),
+        )
+        transport.wake("child")
+        transport.deliver()
+        transport.project("child", "child_delivery")
+    else:
+        transport.push("s", InboxItem("selection", "model_selection", {"selection": {"model": "scripted", "route": {}}}))
+
+    (pending,) = store.peek_inbox("s")
+    assert transport.queue == ["s"]
+    parked_head = store.read("s", limit=1).head_seq
+    transport.deliver()
+    assert transport.queue == [], "A direct delivery with only a deferred inbox input must not enqueue another drive."
+    assert store.read("s", limit=1).head_seq == parked_head
+    assert store.peek_inbox("s") == (pending,)
+
+    transport.push("s", reply)
+    transport.deliver()
+    assert transport.queue == [] and not store.peek_inbox("s")
+    state, _, _ = read_state(store, "s")
+    assert state.turns[reply.target_turn_id].ended
+    assert state.applied_inputs[pending.item.input_id].payload["disposition"] == "applied"
+
+
+@pytest.mark.parametrize("arrival", ["commit", "mature"])
+def test_direct_delivery_wakes_for_reply_ready_after_drive(transport, clock, arrival):
+    store = transport.store
+    transport.create(steps=[LLMResponse("", [ToolCall("ask", "ask_user", {"question": "Continue?"})]), LLMResponse("done")])
+    transport.push("s", prompt())
+    transport.deliver()
+    reply = _parked_user_reply(store)
+    assert transport.queue == []
+
+    delay_ms = 100
+    if arrival == "mature":
+        push_fixture_input(store, "s", replace(reply, available_ms=clock(0) + delay_ms))
+    parent = transport.runtimes["s"]
+    previous_hook = parent.hook
+
+    def on_release(point, _record):
+        if point == "after_drive":
+            parent.hook = previous_hook
+            if arrival == "commit":
+                push_fixture_input(store, "s", reply)
+            else:
+                clock(delay_ms)
+
+    parent.hook = on_release
+    transport.push("s", InboxItem("selection", "model_selection", {"selection": {"model": "scripted", "route": {}}}))
+    assert [entry.item.input_id for entry in store.peek_inbox("s")] == ["selection"]
+    before = list(transport.wakes)
+    transport.deliver()
+    assert {entry.item.input_id for entry in store.peek_inbox("s")} == {"selection", "reply"}
+    assert transport.wakes == [*before, "s"] and transport.queue == ["s"]
+
+    transport.deliver()
+    assert transport.queue == [] and not store.peek_inbox("s")
+    state, _, _ = read_state(store, "s")
+    assert state.turns[reply.target_turn_id].ended
+    assert state.applied_inputs["reply"].payload["disposition"] == "applied"
 
 
 def test_delayed_input_becomes_runnable_exactly_when_due(transport, clock):
