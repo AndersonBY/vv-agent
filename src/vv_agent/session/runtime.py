@@ -291,7 +291,11 @@ def _static_capability_tags(
             include_dynamic_hints=False,
         )
     )
-    tools = [(schema, registry.tool_metadata(schema["function"]["name"])) for schema in schemas]
+    tools = []
+    for schema in schemas:
+        metadata = registry.tool_metadata(schema["function"]["name"])
+        declaration = metadata.to_dict(include_output_labels=config.strict_policy) if metadata is not None else None
+        tools.append((schema, declaration))
     return capability_supports(
         tools=tools,
         models=_static_model_bindings(agent, config, resolved),

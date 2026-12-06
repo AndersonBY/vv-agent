@@ -157,7 +157,7 @@ class ToolMetadata:
             output_classification=Classification(value["output_classification"]) if "output_classification" in value else None,
         )
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, include_output_labels: bool = True) -> dict[str, Any]:
         declaration = {
             "side_effect": self.side_effect.value,
             "idempotency": self.idempotency.value,
@@ -166,9 +166,9 @@ class ToolMetadata:
             "capability_tags": list(self.capability_tags),
             "cost_dimensions": list(self.cost_dimensions),
         }
-        if self.output_source is not None:
+        if include_output_labels and self.output_source is not None:
             declaration["output_source"] = self.output_source.value
-        if self.output_classification is not None:
+        if include_output_labels and self.output_classification is not None:
             declaration["output_classification"] = self.output_classification.value
         return declaration
 

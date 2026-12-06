@@ -457,6 +457,24 @@ def test_dynamic_enabled_subset_uses_complete_worker_bound(tmp_path) -> None:
     assert set(actual.capabilities) < set(bound.capabilities)
 
 
+@pytest.mark.parametrize("strict", [False, True], ids=["legacy", "content-trust"])
+def test_output_declarations_match_the_session_capability_profile(strict: bool) -> None:
+    @function_tool(tool_metadata={"side_effect": "read", "output_source": "untrusted", "output_classification": "public"})
+    def read_page() -> str:
+        """Read a page."""
+        return "page"
+
+    agent = Agent("requirements", "Read the page.", model="m", tools=[read_page])
+    runtime = runtime_for(agent, RunConfig(strict_policy=strict))
+    definition = runtime.definition(runtime.compile("go", "turn"))
+    metadata = definition["capabilities"]["read_page"]
+    expected = {"output_source": "untrusted", "output_classification": "public"} if strict else {}
+    assert {key: value for key, value in metadata.items() if key.startswith("output_")} == expected
+    tag = tool_capability_tag("read_page", runtime.registry.get_schema("read_page"), metadata)
+    assert tag in runtime.requirements_bound().capabilities
+    assert tag in static_worker_supports(agent, runtime.config, runtime.resolved)
+
+
 def test_static_bound_applies_tool_policy_without_catalog_leak() -> None:
     agent = Agent("requirements", "Be concise.", model="m")
     config = RunConfig(tool_policy=ToolPolicy(allowed_tools=["read_file"]))
