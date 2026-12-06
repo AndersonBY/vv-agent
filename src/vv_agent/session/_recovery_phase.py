@@ -43,14 +43,11 @@ from .store import Conflict
 from .tool_results import prepare_tool_resources, project_tool_content
 
 if TYPE_CHECKING:
-    from .environments import ProviderLookupResult
     from .kernel import _Driver
-    from .providers import Outcome
 
 _CallResult = TypeVar("_CallResult")
 # Match the Sandbox Host's command management allowance outside the native command timeout.
-_HOST_ADMISSION_WINDOW_MS = 10_000
-_HOST_ADMISSION_POLL_SECONDS = 0.2
+_HOST_COMMAND_MANAGEMENT_ALLOWANCE_MS = 10_000
 _HOST_ADMISSION_PENDING_EVIDENCE = ("host_original_admission_pending",)
 
 
@@ -160,7 +157,7 @@ class _Host:
             self.provider = driver.provider(request.plan)
             return None
         if isinstance(request, core.ProviderCall):
-            from .environments import InvalidProviderLookupResult, LookupBinding, ProviderLookupResult
+            from .environments import InvalidProviderLookupResult, LookupBinding, LookupStatus, ProviderLookupResult
             from .providers import Outcome, ProviderResultInvalid, Unknown, lookup_provider
 
             provider, handle = self.provider, request.handle
@@ -177,11 +174,29 @@ class _Host:
             result = cast(
                 Outcome | ProviderLookupResult | _ProviderCallFailure, _invoke(driver.scope, provider_callback, request.timeout)
             )
-            if request.method == "lookup" and request.dispatch_created_ms is not None:
+            if request.method == "lookup" and request.dispatch_wall_deadline_ms is not None:
                 from vv_agent.runtime.remote_environment import SandboxHostCommandProvider
 
                 if type(provider) is SandboxHostCommandProvider:
-                    result = self._observe_pending_host_admission(result, provider_callback, request)
+                    scope = driver.scope
+                    scope.confirmed_poll()
+                    if scope.token.cancelled:
+                        return Unknown("Sandbox Host lookup was cancelled")
+                    if (
+                        isinstance(result, ProviderLookupResult)
+                        and result.status is LookupStatus.UNKNOWN
+                        and result.evidence == _HOST_ADMISSION_PENDING_EVIDENCE
+                    ):
+                        deadline = scope._monotonic_database_deadline(
+                            request.dispatch_wall_deadline_ms + _HOST_COMMAND_MANAGEMENT_ALLOWANCE_MS
+                        )
+                        remaining_ms = int((deadline - scope.clock.monotonic()) * 1000)
+                        if remaining_ms > 0:
+                            with scope.committing() as lease:
+                                if scope.token.cancelled:
+                                    return Unknown("Sandbox Host lookup was cancelled")
+                                driver.store.defer_drive(lease, retry_after_ms=min(driver.runtime.poll_ms, remaining_ms))
+                            raise _ReleaseDrive
             if isinstance(result, _ProviderCallFailure):
                 if request.method == "lookup":
                     raise result.error
@@ -583,43 +598,6 @@ class _Host:
         if isinstance(request, output_core.SerializeOutput):
             return output_host.serializable_output(request.value)
         return self.dispatch()._handle(request)
-
-    def _observe_pending_host_admission(
-        self,
-        result: Outcome | ProviderLookupResult | _ProviderCallFailure,
-        lookup: Callable[[], Outcome],
-        request: core.ProviderCall,
-    ) -> Outcome | ProviderLookupResult | _ProviderCallFailure:
-        from .environments import LookupStatus, ProviderLookupResult
-        from .providers import Outcome
-
-        assert request.dispatch_created_ms is not None
-        scope = self.driver.scope
-        token, clock = scope.token, scope.clock
-        deadline: float | None = None
-        while (
-            isinstance(result, ProviderLookupResult)
-            and result.status is LookupStatus.UNKNOWN
-            and result.evidence == _HOST_ADMISSION_PENDING_EVIDENCE
-        ):
-            scope.confirmed_poll()
-            if deadline is None:
-                deadline = scope._monotonic_database_deadline(request.dispatch_created_ms + _HOST_ADMISSION_WINDOW_MS)
-            remaining = deadline - clock.monotonic()
-            if remaining <= 0 or token._wait_for_cancellation(min(_HOST_ADMISSION_POLL_SECONDS, remaining)):
-                break
-            scope.confirmed_poll()
-            remaining = deadline - clock.monotonic()
-            if token.cancelled or remaining <= 0:
-                break
-            observed = cast(
-                Outcome | ProviderLookupResult | _ProviderCallFailure, _invoke(scope, lookup, min(request.timeout, remaining))
-            )
-            scope.confirmed_poll()
-            if token.cancelled or clock.monotonic() >= deadline:
-                break
-            result = observed
-        return result
 
     @staticmethod
     def _provider_callback(

@@ -23,7 +23,6 @@ from vv_agent.run_handle import RunHandle
 from vv_agent.runtime.cancellation import CancellationToken
 from vv_agent.runtime.hooks import BaseRuntimeHook, BeforeToolCallEvent
 from vv_agent.runtime.remote_environment import SandboxHostCommandProvider, W3HostTransport
-from vv_agent.session import _recovery_phase
 from vv_agent.session.app_server import thread_status
 from vv_agent.session.environments import EnvironmentCapabilities, LookupBinding, LookupStatus, ProviderLookupResult
 from vv_agent.session.providers import Accepted, Definitive, Provider, Unknown
@@ -51,8 +50,9 @@ _ADMISSION_PENDING = ["host_original_admission_pending"]
 
 
 class _Host:
-    def __init__(self, receipt: Path) -> None:
+    def __init__(self, receipt: Path, *, timeout_seconds: int = 7) -> None:
         self.receipt = receipt
+        self.timeout_seconds = timeout_seconds
         self.actions: list[str] = []
         self.status = "running"
         self.finish_after_queries = False
@@ -71,7 +71,7 @@ class _Host:
                 "stdin_base64": None,
                 "stdin_mode": "none",
                 "secret_ref_names": [],
-                "limits": {"wall_time_ms": 7000, "output_bytes": 65536},
+                "limits": {"wall_time_ms": self.timeout_seconds * 1000, "output_bytes": 65536},
             }
             destination = self.receipt
             if binding["attempt"] == 2:
@@ -360,24 +360,29 @@ def test_sandbox_host_recovers_lost_start_reply_in_the_live_worker(
 def test_sandbox_host_only_rechecks_authenticated_pending_admission(database: Database, tmp_path: Path, case: str) -> None:
     install_w3_store(database, signed=True)
     key_state, receipt = tmp_path / "keys.sqlite", tmp_path / "host-acceptance"
-    host = _Host(receipt)
+    timeout_seconds = 30 if case == "delayed_exit" else 7
+    host = _Host(receipt, timeout_seconds=timeout_seconds)
     token = CancellationToken()
-    first_lookup: float | None = None
+    admitted_at: float | None = None
     lookups = 0
+    lookup_epochs: list[int] = []
 
     def execute(**request):
-        nonlocal first_lookup, lookups
+        nonlocal admitted_at, lookups
         action = request["action"]
         if action == "start":
             assert host(**request)["status"] == "accepted"
+            admitted_at = monotonic()
             raise RuntimeError("Host START reply lost after admission")
 
         assert action == "lookup"
+        assert admitted_at is not None
         lookups += 1
-        now = monotonic()
-        if first_lookup is None:
-            first_lookup = now
-        confirmed = case == "delayed_exit" and now - first_lookup >= 1.8
+        if case == "delayed_exit":
+            with open_w3_reader(database, key_state, signed=True) as reader:
+                _, epoch, _ = reader.lease_status(SESSION_ID)
+            lookup_epochs.append(epoch)
+        confirmed = case == "delayed_exit" and monotonic() - admitted_at >= 11
         host.status = "exited" if confirmed else "unknown"
         reply = host(**request)
         if confirmed or (case == "unconfirmed" and lookups == 2):
@@ -404,7 +409,14 @@ def test_sandbox_host_only_rechecks_authenticated_pending_admission(database: Da
         provider = _provider(database, key_state, execute, store, signed=True)
         return cast(Provider, OtherProvider(provider)) if case == "other_provider" else provider
 
-    with open_w3_driver(database, key_state, None, signed=True, provider_factory=provider_factory, command=_COMMAND) as (
+    with open_w3_driver(
+        database,
+        key_state,
+        None,
+        signed=True,
+        provider_factory=provider_factory,
+        command=_COMMAND | {"timeout_seconds": timeout_seconds},
+    ) as (
         driver,
         agent,
         config,
@@ -420,6 +432,7 @@ def test_sandbox_host_only_rechecks_authenticated_pending_admission(database: Da
     assert host.actions == ["start", *["lookup"] * lookups]
     if case == "delayed_exit":
         assert lookups >= 2
+        assert lookup_epochs == sorted(set(lookup_epochs)) and len(lookup_epochs) == lookups
         assert command[-1].kind == "op_completed"
         assert result.raw_result.cycles[0].tool_results[0].content == "host-probe"
         (observation,) = [
@@ -436,17 +449,14 @@ def test_sandbox_host_only_rechecks_authenticated_pending_admission(database: Da
 
 
 @pytest.mark.persistent_store
-def test_sandbox_host_pending_lookup_keeps_original_deadline_after_takeover(
-    database: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_sandbox_host_pending_lookup_keeps_original_deadline_after_takeover(database: Database, tmp_path: Path) -> None:
     install_w3_store(database, signed=True)
     key_state, receipt = tmp_path / "keys.sqlite", tmp_path / "host-acceptance"
     _kill_after_host_acceptance(database, key_state, receipt, signed=True)
     with open_store(database) as store, store.atomic():
         store._rows("UPDATE sk_session SET lease_until_ms=0 WHERE lease_owner IS NOT NULL")
-    # Expire the original window while leaving enough for a poll if the replacement reset it.
-    monkeypatch.setattr(_recovery_phase, "_HOST_ADMISSION_WINDOW_MS", 500)
-    Event().wait(0.55)
+    # The original seven-second command and ten-second Host allowance both elapse.
+    Event().wait(17.05)
     host = _Host(receipt)
     host.status = "unknown"
     host.alter = lambda reply: reply.update(evidence=_ADMISSION_PENDING)

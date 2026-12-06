@@ -20,6 +20,7 @@ from ._context import protected_start
 from ._driver import CoreDriver
 from ._driver_requests import CommitRecords, CreateBoundary, PlanModel
 from ._environment_values import (
+    CommandSpec,
     InvalidLookupBinding,
     InvalidProviderLookupResult,
     LookupBinding,
@@ -45,6 +46,7 @@ from ._record_codec import RecordError
 from ._records import InboxItem, Record, copy_json, digest
 from ._retained_budget import retained_budget_inputs, retained_evaluator
 from ._state import Attempt
+from ._store import LeaseLost
 from ._summary_requests import pending_compaction_requests, summary_pending
 from ._token_count import _StopIterationTransport
 from ._tool_behavior import build_skipped_result
@@ -98,7 +100,7 @@ class ProviderCall:
     method: str
     handle: dict[str, Any] | LookupBinding
     timeout: float
-    dispatch_created_ms: int | None = None
+    dispatch_wall_deadline_ms: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -381,9 +383,14 @@ def _lookup_recovery_unknown(
 
     assert attempt.dispatch is not None
     dispatch = driver.stored_record(attempt.dispatch)
+    from ._drive import _ReleaseDrive
+
     try:
+        spec = CommandSpec.from_dict(planning._request_envelope(plan)["command_spec"])
         yield SelectProvider(plan)
-        lookup = yield ProviderCall("lookup", binding, 1, dispatch.created_ms)
+        lookup = yield ProviderCall("lookup", binding, 1, dispatch.created_ms + spec.wall_time_ms)
+    except (_ReleaseDrive, LeaseLost):
+        raise
     except TimeoutError:
         status, evidence = "unknown", ("provider-lookup-timeout",)
     except InvalidProviderLookupResult:
