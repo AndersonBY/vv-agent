@@ -71,6 +71,10 @@ def snapshot_value(obj):
 def test_cold_snapshot_matches_030_field_by_field(store, steps):
     fixtures = Path(__file__).with_name("fixtures")
     expected = json.loads((fixtures / "fold_030_state.json").read_text())[str(steps)]
+    # A 0.30 history cannot establish authenticated W3 no-start evidence.
+    for _, operation in expected["operations"]:
+        for _, attempt in operation["attempts"]:
+            attempt["proved_not_started"] = False
     bodies = (fixtures / "fold_030_records.jsonl").read_bytes().splitlines()[: 2 + steps * 7]
     values = []
     for body in bodies:
