@@ -425,8 +425,3 @@ def test_private_operational_hash_is_only_in_encrypted_reference_content(
             assert writer.get_json(operational_ref) == policy_document
     finally:
         driver.close()
-
-
-@pytest.mark.skip(reason="EW-A4 remote attach/start equality is a P3 provider boundary and is not implemented here")
-def test_remote_agent_without_session_key_checks_operational_policy_equality() -> None:
-    """Keep the unproven remote-provider path explicit instead of fabricating A10 coverage."""

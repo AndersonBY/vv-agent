@@ -15,7 +15,9 @@ from typing import Any
 
 import pytest
 
-from vv_agent.kernel._content import Principal
+from vv_agent.kernel._canonical_json import canonical_json_bytes, canonical_json_sha256
+from vv_agent.kernel._content import ContentRef, Principal
+from vv_agent.kernel._hydration import reference_digest
 from vv_agent.run_handle import RunHandle
 from vv_agent.runtime.hooks import BaseRuntimeHook, BeforeToolCallEvent
 from vv_agent.runtime.remote_environment import SandboxHostCommandProvider, W3HostTransport
@@ -379,8 +381,19 @@ def test_sandbox_host_binds_receipts_and_requires_terminal_stop(database: Databa
 
     with open_w3_reader(database, key_state) as store:
         provider = _provider(database, key_state, host, store)
+        retained = [row.record for row in store.read(SESSION_ID).records]
+    (turn,) = [record for record in retained if record.kind == "turn_started"]
+    policy_ref = ContentRef.from_dict(turn.payload["environment"]["operational_policy"])
+    ref_digest = reference_digest(policy_ref)
     wire_binding = json.loads(receipt.read_text())
-    wire_binding.pop("operational_policy")
+    wire_policy = wire_binding.pop("operational_policy")
+    assert wire_policy == {
+        "network_policy_digest": canonical_json_sha256({"network": "none"}),
+        "isolation_policy_digest": canonical_json_sha256({"cpu_millis": 1000}),
+    }
+    clear_records = canonical_json_bytes([record.to_dict() for record in retained])
+    for digest in wire_policy.values():
+        assert digest != ref_digest and digest.encode() not in clear_records
     binding = LookupBinding.from_dict(wire_binding)
     host.finish_after_queries = False
     observation = provider.lookup(binding.execution_id, binding)
@@ -430,7 +443,8 @@ def test_sandbox_host_binds_receipts_and_requires_terminal_stop(database: Databa
         lambda reply: reply.update(evidence=[_NO_START[0], "host_w3_no_start_sha256:" + "F" * 64]),
         lambda reply: reply.update(status="accepted", evidence=["host_original_admitted"]),
         lambda reply: reply["binding"].update(generation=float(binding.generation)),
-        lambda reply: reply["binding"]["operational_policy"].update(network_policy_digest="a" * 64),
+        lambda reply: reply["binding"]["operational_policy"].update(network_policy_digest=ref_digest),
+        lambda reply: reply["binding"]["operational_policy"].update(isolation_policy_digest=ref_digest),
     ):
         host.alter = alter
         assert provider.lookup(binding.execution_id, binding).status is LookupStatus.UNKNOWN
