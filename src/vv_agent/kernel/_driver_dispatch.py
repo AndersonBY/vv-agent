@@ -50,6 +50,10 @@ class DispatchRead(Enum):
     CANCELLED = auto()
 
 
+class _CommandNotSubmitted(Unknown):
+    """The SDK observed authorization expire before it invoked the command provider."""
+
+
 @dataclass(frozen=True, slots=True)
 class PrepareContext:
     task: AgentTask
@@ -640,7 +644,7 @@ def dispatch(driver: CoreDriver, attempt: Attempt) -> Generator[object, Any, Non
             yield CommitDispatch((yield from outcomes.completed_steps(driver, stored_plan, outcome)))
         elif isinstance(outcome, Accepted):
             yield CommitDispatch([(yield from outcomes.accepted_steps(driver, stored_plan, outcome))])
-        elif w3_command:
+        elif w3_command and not isinstance(outcome, _CommandNotSubmitted):
             # Recover the still-started attempt through its original execution binding.
             return
         else:

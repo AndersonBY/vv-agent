@@ -421,7 +421,7 @@ class _DispatchHost:
 
                 def submit_command() -> Outcome | RuntimeNotReady:
                     if token.cancelled or runtime.clock.monotonic() >= deadline:
-                        return Unknown("command authorization expired before dispatch")
+                        return core._CommandNotSubmitted("command authorization expired before dispatch")
                     if prepared is not None and prepared.provider is not runtime.environment_provider:
                         return self._attachment_denied(committed, "The authorized environment changed before dispatch.")
                     try:
@@ -435,7 +435,7 @@ class _DispatchHost:
                     except InvalidTrustedEnvironmentBinding as exc:
                         return self._attachment_denied(committed, str(exc))
                     if token.cancelled or runtime.clock.monotonic() >= deadline:
-                        return Unknown("command authorization expired before dispatch")
+                        return core._CommandNotSubmitted("command authorization expired before dispatch")
                     if isinstance(attached, (Definitive, Unknown)):
                         return attached
                     if isinstance(attached, RuntimeNotReady):

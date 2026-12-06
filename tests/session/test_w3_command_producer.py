@@ -8,6 +8,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
+from threading import Event, local
 from typing import Any, cast
 
 import pytest
@@ -526,21 +527,26 @@ def test_public_attach_readiness_defers_original_command_before_dispatch(databas
 def test_public_worker_never_submits_a_command_after_attachment_deadline(
     database: Database, tmp_path: Path, unavailable: bool
 ) -> None:
-    install_w3_store(database)
+    install_w3_store(database, signed=True)
     provider = CommandProvider()
 
     class AttachClock(SystemClock):
-        offset = 0
+        def __init__(self) -> None:
+            self._attach = local()
+
+        def expire_attachment(self) -> None:
+            # Expire the attachment's authority while letting the invoker receive its result.
+            self._attach.offset = 60
 
         def monotonic(self) -> float:
-            return super().monotonic() + self.offset
+            return super().monotonic() + getattr(self._attach, "offset", 0)
 
     clock = AttachClock()
 
     class LateEnvironment(_CommandEnvironment):
         def _attach_w3_command(self, descriptor: dict, *, principal: Principal, session_id: str) -> _Attachment:
             result = self.attach(descriptor, principal=principal, session_id=session_id)
-            clock.offset = 3
+            clock.expire_attachment()
             if unavailable:
                 raise RuntimeNotReady(100)
             return result
@@ -548,23 +554,74 @@ def test_public_worker_never_submits_a_command_after_attachment_deadline(
     def set_attach_deadline(runtime: Runtime, point: str, plan: Record | None) -> None:
         if point == "before_external_call" and plan is not None and plan.payload.get("op_kind") == "tool":
             runtime.clock = clock
-            runtime.tool_timeout = 2
+            runtime.tool_timeout = 30
 
     environment = LateEnvironment(_binding(), LocalWorkspaceBackend(tmp_path / "attached"))
-    with open_w3_driver(database, tmp_path / "keys.sqlite", provider, on_hook=set_attach_deadline, environment=environment) as (
+    with open_w3_driver(
+        database, tmp_path / "keys.sqlite", provider, signed=True, on_hook=set_attach_deadline, environment=environment
+    ) as (
         driver,
         agent,
         config,
     ):
         driver.start(SESSION_ID, agent, config, "run", input_id="initial").result(timeout=30)
         records = logical_records(driver.store)
+        driver.store.verify_ledger(SESSION_ID)
 
     assert len(environment.scopes) == 1
     assert not provider.submissions and not provider.lookups
     (prepared,) = [record for record in records if record.kind == "op_prepared"]
     command = [record for record in records if record.operation_id == prepared.operation_id]
     assert [record.kind for record in command] == ["op_planned", "op_prepared", "op_started", "op_unknown"]
-    assert command[-1].payload["reason"] in {"command authorization expired before dispatch", "external call timeout"}
+    assert {record.attempt for record in command} == {1}
+    assert command[-1].payload["reason"] == "command authorization expired before dispatch"
+    assert command[-1].payload["retry"] == "stop"
+    assert command[-1].payload["retry_at_ms"] is None and not command[-1].payload["observation"]["retryable"]
+
+
+@pytest.mark.persistent_store
+def test_public_worker_looks_up_command_when_invoker_times_out_during_submit(database: Database, tmp_path: Path) -> None:
+    install_w3_store(database, signed=True)
+    submitted = Event()
+    release = Event()
+
+    def slow_submit(plan: Record) -> Definitive:
+        submitted.set()
+        assert release.wait(20), "test did not release the original submission"
+        return _definitive(plan)
+
+    class TimedOutProvider(CommandProvider):
+        def lookup(self, execution_id: str, binding: LookupBinding) -> ProviderLookupResult:
+            assert submitted.is_set() and not release.is_set()
+            result = super().lookup(execution_id, binding)
+            release.set()
+            return result
+
+    def bound_invoker_timeout(runtime: Runtime, point: str, plan: Record | None) -> None:
+        if point == "before_external_call" and plan is not None and plan.payload.get("op_kind") == "tool":
+            runtime.tool_timeout = 3
+
+    provider = TimedOutProvider(slow_submit)
+    try:
+        with open_w3_driver(database, tmp_path / "keys.sqlite", provider, signed=True, on_hook=bound_invoker_timeout) as (
+            driver,
+            agent,
+            config,
+        ):
+            driver.start(SESSION_ID, agent, config, "run", input_id="initial").result(timeout=30)
+            records = logical_records(driver.store)
+            driver.store.verify_ledger(SESSION_ID)
+    finally:
+        release.set()
+
+    (original,) = provider.submissions
+    ((execution_id, binding),) = provider.lookups
+    assert execution_id == binding.execution_id == original.payload["execution_identity"]["execution_id"]
+    assert binding.operation_id == original.operation_id and binding.attempt == original.attempt == 1
+    assert binding.request_digest == original.payload["request_digest"]
+    command = [record for record in records if record.operation_id == original.operation_id]
+    assert [record.kind for record in command] == ["op_planned", "op_prepared", "op_started", "op_unknown"]
+    assert command[-1].payload["observation"]["lookup_status"] == "unknown"
     assert command[-1].payload["retry"] == "stop"
 
 
