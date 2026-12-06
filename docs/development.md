@@ -105,18 +105,18 @@ smoke separately on tmpfs. Live tests are skipped by default.
 
 ```bash
 uv run pytest -k "not simulation_smoke"
-TMPDIR=/dev/shm VV_AGENT_SIM_SEEDS=1000 VV_AGENT_SIM_WORKERS=20 \
+TMPDIR=/dev/shm VV_AGENT_SIM_TIMING=colab-0.42.0 VV_AGENT_SIM_SEEDS=1000 VV_AGENT_SIM_WORKERS=20 \
   uv run --no-sync pytest tests/sim -k simulation_smoke -q -s
 ```
 
 The 2,000-record cold drive checks that the expected turn ends and the session
-has no active turn. Its targets on standard two-CPU Colab for 0.41.0 are
-3.3 seconds on SQLite and 3.0 seconds on PostgreSQL. The reference target
-elsewhere is 2 seconds. The Colab profile requires the runtime marker and two
-logical CPUs available to the test process. Record the timings in JUnit.
+has no active turn. For 0.42.0 the comparison target is at most 2 seconds for
+each backend. On standard two-CPU Colab, use the matching profile to record
+both timings in JUnit. The historical 0.41.0 profile uses 3.3 seconds on SQLite
+and 3.0 seconds on PostgreSQL.
 
 ```bash
-VV_AGENT_CAPACITY_TIMING=colab-0.41.0 uv run --no-sync pytest -q --junitxml=cold-drive.xml \
+VV_AGENT_CAPACITY_TIMING=colab-0.42.0 uv run --no-sync pytest -q --junitxml=cold-drive.xml \
   'tests/session/test_capacity.py::test_capacity_2000_records[sqlite]' \
   'tests/session/test_capacity.py::test_capacity_2000_records[postgres]'
 ```
@@ -135,10 +135,13 @@ uv run pytest tests/sim/test_mutations.py -k sqlite -q
 The reference smoke command runs 1,000 independent SQLite-file seeds with 20
 workers and requires all registered scenarios and invariants I1–I11. The
 reference campaign target is under 60 seconds, including process startup,
-tokenizer initialization and process shutdown. On standard two-CPU Colab set
-`VV_AGENT_SIM_TIMING=colab-0.41.0` for the 0.41.0 targets of under 510 seconds
-for the campaign and under 540 seconds for the complete smoke step. GitHub
-Actions uses `VV_AGENT_SIM_TIMING=report` with the same seed and worker counts.
+tokenizer initialization and process shutdown. The 0.42.0 Colab profile uses
+that campaign target and requires the native Colab runtime marker, matching
+source version, and two logical and allowed CPUs. The release runner measures
+the complete 19-case pytest step separately. The historical 0.41.0 targets
+were under 510 seconds for the campaign and under 540 seconds for the whole
+step. GitHub Actions uses `VV_AGENT_SIM_TIMING=report` with the same seed and
+worker counts.
 From 0.41.0 onward, each benchmark records the environment, target, measured
 time and gap. A target miss is reported independently of the correctness result.
 Incomplete work, failed invariants and violations of runtime deadlines fail

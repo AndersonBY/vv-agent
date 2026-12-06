@@ -11,7 +11,7 @@ from unittest.mock import Mock
 
 import pytest
 from sim.report import temporary_storage, versions
-from support.colab_timing import COLAB_041_TIMING, require_colab_041_runtime
+from support.colab_timing import COLAB_041_TIMING, COLAB_042_TIMING, COLAB_TIMING_PROFILES, require_colab_runtime
 from support.performance import host_resources, performance_report, record_performance
 from support.s1_fixture_values import (
     append_fixture_records,
@@ -150,11 +150,10 @@ def seed_history(store, database, size):
 def _cold_drive_target(backend: str) -> tuple[str, float]:
     assert backend in COLAB_041_CAPACITY_LIMITS, f"invalid capacity timing backend: {backend!r}"
     timing = os.environ.get("VV_AGENT_CAPACITY_TIMING", "report")
-    assert timing in {"enforce", "report", COLAB_041_TIMING}, f"invalid capacity timing mode: {timing!r}"
-    if timing == COLAB_041_TIMING:
-        require_colab_041_runtime(__file__, "capacity")
-        return timing, COLAB_041_CAPACITY_LIMITS[backend]
-    return timing, 2.0
+    assert timing in {"enforce", "report", *COLAB_TIMING_PROFILES}, f"invalid capacity timing mode: {timing!r}"
+    if timing in COLAB_TIMING_PROFILES:
+        require_colab_runtime(__file__, "capacity", timing)
+    return timing, COLAB_041_CAPACITY_LIMITS[backend] if timing == COLAB_041_TIMING else 2.0
 
 
 def test_capacity_2000_records(store, database, store_backend, record_property):
@@ -223,9 +222,14 @@ def test_capacity_timing_colab_limits_are_inclusive(monkeypatch, capacity_colab_
         assert report["policy"] == "report-only" and report["target_met"] is met
 
 
+@pytest.mark.parametrize("profile", ["report", COLAB_042_TIMING])
 @pytest.mark.parametrize("terminal_matches", [False, True])
-def test_capacity_slow_drive_checks_terminal(monkeypatch, tmp_path, terminal_matches, capsys):
-    monkeypatch.setenv("VV_AGENT_CAPACITY_TIMING", "report")
+def test_capacity_slow_drive_checks_terminal(
+    monkeypatch, tmp_path, capacity_colab_041_runtime, profile, terminal_matches, capsys
+):
+    if profile == COLAB_042_TIMING:
+        capacity_colab_041_runtime.write_text('[project]\nname = "vv-agent"\nversion = "0.42.0"\n')
+    monkeypatch.setenv("VV_AGENT_CAPACITY_TIMING", profile)
     monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
     ticks = iter((10.0, 14.0))
     monkeypatch.setattr(f"{__name__}.time", SimpleNamespace(monotonic=lambda: next(ticks)))
@@ -249,6 +253,7 @@ def test_capacity_slow_drive_checks_terminal(monkeypatch, tmp_path, terminal_mat
     test_capacity_2000_records(object(), tmp_path / "capacity.sqlite", "sqlite", record_property)
     report = json.loads(dict(entry.args for entry in record_property.call_args_list)["performance_report"])
     assert json.loads(capsys.readouterr().out.removeprefix("VV_AGENT_PERFORMANCE_REPORT ")) == report
+    assert report["profile"] == profile and report["policy"] == "report-only"
     assert report["actual_seconds"] == 4.0 and report["target_seconds"] == 2.0
     assert report["gap_seconds"] == 2.0 and not report["target_met"]
 

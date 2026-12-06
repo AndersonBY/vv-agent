@@ -76,6 +76,12 @@ seconds and the full 19-case pytest step against a target of under 540 seconds.
 Both measurements use a monotonic clock. The step checks all cases and records
 each timing independently of the correctness result.
 
+For the 0.42.0 release check, use `VV_AGENT_SIM_TIMING=colab-0.42.0` on
+standard dual-core Colab with the matching source version. Keep the full
+1,000-seed, 20-worker campaign, all 22 scenarios, I1–I11 and the 19-case
+pytest step. The campaign reports against the reference target of under 60
+seconds. The release runner records complete-step elapsed time separately.
+
 Independent seeds use standard-library processes with a guarded, warmed `fork` start
 method on Linux and a `spawn` fallback elsewhere. Each world stays single-threaded.
 SQLite worlds own separate disposable real database files. PostgreSQL campaigns run

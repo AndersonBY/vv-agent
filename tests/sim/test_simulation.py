@@ -14,7 +14,7 @@ from time import monotonic_ns
 from unittest.mock import Mock
 
 import pytest
-from support.colab_timing import COLAB_041_TIMING, require_colab_041_runtime
+from support.colab_timing import COLAB_041_TIMING, COLAB_042_TIMING, COLAB_TIMING_PROFILES, require_colab_runtime
 from support.performance import performance_report, record_performance
 
 from vv_agent.kernel._boundary_hydration import hydrate_session_records
@@ -146,18 +146,19 @@ def test_seed_replay(tmp_path):
 
 def _run_simulation_smoke(monkeypatch):
     timing = os.environ.get("VV_AGENT_SIM_TIMING", "enforce")
-    assert timing in {"enforce", "report", COLAB_041_TIMING}, f"invalid simulation timing mode: {timing!r}"
+    assert timing in {"enforce", "report", *COLAB_TIMING_PROFILES}, f"invalid simulation timing mode: {timing!r}"
     count = int(os.environ.get("VV_AGENT_SIM_SEEDS", "1000"))
     assert count > 0, "simulation smoke requires a positive seed count"
-    fixed_workload = timing in {"report", COLAB_041_TIMING}
+    colab_timing = timing in COLAB_TIMING_PROFILES
+    fixed_workload = timing == "report" or colab_timing
     workers = int(os.environ.get("VV_AGENT_SIM_WORKERS", str(20 if fixed_workload else DEFAULT_WORKERS)))
     summary_path = None
     if timing == "report":
         assert os.environ.get("GITHUB_ACTIONS") == "true", "simulation timing report requires GitHub Actions"
         summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
         assert summary_path, "simulation timing report requires GITHUB_STEP_SUMMARY"
-    elif timing == COLAB_041_TIMING:
-        require_colab_041_runtime(__file__, "simulation")
+    elif colab_timing:
+        require_colab_runtime(__file__, "simulation", timing)
     if fixed_workload:
         assert count == 1000, f"simulation timing {timing} requires exactly 1000 seeds"
         assert workers == 20, f"simulation timing {timing} requires 20 workers"
@@ -165,7 +166,7 @@ def _run_simulation_smoke(monkeypatch):
         monkeypatch.setenv("TMPDIR", "/dev/shm")
         monkeypatch.setattr(tempfile, "tempdir", None)
 
-    started_ns = monotonic_ns() if timing == COLAB_041_TIMING else None
+    started_ns = monotonic_ns() if colab_timing else None
     result = run_campaign(backend="sqlite", seeds=count, workers=workers)
     elapsed_ns = None
     if started_ns is not None:
@@ -445,6 +446,43 @@ def test_colab_041_timing_rejects_wrong_runtime_or_workload(monkeypatch, colab_0
 def test_colab_041_timing_requires_twenty_effective_workers(monkeypatch, colab_041_runtime, mocked_campaign):
     mocked_campaign.return_value["environment"]["postgres_worker_plan"]["effective_workers"] = 2
     with pytest.raises(AssertionError, match="requires 20 effective workers"):
+        _run_simulation_smoke(monkeypatch)
+
+
+@pytest.fixture
+def colab_042_runtime(monkeypatch, colab_041_runtime):
+    monkeypatch.setenv("VV_AGENT_SIM_TIMING", COLAB_042_TIMING)
+    colab_041_runtime.write_text('[project]\nname = "vv-agent"\nversion = "0.42.0"\n')
+
+
+def test_colab_042_timing_records_slow_success(monkeypatch, colab_042_runtime, mocked_campaign):
+    ticks = iter((10_000, 81_000_010_000))
+    monkeypatch.setattr(f"{__name__}.monotonic_ns", lambda: next(ticks))
+    result = _run_simulation_smoke(monkeypatch)
+    mocked_campaign.assert_called_once_with(backend="sqlite", seeds=1000, workers=20)
+    assert result["smoke_timing"] == {
+        "mode": COLAB_042_TIMING,
+        "clock": "monotonic_ns",
+        "started_ns": 10_000,
+        "finished_ns": 81_000_010_000,
+    }
+    report = result["performance_report"]
+    assert report["resources"]["runner"] == "colab"
+    assert report["profile"] == COLAB_042_TIMING and report["policy"] == "report-only"
+    assert report["target_seconds"] == 60.0 and report["actual_seconds"] == 81.0
+    assert report["campaign_elapsed_seconds"] == 78.25 and report["monotonic_elapsed_seconds"] == 81.0
+    assert report["gap_seconds"] == 21.0 and not report["target_met"]
+    assert report["workload"] == {
+        "seeds": 1000,
+        "workers": 20,
+        "scenario_count": 22,
+        "invariants": sorted(SMOKE_INVARIANTS),
+    }
+
+
+def test_colab_042_timing_requires_complete_invariants(monkeypatch, colab_042_runtime, mocked_campaign):
+    mocked_campaign.return_value["covered"] = SMOKE_INVARIANTS[:-1]
+    with pytest.raises(AssertionError, match="must cover I1 through I11"):
         _run_simulation_smoke(monkeypatch)
 
 
