@@ -10,6 +10,7 @@ from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from time import monotonic, sleep
+from typing import cast
 
 import pytest
 
@@ -26,6 +27,7 @@ from vv_agent.session.providers import Accepted, Outcome, Unknown
 from vv_agent.session.records import InboxItem
 from vv_agent.session.store import Conflict, SessionStore
 from vv_agent.session.surfaces import SessionDriver
+from vv_agent.tools import ToolRegistry, build_default_registry
 from vv_agent.types import LLMResponse, ToolCall, ToolExecutionResult
 
 from .conftest import Database
@@ -107,14 +109,29 @@ def _local_command_agent() -> Agent:
     return Agent("local-command", "Run the local command.", model="scripted", tool_policy=ToolPolicy(allowed_tools=["bash"]))
 
 
+def _local_command_config(workspace: Path, provider: ScriptedModelProvider) -> RunConfig:
+    def local_tools() -> ToolRegistry:
+        registry = ToolRegistry()
+        registry.register_executor(build_default_registry().get_executor("bash"))
+        return registry
+
+    return RunConfig(
+        workspace=workspace, model_provider=provider, session_memory_enabled=False, tool_registry_factory=local_tools
+    )
+
+
 def _local_worker_loses_manager(database: Path, workspace: Path, key_state: Path) -> None:
     launched = workspace / "launched"
     command = "printf 'started\\n' >> launched; while [ ! -e finish ]; do sleep .02; done"
-    provider = ScriptedModelProvider.new(
-        "scripted",
-        "scripted",
-        [LLMResponse("", [ToolCall("local-bash", "bash", {"command": command, "yield_time_ms": 0, "timeout_seconds": 15})])],
-    )
+
+    def plan_command(request: LlmRequest) -> LLMResponse:
+        assert any(
+            isinstance(function := schema.get("function"), dict) and cast(dict[str, object], function).get("name") == "bash"
+            for schema in request.tools or ()
+        )
+        return LLMResponse("", [ToolCall("local-bash", "bash", {"command": command, "yield_time_ms": 0, "timeout_seconds": 15})])
+
+    provider = ScriptedModelProvider.from_steps("scripted", "scripted", [plan_command])
 
     def runtime_factory(store, agent, config, task, sid):
         runtime = driver.runtime(agent, config, task, session_id=sid, store=store)
@@ -136,9 +153,10 @@ def _local_worker_loses_manager(database: Path, workspace: Path, key_state: Path
         closing(SessionDriver(store=store, content_key_provider=keys, runtime_factory=runtime_factory)) as driver,
     ):
         driver.create(SESSION_ID, str(workspace))
-        config = RunConfig(workspace=workspace, model_provider=provider, session_memory_enabled=False)
-        driver.start(SESSION_ID, _local_command_agent(), config, "run", input_id="initial").result(timeout=30)
-    raise AssertionError("worker returned without reaching the local command cut")
+        config = _local_command_config(workspace, provider)
+        result = driver.start(SESSION_ID, _local_command_agent(), config, "run", input_id="initial").result(timeout=30)
+        tool_errors = [tool.error_code for cycle in result.raw_result.cycles for tool in cycle.tool_results]
+    raise AssertionError(f"worker returned before the local command cut: status={result.status}, tool_errors={tool_errors}")
 
 
 @pytest.mark.sqlite_file
@@ -183,12 +201,12 @@ def test_signed_worker_recovers_lost_local_manager_without_guessing_or_relaunch(
         pytest.fail("the replacement worker signalled a process it does not own")
 
     provider = ScriptedModelProvider.from_callback("scripted", "scripted", finish)
-    config = RunConfig(workspace=tmp_path, model_provider=provider, session_memory_enabled=False)
+    config = _local_command_config(tmp_path, provider)
     with (
         monkeypatch.context() as recovery,
         signed_w3_store(database, signed=True) as store,
         closing(LocalKeyProvider(MASTER_KEY, state_path=key_state)) as keys,
-        closing(SessionDriver(store=store, content_key_provider=keys)) as replacement,
+        closing(SessionDriver(store=store, content_key_provider=keys, worker_level=3)) as replacement,
     ):
         recovery.setattr(os, "kill", unexpected_signal)
         recovery.setattr(os, "killpg", unexpected_signal)
