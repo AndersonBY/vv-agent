@@ -1022,7 +1022,7 @@ def _running_handle_for_stop(driver: CoreDriver, plan: Record) -> dict[str, Any]
             or payload["input"]["payload"]["attempt"] != plan.attempt
         ):
             continue
-        retained = InboxItem(**payload["input"])
+        retained = InboxItem(**driver.stored_record(applied).record._payload["input"])
         logical = hydrate_input(driver, retained)
         try:
             lookup = inputs._trusted_provider_lookup(logical, inputs._decoded_provider_lookup(logical, plan, turn))
