@@ -1,11 +1,11 @@
 # Changelog
 
-## 0.42.0 — Unreleased
+## 0.42.0
 
-The W3 candidate adds opt-in execution on a host-authorized environment, with
+W3 adds opt-in execution on a host-authorized environment, with
 signed recovery of the original execution on S1 storage. See the
-[candidate release notes](docs/releases/0.42.0.md) and
-[upgrade instructions](docs/upgrading.md#0420--unreleased).
+[release notes](docs/releases/0.42.0.md) and
+[upgrade instructions](docs/upgrading.md#0420).
 
 ## 0.41.0
 

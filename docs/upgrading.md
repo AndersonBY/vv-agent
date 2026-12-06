@@ -308,7 +308,7 @@ old-version session.
 
 ## Version notes
 
-### 0.42.0 — Unreleased
+### 0.42.0
 
 The W3 candidate uses the existing S1 SQL layout. Pre-S1 deployments still
 follow the [0.40.0 cutover](#0400).
