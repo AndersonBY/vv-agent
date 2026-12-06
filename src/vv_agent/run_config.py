@@ -10,6 +10,7 @@ from vv_agent.budget import HostCostMeter, RunBudgetLimits
 from vv_agent.context_providers import ContextProvider
 from vv_agent.event_store import _RunEventSink
 from vv_agent.events import RunEvent
+from vv_agent.kernel._canonical_json import utf16_sort_key
 from vv_agent.kernel._tool_policy import ApprovalPolicy as ApprovalPolicy
 from vv_agent.kernel._tool_policy import CanUseTool as CanUseTool
 from vv_agent.kernel._tool_policy import ToolPolicy as ToolPolicy
@@ -85,6 +86,7 @@ class RunConfig:
     tool_providers: dict[str, Provider] = field(default_factory=dict)
     strict_policy: bool = False
     strict_policy_allowed_tools: tuple[str, ...] = ()
+    model_allowed_regions: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         if type(self.strict_policy) is not bool:
@@ -96,7 +98,15 @@ class RunConfig:
             raise ValueError("RunConfig.strict_policy_allowed_tools requires exact nonempty names without whitespace")
         if names and not self.strict_policy:
             raise ValueError("RunConfig.strict_policy_allowed_tools requires strict_policy")
-        self.strict_policy_allowed_tools = tuple(sorted(set(names)))
+        self.strict_policy_allowed_tools = tuple(sorted(set(names), key=utf16_sort_key))
+        regions = self.model_allowed_regions
+        if regions is not None:
+            if not isinstance(regions, tuple | list) or any(
+                type(region) is not str or not region or any(c.isspace() or not c.isprintable() for c in region)
+                for region in regions
+            ):
+                raise ValueError("RunConfig.model_allowed_regions requires exact nonempty region names")
+            self.model_allowed_regions = tuple(sorted(set(regions), key=utf16_sort_key))
         if not isinstance(self.tool_providers, dict):
             raise TypeError("RunConfig.tool_providers must be a dict of exact tool names to providers")
         for name, provider in self.tool_providers.items():
@@ -186,10 +196,18 @@ def effective_run_config(
     allowed_tools = config.strict_policy_allowed_tools if config.strict_policy else defaults.strict_policy_allowed_tools
     if defaults.strict_policy and config.strict_policy:
         allowed_tools = tuple(name for name in allowed_tools if name in defaults.strict_policy_allowed_tools)
+    allowed_regions = config.model_allowed_regions
+    if defaults.model_allowed_regions is not None:
+        allowed_regions = (
+            defaults.model_allowed_regions
+            if allowed_regions is None
+            else tuple(region for region in allowed_regions if region in defaults.model_allowed_regions)
+        )
     return replace(
         config,
         strict_policy=defaults.strict_policy or config.strict_policy,
         strict_policy_allowed_tools=allowed_tools,
+        model_allowed_regions=allowed_regions,
         model=model,
         model_provider=config.model_provider or defaults.model_provider,
         tool_providers={**defaults.tool_providers, **config.tool_providers},

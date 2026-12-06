@@ -18,6 +18,8 @@ class EndpointConfig:
     api_key: str
     api_base: str
     endpoint_type: str = "default"
+    max_classification: str | None = None
+    region: str | None = None
 
 
 @dataclass(slots=True)
@@ -198,6 +200,8 @@ def resolve_model_endpoint(settings: dict[str, Any], backend: str, model: str) -
             api_key=api_key,
             api_base=api_base,
             endpoint_type=endpoint_type,
+            max_classification=endpoint_data.get("max_classification"),
+            region=endpoint_data.get("region"),
         )
         options.append(EndpointOption(endpoint=endpoint, model_id=model_id))
 
@@ -255,6 +259,8 @@ def build_vv_llm_from_local_settings(
                 api_base=option.endpoint.api_base,
                 endpoint_type=option.endpoint.endpoint_type,
                 model_id=option.model_id,
+                max_classification=option.endpoint.max_classification,
+                region=option.endpoint.region,
             )
             for option in resolved.endpoint_options
         ],

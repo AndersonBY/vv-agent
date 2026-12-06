@@ -12,6 +12,10 @@ from vv_agent.llm.base import LlmRequestError
 MAX_PTL_RETRIES = 3
 
 
+class ModelEndpointDenied(RuntimeError):
+    """The current endpoint lacks authority for this model request."""
+
+
 @lru_cache(maxsize=1)
 def _http_types() -> tuple[tuple[type, ...], tuple[type, ...], tuple[type, ...]]:
     responses, status_errors, transports = [], [], []

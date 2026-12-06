@@ -12,6 +12,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
+from urllib.parse import urlsplit
 
 from openai.types.chat import ChatCompletionMessageParam
 from vv_llm.chat_clients import create_chat_client, format_messages, get_token_counts
@@ -19,9 +20,11 @@ from vv_llm.chat_clients.reasoning import normalize_gemini_body
 from vv_llm.settings import Settings
 from vv_llm.types import APIConnectionError, APIStatusError, BackendType
 
+from vv_agent.kernel._canonical_json import canonical_json_sha256
+from vv_agent.kernel._label_values import Classification
 from vv_agent.llm.anthropic_prompt_cache import apply_claude_prompt_cache
 from vv_agent.llm.base import LLMClient, LlmRequest
-from vv_agent.llm.errors import ModelStreamInterrupted
+from vv_agent.llm.errors import ModelEndpointDenied, ModelStreamInterrupted
 from vv_agent.llm.http_observation import HttpObservation, ObservedAnthropicHttpClient, ObservedHttpClient
 from vv_agent.model_settings import ModelSettings, ResponseFormat, ToolChoice
 from vv_agent.prompt import CacheBreakTracker, hash_system_prompt_sections, hash_tool_payload
@@ -166,6 +169,25 @@ class EndpointTarget:
     api_base: str
     endpoint_type: str = "default"
     model_id: str | None = None
+    max_classification: str | None = None
+    region: str | None = None
+
+
+def _endpoint_location(url: str) -> tuple[str, str, int, str] | None:
+    try:
+        parsed = urlsplit(url)
+        if (
+            parsed.scheme not in {"https", "http"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.query
+            or parsed.fragment
+        ):
+            return None
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        return parsed.scheme, parsed.hostname, port, parsed.path.rstrip("/")
+    except ValueError:
+        return None
 
 
 @dataclass(slots=True)
@@ -182,6 +204,52 @@ class VvLlmClient(LLMClient):
     _preferred_endpoint_id: str | None = field(default=None, init=False, repr=False)
     _request_counter: int = field(default=0, init=False, repr=False)
     _prompt_cache_tracker: CacheBreakTracker = field(default_factory=CacheBreakTracker, init=False, repr=False)
+    _frozen_endpoint_authority: dict[str, str] | None = field(default=None, init=False, repr=False)
+
+    def endpoint_authority(self, target: EndpointTarget, model: str) -> dict[str, str] | None:
+        """Read trusted local configuration for the actual transport destination."""
+        region = target.region
+        if (
+            type(region) is not str
+            or not region
+            or any(c.isspace() or not c.isprintable() for c in region)
+            or target.endpoint_type not in {"default", "openai", "anthropic"}
+        ):
+            return None
+        try:
+            classification = Classification(target.max_classification)
+            endpoint = self._ensure_settings(model).get_endpoint(target.endpoint_id)
+            expected = _endpoint_location(target.api_base)
+            actual = _endpoint_location(str(endpoint.api_base))
+            proxy_url = urlsplit(str(endpoint.proxy)) if endpoint.proxy is not None else None
+            proxy = None if proxy_url is None else [proxy_url.scheme, proxy_url.hostname, proxy_url.port]
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return None
+        if (
+            expected != actual
+            or actual is None
+            or endpoint.enabled is not True
+            or endpoint.endpoint_type != target.endpoint_type
+            or (endpoint.region is not None and endpoint.region != region)
+            or endpoint.is_vertex
+            or endpoint.is_bedrock
+            or endpoint.is_azure
+        ):
+            return None
+        return {
+            "max_classification": classification.value,
+            "region": region,
+            "route_digest": canonical_json_sha256(
+                {
+                    "destination": list(actual),
+                    "proxy": proxy,
+                    "backend": self.backend,
+                    "endpoint_id": target.endpoint_id,
+                    "endpoint_type": target.endpoint_type,
+                    "model": target.model_id or model,
+                }
+            ),
+        }
 
     def complete(self, request: LlmRequest) -> LLMResponse:
         return self._complete(request, stream_callback=None)
@@ -246,6 +314,23 @@ class VvLlmClient(LLMClient):
         last_error: Exception | None = None
 
         for target in ordered_targets:
+            frozen = self._frozen_endpoint_authority
+            request_guard = None
+            if frozen is not None:
+                if len(ordered_targets) != 1 or self.endpoint_authority(target, model) != frozen:
+                    raise ModelEndpointDenied("The selected model route differs from its authorization")
+                approved = _endpoint_location(target.api_base)
+                assert approved is not None
+
+                def request_guard(url, approved=approved):
+                    destination = _endpoint_location(url)
+                    if (
+                        destination is None
+                        or destination[:3] != approved[:3]
+                        or not (destination[3] == approved[3] or destination[3].startswith(approved[3] + "/"))
+                    ):
+                        raise ModelEndpointDenied("The outbound model request differs from its authorized destination")
+
             selected_model_id = target.model_id or model
             should_stream = self._should_use_stream(selected_model_id)
             request_options = self._resolve_request_options(
@@ -310,9 +395,15 @@ class VvLlmClient(LLMClient):
                 try:
                     endpoint = settings.get_endpoint(target.endpoint_id)
                     client_type = ObservedAnthropicHttpClient if backend_type == BackendType.Anthropic else ObservedHttpClient
-                    http_client = clients.enter_context(
-                        client_type(observation, proxy=endpoint.proxy, timeout=self.timeout_seconds, follow_redirects=True)
-                    )
+                    transport: dict[str, Any] = {
+                        "proxy": endpoint.proxy,
+                        "timeout": self.timeout_seconds,
+                        "follow_redirects": frozen is None,
+                    }
+                    if request_guard is not None:
+                        transport["request_guard"] = request_guard
+                        transport["trust_env"] = False
+                    http_client = clients.enter_context(client_type(observation, **transport))
                     chat_client = create_chat_client(
                         backend=backend_type,
                         model=model_name,
@@ -410,6 +501,7 @@ class VvLlmClient(LLMClient):
                     "api_key": target.api_key,
                     "api_base": target.api_base,
                     "endpoint_type": target.endpoint_type,
+                    **({"region": target.region} if target.region is not None else {}),
                 }
                 for target in self.endpoint_targets
             ],
@@ -1497,8 +1589,14 @@ class VvLlmClient(LLMClient):
 
     def _estimate_usage(self, *, messages: list[dict[str, Any]], content: str, model: str) -> dict[str, Any]:
         prompt_payload = json.dumps(messages, ensure_ascii=False, default=str)
-        prompt_tokens = self._estimate_token_count(prompt_payload, model)
-        completion_tokens = self._estimate_token_count(content, model)
+        if self._frozen_endpoint_authority is not None:
+            # Some model tokenizers in vv-llm use a separate remote endpoint.
+            from vv_agent._token_counting import _estimate_tokens
+
+            prompt_tokens, completion_tokens = _estimate_tokens(prompt_payload), _estimate_tokens(content)
+        else:
+            prompt_tokens = self._estimate_token_count(prompt_payload, model)
+            completion_tokens = self._estimate_token_count(content, model)
         return {
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,

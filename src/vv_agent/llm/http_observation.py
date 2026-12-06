@@ -154,8 +154,11 @@ class _ObservedStream(httpx2.SyncByteStream):
 class _ObservationHooks(httpx2.Client):
     """Hooks see each send, including SDK retries and HTTP redirects."""
 
-    def __init__(self, observation: HttpObservation, **kwargs: Any) -> None:
+    def __init__(
+        self, observation: HttpObservation, *, request_guard: Callable[[str], None] | None = None, **kwargs: Any
+    ) -> None:
         self.observation = observation
+        self._request_guard = request_guard
         self._indices: ContextVar[list[int] | None] = ContextVar("http_observation_indices", default=None)
         self._index_lock = Lock()
         self._responses = ExitStack()
@@ -166,6 +169,8 @@ class _ObservationHooks(httpx2.Client):
         pass
 
     def _started(self, request: httpx2.Request) -> None:
+        if self._request_guard is not None:
+            self._request_guard(str(request.url))
         with self._index_lock:
             index = len(self.observation.outcomes)
             self.observation.outcomes.append(None)

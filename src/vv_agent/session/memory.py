@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from .kernel import _Driver
 
 
-def session_memory(task, workspace=None) -> SessionMemory:
+def session_memory(task, workspace=None, *, local_token_counting: bool = False) -> SessionMemory:
     """Build record-backed memory without a plaintext workspace projection."""
 
     del workspace
@@ -33,6 +33,7 @@ def session_memory(task, workspace=None) -> SessionMemory:
             extraction_backend=meta.get("session_memory_extraction_backend") or meta.get("memory_summary_backend"),
             extraction_model=meta.get("session_memory_extraction_model") or meta.get("memory_summary_model") or task.model,
             token_model=task.model,
+            local_token_counting=local_token_counting,
         ),
         workspace=None,
         storage_scope=meta.get("session_id") or task.task_id,
@@ -44,7 +45,7 @@ def session_memory(task, workspace=None) -> SessionMemory:
 def _retained_memory(driver: _Driver, task: AgentTask) -> SessionMemory | None:
     for (_, stage, _), record in reversed(driver.state.boundaries.items()):
         if stage == "session_memory_saved":
-            memory = session_memory(task)
+            memory = session_memory(task, local_token_counting=driver.state.strict_policy)
             memory.state = SessionMemoryState.from_dict(copy_json(hydrate_boundary_data(driver, record)["state"]))
             return memory
     return None
@@ -59,7 +60,7 @@ def freeze_retained_memory(driver: _Driver, task: AgentTask) -> None:
 
 def restore_memory(driver: _Driver) -> SessionMemory:
     task = driver.task()
-    return _retained_memory(driver, task) or session_memory(task)
+    return _retained_memory(driver, task) or session_memory(task, local_token_counting=driver.state.strict_policy)
 
 
 def save_projection(driver: _Driver) -> None:
