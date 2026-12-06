@@ -455,9 +455,10 @@ def _verify_live_completion(
     delivered_result = _verified_parent_copy(store, parent_id, item)
     if delivered_result is _UNVERIFIED:
         return None
-    if item.payload["result"] is not None:
-        terminal_ref = r.payload["result"]
-        if not is_content_ref(terminal_ref):
+    if p["result"] is not None:
+        try:
+            terminal_ref = ContentRef.from_dict(r.payload["result"])
+        except (TypeError, ValueError):
             return None
         terminal_result = read_record_json(
             store,
@@ -467,7 +468,10 @@ def _verify_live_completion(
             ref=terminal_ref,
             slot="turn_ended_result",
         )
-        if canonical_json_bytes(delivered_result) != canonical_json_bytes(terminal_result):
+        delivered_ref = ContentRef.from_dict(p["result"])
+        if delivered_ref.labels != terminal_ref.labels or canonical_json_bytes(delivered_result) != canonical_json_bytes(
+            terminal_result
+        ):
             return None
     return ChildCompletion(
         session_id=p["session_id"],

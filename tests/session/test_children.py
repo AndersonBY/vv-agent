@@ -11,6 +11,7 @@ from support.interactions import target_of
 
 from vv_agent.interaction import InteractionAnswer
 from vv_agent.kernel._child_store import completion_input
+from vv_agent.kernel._content import Classification, ContentLabels, ContentRef, SourceKind
 from vv_agent.kernel._content_publication import link_declared_input_content
 from vv_agent.kernel._sql import SQLSessionTx
 from vv_agent.run_handle import RunHandle
@@ -407,6 +408,42 @@ def test_child_completion_rejects_untrusted_or_mismatched_identity(store, databa
         assert item.input_id not in state.applied_inputs
     else:
         assert state.applied_inputs[item.input_id].payload["disposition"] == "rejected"
+
+
+def test_child_completion_rejects_same_content_with_different_labels(store, database):
+    rt, _, handle = parked(store, database)
+    complete_child(store, database)
+    terminal = next(row for row in read_state(store, "child")[1] if row.record.kind == "turn_ended")
+    terminal_ref = ContentRef.from_dict(terminal.record.payload["result"])
+    assert terminal_ref.labels == ContentLabels()
+
+    with store.atomic() as tx:
+        child_writer = SessionContentWriter.bind(tx, tenant_id=store.tenant_id, session_id="child")
+        parent_writer = SessionContentWriter.bind(tx, tenant_id=store.tenant_id, session_id="s")
+        result = child_writer.get_json(child_writer.assert_record(terminal.seq, terminal_ref, "turn_ended_result"))
+        actor, _ = parent_writer.service_principal("child-delivery")
+        for input_id, labels in (
+            ("changed-source", ContentLabels((SourceKind.SYSTEM,))),
+            ("changed-classification", ContentLabels(classification=Classification.PUBLIC)),
+        ):
+            copied_ref = parent_writer.put_json(result, labels=labels)
+            item = replace(completion_input(handle, terminal, actor=actor, result_ref=copied_ref), input_id=input_id)
+            tx.push("s", item)
+            link_declared_input_content(parent_writer, item)
+
+    drive(store, "s", runtime=rt)
+    state, _, _ = read_state(store, "s")
+    assert state.phase == "parked"
+    for input_id in ("changed-source", "changed-classification"):
+        assert state.applied_inputs[input_id].payload["disposition"] == "rejected"
+
+    assert delivered(store) > 0
+    delivered_item = child_result(store)
+    assert ContentRef.from_dict(delivered_item.payload["result"]).labels == terminal_ref.labels
+    drive(store, "s", runtime=rt)
+    state, _, _ = read_state(store, "s")
+    assert state.applied_inputs[delivered_item.input_id].payload["disposition"] == "applied"
+    assert state.active_turn_id is None
 
 
 def test_store_rejects_success_with_waiting_live_child(store, database):
