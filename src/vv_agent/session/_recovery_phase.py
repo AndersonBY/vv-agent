@@ -160,7 +160,7 @@ class _Host:
             self.provider = driver.provider(request.plan)
             return None
         if isinstance(request, core.ProviderCall):
-            from .environments import InvalidProviderLookupResult, LookupBinding
+            from .environments import InvalidProviderLookupResult, LookupBinding, ProviderLookupResult
             from .providers import Outcome, ProviderResultInvalid, Unknown, lookup_provider
 
             provider, handle = self.provider, request.handle
@@ -591,6 +591,7 @@ class _Host:
         request: core.ProviderCall,
     ) -> Outcome | ProviderLookupResult | _ProviderCallFailure:
         from .environments import LookupStatus, ProviderLookupResult
+        from .providers import Outcome
 
         assert request.dispatch_created_ms is not None
         scope = self.driver.scope
