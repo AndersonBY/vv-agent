@@ -90,6 +90,16 @@ def _agent(*, permissive_timing_schema: bool = False) -> Agent:
     return Agent("w3-command", "Run the bound command.", model="scripted", tools=[registry.get_executor("bash")])
 
 
+def command_run_config(provider: Provider | None, steps: list[LLMResponse]) -> RunConfig:
+    return RunConfig(
+        model_provider=ScriptedModelProvider.new("scripted", "scripted", steps),
+        workspace="/workspace",
+        session_memory_enabled=False,
+        tool_providers={} if provider is None else {"bash": provider},
+        tool_registry_factory=ToolRegistry,
+    )
+
+
 def _definitive(plan: Record) -> Definitive:
     call_id = plan.payload["request"]["id"]
     return Definitive(ToolExecutionResult(tool_call_id=call_id, content="provider-ok").to_dict(), ("test-registry",))
@@ -207,6 +217,8 @@ def open_w3_driver(
     *,
     signed: bool = False,
     resume: bool = False,
+    prepublished: bool = False,
+    handler_version: str = "1",
     on_hook: Callable[[Runtime, str, Record | None], None] | None = None,
     environment: EnvironmentProvider | None = None,
     provider_factory: Callable[[SessionStore], Provider] | None = None,
@@ -217,16 +229,10 @@ def open_w3_driver(
     steps = [LLMResponse("done")]
     if not resume:
         steps.insert(0, LLMResponse("", [ToolCall("bash-1", "bash", dict(COMMAND if command is None else command))]))
-    config = RunConfig(
-        model_provider=ScriptedModelProvider.new("scripted", "scripted", steps),
-        workspace="/workspace",
-        session_memory_enabled=False,
-        tool_providers={} if provider is None else {"bash": provider},
-        tool_registry_factory=ToolRegistry,
-    )
+    config = command_run_config(provider, steps)
 
     def runtime_factory(drive_store, run_agent, run_config, task, sid):
-        runtime = driver.runtime(run_agent, run_config, task, session_id=sid, store=drive_store)
+        runtime = driver.runtime(run_agent, run_config, task, session_id=sid, store=drive_store, handler_version=handler_version)
         if provider_factory is not None:
             runtime.providers["bash"] = provider_factory(drive_store)
         frozen = _binding()
@@ -247,11 +253,12 @@ def open_w3_driver(
             runtime_factory=runtime_factory,
             worker_level=3,
             capabilities=static_worker_supports(agent, config, extra_capabilities=HOST_CAPABILITIES),
+            handler_versions=(handler_version,),
         )
         with closing(driver):
-            if not resume:
+            if not resume and not prepublished:
                 requirements = static_session_requirements(
-                    agent, config, level=3, handler_version="1", extra_capabilities=HOST_CAPABILITIES
+                    agent, config, level=3, handler_version=handler_version, extra_capabilities=HOST_CAPABILITIES
                 )
                 driver.create(
                     SESSION_ID,

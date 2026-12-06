@@ -14,20 +14,27 @@ from typing import Any
 import pytest
 
 from vv_agent.kernel._boundary_hydration import SessionHydration, hydrate_and_fold_records
+from vv_agent.kernel._content import Principal
 from vv_agent.kernel._context import TOOL_OUTCOME_UNKNOWN_CONTENT
 from vv_agent.session.app_server import thread_status
+from vv_agent.session.content_runtime import INPUT_ACTOR_ATTRIBUTES, INPUT_CONTENT, SessionContentWriter, read_input_json
 from vv_agent.session.environments import LookupBinding, LookupStatus, ProviderLookupResult
 from vv_agent.session.providers import Accepted, Definitive, Outcome, Unknown
-from vv_agent.session.records import InboxItem, Record, RecordError
+from vv_agent.session.records import InboxItem, Record, RecordError, SessionSpec
 from vv_agent.session.reducer import TransitionError, _fold_factory_for
-from vv_agent.session.runtime import Runtime
+from vv_agent.session.result import project_result
+from vv_agent.session.runtime import Runtime, static_session_requirements
+from vv_agent.session.store import Conflict
 from vv_agent.types import ToolExecutionResult
 
 from .conftest import Database
 from .test_w3_command_producer import (
+    HOST_CAPABILITIES,
     SESSION_ID,
     TENANT_ID,
     CommandProvider,
+    _agent,
+    command_run_config,
     install_w3_store,
     logical_records,
     open_w3_driver,
@@ -132,7 +139,14 @@ class _RegistryLookupProvider(CommandProvider):
 
 
 def _worker_at_receipt(
-    database: Database, key_state: Path, registry: Path, status: LookupStatus, resume: bool, signed: bool, pipe: Connection
+    database: Database,
+    key_state: Path,
+    registry: Path,
+    status: LookupStatus,
+    resume: bool,
+    signed: bool,
+    prepublished: bool,
+    pipe: Connection,
 ) -> None:
     provider = _RegistryLookupProvider(registry, status, lose_receipt=True)
 
@@ -145,23 +159,37 @@ def _worker_at_receipt(
 
     with pipe:
         try:
-            with open_w3_driver(database, key_state, provider, resume=resume, signed=signed, on_hook=crash_cut) as (
+            with open_w3_driver(
+                database, key_state, provider, resume=resume, signed=signed, prepublished=prepublished, on_hook=crash_cut
+            ) as (
                 driver,
                 agent,
                 config,
             ):
-                driver.start(SESSION_ID, agent, config, None if resume else "run", input_id="initial").result(timeout=75)
+                if resume or prepublished:
+                    driver.start(SESSION_ID, agent, config, None).result(timeout=75)
+                else:
+                    driver.start(SESSION_ID, agent, config, "run", input_id="initial").result(timeout=75)
             pipe.send(("terminal_before_cut", None))
         except Exception as error:
             pipe.send(("worker_error", type(error).__name__))
 
 
 def _kill_while_receipt_is_uncommitted(
-    database: Database, key_state: Path, registry: Path, status: LookupStatus, *, signed: bool, resume: bool = False
+    database: Database,
+    key_state: Path,
+    registry: Path,
+    status: LookupStatus,
+    *,
+    signed: bool,
+    resume: bool = False,
+    prepublished: bool = False,
 ) -> tuple[str, int]:
     context = multiprocessing.get_context("spawn")
     read, write = context.Pipe(duplex=False)
-    process = context.Process(target=_worker_at_receipt, args=(database, key_state, registry, status, resume, signed, write))
+    process = context.Process(
+        target=_worker_at_receipt, args=(database, key_state, registry, status, resume, signed, prepublished, write)
+    )
     with read, write:
         process.start()
         write.close()
@@ -182,6 +210,109 @@ def _kill_while_receipt_is_uncommitted(
         assert lease_owner is not None
         owner._rows("UPDATE sk_session SET lease_until_ms=0 WHERE lease_owner IS NOT NULL")
     return execution_id, lease_epoch
+
+
+@pytest.mark.persistent_store
+def test_independent_signed_first_input_drives_without_resubmission(database: Database, tmp_path: Path) -> None:
+    install_w3_store(database, signed=True)
+    key_state, registry = tmp_path / "keys.sqlite", tmp_path / "first-input-registry"
+    input_id, text = "publisher-first", "Original signed instruction from the publisher."
+    actor_attributes = {"channel": "fixture-publisher"}
+    requirements = static_session_requirements(
+        _agent(), command_run_config(None, []), level=3, handler_version="1", extra_capabilities=HOST_CAPABILITIES
+    )
+
+    with open_w3_reader(database, key_state, signed=True) as publisher, publisher.atomic() as tx:
+        writer = SessionContentWriter.bind(tx, tenant_id=TENANT_ID, session_id=SESSION_ID)
+
+        def session_spec(content):
+            principal = Principal(TENANT_ID, "test-host", "user", content.put_json({"scope": "fixture"}))
+            return SessionSpec(
+                SESSION_ID,
+                principal.to_dict(),
+                content.put_json("/workspace").to_dict(),
+                attributes=content.put_json({}).to_dict(),
+                feature_level=2,
+                bootstrap=requirements,
+            )
+
+        assert writer.create_session(session_spec, consumers=("events", "app_server", "traces")).record_seq == 1
+        content_ref = writer.put_json(text)
+        actor_ref = writer.put_json(actor_attributes)
+        actor = Principal(TENANT_ID, "test-host", "user", actor_ref).to_dict()
+        assert (
+            tx.push(
+                SESSION_ID,
+                InboxItem(
+                    input_id, "user", {"content": content_ref.to_dict()}, actor=actor, feature_level=2, requirements=requirements
+                ),
+            ).input_seq
+            == 1
+        )
+        writer.link_input_content(input_id, content_ref)
+        writer.link_input_actor(input_id, actor_ref)
+
+    with open_w3_reader(database, key_state, signed=True) as reader:
+        reader.verify_ledger(SESSION_ID)
+        original = reader.read_input(SESSION_ID, input_id)
+        assert original is not None and original.consumed_seq is None and original.item.admission_proof is not None
+        assert original.item.actor == actor
+        assert reader.read(SESSION_ID, limit=1).records[0].record.payload["bootstrap"] == requirements.to_dict()
+        scope = {"tenant_id": TENANT_ID, "session_id": SESSION_ID, "input_id": input_id}
+        assert read_input_json(reader, **scope, ref=content_ref, slot=INPUT_CONTENT) == text
+        assert read_input_json(reader, **scope, ref=actor_ref, slot=INPUT_ACTOR_ATTRIBUTES) == actor_attributes
+
+    wrong_provider = CommandProvider()
+    with (
+        open_w3_driver(database, key_state, wrong_provider, signed=True, prepublished=True, handler_version="other-handler") as (
+            driver,
+            agent,
+            config,
+        ),
+        pytest.raises(Conflict, match="handler_version does not match"),
+    ):
+        driver.start(SESSION_ID, agent, config, None)
+    assert not wrong_provider.submissions
+    with open_w3_reader(database, key_state, signed=True) as reader:
+        assert reader.read_input(SESSION_ID, input_id) == original
+
+    execution_id, first_epoch = _kill_while_receipt_is_uncommitted(
+        database, key_state, registry, LookupStatus.EXITED, signed=True, prepublished=True
+    )
+    provider = _RegistryLookupProvider(registry, LookupStatus.EXITED)
+    turn_id = f"{SESSION_ID}/turn/{input_id}"
+    with open_w3_driver(database, key_state, provider, signed=True, resume=True) as (driver, agent, config):
+        handle = driver.start(SESSION_ID, agent, config, None)
+        repeated = driver.start(SESSION_ID, agent, config, None)
+        assert handle.run_id == repeated.run_id == turn_id
+        assert handle.result(timeout=30).final_output == repeated.result(timeout=30).final_output == "done"
+
+    assert not provider.submissions
+    assert [reported for reported, _ in provider.lookups] == [execution_id]
+    (launched,) = _read_registry(registry)
+    assert launched["effect_started"] and launched["binding"]["execution_id"] == execution_id
+
+    cold_provider = CommandProvider()
+    with open_w3_driver(database, key_state, cold_provider, signed=True, resume=True) as (driver, agent, config):
+        with pytest.raises(Conflict, match="run handle has no registered session runtime"):
+            driver.start(SESSION_ID, agent, config, None)
+        observation = driver.start(SESSION_ID, agent, config, None, autostart=False)
+        assert observation.run_id == turn_id
+        assert project_result(driver.store, SESSION_ID, observation.run_id).final_output == "done"
+    assert not cold_provider.submissions
+
+    with open_w3_reader(database, key_state, signed=True) as reader:
+        reader.verify_ledger(SESSION_ID)
+        retained = reader.read_input(SESSION_ID, input_id)
+        assert retained is not None and retained.consumed_seq is not None
+        assert replace(retained, consumed_seq=None) == original
+        (terminal,) = [row for row in reader.read(SESSION_ID).records if row.record.kind == "turn_ended"]
+        assert terminal.record.turn_id == turn_id and terminal.writer_epoch > first_epoch
+    with signed_w3_store(database, signed=True) as store:
+        assert store._rows(
+            "SELECT input_id,input_seq FROM sk_inbox WHERE tenant_id=%s AND session_id=%s AND kind='user'",
+            (TENANT_ID, SESSION_ID),
+        ) == [(input_id, 1)]
 
 
 @pytest.mark.persistent_store
