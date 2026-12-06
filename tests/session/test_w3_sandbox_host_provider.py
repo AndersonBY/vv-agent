@@ -611,16 +611,22 @@ def test_sandbox_host_recovery_preserves_old_binding_after_generation_cutover(
 
 
 @pytest.mark.persistent_store
-def test_sandbox_host_waits_for_a_fresh_measurement_before_starting_a_turn(database: Database, tmp_path: Path) -> None:
+@pytest.mark.parametrize("supported", [True, False], ids=["ready", "unsupported"])
+def test_sandbox_host_waits_for_a_fresh_measurement_before_starting_a_turn(
+    database: Database, tmp_path: Path, supported: bool
+) -> None:
     install_w3_store(database)
     key_state, receipt = tmp_path / "keys.sqlite", tmp_path / "host-acceptance"
     host = _Host(receipt)
     attempted, ready = Event(), Event()
+    refusal = RuntimeError("The Host does not support the requested W3 attachment profile")
 
     def measure() -> TrustedEnvironmentBinding:
         if not ready.is_set():
             attempted.set()
             raise RuntimeNotReady(100)
+        if not supported:
+            raise refusal
         return _binding()
 
     def bind_claim(_store: SessionStore, runtime: Runtime, _lease: Lease) -> None:
@@ -638,9 +644,16 @@ def test_sandbox_host_waits_for_a_fresh_measurement_before_starting_a_turn(datab
         assert not host.actions
         assert all(row.record.kind != "turn_started" for row in driver.store.read(SESSION_ID).records)
         ready.set()
-        _await_terminal(driver, handle, host)
-        assert handle.result(timeout=30).final_output == "done"
-    assert host.actions == ["start", "initial"]
+        if supported:
+            _await_terminal(driver, handle, host)
+            assert handle.result(timeout=30).final_output == "done"
+            assert host.actions == ["start", "initial"]
+        else:
+            with pytest.raises(RuntimeError) as error:
+                handle.result(timeout=30)
+            assert error.value is refusal
+            assert all(row.record.kind not in {"turn_started", "op_started"} for row in driver.store.read(SESSION_ID).records)
+            assert not host.actions
 
 
 @pytest.mark.persistent_store
