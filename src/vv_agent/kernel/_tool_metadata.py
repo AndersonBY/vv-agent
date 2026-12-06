@@ -5,6 +5,8 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
+from ._label_values import Classification, SourceKind
+
 _PORTABLE_WHITESPACE = frozenset({"\t", "\n", "\r", " "})
 _MAX_COLLECTION_ITEMS = 32
 _MAX_LABEL_CODE_POINTS = 128
@@ -16,6 +18,8 @@ _TOOL_METADATA_FIELDS = frozenset(
         "result_retention",
         "capability_tags",
         "cost_dimensions",
+        "output_source",
+        "output_classification",
     }
 )
 
@@ -95,8 +99,14 @@ class ToolMetadata:
     result_retention: ToolResultRetention = ToolResultRetention.ARCHIVE
     capability_tags: list[str] = field(default_factory=list)
     cost_dimensions: list[str] = field(default_factory=list)
+    output_source: SourceKind | None = None
+    output_classification: Classification | None = None
 
     def __post_init__(self) -> None:
+        if self.output_source is not None:
+            self.output_source = SourceKind(self.output_source)
+        if self.output_classification is not None:
+            self.output_classification = Classification(self.output_classification)
         try:
             self.side_effect = (
                 self.side_effect if isinstance(self.side_effect, ToolSideEffect) else ToolSideEffect(self.side_effect)
@@ -143,10 +153,12 @@ class ToolMetadata:
             result_retention=value.get("result_retention", ToolResultRetention.ARCHIVE),
             capability_tags=value.get("capability_tags", []),
             cost_dimensions=value.get("cost_dimensions", []),
+            output_source=SourceKind(value["output_source"]) if "output_source" in value else None,
+            output_classification=Classification(value["output_classification"]) if "output_classification" in value else None,
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        declaration = {
             "side_effect": self.side_effect.value,
             "idempotency": self.idempotency.value,
             "terminal": self.terminal,
@@ -154,6 +166,11 @@ class ToolMetadata:
             "capability_tags": list(self.capability_tags),
             "cost_dimensions": list(self.cost_dimensions),
         }
+        if self.output_source is not None:
+            declaration["output_source"] = self.output_source.value
+        if self.output_classification is not None:
+            declaration["output_classification"] = self.output_classification.value
+        return declaration
 
 
 def normalize_tool_metadata(

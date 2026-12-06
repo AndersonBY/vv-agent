@@ -337,3 +337,17 @@ def test_parse_failure_boundary_is_driven_by_canonical_telemetry_contract(tmp_pa
     assert _CONTRACT["telemetry_contract"]["parse_failure_before_planning_has_no_tool_lifecycle"] is True
     assert result.error_code == "invalid_arguments_json"
     assert events == []
+
+
+@pytest.mark.parametrize("declaration", [{"output_source": "untrusted"}, {"output_classification": "restricted"}])
+def test_tool_output_declaration_is_optional_and_independently_preserved(declaration: dict[str, str]) -> None:
+    tool = _build_tool(tool_metadata=declaration)
+    assert _tool_metadata_dict(tool) == {**ToolMetadata().to_dict(), **declaration}
+
+
+@pytest.mark.parametrize(
+    "declaration", [{"output_source": None}, {"output_source": ["user"]}, {"output_classification": "secret"}]
+)
+def test_invalid_tool_output_declaration_rejects(declaration: dict[str, Any]) -> None:
+    with pytest.raises(ValueError):
+        _build_tool(tool_metadata=declaration)

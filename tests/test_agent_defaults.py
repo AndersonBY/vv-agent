@@ -288,3 +288,16 @@ def test_approval_policy_is_public_and_rejects_unknown_runtime_values() -> None:
         match="approval must be one of: always, default, never, on_request",
     ):
         ToolPolicy(approval=cast(ApprovalPolicy, "sometimes"))
+
+
+def test_strict_runner_defaults_bound_the_per_run_allowance() -> None:
+    agent = Agent(name="assistant", instructions="Follow the user's instructions.")
+    defaults = RunConfig(strict_policy=True, strict_policy_allowed_tools=("write", "read", "write"))
+    inherited = effective_run_config(agent, RunConfig(), runner_defaults=defaults)
+    assert inherited.strict_policy and inherited.strict_policy_allowed_tools == ("read", "write")
+    narrower = RunConfig(strict_policy=True, strict_policy_allowed_tools=("upload", "write"))
+    merged = effective_run_config(agent, narrower, runner_defaults=defaults)
+    assert merged.strict_policy and merged.strict_policy_allowed_tools == ("write",)
+    assert effective_run_config(agent, RunConfig(strict_policy=True), runner_defaults=defaults).strict_policy_allowed_tools == ()
+    with pytest.raises(ValueError, match="requires strict_policy"):
+        RunConfig(strict_policy_allowed_tools=("upload",))

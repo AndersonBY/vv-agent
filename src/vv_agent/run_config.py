@@ -83,8 +83,20 @@ class RunConfig:
     budget_limits: RunBudgetLimits | None = None
     host_cost_meter: HostCostMeter | None = None
     tool_providers: dict[str, Provider] = field(default_factory=dict)
+    strict_policy: bool = False
+    strict_policy_allowed_tools: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        if type(self.strict_policy) is not bool:
+            raise TypeError("RunConfig.strict_policy must be a boolean")
+        names = self.strict_policy_allowed_tools
+        if not isinstance(names, (list, tuple)):
+            raise TypeError("RunConfig.strict_policy_allowed_tools must be a sequence of tool names")
+        if any(not isinstance(name, str) or not name or any(c.isspace() for c in name) for name in names):
+            raise ValueError("RunConfig.strict_policy_allowed_tools requires exact nonempty names without whitespace")
+        if names and not self.strict_policy:
+            raise ValueError("RunConfig.strict_policy_allowed_tools requires strict_policy")
+        self.strict_policy_allowed_tools = tuple(sorted(set(names)))
         if not isinstance(self.tool_providers, dict):
             raise TypeError("RunConfig.tool_providers must be a dict of exact tool names to providers")
         for name, provider in self.tool_providers.items():
@@ -171,8 +183,13 @@ def effective_run_config(
         value = getattr(config, name)
         return value if value is not None else getattr(defaults, name)
 
+    allowed_tools = config.strict_policy_allowed_tools if config.strict_policy else defaults.strict_policy_allowed_tools
+    if defaults.strict_policy and config.strict_policy:
+        allowed_tools = tuple(name for name in allowed_tools if name in defaults.strict_policy_allowed_tools)
     return replace(
         config,
+        strict_policy=defaults.strict_policy or config.strict_policy,
+        strict_policy_allowed_tools=allowed_tools,
         model=model,
         model_provider=config.model_provider or defaults.model_provider,
         tool_providers={**defaults.tool_providers, **config.tool_providers},
