@@ -29,7 +29,7 @@ from vv_agent.types import Message, ToolArtifactRef, ToolCall, ToolExecutionResu
 from vv_agent.workspace.artifacts import is_artifact_namespace_path
 from vv_agent.workspace.resources import ToolResultResourceRef
 
-from ._artifact_metadata import ArtifactMetadataProvider, invoke_artifact_metadata
+from ._artifact_metadata import ArtifactMetadataProvider, invoke_artifact_metadata, prepare_artifact_metadata
 from ._dispatch_background import background_denied, manage_background_execution, original_background_command
 from ._dispatch_context import begin_context, finish_context, frozen_workspace_environment, requires_workspace_attachment
 from ._dispatch_delegation import ChildCompilationHost
@@ -259,6 +259,13 @@ class _DispatchHost:
             return True
         elif isinstance(request, core.SelectProvider):
             self.provider = driver.provider(request.plan)
+            if isinstance(self.provider, ArtifactMetadataProvider):
+                prepared = prepare_artifact_metadata(driver, request.plan, session_principal=self.context.principal)
+                if isinstance(prepared, RuntimeNotReady):
+                    with driver.scope.committing() as lease:
+                        driver.store.defer_drive(lease, retry_after_ms=prepared.retry_after_ms)
+                    raise _ReleaseDrive
+                self.prepared_artifact_metadata = prepared
             return self.provider is not None
         elif isinstance(request, planning.ResolveW3Command):
             self.provider = _select_w3_command_provider(driver, planning.W3_COMMAND_TOOL, request.request)
@@ -301,9 +308,7 @@ class _DispatchHost:
             provider = cast(Provider, self.provider)
             submission_plan = request.plan
             if request.has_provider and isinstance(provider, ArtifactMetadataProvider):
-                return invoke_artifact_metadata(
-                    driver, provider, request.plan, request.started, session_principal=self.context.principal
-                )
+                return invoke_artifact_metadata(driver, provider, request.plan, request.started, self.prepared_artifact_metadata)
             if request.has_provider and planning.is_w3_command_plan(driver, request.plan):
                 committed = planning.committed_command_plan(driver, request.started)
                 command_spec = _normalize_w3_command_spec(driver, committed._payload["request"])
@@ -344,7 +349,7 @@ class _DispatchHost:
                     if token.cancelled or runtime.clock.monotonic() >= deadline:
                         return Unknown("command authorization expired before dispatch")
                     try:
-                        attached = runtime._attach_turn_environment_for_command(
+                        attached = runtime._attach_turn_environment_with_readiness(
                             frozen, principal=context.principal, session_id=session_id
                         )
                     except InvalidTrustedEnvironmentBinding as exc:

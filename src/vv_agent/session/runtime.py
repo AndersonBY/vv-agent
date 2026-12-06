@@ -561,9 +561,10 @@ class Runtime:
             lambda descriptor: provider.attach(descriptor, principal=principal, session_id=session_id), frozen, principal
         )
 
-    def _attach_turn_environment_for_command(
+    def _attach_turn_environment_with_readiness(
         self, frozen: TrustedEnvironmentBinding, *, principal: Principal | None, session_id: str
     ) -> AttachedEnvironment | RuntimeNotReady:
+        # The Sandbox Host command adapter classifies the attachment GET, before any effect.
         attach = getattr(self.environment_provider, "_attach_w3_command", None)
         if not callable(attach):
             return self.attach_turn_environment(frozen, principal=principal, session_id=session_id)

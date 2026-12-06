@@ -14,7 +14,8 @@ from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from textwrap import dedent
-from threading import Thread
+from threading import Event, Thread
+from time import monotonic
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -27,7 +28,7 @@ from vv_agent.session.content_store import LocalKeyProvider
 from vv_agent.session.ledger import Ed25519LedgerSigner
 from vv_agent.session.providers import Definitive
 from vv_agent.session.records import Record, SessionSpec
-from vv_agent.session.runtime import static_session_requirements
+from vv_agent.session.runtime import RuntimeNotReady, static_session_requirements
 from vv_agent.session.surfaces import SessionDriver
 from vv_agent.tools import ToolRegistry
 from vv_agent.tools.function import FunctionTool
@@ -113,12 +114,32 @@ class _ProbedMetadataProvider(ArtifactMetadataProvider):
         return submit(plan, scope, timeout=timeout)
 
 
+class _TemporarilyUnavailableAttachment(_CommandEnvironment):
+    def __init__(self, binding, files):
+        super().__init__(binding, files)
+        self.ready = Event()
+        self.unavailable = Event()
+
+    def attach(self, descriptor, *, principal, session_id):
+        if not self.ready.is_set():
+            raise RuntimeError("authenticated attachment GET is unavailable")
+        return super().attach(descriptor, principal=principal, session_id=session_id)
+
+    def _attach_w3_command(self, descriptor, *, principal, session_id):
+        if not self.ready.is_set():
+            self.unavailable.set()
+            raise RuntimeNotReady(500)
+        return self.attach(descriptor, principal=principal, session_id=session_id)
+
+
 def _unbound_tool(*_args):
     raise AssertionError("artifact metadata reached its local fallback")
 
 
 @pytest.mark.persistent_store
-@pytest.mark.parametrize("mode", ["allowed", "wrong-actor", "unattached", "unsigned", "wrong-credential", "redirect"])
+@pytest.mark.parametrize(
+    "mode", ["allowed", "wrong-actor", "unattached", "unsigned", "wrong-credential", "redirect", "attachment-retry"]
+)
 def test_public_artifact_metadata_checks_the_signed_turn_actor(
     database: Database, tmp_path: Path, mode: str, artifact_service, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -132,7 +153,9 @@ def _check_host_mediation(
     caplog.set_level(logging.DEBUG, logger="vv_agent.session.kernel")
     binding = _binding()
     capabilities = binding.capabilities
-    environment = _CommandEnvironment(binding, LocalWorkspaceBackend(tmp_path / "attached"))
+    files = LocalWorkspaceBackend(tmp_path / "attached")
+    retry_environment = _TemporarilyUnavailableAttachment(binding, files) if mode == "attachment-retry" else None
+    environment = retry_environment or _CommandEnvironment(binding, files)
     provider = _ProbedMetadataProvider(
         principal=(TENANT_ID, "service", "test-host"),
         session_id=SESSION_ID,
@@ -204,6 +227,22 @@ def _check_host_mediation(
             }
             handle = driver.start(SESSION_ID, agent, config, "inspect", input_id="initial", actor=actor)
             stream = handle.events()
+            if retry_environment is not None:
+                assert retry_environment.unavailable.wait(10), "worker did not observe typed attachment unavailability"
+                deadline = monotonic() + 10
+                pause = Event()
+                while not (driver.store.next_drive_delay_ms(SESSION_ID) or 0) > 0:
+                    assert monotonic() < deadline, "worker did not schedule another drive"
+                    pause.wait(0.02)
+                records = logical_records(driver.store)
+                (pending,) = [
+                    record
+                    for record in records
+                    if record.kind == "op_planned" and record.payload["provider_binding"] == tool.name
+                ]
+                assert provider.scope is None and not visits and not environment.scopes
+                assert [record.kind for record in records if record.operation_id == pending.operation_id] == ["op_planned"]
+                retry_environment.ready.set()
             run = handle.result(timeout=30)
             events = list(stream)
             result = run.raw_result.cycles[0].tool_results[0]
@@ -211,11 +250,18 @@ def _check_host_mediation(
             assert retained_actor is not None
             assert (retained_actor.item.admission_proof is not None) == (mode != "unsigned")
             rows = driver.store.read(SESSION_ID).records
-            (durable_result,) = [
-                record.payload["result"]
-                for record in logical_records(driver.store)
-                if record.kind == "op_completed" and record.payload["provider_binding"] == tool.name
+            records = logical_records(driver.store)
+            (completed,) = [
+                record for record in records if record.kind == "op_completed" and record.payload["provider_binding"] == tool.name
             ]
+            durable_result = completed.payload["result"]
+            if retry_environment is not None:
+                assert (completed.operation_id, completed.attempt) == (pending.operation_id, pending.attempt)
+                assert [record.kind for record in records if record.operation_id == pending.operation_id] == [
+                    "op_planned",
+                    "op_started",
+                    "op_completed",
+                ]
 
     if mode in {"wrong-actor", "unattached", "unsigned"}:
         assert result.error_code == "artifact_metadata_denied"
@@ -227,7 +273,7 @@ def _check_host_mediation(
         assert provider.scope.session_principal.to_dict() == rows[0].record.payload["principal"]
         assert environment.scopes == [(provider.scope.session_principal, SESSION_ID)]
         assert visits == [("/redirect" if mode == "redirect" else "/artifact", mode != "wrong-credential")]
-        if mode == "allowed":
+        if mode in {"allowed", "attachment-retry"}:
             assert json.loads(result.content) == {"exists": True, "size_bytes": 8}
         else:
             assert result.error_code == "artifact_metadata_unavailable"

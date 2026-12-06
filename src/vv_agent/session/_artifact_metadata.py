@@ -7,7 +7,7 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from threading import BoundedSemaphore
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 from urllib.parse import urlsplit
 
 from vv_agent.kernel._content import Principal
@@ -22,7 +22,7 @@ from ._driver_scope import _invoke
 from .environments import EnvironmentCapabilities
 from .providers import Definitive, Outcome, Unknown
 from .records import InboxItem, Record
-from .runtime import InvalidTrustedEnvironmentBinding, TrustedEnvironmentBinding
+from .runtime import InvalidTrustedEnvironmentBinding, RuntimeNotReady, TrustedEnvironmentBinding
 
 if TYPE_CHECKING:
     from .kernel import _Driver
@@ -206,26 +206,25 @@ class ArtifactMetadataProvider:
         return Definitive(result.to_dict(), ("host:artifact-metadata",))
 
 
-def invoke_artifact_metadata(
+@dataclass(frozen=True, slots=True)
+class _PreparedArtifactMetadata:
+    scope: _ArtifactScope
+    deadline: float
+
+
+def prepare_artifact_metadata(
     driver: _Driver,
-    provider: ArtifactMetadataProvider,
     plan: Record,
-    started: Record,
     *,
     session_principal: Principal | None,
-) -> Outcome:
+) -> _PreparedArtifactMetadata | Definitive | Unknown | RuntimeNotReady:
     state = driver.state
     turn = state.turns.get(plan.turn_id or "")
-    operation = state.operations.get(plan.operation_id or "")
-    attempt = operation.attempts.get(plan.attempt or 0) if operation is not None else None
     if (
         session_principal is None
         or turn is None
         or turn.start.feature_level != 3
         or state.active_turn_id != plan.turn_id
-        or attempt is None
-        or attempt.dispatch is None
-        or attempt.dispatch.record_id != started.record_id
         or plan.operation_id is None
         or plan.attempt is None
     ):
@@ -249,25 +248,67 @@ def invoke_artifact_metadata(
     token = driver.scope.token
     deadline = runtime.clock.monotonic() + min(runtime.tool_timeout, _HEAD_SECONDS)
 
-    def submit() -> Outcome:
+    def attach() -> _PreparedArtifactMetadata | Definitive | RuntimeNotReady:
         if token.cancelled or runtime.clock.monotonic() >= deadline:
             return _error(plan, _DENIED, "artifact_metadata_denied")
         try:
-            attached = runtime.attach_turn_environment(frozen, principal=session_principal, session_id=session_id)
+            attached = runtime._attach_turn_environment_with_readiness(frozen, principal=session_principal, session_id=session_id)
         except InvalidTrustedEnvironmentBinding:
             return _error(plan, _DENIED, "artifact_metadata_denied")
+        except RuntimeNotReady as exc:
+            attached = exc
         if token.cancelled or runtime.clock.monotonic() >= deadline:
             return _error(plan, _DENIED, "artifact_metadata_denied")
-        scope = _ArtifactScope(
-            principal=principal,
-            session_principal=attached.principal,
-            session_id=session_id,
-            operation_id=operation_id,
-            attempt=attempt_number,
-            input_id=input_id,
-            environment_id=attached.capabilities.environment_id,
-            generation=attached.capabilities.generation,
+        if isinstance(attached, RuntimeNotReady):
+            return attached
+        return _PreparedArtifactMetadata(
+            _ArtifactScope(
+                principal=principal,
+                session_principal=attached.principal,
+                session_id=session_id,
+                operation_id=operation_id,
+                attempt=attempt_number,
+                input_id=input_id,
+                environment_id=attached.capabilities.environment_id,
+                generation=attached.capabilities.generation,
+            ),
+            deadline,
         )
-        return provider._submit_authorized(plan, scope, timeout=deadline - runtime.clock.monotonic())
 
-    return _invoke(driver.scope, submit, min(runtime.tool_timeout, _HEAD_SECONDS))
+    return cast(
+        _PreparedArtifactMetadata | Definitive | Unknown | RuntimeNotReady,
+        _invoke(driver.scope, cast(Callable[[], Outcome], attach), min(runtime.tool_timeout, _HEAD_SECONDS)),
+    )
+
+
+def invoke_artifact_metadata(
+    driver: _Driver,
+    provider: ArtifactMetadataProvider,
+    plan: Record,
+    started: Record,
+    prepared: _PreparedArtifactMetadata | Definitive | Unknown,
+) -> Outcome:
+    if isinstance(prepared, (Definitive, Unknown)):
+        return prepared
+    operation = driver.state.operations.get(plan.operation_id or "")
+    attempt = operation.attempts.get(plan.attempt or 0) if operation is not None else None
+    if (
+        driver.state.active_turn_id != plan.turn_id
+        or attempt is None
+        or attempt.dispatch is None
+        or attempt.dispatch.record_id != started.record_id
+    ):
+        return _error(plan, _DENIED, "artifact_metadata_denied")
+    clock = driver.runtime.clock
+    token = driver.scope.token
+    remaining = prepared.deadline - clock.monotonic()
+    if token.cancelled or not remaining > 0:
+        return _error(plan, _DENIED, "artifact_metadata_denied")
+
+    def submit() -> Outcome:
+        timeout = prepared.deadline - clock.monotonic()
+        if token.cancelled or not timeout > 0:
+            return _error(plan, _DENIED, "artifact_metadata_denied")
+        return provider._submit_authorized(plan, prepared.scope, timeout=timeout)
+
+    return _invoke(driver.scope, submit, remaining)

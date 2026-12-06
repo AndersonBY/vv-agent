@@ -254,6 +254,12 @@ The worker reports a non-retryable `binding_mismatch` and retains the
 prohibition proof in encrypted session content. A lost rejection remains
 unknown on lookup.
 
+For artifact metadata, the worker checks the signed turn actor and attaches
+to the frozen environment before recording dispatch. A typed temporary
+attachment failure releases the lease and schedules the same attempt. The
+artifact HEAD runs only after the guarded dispatch record is committed and
+while the attachment deadline and cancellation token still authorize it.
+
 When a turn has exposed a background execution, `check_background_command`
 resolves that handle to the original committed S1 command and reattaches for
 the same Principal. A Sandbox Host attachment can supply the original output
