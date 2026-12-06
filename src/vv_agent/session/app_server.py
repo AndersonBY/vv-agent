@@ -271,10 +271,10 @@ class _KernelThreadStore:
         self.clock = clock if clock is not None else SystemClock()
         self.kernel = kernel
 
-    def prepare_static_session(self, requirements: SessionRequirements) -> bool:
+    def prepare_static_session(self, requirements: SessionRequirements, *, strict_policy: bool = False) -> bool:
         """Prepare the App Server store for one level-2 creation bootstrap."""
 
-        return self.kernel._prepare_client_static_session(requirements)
+        return self.kernel._prepare_client_static_session(requirements, strict_policy=strict_policy)
 
     def _hydration(self, thread_id: str, store=None) -> SessionHydration:
         return hydration_for_store(
@@ -359,6 +359,7 @@ class _KernelThreadStore:
         context=None,
         principal: PrincipalInput | None = None,
         bootstrap: SessionRequirements | None = None,
+        strict_policy: bool = False,
     ):
         attributes = {"app_server": {"agent_key": agent_key, "cwd": cwd, "metadata": metadata or {}}}
         values = attributes | ({"app_server_context": context} if context is not None else {})
@@ -377,10 +378,21 @@ class _KernelThreadStore:
             ):
                 raise SubmissionConflict("submission_conflict")
             return self._thread_receipt(input_id, agent_key=agent_key, cwd=cwd, replayed=True)
-        bootstrap = self.kernel._prepare_client_thread(bootstrap)
+        if strict_policy:
+            if bootstrap is None:
+                raise ValueError("strict session requires a trusted creation bootstrap")
+            self.kernel._prepare_strict_session(bootstrap)
+        else:
+            bootstrap = self.kernel._prepare_client_thread(bootstrap)
         try:
             receipt = self.kernel._create_session_receipt(
-                input_id, cwd or ".", values, principal=principal, subject_id="app-server", bootstrap=bootstrap
+                input_id,
+                cwd or ".",
+                values,
+                principal=principal,
+                subject_id="app-server",
+                bootstrap=bootstrap,
+                strict_policy=strict_policy,
             )
             replayed = receipt.replayed
         except Conflict as create_error:
@@ -710,7 +722,7 @@ class _KernelRunAdapter(RunAdapter):
         else:
             stored_inputs = active.peek_inbox(thread_id, ready_only=runtime is not None)
         required = self._routing_requirements(thread_id, state, records, stored_inputs=stored_inputs)
-        if required.level < 2:
+        if required.level < 2 and not state.strict_policy:
             return
         handler_version = self.kernel._handler_version(required.handler_version or self.kernel.default_handler_version)
         if runtime is None:
@@ -771,7 +783,7 @@ class _KernelRunAdapter(RunAdapter):
             capabilities.add(counting_capability)
 
         worker_level, _ = self.kernel._client_worker_declaration()
-        level = max(worker_level, min(base.level, MAX_WORKER_FEATURE_LEVEL))
+        level = 5 if state.strict_policy else max(worker_level, min(base.level, MAX_WORKER_FEATURE_LEVEL))
         supported = tuple(sorted(capabilities))
         self.kernel._require_session_support(
             required,
@@ -1980,6 +1992,8 @@ class _KernelRunAdapter(RunAdapter):
             if item is not None:
                 content = hydrate_input(item, self._hydration(thread_id, active)).payload.get("content")
         agent, config = self._resolve_host_binding(thread_id, thread.agent_key, thread.cwd, thread.metadata, content)
+        if config.strict_policy != state.strict_policy:
+            raise Conflict("runtime strict_policy does not match retained session activation")
         if state.turns:
             # The current runtime may carry a later turn's output schema.
             prior = project_result(active, thread_id, turn_id or next(reversed(state.turns)))
@@ -2388,7 +2402,8 @@ class _KernelRunAdapter(RunAdapter):
         required = self._routing_requirements(
             child_id, child, child_records, stored_inputs=self.kernel._inbox_entries(store, child_id)
         )
-        supported = self.kernel._client_worker_supports().accepts(
+        worker_supports = self.kernel._client_worker_supports()
+        supported = (not child.strict_policy or worker_supports.max_level == 5) and worker_supports.accepts(
             level=required.level, handler_version=required.handler_version, capabilities=required.capabilities
         )
         armed = self.kernel._has_armed_client_runtime(thread_id)

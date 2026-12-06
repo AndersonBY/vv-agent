@@ -608,6 +608,7 @@ class MessageProcessor:
         try:
             context = None
             bootstrap = None
+            strict_policy = False
             try:
                 context = self._run_adapter.kernel.session_attributes(input_id).get("app_server_context")
             except (KeyError, Conflict):
@@ -615,7 +616,8 @@ class MessageProcessor:
 
                 agent = self._host.resolve_agent(AgentResolutionRequest(input_id, agent_key, cwd, metadata))
                 config = self._host.build_run_config(RunConfigResolutionRequest(input_id, agent_key, cwd, metadata))
-                if config.model_provider is not None:
+                strict_policy = config.strict_policy
+                if config.model_provider is not None or strict_policy:
                     runtime = self._run_adapter.kernel.runtime(agent, config)
                     bootstrap = self._static_session_bootstrap(
                         agent,
@@ -623,7 +625,7 @@ class MessageProcessor:
                         agent_key=agent_key,
                         resolved=runtime.resolved,
                     )
-                    if not self._store.prepare_static_session(bootstrap):
+                    if not self._store.prepare_static_session(bootstrap, strict_policy=strict_policy):
                         bootstrap = None
                     task = runtime.compile("", input_id + "/context", control=True)
                     context = runtime._definition(task)
@@ -635,6 +637,7 @@ class MessageProcessor:
                 context=context,
                 principal=principal,
                 bootstrap=bootstrap,
+                strict_policy=strict_policy,
             )
         except Conflict as exc:
             raise SubmissionConflict("submission_conflict") from exc

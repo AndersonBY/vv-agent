@@ -125,6 +125,12 @@ class PostgresStore(CorePostgresStore, SQLStore):
             self._require_schema_owner("W3 write activation")
             super().enable_w3_writes()
 
+    def enable_strict_policy_writes(self) -> None:
+        """Explicitly enable level-five publication as the PostgreSQL schema owner."""
+        with self._transaction():
+            self._require_schema_owner("strict policy write activation")
+            super().enable_strict_policy_writes()
+
     def _install_runtime_role(
         self,
         *,

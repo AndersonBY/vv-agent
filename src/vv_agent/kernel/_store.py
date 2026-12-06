@@ -51,6 +51,14 @@ class LeaseLost(Conflict):
     pass
 
 
+def _supports_required_level(worker_level: int, required_level: int) -> bool:
+    if required_level <= 2:
+        return required_level <= worker_level
+    if worker_level == 5:
+        return required_level in {3, 5}
+    return required_level == worker_level and worker_level in {3, 4}
+
+
 @dataclass(frozen=True)
 class WorkerSupports:
     """The immutable, deterministically serializable worker support declaration."""
@@ -81,7 +89,7 @@ class WorkerSupports:
     ) -> bool:
         required_capabilities = set(capabilities)
         return (
-            level <= self.max_level
+            _supports_required_level(self.max_level, level)
             and (handler_version is None or handler_version in self.handler_versions)
             and required_capabilities.issubset(self.capabilities)
         )

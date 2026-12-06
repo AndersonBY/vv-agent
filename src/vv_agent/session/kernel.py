@@ -70,7 +70,7 @@ from .records import InboxItem, Record, copy_json
 from .reducer import Attempt, ExecutionState, Operation, _fold_factory_for
 from .runtime import Runtime, _LocalTurnObserver
 from .runtime import RuntimeNotReady as RuntimeNotReady
-from .store import Lease, SessionStore, StoredRecord
+from .store import Conflict, Lease, SessionStore, StoredRecord
 from .timing import Clock, LeaseKeeper
 
 
@@ -222,8 +222,10 @@ class _Driver(CoreDriver):
 
     def load_state(self) -> None:
         super().load_state()
+        if self.runtime.config.strict_policy != self.state.strict_policy:
+            raise Conflict("runtime strict_policy does not match retained session activation")
         self._counting_bootstrap_handoff = None
-        if self.records and self.records[0].record.feature_level == 2:
+        if self.records and self.records[0].record.feature_level in {2, 5}:
             created = self.records[0].record
             bootstrap_level = normalize_requirements(created._payload["bootstrap"]).level
             # The locked SQL route may select a typed lower-level input in place of the counting bootstrap.

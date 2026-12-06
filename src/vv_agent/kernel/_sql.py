@@ -63,6 +63,7 @@ from vv_agent.kernel._store import (
     WorkItem,
     WorkKinds,
 )
+from vv_agent.kernel._store import _supports_required_level as _supports_required_level
 
 if TYPE_CHECKING:
     from threading import RLock
@@ -130,15 +131,7 @@ MAX_WORKER_FEATURE_LEVEL = 2
 
 
 def _supports_worker_level(level: int) -> bool:
-    return 1 <= level <= 4
-
-
-def _supports_required_level(worker_level: int, required_level: int) -> bool:
-    """W3 execution and retained compaction counting are separate worker profiles."""
-
-    if required_level <= MAX_WORKER_FEATURE_LEVEL:
-        return required_level <= worker_level
-    return required_level == worker_level and worker_level in {3, 4}
+    return 1 <= level <= 5
 
 
 class UnsupportedFeatureLevel(Conflict):
@@ -830,7 +823,7 @@ class SQLStore:
 
     def _worker_accepts_row(self, row: tuple[Any, ...]) -> bool:
         level, handler_version, capabilities = self._worker_requirements_from_row(row)
-        return _supports_required_level(self.worker_level, level) and self.worker_supports.accepts(
+        return self.worker_supports.accepts(
             level=level,
             handler_version=handler_version,
             capabilities=capabilities,
@@ -856,7 +849,9 @@ class SQLStore:
                 f"session feature level {level} exceeds worker feature level {self.worker_supports.max_level}"
             )
         if not _supports_required_level(self.worker_level, level):
-            raise UnsupportedFeatureLevel("draft compaction counting worker cannot execute W3 work")
+            if self.worker_level == 4:
+                raise UnsupportedFeatureLevel("draft compaction counting worker cannot execute W3 work")
+            raise UnsupportedFeatureLevel("strict policy and retained counting require separate profiles")
         if handler_version is not None and handler_version not in self.worker_supports.handler_versions:
             raise UnsupportedWorkerCapabilities(f"session handler_version {handler_version} is not supported by this worker")
         missing = set(capabilities).difference(self.worker_supports.capabilities)
@@ -926,6 +921,8 @@ class SQLStore:
             params += ready_params
         elif supports.max_level == 4:
             sql = f"({sql}) AND {session_alias}.level<>3"
+        elif supports.max_level == 5:
+            sql = f"({sql}) AND {session_alias}.level<>4"
         return sql, params
 
     def _worker_accepts_ready_inbox(self, session_id: str) -> bool:
@@ -1068,7 +1065,7 @@ class SQLStore:
         created = prefix.records[0].record
         if created.kind != "session_created":
             raise LedgerIntegrityError("session creation record is missing")
-        if created.feature_level == 2:
+        if created.feature_level in {2, 5}:
             return normalize_requirements(created._payload["bootstrap"])
         return SessionRequirements(1, None, ())
 
@@ -1381,6 +1378,8 @@ class SQLStore:
         )
 
     def _locked_worker_accepts_route(self, session_id: str, row: tuple[Any, ...]) -> bool:
+        if row[6] == 5 and self.worker_level != 5:
+            return False
         try:
             prefix = self._prefix(session_id, row, require_worker=False) if self.worker_level == 4 else None
             if prefix is not None and self._draft_worker_rejects_w3(prefix, lock_dependencies=True):
@@ -1391,7 +1390,9 @@ class SQLStore:
                 return False
             raise
         requirements = routing.requirements
-        return _supports_required_level(self.worker_level, requirements.level) and self.worker_supports.accepts(
+        return _supports_required_level(
+            self.worker_level, routing.route_level or requirements.level
+        ) and self.worker_supports.accepts(
             level=requirements.level, handler_version=requirements.handler_version, capabilities=requirements.capabilities
         )
 
@@ -1404,7 +1405,10 @@ class SQLStore:
             )
         )
 
-    def _require_draft_input_publication(self, session_id: str, item: InboxItem, input_level: int) -> None:
+    def _require_input_execution_profile(self, prefix: _Prefix, item: InboxItem, input_level: int) -> None:
+        session_id = prefix.session_id
+        if prefix.reducer.state.strict_policy and item.requirements is not None and item._requirements().level >= 4:
+            raise UnsupportedFeatureLevel("strict policy and retained counting require separate profiles")
         if self.worker_level == 4 and (
             input_level == 3
             or _w3_declaration(item.feature_level, item.requirements)
@@ -2190,6 +2194,8 @@ class SQLStore:
     def _prefix(self, session_id: str, row: tuple[Any, ...], *, require_worker: bool = True) -> _Prefix:
         head, epoch = row[0], row[2]
         cached_level = row[6] if len(row) >= 10 else row[3]
+        if cached_level == 5:
+            self._require_reader_level(cached_level)
         if require_worker:
             self._require_worker_accepts_row(row)
         if head == 0:
@@ -2663,8 +2669,11 @@ class SQLStore:
         _positive(ttl_ms, "ttl_ms")
         self._require_claim_capable(direct=True)
         with self._transaction():
+            strict_allowed = self.worker_level == 5 and self._write_ceiling() >= 5
             row = self._lock(session_id)
             self._require_live_row(row)
+            if row[6] == 5 and not strict_allowed:
+                return None
             if not self._worker_accepts_row(row) and not self._worker_accepts_ready_inbox(session_id):
                 return None
             if not self._locked_worker_accepts_route(session_id, row):
@@ -3135,6 +3144,8 @@ class SQLStore:
         _identity(owner)
         _positive(ttl_ms, "ttl_ms")
         candidate_predicate, worker_params = self._worker_candidate_predicate()
+        if self.worker_level == 5 and self._write_ceiling() < 5:
+            candidate_predicate = f"({candidate_predicate}) AND s.level<5"
         claim_lock_clause = self._runnable_lock_clause()
         rows = self._rows(
             f"""
@@ -3967,9 +3978,14 @@ class SQLSessionTx:
                 return CreateReceipt(spec.session_id, 1, old[1], True)
             bootstrap = (
                 normalize_requirements(record._payload["bootstrap"])
-                if record.feature_level == 2
+                if record.feature_level in {2, 5}
                 else SessionRequirements(1, None, ())
             )
+            if record.feature_level == 5:
+                if self.store.worker_level != 5:
+                    raise UnsupportedFeatureLevel("strict session creation requires a level-5 worker")
+                if bootstrap.level not in {1, 2, 3}:
+                    raise UnsupportedFeatureLevel("strict policy and retained counting require separate profiles")
             if s.worker_level == 4 and bootstrap.level == 3:
                 raise UnsupportedFeatureLevel("draft compaction counting worker cannot create a W3 session")
             routing = _RoutingCache(
@@ -4042,7 +4058,7 @@ class SQLSessionTx:
                 return InputReceipt(item.input_id, stored.input_seq, stored.received_ms, True)
             prefix_before = s._prefix(session_id, row, require_worker=False)
             input_level = s._input_level(item, parent_session_id=session_id)
-            s._require_draft_input_publication(session_id, item, input_level)
+            s._require_input_execution_profile(prefix_before, item, input_level)
             if s._draft_worker_rejects_w3(prefix_before):
                 raise UnsupportedFeatureLevel("draft compaction counting worker cannot publish inputs to a W3 session")
             routing_before = s._require_routing_cache(session_id, row, prefix=prefix_before)
@@ -4170,7 +4186,7 @@ class SQLSessionTx:
                     receipts[item.input_id] = InputReceipt(item.input_id, stored.input_seq, stored.received_ms, True)
                     continue
                 input_level = s._input_level(item, parent_session_id=session_id)
-                s._require_draft_input_publication(session_id, item, input_level)
+                s._require_input_execution_profile(prefix_before, item, input_level)
                 if routing_before is None:
                     if s._draft_worker_rejects_w3(prefix_before):
                         raise UnsupportedFeatureLevel("draft compaction counting worker cannot publish inputs to a W3 session")
@@ -4399,7 +4415,7 @@ class SQLSessionTx:
                 prefix = s._prefix(session_id, row, require_worker=False)
             if s._draft_worker_rejects_w3(prefix):
                 raise UnsupportedFeatureLevel("draft compaction counting worker cannot execute W3 work")
-            if s.worker_level != 3 and any(_w3_record(record) for record in records):
+            if s.worker_level not in {3, 5} and any(_w3_record(record) for record in records):
                 raise UnsupportedFeatureLevel("W3 record publication requires worker feature level 3")
             admission_now = None
             if counting_start is not None:

@@ -613,6 +613,12 @@ SESSION_CREATED_LEVEL_2 = closed(
     attributes=CONTENT_REF,
     bootstrap=REQUIREMENTS,
 )
+SESSION_CREATED_LEVEL_5 = closed(
+    **(
+        SESSION_CREATED_LEVEL_2["properties"]
+        | {"bootstrap": closed(**(REQUIREMENTS["properties"] | {"level": POS | {"maximum": 3}}))}
+    )
+)
 
 PAYLOADS["input_applied"]["required"].remove("model_binding")
 PAYLOADS["op_started"]["required"].remove("endpoint_id")
@@ -705,13 +711,17 @@ RECORD_SCHEMA_LEVEL_3 = closed(
 RECORD_SCHEMA_LEVEL_4 = closed(
     **(RECORD_SCHEMA["properties"] | {"feature_level": {"const": 4, "type": "integer"}, "kind": enum("context_compacted")})
 )
-RECORD_ITEM_SCHEMA = {"oneOf": [RECORD_SCHEMA, RECORD_SCHEMA_LEVEL_2, RECORD_SCHEMA_LEVEL_3, RECORD_SCHEMA_LEVEL_4]}
+RECORD_SCHEMA_LEVEL_5 = closed(**(RECORD_SCHEMA_LEVEL_2["properties"] | {"feature_level": {"const": 5, "type": "integer"}}))
+RECORD_ITEM_SCHEMA = {
+    "oneOf": [RECORD_SCHEMA, RECORD_SCHEMA_LEVEL_2, RECORD_SCHEMA_LEVEL_3, RECORD_SCHEMA_LEVEL_4, RECORD_SCHEMA_LEVEL_5]
+}
 
 SCHEMAS = (
     RECORD_SCHEMA,
     RECORD_SCHEMA_LEVEL_2,
     RECORD_SCHEMA_LEVEL_3,
     RECORD_SCHEMA_LEVEL_4,
+    RECORD_SCHEMA_LEVEL_5,
     CONTEXT_COMPACTED_LEVEL_4,
     RECORD_ITEM_SCHEMA,
     INPUT_SCHEMA,
@@ -731,6 +741,7 @@ SCHEMAS = (
     USAGE_COUNTS,
     REQUIREMENTS,
     SESSION_CREATED_LEVEL_2,
+    SESSION_CREATED_LEVEL_5,
     ENVIRONMENT_BINDING,
     EXECUTION_ENVIRONMENT_BINDING,
     EXECUTION_IDENTITY,

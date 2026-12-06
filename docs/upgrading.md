@@ -44,6 +44,22 @@ no execution authority and an incompatible worker cannot acquire or claim new
 work. The worker support set is a capability gate; it does not replace the
 database write ceiling or the exact schema checks.
 
+For strict policy on inline SQLite or PostgreSQL, configure the worker for
+level 5 and call `enable_strict_policy_writes()` using the installed database
+owner's connection. Create a new session with `RunConfig(strict_policy=True)`
+in the Runner or App Server host, or call
+`SessionDriver.create(..., strict_policy=True)` and use the same opt-in when
+starting or recovering it. The durable level-5 creation keeps the session's
+format floor at 5. W3 execution still uses its own trusted level-3 requirements
+and capabilities. Level-4 retained counting requires its own worker profile,
+and a strict worker rejects that combination before starting work.
+
+Strict parent sessions admit strict children through the existing child
+admission and result paths. The current `thread/fork` entry accepts only levels
+1 and 2 and rejects a strict source before copying artifacts or creating a
+destination. The PostgreSQL object-backed root and child execution entry
+points keep their existing feature-level limits and reject strict creation.
+
 A host moving a worker to `SessionDriver` must replace any cached runtime with
 its per-claim `runtime_factory` and rebuild callbacks against that claim's drive
 store. The host must redeclare its worker level, accepted handler versions and

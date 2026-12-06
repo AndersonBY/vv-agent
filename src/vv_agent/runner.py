@@ -68,7 +68,7 @@ def _configure_owned_driver(
         extra_capabilities=extra_capabilities,
     )
     driver._configure_static_worker(
-        level=requirements.level,
+        level=5 if config.strict_policy else requirements.level,
         capabilities=supports,
         requirements=requirements,
     )
@@ -164,6 +164,7 @@ class Runner:
                 sid,
                 str(config.workspace or Path.cwd()),
                 {"seed": seed},
+                strict_policy=config.strict_policy,
             )
             handle = driver.start(sid, agent, config, input, input_id="initial")
         except BaseException:
@@ -188,6 +189,7 @@ class Runner:
             driver.create(
                 sid,
                 str(config.workspace or Path.cwd()),
+                strict_policy=config.strict_policy,
             )
             handle = driver.start(sid, agent, config, input, task=task)
         except BaseException:

@@ -34,8 +34,10 @@ from vv_agent.kernel._record_schema import (
     RECORD_SCHEMA_LEVEL_2,
     RECORD_SCHEMA_LEVEL_3,
     RECORD_SCHEMA_LEVEL_4,
+    RECORD_SCHEMA_LEVEL_5,
     SEED_POLICIES,
     SESSION_CREATED_LEVEL_2,
+    SESSION_CREATED_LEVEL_5,
     TURN_STARTED_LEVEL_3,
 )
 from vv_agent.kernel._record_schema import CHILD_ADMISSION as CHILD_ADMISSION
@@ -46,7 +48,13 @@ from vv_agent.kernel._requirements import (
 
 _CONTENT_REF_FIELDS = frozenset({"content_id", "mac", "size", "key_id", "labels"})
 _CONTENT_SOURCE_ORDER = {"system": 0, "user": 1, "internal": 2, "untrusted": 3}
-_RECORD_LEVEL_SCHEMAS = {1: RECORD_SCHEMA, 2: RECORD_SCHEMA_LEVEL_2, 3: RECORD_SCHEMA_LEVEL_3, 4: RECORD_SCHEMA_LEVEL_4}
+_RECORD_LEVEL_SCHEMAS = {
+    1: RECORD_SCHEMA,
+    2: RECORD_SCHEMA_LEVEL_2,
+    3: RECORD_SCHEMA_LEVEL_3,
+    4: RECORD_SCHEMA_LEVEL_4,
+    5: RECORD_SCHEMA_LEVEL_5,
+}
 
 
 def _validate_content_refs(value: Any) -> None:
@@ -633,8 +641,8 @@ class Record:
         return self._validate_payload(value)
 
     def _validate_payload(self, value: dict[str, Any]) -> dict[str, bytes]:
-        if self.feature_level == 2:
-            payload_schema = SESSION_CREATED_LEVEL_2
+        if self.feature_level in {2, 5}:
+            payload_schema = SESSION_CREATED_LEVEL_5 if self.feature_level == 5 else SESSION_CREATED_LEVEL_2
         elif self.feature_level == 3:
             payload_schema = {
                 "turn_started": TURN_STARTED_LEVEL_3,
@@ -689,7 +697,7 @@ class Record:
                 )
             ):
                 raise RecordError("input proof does not copy admission proof")
-        if self.feature_level == 2:
+        if self.feature_level in {2, 5}:
             try:
                 bootstrap = normalize_requirements(self.payload["bootstrap"])
             except (TypeError, ValueError) as exc:
@@ -783,7 +791,7 @@ def make_record(
 ) -> Record:
     if kind not in PAYLOADS:
         raise RecordError("unknown record kind")
-    if feature_level not in {1, 2, 3, 4}:
+    if feature_level not in _RECORD_LEVEL_SCHEMAS:
         raise RecordError("unsupported record feature level")
     payload = copy_json(payload)
     if feature_level == 2 and kind != "session_created":
@@ -792,9 +800,11 @@ def make_record(
         raise RecordError("record feature level 3 is limited to turn_started, op_planned and op_prepared")
     if feature_level == 4 and kind != "context_compacted":
         raise RecordError("record feature level 4 is limited to context_compacted")
+    if feature_level == 5 and kind != "session_created":
+        raise RecordError("record feature level 5 is limited to session_created")
     if bootstrap is not None:
-        if feature_level != 2 or kind != "session_created":
-            raise RecordError("bootstrap is limited to level-2 session_created records")
+        if feature_level not in {2, 5} or kind != "session_created":
+            raise RecordError("bootstrap is limited to level-2 and level-5 session_created records")
         try:
             payload["bootstrap"] = normalize_requirements(bootstrap).to_dict()
         except (TypeError, ValueError) as exc:
@@ -809,8 +819,8 @@ def make_record(
         payload.setdefault("environment", None)
     elif kind in {"op_planned", "op_prepared", "op_completed"}:
         payload.setdefault("policy_decision", None)
-    if feature_level == 2:
-        payload_schema = SESSION_CREATED_LEVEL_2
+    if feature_level in {2, 5}:
+        payload_schema = SESSION_CREATED_LEVEL_5 if feature_level == 5 else SESSION_CREATED_LEVEL_2
     elif feature_level == 3:
         payload_schema = {
             "turn_started": TURN_STARTED_LEVEL_3,
@@ -854,7 +864,7 @@ class SessionSpec:
         if attributes is None:
             raise RecordError("attributes requires a ContentRef produced by the content store")
         bootstrap = copy_json(self.bootstrap)
-        if bootstrap is None and _existing is not None and _existing.feature_level == 2:
+        if bootstrap is None and _existing is not None and _existing.feature_level in {2, 5}:
             bootstrap = copy_json(_existing._payload["bootstrap"])
         validate(self.principal, PRINCIPAL, canonical=False)
         _validate_ref(self.workspace, "workspace")

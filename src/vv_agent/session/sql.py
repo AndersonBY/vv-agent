@@ -19,14 +19,21 @@ class SQLStore(CoreSQLStore):
 
     def enable_w3_writes(self) -> None:
         """Explicitly raise an installed S1 store's write ceiling to at least 3 as its owner."""
+        self._enable_feature_writes(3, "W3 write activation")
+
+    def enable_strict_policy_writes(self) -> None:
+        """Explicitly raise an installed S1 store's write ceiling to 5 as its owner."""
+        self._enable_feature_writes(5, "strict policy write activation")
+
+    def _enable_feature_writes(self, target: int, action: str) -> None:
         if self._root_store is not None or getattr(self, "runtime_mode", "unbound-internal") != "unbound-internal":
-            raise ValueError("W3 write activation requires the database owner store")
+            raise ValueError(f"{action} requires the database owner store")
         with self._transaction():
             rows = self._rows(f"SELECT storage_major,write_level FROM sk_settings WHERE singleton=1{self.lock_clause}")
             if len(rows) != 1 or rows[0][0] != "S1":
                 raise LedgerIntegrityError("settings do not identify an S1 store")
             level = rows[0][1]
-            if type(level) is not int or level not in (1, 2, 3, 4):
+            if type(level) is not int or not 1 <= level <= 5:
                 raise UnsupportedFeatureLevel("unsupported database write level")
-            if level < 3:
-                self._rows("UPDATE sk_settings SET write_level=3 WHERE singleton=1")
+            if level < target:
+                self._rows("UPDATE sk_settings SET write_level=%s WHERE singleton=1", (target,))
