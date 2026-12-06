@@ -17,6 +17,7 @@ from vv_agent.kernel import _driver_dispatch as core
 from vv_agent.kernel import _driver_planning as planning
 from vv_agent.kernel import _tool_admission as admission
 from vv_agent.kernel._canonical_json import canonical_json_bytes
+from vv_agent.kernel._drive import _ReleaseDrive
 from vv_agent.kernel._records import copy_json
 from vv_agent.kernel._token_count import TokenCount
 from vv_agent.memory.manager import MemoryManager
@@ -42,7 +43,7 @@ from .environments import CommandSpec, EnvironmentCapabilities, InvalidCommandSp
 from .providers import Definitive, FunctionProvider, Outcome, Provider, Unknown
 from .records import Record
 from .reducer import Attempt
-from .runtime import EndpointUnavailable, InvalidTrustedEnvironmentBinding, TrustedEnvironmentBinding
+from .runtime import EndpointUnavailable, InvalidTrustedEnvironmentBinding, RuntimeNotReady, TrustedEnvironmentBinding
 from .tool_results import resource_entries, result_owner
 
 if TYPE_CHECKING:
@@ -339,21 +340,34 @@ class _DispatchHost:
                 token = driver.scope.token
                 deadline = runtime.clock.monotonic() + runtime.tool_timeout
 
-                def submit_command() -> Outcome:
+                def submit_command() -> Outcome | RuntimeNotReady:
                     if token.cancelled or runtime.clock.monotonic() >= deadline:
                         return Unknown("command authorization expired before dispatch")
                     try:
-                        attached = runtime.attach_turn_environment(frozen, principal=context.principal, session_id=session_id)
+                        attached = runtime._attach_turn_environment_for_command(
+                            frozen, principal=context.principal, session_id=session_id
+                        )
                     except InvalidTrustedEnvironmentBinding as exc:
                         denied = builtin_error(str(exc), exc.code)
                         denied.tool_call_id = committed._payload["request"]["id"]
                         return Definitive(denied.to_dict(), ("host:environment-attachment-rejected",))
                     if token.cancelled or runtime.clock.monotonic() >= deadline:
                         return Unknown("command authorization expired before dispatch")
+                    if isinstance(attached, RuntimeNotReady):
+                        return attached
                     context.workspace_backend = attached.files
                     return provider.submit(submission_plan, context=context)
 
-                return _invoke(driver.scope, submit_command, runtime.tool_timeout)
+                outcome = cast(
+                    Outcome | RuntimeNotReady,
+                    _invoke(driver.scope, cast(Callable[[], Outcome], submit_command), runtime.tool_timeout),
+                )
+                if isinstance(outcome, RuntimeNotReady):
+                    # Leave the started record for authenticated lookup on the next drive.
+                    with driver.scope.committing() as lease:
+                        driver.store.defer_drive(lease, retry_after_ms=outcome.retry_after_ms)
+                    raise _ReleaseDrive
+                return outcome
             workspace_environment = frozen_workspace_environment(driver, request.plan)
             if request.has_provider and workspace_environment is not None:
                 runtime, context, session_id = driver.runtime, self.context, driver.sid

@@ -73,7 +73,7 @@ type _LocalTurnObserver = Callable[[Lease, str, bool, _ChildWaitTarget | None], 
 
 
 class RuntimeNotReady(Exception):
-    """Host input preparation needs another scheduled attempt, without failing a turn."""
+    """Trusted runtime preparation needs another scheduled attempt without failing a turn."""
 
     def __init__(self, retry_after_ms: int):
         if type(retry_after_ms) is not int or retry_after_ms <= 0:
@@ -109,6 +109,28 @@ class AttachedEnvironment(Protocol):
 
 class EnvironmentProvider(Protocol):
     def attach(self, descriptor: dict[str, Any], *, principal: Principal, session_id: str) -> AttachedEnvironment: ...
+
+
+def _attach_and_match_environment(
+    attach: Callable[[dict[str, Any]], AttachedEnvironment],
+    frozen: TrustedEnvironmentBinding,
+    principal: Principal,
+) -> AttachedEnvironment:
+    try:
+        attached = attach(copy_json(frozen.descriptor))
+        matches = (
+            attached.principal == principal
+            and type(attached.capabilities) is EnvironmentCapabilities
+            and attached.capabilities == frozen.capabilities
+            and canonical_json_bytes(attached.descriptor) == canonical_json_bytes(frozen.descriptor)
+            and canonical_json_bytes(attached.operational_policy) == canonical_json_bytes(frozen.operational_policy)
+            and attached.files is not None
+        )
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as exc:
+        raise InvalidTrustedEnvironmentBinding("The authorized environment could not be attached.") from exc
+    if not matches:
+        raise InvalidTrustedEnvironmentBinding("The attached environment differs from the frozen turn binding.")
+    return attached
 
 
 class EndpointUnavailable(Exception):
@@ -532,23 +554,27 @@ class Runtime:
         self, frozen: TrustedEnvironmentBinding, *, principal: Principal | None, session_id: str
     ) -> AttachedEnvironment:
         """Attach through the host and match the resource, authorization and policy to the committed turn."""
-        if self.environment_provider is None or principal is None:
+        provider = self.environment_provider
+        if provider is None or principal is None:
+            raise InvalidTrustedEnvironmentBinding("The turn has no authorized environment attachment.")
+        return _attach_and_match_environment(
+            lambda descriptor: provider.attach(descriptor, principal=principal, session_id=session_id), frozen, principal
+        )
+
+    def _attach_turn_environment_for_command(
+        self, frozen: TrustedEnvironmentBinding, *, principal: Principal | None, session_id: str
+    ) -> AttachedEnvironment | RuntimeNotReady:
+        attach = getattr(self.environment_provider, "_attach_w3_command", None)
+        if not callable(attach):
+            return self.attach_turn_environment(frozen, principal=principal, session_id=session_id)
+        if principal is None:
             raise InvalidTrustedEnvironmentBinding("The turn has no authorized environment attachment.")
         try:
-            attached = self.environment_provider.attach(copy_json(frozen.descriptor), principal=principal, session_id=session_id)
-            matches = (
-                attached.principal == principal
-                and type(attached.capabilities) is EnvironmentCapabilities
-                and attached.capabilities == frozen.capabilities
-                and canonical_json_bytes(attached.descriptor) == canonical_json_bytes(frozen.descriptor)
-                and canonical_json_bytes(attached.operational_policy) == canonical_json_bytes(frozen.operational_policy)
-                and attached.files is not None
+            return _attach_and_match_environment(
+                lambda descriptor: attach(descriptor, principal=principal, session_id=session_id), frozen, principal
             )
-        except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as exc:
-            raise InvalidTrustedEnvironmentBinding("The authorized environment could not be attached.") from exc
-        if not matches:
-            raise InvalidTrustedEnvironmentBinding("The attached environment differs from the frozen turn binding.")
-        return attached
+        except RuntimeNotReady as exc:
+            return exc
 
     def model_selection_requirements(self, selection: dict[str, Any]) -> SessionRequirements:
         """Resolve one logged selection into its exact model-only requirements."""

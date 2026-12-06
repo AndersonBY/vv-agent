@@ -40,6 +40,7 @@ from vv_agent.session.records import InboxItem, Record
 from vv_agent.session.runtime import (
     EnvironmentProvider,
     Runtime,
+    RuntimeNotReady,
     TrustedEnvironmentBinding,
     static_session_requirements,
     static_worker_supports,
@@ -494,7 +495,10 @@ def test_public_worker_rejects_untrusted_live_command_environment(database: Data
 
 
 @pytest.mark.persistent_store
-def test_public_worker_never_submits_a_command_after_attachment_deadline(database: Database, tmp_path: Path) -> None:
+@pytest.mark.parametrize("unavailable", [False, True], ids=["ready", "unavailable"])
+def test_public_worker_never_submits_a_command_after_attachment_deadline(
+    database: Database, tmp_path: Path, unavailable: bool
+) -> None:
     install_w3_store(database)
     provider = CommandProvider()
 
@@ -507,9 +511,11 @@ def test_public_worker_never_submits_a_command_after_attachment_deadline(databas
     clock = AttachClock()
 
     class LateEnvironment(_CommandEnvironment):
-        def attach(self, descriptor: dict, *, principal: Principal, session_id: str) -> _Attachment:
-            result = super().attach(descriptor, principal=principal, session_id=session_id)
+        def _attach_w3_command(self, descriptor: dict, *, principal: Principal, session_id: str) -> _Attachment:
+            result = self.attach(descriptor, principal=principal, session_id=session_id)
             clock.offset = 3
+            if unavailable:
+                raise RuntimeNotReady(100)
             return result
 
     def set_attach_deadline(runtime: Runtime, point: str, plan: Record | None) -> None:
@@ -527,7 +533,7 @@ def test_public_worker_never_submits_a_command_after_attachment_deadline(databas
         records = logical_records(driver.store)
 
     assert len(environment.scopes) == 1
-    assert not provider.submissions
+    assert not provider.submissions and not provider.lookups
     (prepared,) = [record for record in records if record.kind == "op_prepared"]
     command = [record for record in records if record.operation_id == prepared.operation_id]
     assert [record.kind for record in command] == ["op_planned", "op_prepared", "op_started", "op_unknown"]

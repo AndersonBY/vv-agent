@@ -108,7 +108,9 @@ class _Host:
         return reply
 
 
-def _provider(database: Database, key_state: Path, host: W3HostTransport, store: SessionStore) -> SandboxHostCommandProvider:
+def _provider(
+    database: Database, key_state: Path, host: W3HostTransport, store: SessionStore, *, signed: bool = False
+) -> SandboxHostCommandProvider:
     created = store.read(SESSION_ID, limit=1).records[0].record
     capabilities = _binding().capabilities
     return SandboxHostCommandProvider(
@@ -116,7 +118,7 @@ def _provider(database: Database, key_state: Path, host: W3HostTransport, store:
         session_id=SESSION_ID,
         runtime_id=capabilities.environment_id,
         generation=capabilities.generation,
-        open_store=lambda: open_w3_reader(database, key_state),
+        open_store=lambda: open_w3_reader(database, key_state, signed=signed),
         execute=host,
     )
 
@@ -284,6 +286,76 @@ def test_sandbox_host_waits_for_a_fresh_measurement_before_starting_a_turn(datab
         _await_terminal(driver, handle, host)
         assert handle.result(timeout=30).final_output == "done"
     assert host.actions == ["start", "initial"]
+
+
+@pytest.mark.persistent_store
+@pytest.mark.parametrize("lookup_status", ["not_started", "unknown"])
+def test_sandbox_host_defers_command_attachment_until_original_lookup(
+    database: Database, tmp_path: Path, lookup_status: str
+) -> None:
+    install_w3_store(database, signed=True)
+    key_state, receipt = tmp_path / "keys.sqlite", tmp_path / "host-lookup"
+
+    class DeferredEnvironment(_CommandEnvironment):
+        def _attach_w3_command(self, descriptor, *, principal, session_id):
+            if not receipt.exists():
+                raise RuntimeNotReady(100)
+            return self.attach(descriptor, principal=principal, session_id=session_id)
+
+    class UnstartedHost(_Host):
+        def __call__(self, *, execution_id, action, binding, command_spec, yield_time_ms=None):
+            if action == "lookup" and not receipt.exists():
+                assert not self.actions
+                assert binding["attempt"] == 1
+                with open_w3_reader(database, key_state, signed=True) as reader:
+                    reader.verify_ledger(SESSION_ID)
+                    command = [
+                        row for row in reader.read(SESSION_ID).records if row.record.operation_id == binding["operation_id"]
+                    ]
+                    assert [row.record.kind for row in command] == ["op_planned", "op_prepared", "op_started"]
+                    _, epoch, remaining_ms = reader.lease_status(SESSION_ID)
+                    assert epoch > command[-1].writer_epoch and remaining_ms > 0
+                # Retain the lookup binding for the test Host's no-start proof, before any start.
+                receipt.write_text(json.dumps(binding))
+            return super().__call__(
+                execution_id=execution_id, action=action, binding=binding, command_spec=command_spec, yield_time_ms=yield_time_ms
+            )
+
+    host = UnstartedHost(receipt)
+    host.status = lookup_status
+    environment = DeferredEnvironment(_binding(), LocalWorkspaceBackend(tmp_path / "attached"))
+    with open_w3_driver(
+        database,
+        key_state,
+        None,
+        signed=True,
+        provider_factory=lambda store: _provider(database, key_state, host, store, signed=True),
+        command=_COMMAND,
+        environment=environment,
+    ) as (driver, agent, config):
+        handle = driver.start(SESSION_ID, agent, config, "run", input_id="initial")
+        if lookup_status == "not_started":
+            _await_terminal(driver, handle, host)
+        assert handle.result(timeout=30).final_output == "done"
+        records = logical_records(driver.store)
+
+    original = json.loads(receipt.read_text())
+    command = [record for record in records if record.operation_id == original["operation_id"]]
+    (unknown,) = [record for record in command if record.kind == "op_unknown"]
+    assert unknown.payload["observation"]["lookup_status"] == lookup_status
+    if lookup_status == "not_started":
+        assert host.actions == ["lookup", "start", "initial"]
+        assert json.loads(receipt.with_suffix(".retry").read_text()) == original | {"attempt": 2}
+        assert unknown.payload["retry"] == "retry"
+        assert [record.attempt for record in command if record.kind == "op_started"] == [1, 2]
+        (completed,) = [record for record in command if record.kind == "op_completed"]
+        assert completed.attempt == 2
+    else:
+        assert host.actions == ["lookup"]
+        assert unknown.payload["retry"] == "stop"
+        assert [record.kind for record in command] == ["op_planned", "op_prepared", "op_started", "op_unknown"]
+    (terminal,) = [record for record in records if record.kind == "turn_ended"]
+    assert terminal.turn_id == handle.run_id
 
 
 @pytest.mark.persistent_store
