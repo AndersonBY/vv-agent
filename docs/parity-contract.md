@@ -117,6 +117,29 @@ The SQLite and PostgreSQL tests cover host activation, storage and routing in
 come from the pinned Contract snapshot or an explicitly selected Contract
 checkout.
 
+## Content trust in strict sessions
+
+Contract 44 adds a level-5 session creation record. The host selects strict
+policy with `RunConfig.strict_policy`. Tool declarations can set
+`ToolMetadata.output_source` and `output_classification` independently.
+A trusted tool can attach `ToolExecutionResult.output_labels` to raise the
+labels on one result. Label propagation keeps all sources and the highest
+classification. The durable evidence is the authenticated S1 content reference.
+Client metadata, tool arguments and text inside a message cannot grant trust.
+
+The host supplies exact tool names in `RunConfig.strict_policy_allowed_tools`.
+A strict per-run configuration can narrow the allowance set on a strict
+runner. Reading untrusted input makes approval mandatory for subsequent
+external or network actions, even when the tool is on that list. A signed
+approval is tied to the retained operation and its prepared request. The
+worker checks its expiry before dispatch.
+
+Declare `max_classification` and `region` on each model endpoint that may
+receive strict-session data. `RunConfig.model_allowed_regions` can further
+restrict the eligible regions. Both primary and fallback requests use the
+clearance of the actual selected endpoint. Session capability tags and
+durable tool declarations retain their original shape outside level 5.
+
 ## Python producer map
 
 Model rejection uses `llm/errors.py` for the adapter-owned
