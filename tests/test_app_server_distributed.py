@@ -1,6 +1,7 @@
 """A1 real App Server producers sharing one durable store across API nodes."""
 
 import inspect
+import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -301,6 +302,109 @@ def test_steer_and_followup_receipts_survive_turn_completion(tmp_path):
             params = submission(identity=identity, expected=tid)
             assert request(b, "replay-" + method, method, params)["result"] == receipts[method] | {"replayed": True}
         assert len(b.kernel.store.read_state("thread")[0].turns) == 2
+
+
+def test_live_steer_cancel_read_and_reconnect_share_one_wal_session(tmp_path, monkeypatch):
+    model_entered, release_model = Event(), Event()
+    snapshot_opened, release_snapshot = Event(), Event()
+    calls = []
+
+    def model(req):
+        calls.append(req.model)
+        model_entered.set()
+        assert release_model.wait(45)
+        return LLMResponse("interrupted output")
+
+    provider = ScriptedModelProvider.from_callback("test", "m", model)
+    path = tmp_path / "session.sqlite"
+    with ExitStack() as stack:
+        producer, controller, observer, reader = [node(stack, path, name, provider) for name in ("A", "B", "C", "D")]
+        servers = (producer, controller, observer, reader)
+        connections = []
+        for server in servers:
+            root = server.kernel._root_store
+            assert isinstance(root, SQLiteStore)
+            connections.append(root.connection)
+        assert len({id(connection) for connection in connections}) == len(servers)
+        assert all(connection.execute("PRAGMA journal_mode").fetchone() == ("wal",) for connection in connections)
+        observer_connection = connections[2]
+        stack.callback(release_model.set)
+
+        thread = {"threadId": "thread"}
+        assert "result" in request(producer, "create", "thread/start", {"inputId": "thread"})
+        turn_id = request(producer, "start", "turn/start", submission())["result"]["turnId"]
+        assert model_entered.wait(15)
+        prefix = request(producer, "cursor", "thread/events/list", thread | {"limit": 256})["result"]
+        assert prefix["events"] and not prefix["more"]
+        producer.processor.disconnect_connection("A")
+
+        original_read = observer.store._read_thread_sources
+
+        def hold_first_resume_snapshot(thread_id):
+            result = original_read(thread_id)
+            if not snapshot_opened.is_set():
+                assert observer_connection.in_transaction
+                snapshot_opened.set()
+                assert release_snapshot.wait(30)
+            return result
+
+        monkeypatch.setattr(observer.store, "_read_thread_sources", hold_first_resume_snapshot)
+        steer = submission(identity="late", expected=turn_id, text="late instruction")
+        cancel = thread | {"expectedTurnId": turn_id, "actionId": "stop"}
+        concurrent = Barrier(2)
+
+        def race_request(server, method, params):
+            concurrent.wait(timeout=5)
+            return request(server, method, method, params)["result"]
+
+        with ThreadPoolExecutor(3) as pool:
+            resumed = pool.submit(request, observer, "resume", "thread/resume", thread)
+            try:
+                # Keep the real resume snapshot open while separate connections publish control inputs.
+                assert snapshot_opened.wait(15)
+                late = pool.submit(request, controller, "steer", "turn/steer", steer).result(timeout=10)["result"]
+                assert late["accepted"] and not late["replayed"]
+                read = pool.submit(race_request, reader, "thread/read", thread)
+                stopped = pool.submit(race_request, controller, "turn/interrupt", cancel)
+                assert read.result(timeout=10)["thread"]
+                stop = stopped.result(timeout=10)
+                assert stop["accepted"]
+                assert not resumed.done()
+            finally:
+                release_snapshot.set()
+                release_model.set()
+            assert resumed.result(timeout=15)["result"]["thread"]
+
+        store = reader.kernel.store
+        eventually(lambda: store.read_state("thread")[0].turns[turn_id].ended and not store.peek_inbox("thread"))
+        assert request(observer, "retry-steer", "turn/steer", steer)["result"] == late | {"replayed": True}
+        assert request(observer, "retry-cancel", "turn/interrupt", cancel)["result"] == stop
+        store.verify_ledger("thread")
+        state, rows, _ = store.read_state("thread")
+        assert list(state.turns) == [turn_id] and calls == ["m"]
+        records = [row.record for row in rows]
+        (terminal,) = [record for record in records if record.kind == "turn_ended"]
+        assert terminal.payload["status"] == "cancelled"
+        applied = [record.payload["input"] for record in records if record.kind == "input_applied"]
+        assert sorted(item["kind"] for item in applied) == ["control", "steer", "user"]
+        assert next(item for item in applied if item["kind"] == "steer")["input_id"] == late["inputId"]
+        assert next(item for item in applied if item["kind"] == "control")["payload"]["action"] == "cancel"
+
+        params = thread | {"limit": 256}
+        suffix = request(observer, "replayed-cursor", "thread/events/list", params | {"afterCursor": prefix["nextCursor"]})[
+            "result"
+        ]
+        full = request(observer, "full-events", "thread/events/list", params)["result"]
+        assert not suffix["more"] and not full["more"]
+        assert prefix["events"] + suffix["events"] == full["events"]
+        event_ids = [entry["event"]["event_id"] for entry in full["events"]]
+        assert len(event_ids) == len(set(event_ids))
+        assert [entry["event"]["type"] for entry in suffix["events"]].count("run_cancelled") == 1
+
+    assert all(not server.kernel._worker.running for server in servers)
+    for connection in connections:
+        with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+            connection.execute("SELECT 1")
 
 
 def test_join_waits_for_a_scheduled_wake_to_reach_the_local_drive(tmp_path, monkeypatch):
