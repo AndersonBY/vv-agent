@@ -228,6 +228,12 @@ class _Scope(_LeaseHeartbeat[CancellationToken]):
         super().heartbeat_finished()
         cancel_if_lost(self)
 
+    def _monotonic_database_deadline(self, deadline_ms: int) -> float:
+        confirmed = self._confirmed
+        if confirmed is None:
+            raise LeaseLost("heartbeat lease has no confirmed poll")
+        return confirmed.expires_deadline + (deadline_ms - confirmed.poll.lease.expires_at_ms) / 1000
+
 
 def _invoke(scope: _Scope, callback: Callable[[], Outcome], timeout: float) -> Outcome:
     return scope.runtime.invoker.invoke(

@@ -15,3 +15,6 @@ class CancellationToken(Cancellation):
 
     def child(self) -> CancellationToken:
         return cast(CancellationToken, super().child())
+
+    def _wait_for_cancellation(self, timeout: float) -> bool:
+        return self._event.wait(timeout)

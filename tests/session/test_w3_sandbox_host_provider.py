@@ -11,7 +11,7 @@ from multiprocessing.connection import Connection
 from pathlib import Path
 from threading import Event
 from time import monotonic
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -20,8 +20,10 @@ from vv_agent.kernel._content import ContentRef, Principal
 from vv_agent.kernel._context import TOOL_OUTCOME_UNKNOWN_CONTENT
 from vv_agent.kernel._hydration import reference_digest
 from vv_agent.run_handle import RunHandle
+from vv_agent.runtime.cancellation import CancellationToken
 from vv_agent.runtime.hooks import BaseRuntimeHook, BeforeToolCallEvent
 from vv_agent.runtime.remote_environment import SandboxHostCommandProvider, W3HostTransport
+from vv_agent.session import _recovery_phase
 from vv_agent.session.app_server import thread_status
 from vv_agent.session.environments import EnvironmentCapabilities, LookupBinding, LookupStatus, ProviderLookupResult
 from vv_agent.session.providers import Accepted, Definitive, Provider, Unknown
@@ -45,6 +47,7 @@ from .test_w3_command_producer import (
 
 _COMMAND = {"command": "printf 'host-probe'", "timeout_seconds": 7}
 _NO_START = ["host_attempt_1_prohibited", "host_w3_no_start_sha256:" + "1" * 64]
+_ADMISSION_PENDING = ["host_original_admission_pending"]
 
 
 class _Host:
@@ -350,6 +353,126 @@ def test_sandbox_host_recovers_lost_start_reply_in_the_live_worker(
         assert host.actions == ["start", "lookup"]
         assert tool_result.content == "host-probe"
         assert tool_result.metadata["exit_code"] == 0
+
+
+@pytest.mark.persistent_store
+@pytest.mark.parametrize("case", ["delayed_exit", "unconfirmed", "wrong_binding", "other_provider", "cancelled"])
+def test_sandbox_host_only_rechecks_authenticated_pending_admission(database: Database, tmp_path: Path, case: str) -> None:
+    install_w3_store(database, signed=True)
+    key_state, receipt = tmp_path / "keys.sqlite", tmp_path / "host-acceptance"
+    host = _Host(receipt)
+    token = CancellationToken()
+    first_lookup: float | None = None
+    lookups = 0
+
+    def execute(**request):
+        nonlocal first_lookup, lookups
+        action = request["action"]
+        if action == "start":
+            assert host(**request)["status"] == "accepted"
+            raise RuntimeError("Host START reply lost after admission")
+
+        assert action == "lookup"
+        lookups += 1
+        now = monotonic()
+        if first_lookup is None:
+            first_lookup = now
+        confirmed = case == "delayed_exit" and now - first_lookup >= 1.8
+        host.status = "exited" if confirmed else "unknown"
+        reply = host(**request)
+        if confirmed or (case == "unconfirmed" and lookups == 2):
+            return reply
+        if case == "cancelled" and lookups == 2:
+            token.cancel("cancel")
+            return reply | {"status": "not_started", "evidence": _NO_START}
+        reply["evidence"] = _ADMISSION_PENDING
+        if case == "wrong_binding":
+            reply["binding"] = dict(reply["binding"], generation=reply["binding"]["generation"] + 1)
+        return reply
+
+    class OtherProvider:
+        def __init__(self, provider: SandboxHostCommandProvider) -> None:
+            self._provider = provider
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._provider, name)
+
+        def __deepcopy__(self, _memo: dict[int, Any]) -> OtherProvider:
+            return self
+
+    def provider_factory(store: SessionStore) -> Provider:
+        provider = _provider(database, key_state, execute, store, signed=True)
+        return cast(Provider, OtherProvider(provider)) if case == "other_provider" else provider
+
+    with open_w3_driver(database, key_state, None, signed=True, provider_factory=provider_factory, command=_COMMAND) as (
+        driver,
+        agent,
+        config,
+    ):
+        config.cancellation_token = token
+        result = driver.start(SESSION_ID, agent, config, "run", input_id="initial").result(timeout=30)
+        records = logical_records(driver.store)
+        driver.store.verify_ledger(SESSION_ID)
+
+    operation = json.loads(receipt.read_text())["operation_id"]
+    command = [record for record in records if record.operation_id == operation]
+    assert [record.attempt for record in command if record.kind == "op_started"] == [1]
+    assert host.actions == ["start", *["lookup"] * lookups]
+    if case == "delayed_exit":
+        assert lookups >= 2
+        assert command[-1].kind == "op_completed"
+        assert result.raw_result.cycles[0].tool_results[0].content == "host-probe"
+        (observation,) = [
+            record
+            for record in records
+            if record.kind == "input_applied" and record.payload["input"]["kind"] == "provider_evidence"
+        ]
+        assert observation.payload["input"]["payload"]["provider_lookup"]["status"] == "exited"
+        return
+    assert lookups == (2 if case in {"unconfirmed", "cancelled"} else 1)
+    assert command[-1].kind == "op_unknown"
+    assert command[-1].payload["retry"] == "stop"
+    assert not any(record.kind == "op_parked" for record in command)
+
+
+@pytest.mark.persistent_store
+def test_sandbox_host_pending_lookup_keeps_original_deadline_after_takeover(
+    database: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_w3_store(database, signed=True)
+    key_state, receipt = tmp_path / "keys.sqlite", tmp_path / "host-acceptance"
+    _kill_after_host_acceptance(database, key_state, receipt, signed=True)
+    with open_store(database) as store, store.atomic():
+        store._rows("UPDATE sk_session SET lease_until_ms=0 WHERE lease_owner IS NOT NULL")
+    # Expire the original window while leaving enough for a poll if the replacement reset it.
+    monkeypatch.setattr(_recovery_phase, "_HOST_ADMISSION_WINDOW_MS", 500)
+    Event().wait(0.55)
+    host = _Host(receipt)
+    host.status = "unknown"
+    host.alter = lambda reply: reply.update(evidence=_ADMISSION_PENDING)
+
+    with open_w3_driver(
+        database,
+        key_state,
+        None,
+        signed=True,
+        resume=True,
+        provider_factory=lambda store: _provider(database, key_state, host, store, signed=True),
+    ) as (driver, agent, config):
+        driver.start(SESSION_ID, agent, config, None).result(timeout=30)
+        records = logical_records(driver.store)
+        source = driver.store.read(SESSION_ID).records
+        driver.store.verify_ledger(SESSION_ID)
+
+    assert host.actions == ["lookup"]
+    operation = json.loads(receipt.read_text())["operation_id"]
+    command = [record for record in records if record.operation_id == operation]
+    assert [record.kind for record in command] == ["op_planned", "op_prepared", "op_started", "op_unknown"]
+    started, unknown = command[-2:]
+    epochs = {row.record.record_id: row.writer_epoch for row in source}
+    assert epochs[started.record_id] < epochs[unknown.record_id]
+    assert unknown.payload["retry"] == "stop"
+    assert unknown.payload["observation"]["lookup_evidence"] == _ADMISSION_PENDING
 
 
 @pytest.mark.persistent_store
