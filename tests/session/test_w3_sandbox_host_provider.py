@@ -15,6 +15,7 @@ from typing import Any, cast
 
 import pytest
 
+from tests.sim.world import Choices
 from vv_agent.kernel._canonical_json import canonical_json_bytes, canonical_json_sha256
 from vv_agent.kernel._content import ContentRef, Principal
 from vv_agent.kernel._context import TOOL_OUTCOME_UNKNOWN_CONTENT
@@ -25,17 +26,19 @@ from vv_agent.runtime.hooks import BaseRuntimeHook, BeforeToolCallEvent
 from vv_agent.runtime.remote_environment import SandboxHostCommandProvider, W3HostTransport
 from vv_agent.session.app_server import thread_status
 from vv_agent.session.environments import EnvironmentCapabilities, LookupBinding, LookupStatus, ProviderLookupResult
-from vv_agent.session.providers import Accepted, Definitive, Provider, Unknown
-from vv_agent.session.records import Record
+from vv_agent.session.providers import Accepted, Definitive, Outcome, Provider, Unknown
+from vv_agent.session.records import InboxItem, Record
 from vv_agent.session.runtime import Runtime, RuntimeNotReady, TrustedEnvironmentBinding
 from vv_agent.session.store import Lease, SessionStore
 from vv_agent.session.surfaces import SessionDriver
+from vv_agent.session.timing import Clock, ThreadInvoker
 from vv_agent.types import ToolCall, ToolResultStatus
 from vv_agent.workspace.local import LocalWorkspaceBackend
 
 from .conftest import Database, open_store
 from .test_w3_command_producer import (
     SESSION_ID,
+    TENANT_ID,
     _binding,
     _CommandEnvironment,
     install_w3_store,
@@ -47,6 +50,15 @@ from .test_w3_command_producer import (
 _COMMAND = {"command": "printf 'host-probe'", "timeout_seconds": 7}
 _NO_START = ["host_attempt_1_prohibited", "host_w3_no_start_sha256:" + "1" * 64]
 _ADMISSION_PENDING = ["host_original_admission_pending"]
+_LOOKUP_CONTROL_CUTS = [
+    ("suspend", "running", None),
+    ("suspend", "exited", None),
+    ("cancel", "running", "exited"),
+    ("cancel", "running", "unknown"),
+    ("cancel", "exited", None),
+    ("cancel", "unknown", None),
+    ("lease_lost", "exited", None),
+]
 
 
 class _Host:
@@ -446,6 +458,154 @@ def test_sandbox_host_only_rechecks_authenticated_pending_admission(database: Da
     assert command[-1].kind == "op_unknown"
     assert command[-1].payload["retry"] == "stop"
     assert not any(record.kind == "op_parked" for record in command)
+
+
+@pytest.mark.persistent_store
+@pytest.mark.parametrize("seed", [14, 1, 7, 9, 5, 19, 0])
+def test_sandbox_host_retains_verified_lookup_during_turn_control(
+    database: Database, tmp_path: Path, seed: int, record_property: Callable[[str, object], None]
+) -> None:
+    choices = Choices(seed)
+    control, status, stop_status = choices.choose("w3/lookup-control-cut", _LOOKUP_CONTROL_CUTS)
+    record_property("w3_lookup_control_schedule", json.dumps({"seed": seed, "decisions": choices.trace}, sort_keys=True))
+    install_w3_store(database, signed=True)
+    key_state, receipt = tmp_path / "keys.sqlite", tmp_path / "host-acceptance"
+    host = _Host(receipt)
+    lookup_entered, control_seen = Event(), Event()
+    observed_controls: list[str | None] = []
+
+    class ControlCutInvoker(ThreadInvoker):
+        def invoke(
+            self,
+            callback: Callable[[], Outcome],
+            *,
+            timeout: float,
+            token: CancellationToken,
+            cancellation_grace: float,
+            clock: Clock,
+        ) -> Outcome:
+            if host.actions == ["start"]:
+
+                def signal_control() -> None:
+                    observed_controls.append(token.reason)
+                    control_seen.set()
+
+                token.on_cancel(signal_control)
+            return super().invoke(callback, timeout=timeout, token=token, cancellation_grace=cancellation_grace, clock=clock)
+
+    def execute(**request):
+        action = request["action"]
+        if action == "start":
+            assert host(**request)["status"] == "accepted"
+            raise RuntimeError("Host START reply lost after admission")
+        if action == "lookup" and not lookup_entered.is_set():
+            host.status = status
+            reply = host(**request)
+            lookup_entered.set()
+            assert control_seen.wait(10), "the original lookup never observed its control or lease loss"
+            return reply
+        if action == "lookup":
+            assert control == "lease_lost"
+            host.status = "unknown"
+            return host(**request)
+        assert action == "stop" and stop_status is not None
+        host.status = stop_status
+        return host(**request)
+
+    with open_w3_driver(
+        database,
+        key_state,
+        None,
+        signed=True,
+        provider_factory=lambda store: _provider(database, key_state, execute, store, signed=True),
+        command=_COMMAND,
+    ) as (driver, agent, config):
+        original_factory = driver.runtime_factory
+        assert original_factory is not None
+
+        def runtime_factory(*args):
+            runtime = original_factory(*args)
+            runtime.invoker = ControlCutInvoker()
+            runtime.cancellation_grace = 2
+            return runtime
+
+        driver.runtime_factory = runtime_factory
+        handle = driver.start(SESSION_ID, agent, config, "run", input_id="initial")
+        assert lookup_entered.wait(20), "the worker did not query the original admission"
+        if control == "lease_lost":
+            with open_store(database) as store, store.atomic():
+                store._rows(
+                    "UPDATE sk_session SET lease_until_ms=0 WHERE tenant_id=%s AND session_id=%s", (TENANT_ID, SESSION_ID)
+                )
+        else:
+            driver.push(
+                SESSION_ID,
+                InboxItem(f"cut-{control}", "control", {"action": control}, handle.run_id),
+                actor_subject_id="run-handle",
+            )
+        assert control_seen.wait(15) and observed_controls == [control]
+        if control == "suspend":
+            deadline = monotonic() + 20
+            while True:
+                records = logical_records(driver.store)
+                kinds = {record.kind for record in records if "/tool/" in (record.operation_id or "")}
+                if kinds & {"op_parked", "op_completed", "op_unknown"}:
+                    break
+                assert monotonic() < deadline, "the suspended turn did not settle its incoming observation"
+                Event().wait(0.02)
+        else:
+            handle.result(timeout=30)
+            records = logical_records(driver.store)
+        source = driver.store.read(SESSION_ID).records
+        driver.store.verify_ledger(SESSION_ID)
+
+    original = json.loads(receipt.read_text())
+    operation_id = original["operation_id"]
+    command = [record for record in records if record.operation_id == operation_id]
+    (started,) = [record for record in command if record.kind == "op_started"]
+    assert started.attempt == 1
+    assert host.actions == ["start", "lookup"] + (["lookup"] if control == "lease_lost" else ["stop"] if stop_status else [])
+    observations = [
+        record for record in records if record.kind == "input_applied" and record.payload["input"]["kind"] == "provider_evidence"
+    ]
+    if status == "unknown" or control == "lease_lost":
+        assert not observations
+    else:
+        (applied,) = observations
+        assert applied.payload["disposition"] == "applied"
+        lookup = applied.payload["input"]["payload"]["provider_lookup"]
+        assert lookup["status"] == status
+        assert lookup["binding"] == {key: value for key, value in original.items() if key != "operational_policy"}
+        assert next(row.record for row in source if row.record.record_id == applied.record_id).payload["input_proof"]["signature"]
+        control_record = next(
+            record
+            for record in records
+            if record.kind == "input_applied" and record.payload["input"]["input_id"] == f"cut-{control}"
+        )
+        assert records.index(control_record) < records.index(applied)
+    if control == "suspend":
+        assert not any(record.kind == "turn_ended" for record in records)
+        assert command[-1].kind == ("op_parked" if status == "running" else "op_completed")
+        if status == "running":
+            assert command[-1].payload["handle"]["job_id"] == original["execution_id"]
+        else:
+            assert command[-1].payload["context"] == "normal" and command[-1].payload["result"]["content"] == "host-probe"
+        return
+    (terminal,) = [record for record in records if record.kind == "turn_ended"]
+    if control == "cancel":
+        assert terminal.payload["status"] == "cancelled"
+        assert not any(record.kind == "op_parked" for record in command)
+        assert all(item["operation_id"] != operation_id for item in terminal.payload["adopted_results"])
+    if control == "lease_lost":
+        epochs = {row.record.record_id: row.writer_epoch for row in source}
+        assert epochs[command[-1].record_id] > epochs[started.record_id]
+    if control == "lease_lost" or status == "unknown" or stop_status == "unknown":
+        assert command[-1].kind == "op_unknown" and command[-1].payload["retry"] == "stop"
+        assert terminal.payload["unconfirmed_operations"] == [operation_id]
+    else:
+        assert command[-1].kind == "op_completed" and command[-1].payload["context"] == "audit"
+        assert command[-1].payload["result"]["metadata"]["exit_code"] == 0
+        assert terminal.payload["unconfirmed_operations"] == []
 
 
 @pytest.mark.persistent_store

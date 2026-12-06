@@ -14,7 +14,7 @@ from . import _driver_inputs as inputs
 from . import _driver_outcomes as outcomes
 from . import _driver_planning as planning
 from . import _output_phase as output
-from ._boundary_hydration import hydrate_record
+from ._boundary_hydration import hydrate_input, hydrate_record
 from ._content_publication import make_retained_record_before_publication
 from ._context import protected_start
 from ._driver import CoreDriver
@@ -1006,6 +1006,33 @@ def step(self: CoreDriver, *, one_turn: bool) -> Generator[object, Any, bool]:
         raise _RecoveryStopIteration(error) from error
 
 
+def _running_handle_for_stop(driver: CoreDriver, plan: Record) -> dict[str, Any] | None:
+    """Read an original acceptance retained after cancellation made parking unavailable."""
+    if plan.feature_level != 3 or plan.turn_id is None:
+        return None
+    turn = driver.state.turns[plan.turn_id]
+    for applied in reversed(driver.state.applied_inputs.values()):
+        payload = applied._payload
+        if (
+            applied.turn_id != plan.turn_id
+            or payload["target_operation_id"] != plan.operation_id
+            or payload["disposition"] != "applied"
+            or payload["input_proof"] is None
+            or payload["input"]["kind"] != "provider_evidence"
+            or payload["input"]["payload"]["attempt"] != plan.attempt
+        ):
+            continue
+        retained = InboxItem(**payload["input"])
+        logical = hydrate_input(driver, retained)
+        try:
+            lookup = inputs._trusted_provider_lookup(logical, inputs._decoded_provider_lookup(logical, plan, turn))
+        except ProviderResultInvalid:
+            continue
+        if lookup is not None and lookup.status is LookupStatus.RUNNING and isinstance(lookup.outcome, Accepted):
+            return lookup.outcome.handle
+    return None
+
+
 def close(
     self: CoreDriver, status: str, reason: str | None, result: Any = None, *, transferred: bool = False
 ) -> Generator[object, Any, None]:
@@ -1062,16 +1089,24 @@ def close(
                 elif a.state in {"started", "parked"}:
                     if a.child_handle and a.state == "parked" and (not self.state.cancel_requested):
                         continue
-                    if a.wait and a.wait["handle"]["kind"] == "provider":
+                    parked_provider = a.wait is not None and a.wait["handle"]["kind"] == "provider"
+                    plan = None
+                    if parked_provider:
+                        handle = _hydrated_wait(self, a)["handle"]
+                    elif a.state == "started" and self.state.turns[tid].cancelled:
+                        plan = self.hydrate_plan(a.execution_plan)
+                        handle = _running_handle_for_stop(self, plan)
+                    else:
+                        handle = None
+                    if handle is not None:
                         can_be_unknown = a.state == "started" or (
                             a.state == "parked" and a.started and self.state.turns[tid].cancelled
                         )
-                        wait = _hydrated_wait(self, a)
-                        handle = wait["handle"]
-                        plan = self.hydrate_plan(a.execution_plan)
+                        if plan is None:
+                            plan = self.hydrate_plan(a.execution_plan)
                         yield SelectProvider(plan)
                         try:
-                            cancel_handle = _provider_operation_handle(self, plan, handle)
+                            cancel_handle = _provider_operation_handle(self, plan, handle) if parked_provider else handle
                             outcome = yield ProviderCall("cancel", cancel_handle, 1)
                         except ProviderResultInvalid:
                             if can_be_unknown:

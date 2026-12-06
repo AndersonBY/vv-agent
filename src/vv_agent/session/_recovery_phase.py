@@ -180,7 +180,9 @@ class _Host:
                 if type(provider) is SandboxHostCommandProvider:
                     scope = driver.scope
                     scope.confirmed_poll()
-                    if scope.token.cancelled:
+                    if scope.token.cancelled and not (
+                        isinstance(result, ProviderLookupResult) and result.status in {LookupStatus.RUNNING, LookupStatus.EXITED}
+                    ):
                         return Unknown("Sandbox Host lookup was cancelled")
                     if (
                         isinstance(result, ProviderLookupResult)

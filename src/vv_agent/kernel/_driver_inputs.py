@@ -433,14 +433,14 @@ def _not_started_retry_records(
     return [unknown, next_plan]
 
 
-def _provider_lookup_recovery_available(driver: CoreDriver, operation: Any, attempt: Attempt) -> bool:
+def _provider_lookup_recovery_available(
+    driver: CoreDriver, operation: Any, attempt: Attempt, *, observe_running: bool = False
+) -> bool:
     turn = driver.state.turns.get(operation.turn_id)
     return (
         operation.turn_id == driver.state.active_turn_id
         and turn is not None
-        and not turn.cancelled
-        and not turn.suspended
-        and not driver.state.closed
+        and (observe_running or (not turn.cancelled and not turn.suspended and not driver.state.closed))
         and turn.wait is None
         and attempt.state == "started"
         and attempt.wait is None
@@ -855,12 +855,15 @@ def apply_input(self: CoreDriver, *, one_turn: bool) -> Generator[object, Any, b
                                     extra = retry_records
                         elif lookup_result.status is LookupStatus.RUNNING:
                             operation = self.state.operations[lookup_result.binding.operation_id]
+                            cancelled = self.state.turns[operation.turn_id].cancelled
                             if (
-                                not _provider_lookup_recovery_available(self, operation, attempt)
+                                not _provider_lookup_recovery_available(self, operation, attempt, observe_running=True)
                                 or max(operation.attempts) != lookup_result.binding.attempt
+                                or (cancelled and stored_input_proof(stored) is None)
                             ):
                                 disposition, reason = "rejected", "provider_lookup_recovery_unavailable"
-                            else:
+                            # A cancelled turn consumes the signed receipt for stop without parking.
+                            elif not cancelled:
                                 from . import _driver_outcomes as outcomes
 
                                 accepted = lookup_result.outcome
