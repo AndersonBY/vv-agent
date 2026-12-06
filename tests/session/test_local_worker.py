@@ -1,12 +1,13 @@
 """Local workers own scans, drives, and ephemeral SQLite lifecycles."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from threading import Event
 from threading import enumerate as thread_enumerate
 from time import monotonic
 from typing import cast
+from uuid import UUID
 
 import pytest
 
@@ -14,10 +15,12 @@ from vv_agent import Agent, RunConfig
 from vv_agent.model import ScriptedModelProvider
 from vv_agent.session.content_store import LocalKeyProvider
 from vv_agent.session.records import InboxItem
+from vv_agent.session.runtime import Runtime
 from vv_agent.session.sqlite import SQLiteStore
 from vv_agent.session.store import Lease, SessionStore
 from vv_agent.session.surfaces import SessionDriver
 from vv_agent.session.worker import DriveCallback, LocalWorker, WorkerSupport
+from vv_agent.types import LLMResponse
 
 
 def _wait_for(predicate, timeout=3.0):
@@ -82,6 +85,42 @@ def test_default_session_driver_owns_temporary_sqlite_file():
 def test_explicit_memory_store_is_rejected():
     with pytest.raises(ValueError, match="file path"):
         SessionDriver(":memory:")
+
+
+@pytest.mark.parametrize("claim_owner", [None, "supervisor/issued-worker"], ids=["random", "supervised"])
+def test_session_driver_claim_owner_reaches_the_due_work_binder(claim_owner):
+    owners = []
+    tenant_id = "claim-owner-test"
+
+    def bind_claim(store: SessionStore, _runtime: Runtime, lease: Lease) -> None:
+        assert lease.session_id == "claimed"
+        assert lease.tenant_id == tenant_id
+        _, epoch, remaining_ms = store.lease_status(lease.session_id)
+        assert epoch == lease.epoch and remaining_ms > 0
+        owners.append(lease.owner)
+
+    agent = Agent("claim-owner", "Answer.", model="m")
+    model = ScriptedModelProvider.new("claim-owner", "m", [LLMResponse("done")])
+    with closing(SessionDriver(tenant_id=tenant_id, claim_owner=claim_owner, bind_runtime_claim=bind_claim)) as driver:
+        driver.create("claimed", ".")
+        handle = driver.start("claimed", agent, RunConfig(model_provider=model), "go")
+        assert handle.result(timeout=10).final_output == "done"
+
+    (owner,) = set(owners)
+    if claim_owner is not None:
+        assert owner == claim_owner
+    else:
+        prefix, suffix = owner.split("/")
+        assert prefix == "local-worker"
+        assert UUID(hex=suffix).version == 4
+
+
+@pytest.mark.parametrize(
+    "claim_owner", ["", "worker\x00owner", "é" * 257, "\ud800"], ids=["empty", "nul", "over-limit", "invalid-utf8"]
+)
+def test_session_driver_rejects_invalid_claim_owner(claim_owner):
+    with pytest.raises(ValueError, match="claim_owner"):
+        SessionDriver(claim_owner=claim_owner)
 
 
 def test_one_worker_handles_two_runnable_sessions(tmp_path):

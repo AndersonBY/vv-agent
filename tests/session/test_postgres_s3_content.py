@@ -53,7 +53,7 @@ from vv_agent.kernel._external_content import _child_admission_id, _SQLiteObject
 from vv_agent.kernel._hydration import MissingContent
 from vv_agent.kernel._requirements import SessionRequirements
 from vv_agent.kernel._sql import SQLSessionTx, SQLStore
-from vv_agent.kernel._store import Conflict, Lease, LeaseLost
+from vv_agent.kernel._store import Conflict, Lease, LeaseLost, SessionStore
 from vv_agent.model import ScriptedModelProvider
 from vv_agent.run_handle import RunHandle
 from vv_agent.session import _postgres_allocation_journal
@@ -80,6 +80,7 @@ from vv_agent.session.ledger import Ed25519LedgerSigner, Ed25519LedgerVerifier
 from vv_agent.session.postgres import PostgresContentStore, PostgresStore
 from vv_agent.session.projection import hydrate_record_payload, hydration_for_session_store
 from vv_agent.session.records import InboxItem, digest
+from vv_agent.session.runtime import Runtime
 from vv_agent.session.s3_content import CiphertextTemporarilyUnavailable, S3ProcessTransport
 from vv_agent.session.sqlite import SQLiteContentStore, SQLiteStore
 from vv_agent.session.surfaces import SessionDriver
@@ -1241,6 +1242,14 @@ def test_signed_postgres_s3_root_model_turn_reopens_with_authenticated_content(o
     response = "unique-managed-object-model-response"
     tool_result = "unique-managed-object-tool-result"
     calls = []
+    claim_owner = "supervisor/object-worker"
+    owners = []
+
+    def bind_claim(claim_store: SessionStore, _runtime: Runtime, lease: Lease) -> None:
+        assert lease.session_id == "root" and lease.tenant_id == TENANT
+        _, epoch, remaining_ms = claim_store.lease_status(lease.session_id)
+        assert epoch == lease.epoch and remaining_ms > 0
+        owners.append(lease.owner)
 
     @function_tool
     def report_fixture() -> str:
@@ -1253,7 +1262,7 @@ def test_signed_postgres_s3_root_model_turn_reopens_with_authenticated_content(o
     agent = Agent("fixture", "Call the tool, then respond.", model="m", tools=[report_fixture])
     with PostgresStore.s3_tenant_standalone(dsn, objects=objects, key_provider=provider) as store:
         store.configure_input_admission(signer)
-        with closing(SessionDriver(store=store)) as driver:
+        with closing(SessionDriver(store=store, claim_owner=claim_owner, bind_runtime_claim=bind_claim)) as driver:
             driver.create("root", "/fixture")
             assert isinstance(driver.store, _ContentSessionStoreAdapter)
             stale = Lease("root", "expired-owner", 0, 1, TENANT)
@@ -1266,6 +1275,7 @@ def test_signed_postgres_s3_root_model_turn_reopens_with_authenticated_content(o
             handle = driver.start("root", agent, RunConfig(model_provider=model), request)
             assert handle.result(timeout=60).final_output == response
         assert calls == ["called"]
+        assert set(owners) == {claim_owner}
         head = store.verify_ledger("root")
         epoch, lease_owner = store._one("SELECT lease_epoch,lease_owner FROM sk_session WHERE session_id='root'")
         assert epoch > 0 and lease_owner is None

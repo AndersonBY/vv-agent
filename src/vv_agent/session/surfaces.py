@@ -805,6 +805,7 @@ class SessionDriver:
         content_key_provider: KeyProvider | None = None,
         runtime_factory: RuntimeFactory | None = None,
         bind_runtime_claim: RuntimeClaimBinder | None = None,
+        claim_owner: str | None = None,
         open_store: Callable[[], AbstractContextManager[SessionStore]] | None = None,
         worker_level: int = 1,
         handler_versions: tuple[str, ...] = ("1",),
@@ -814,6 +815,14 @@ class SessionDriver:
             raise TypeError("runtime_factory must be callable or None")
         if bind_runtime_claim is not None and not callable(bind_runtime_claim):
             raise TypeError("bind_runtime_claim must be callable or None")
+        if claim_owner is not None:
+            try:
+                valid_owner = isinstance(claim_owner, str) and bool(claim_owner) and "\x00" not in claim_owner
+                valid_owner = valid_owner and len(claim_owner.encode("utf-8")) <= 512
+            except UnicodeEncodeError:
+                valid_owner = False
+            if not valid_owner:
+                raise ValueError("claim_owner must be nonempty UTF-8 text of at most 512 bytes without NUL")
         if open_store is not None and not callable(open_store):
             raise TypeError("open_store must be callable or None")
         if isinstance(worker_level, bool) or not isinstance(worker_level, int) or worker_level < 1:
@@ -956,7 +965,8 @@ class SessionDriver:
                 capabilities=self.capabilities,
                 _named_object_sessions=self._named_postgres_sessions if managed_root_turns else None,
                 _local_drive_roots=self._armed_runtime_roots,
-            )
+            ),
+            _claim_owner=claim_owner,
         )
         self._closed = False
 

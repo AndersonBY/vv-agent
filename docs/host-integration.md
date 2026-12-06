@@ -126,6 +126,14 @@ transport to this claim. The signer still verifies current ownership and
 authenticates the peer when issuing a grant. Session admission has its own
 authority, independent of this worker callback.
 
+A trusted supervisor that allocates a fresh worker identity for the driver
+can pass it as `SessionDriver(..., claim_owner=...)`. The driver's worker
+uses it for both named PostgreSQL object-store claims and due-work claims,
+and passes it to the binder as `lease.owner`. Use nonempty UTF-8 text of
+at most 512 bytes without NUL. Allocate a separate identity for each driver
+instance and keep it out of Task and user configuration. Omitting it
+generates a fresh random owner for the worker.
+
 A custom `Runtime.children` child has no durable `child_admission`. Its
 workspace is recorded on the child session, while its agent and configuration
 come from the inherited root runtime. After rebuilding the root template,

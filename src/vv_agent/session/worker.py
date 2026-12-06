@@ -108,6 +108,7 @@ class LocalWorker:
         *,
         scan_interval: float = 0.25,
         name: str = "session-local-worker",
+        _claim_owner: str | None = None,
     ) -> None:
         if isinstance(scan_interval, bool) or not isinstance(scan_interval, (int, float)) or scan_interval <= 0:
             raise ValueError("scan_interval must be positive")
@@ -131,7 +132,7 @@ class LocalWorker:
         self._last_error: Exception | None = None
         self._coordinate_pass = 0
         self._name = name
-        self._owner = f"local-worker/{uuid4().hex}"
+        self._owner = f"local-worker/{uuid4().hex}" if _claim_owner is None else _claim_owner
 
     @property
     def started(self) -> bool:
