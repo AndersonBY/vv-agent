@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "contract_version": "43.0.2",
-  "contract_revision": "c52197ab7bccc99d2e04030ff24d39094997c246",
+  "contract_revision": "0eef948e8297e63cbb6f8365c3673c538e3fb62b",
   "source_repository": "https://github.com/AndersonBY/vv-agent-contract",
   "artifact_url": "https://github.com/AndersonBY/vv-agent-contract/releases/download/v43.0.2/vv-agent-contract-43.0.2.zip",
   "artifact_sha256": "0587fef02839b2b1622a1fb77a2879b42fa7fda11fde7e4defa020dec4d70e60",
