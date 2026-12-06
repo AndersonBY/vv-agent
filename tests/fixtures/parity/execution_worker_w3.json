@@ -306,7 +306,8 @@
           "result": {
             "tool_call_id": "call-1",
             "content": "hello\n",
-            "status_code": "SUCCESS"
+            "status_code": "SUCCESS",
+            "directive": "continue"
           },
           "usage": {},
           "shared_state": null,

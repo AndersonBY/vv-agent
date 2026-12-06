@@ -1,0 +1,69 @@
+{
+  "schema_version": "vv-agent.execution-worker-w3-producer-capture.v1",
+  "contract_version": "43.0.1",
+  "status": "producer-captured",
+  "provenance": {
+    "producer_repository": "https://github.com/AndersonBY/vv-agent",
+    "producer_capture": true,
+    "adoption_evidence": false,
+    "source_worktree_dirty": false,
+    "source_revision": "6e33bd3e802284bb61ffbcf4d07a15a403fa44c0",
+    "source_tree": "d5680d21d53cac5d7cdb17ad30e24c85bcdc292f",
+    "contract_revision": "f4be0c9cdae261b5fddb48fc0de4a65548ccf49d",
+    "plan_sha256": "3ed5ff617b0413283857956936f4f42a69af2500c209c6b25cc620ca78bfc481"
+  },
+  "signer": {
+    "key_id": "w3-recovery-test",
+    "public_key": "ZcU/2p0asYNOyEAT1qzztrlTF9ZrpnB7kScRtQdbI84="
+  },
+  "exports": {
+    "sqlite": {
+      "cold_head": {
+        "chain_digest": "c76092e016690247b36e44c46d06316e5225f75ca0dd89071849ee49ddb2b1aa",
+        "final_seq": 25,
+        "key_id": "w3-recovery-test",
+        "session_id": "w3-command",
+        "tenant_id": "default"
+      },
+      "engine": {
+        "name": "sqlite",
+        "transport": "file",
+        "version": "3.54.1"
+      },
+      "pytest_node": "tests/session/test_w3_recovery.py::test_independent_signed_first_input_drives_without_resubmission[sqlite]",
+      "sha256": "bfda0d1608af17db14230716d0ffda93b2b57ff8b97337da1087291a9e5b1a81",
+      "single_test_registry_launch": {
+        "attempt": 1,
+        "effect_started": true,
+        "execution_id": "ceaa7087762eca494246bff39f8ed697b1fb6f62363fbb23f797de8496c3aa0f",
+        "idempotency_key": "w3-command/w3-command/turn/publisher-first/model/primary/1/attempt/1/tool/0",
+        "operation_id": "w3-command/turn/publisher-first/model/primary/1/attempt/1/tool/0",
+        "request_digest": "f27572a25170530e8cc0c104d8262442940e63b03dec0749eeb45b0829d5f05c"
+      }
+    },
+    "postgres": {
+      "cold_head": {
+        "chain_digest": "775a5d3ca702f86f5c56509d599be76bf0ba442e7631449a329681e2a53b7c1e",
+        "final_seq": 25,
+        "key_id": "w3-recovery-test",
+        "session_id": "w3-command",
+        "tenant_id": "default"
+      },
+      "engine": {
+        "name": "postgres",
+        "transport": "tcp",
+        "version_num": 170012
+      },
+      "pytest_node": "tests/session/test_w3_recovery.py::test_independent_signed_first_input_drives_without_resubmission[postgres]",
+      "sha256": "b9f6a65be9e78a249238c9d5023a999a50d2ec45ccdb19ffdc095685c2de0cbf",
+      "single_test_registry_launch": {
+        "attempt": 1,
+        "effect_started": true,
+        "execution_id": "ceaa7087762eca494246bff39f8ed697b1fb6f62363fbb23f797de8496c3aa0f",
+        "idempotency_key": "w3-command/w3-command/turn/publisher-first/model/primary/1/attempt/1/tool/0",
+        "operation_id": "w3-command/turn/publisher-first/model/primary/1/attempt/1/tool/0",
+        "request_digest": "ce54eab1e989aec4e2708c724d05b2e860a0e8129b19b01011e765365758c691"
+      }
+    }
+  }
+}
