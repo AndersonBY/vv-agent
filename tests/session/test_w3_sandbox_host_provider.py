@@ -17,11 +17,13 @@ import pytest
 
 from vv_agent.kernel._canonical_json import canonical_json_bytes, canonical_json_sha256
 from vv_agent.kernel._content import ContentRef, Principal
+from vv_agent.kernel._context import TOOL_OUTCOME_UNKNOWN_CONTENT
 from vv_agent.kernel._hydration import reference_digest
 from vv_agent.run_handle import RunHandle
 from vv_agent.runtime.hooks import BaseRuntimeHook, BeforeToolCallEvent
 from vv_agent.runtime.remote_environment import SandboxHostCommandProvider, W3HostTransport
-from vv_agent.session.environments import LookupBinding, LookupStatus
+from vv_agent.session.app_server import thread_status
+from vv_agent.session.environments import EnvironmentCapabilities, LookupBinding, LookupStatus, ProviderLookupResult
 from vv_agent.session.providers import Accepted, Definitive, Provider, Unknown
 from vv_agent.session.records import Record
 from vv_agent.session.runtime import Runtime, RuntimeNotReady, TrustedEnvironmentBinding
@@ -143,7 +145,7 @@ def _await_terminal(driver: SessionDriver, handle: RunHandle, host: _Host) -> No
     raise AssertionError("managed worker did not commit the queried turn result")
 
 
-def _lose_worker(database: Database, key_state: Path, receipt: Path, pipe: Connection) -> None:
+def _lose_worker(database: Database, key_state: Path, receipt: Path, pipe: Connection, *, signed: bool = False) -> None:
     def cut(_runtime: Runtime, point: str, plan: Record | None) -> None:
         if point == "after_external_call" and plan is not None and plan.payload.get("op_kind") == "tool":
             pipe.send(("accepted", receipt.exists()))
@@ -156,7 +158,8 @@ def _lose_worker(database: Database, key_state: Path, receipt: Path, pipe: Conne
             database,
             key_state,
             None,
-            provider_factory=_factory(database, key_state, _Host(receipt)),
+            signed=signed,
+            provider_factory=lambda store: _provider(database, key_state, _Host(receipt), store, signed=signed),
             command=_COMMAND,
             on_hook=cut,
         ) as (driver, agent, config),
@@ -164,14 +167,10 @@ def _lose_worker(database: Database, key_state: Path, receipt: Path, pipe: Conne
         driver.start(SESSION_ID, agent, config, "run", input_id="initial").result(timeout=90)
 
 
-@pytest.mark.persistent_store
-@pytest.mark.parametrize("lookup_status", ["running", "unknown", "not_started"])
-def test_sandbox_host_worker_recovers_accepted_execution(database: Database, tmp_path: Path, lookup_status: str) -> None:
-    install_w3_store(database)
-    key_state, receipt = tmp_path / "keys.sqlite", tmp_path / "host-acceptance"
+def _kill_after_host_acceptance(database: Database, key_state: Path, receipt: Path, *, signed: bool = False) -> None:
     context = multiprocessing.get_context("spawn")
     read, write = context.Pipe(duplex=False)
-    process = context.Process(target=_lose_worker, args=(database, key_state, receipt, write))
+    process = context.Process(target=_lose_worker, args=(database, key_state, receipt, write), kwargs={"signed": signed})
     with read, write:
         process.start()
         write.close()
@@ -184,6 +183,14 @@ def test_sandbox_host_worker_recovers_accepted_execution(database: Database, tmp
             process.join(10)
     assert process.exitcode == -signal.SIGKILL
     process.close()
+
+
+@pytest.mark.persistent_store
+@pytest.mark.parametrize("lookup_status", ["running", "unknown", "not_started"])
+def test_sandbox_host_worker_recovers_accepted_execution(database: Database, tmp_path: Path, lookup_status: str) -> None:
+    install_w3_store(database)
+    key_state, receipt = tmp_path / "keys.sqlite", tmp_path / "host-acceptance"
+    _kill_after_host_acceptance(database, key_state, receipt)
     with open_store(database) as store, store.atomic():
         store._rows("UPDATE sk_session SET lease_until_ms=0 WHERE lease_owner IS NOT NULL")
 
@@ -255,6 +262,131 @@ def test_sandbox_host_worker_recovers_accepted_execution(database: Database, tmp
     assert parked.payload["handle"]["evidence"] == [acceptance]
     assert "execution_id" not in parked.payload["handle"]
     assert acceptance in terminal.payload["evidence"]
+
+
+@pytest.mark.persistent_store
+def test_sandbox_host_recovery_preserves_old_binding_after_generation_cutover(
+    database: Database, tmp_path: Path, record_property: Callable[[str, object], None]
+) -> None:
+    install_w3_store(database, signed=True)
+    key_state, receipt = tmp_path / "keys.sqlite", tmp_path / "old-host-acceptance"
+    _kill_after_host_acceptance(database, key_state, receipt, signed=True)
+
+    accepted = json.loads(receipt.read_text())
+    frozen_policy = accepted["operational_policy"]
+    original = LookupBinding.from_dict({key: value for key, value in accepted.items() if key != "operational_policy"})
+    old = _binding()
+    with open_w3_reader(database, key_state, signed=True) as before:
+        before.verify_ledger(SESSION_ID)
+        state, source, _ = before.read_state(SESSION_ID)
+        turn_id = state.active_turn_id
+        assert turn_id is not None and not state.turns[turn_id].ended
+        command = [row for row in source if row.record.operation_id == original.operation_id]
+        assert [row.record.kind for row in command] == ["op_planned", "op_prepared", "op_started"]
+        first_epoch = command[-1].writer_epoch
+        old_turn = state.turns[turn_id].start
+        retained_turn = next(record for record in logical_records(before) if record.record_id == old_turn.record_id)
+        assert frozen_policy == old.operational_policy
+        assert (original.environment_id, original.generation) == (old.capabilities.environment_id, old.capabilities.generation)
+        assert retained_turn.payload["environment"] == old.capabilities.to_dict() | {
+            "descriptor": old.descriptor,
+            "operational_policy": old.operational_policy,
+        }
+
+    capabilities = old.capabilities.to_dict()
+    capabilities.pop("capabilities_digest")
+    capabilities["environment_id"] = "env-command-2"
+    capabilities["generation"] = original.generation + 1
+    isolation_digest = canonical_json_sha256({"profile": "replacement"})
+    live = replace(
+        old,
+        capabilities=EnvironmentCapabilities.create(**capabilities),
+        operational_policy=old.operational_policy | {"isolation_policy_digest": isolation_digest},
+    )
+    environment = _CommandEnvironment(live, LocalWorkspaceBackend(tmp_path / "replacement"))
+    host = _Host(tmp_path / "new-host-acceptance")
+    lookups: list[tuple[str, LookupBinding, LookupStatus]] = []
+    recovery_epochs: list[int] = []
+
+    class RecordingProvider(SandboxHostCommandProvider):
+        def lookup(self, execution_id: str, binding: LookupBinding) -> ProviderLookupResult:
+            result = super().lookup(execution_id, binding)
+            lookups.append((execution_id, binding, result.status))
+            return result
+
+    def bind_replacement(store: SessionStore, runtime: Runtime, lease: Lease) -> None:
+        assert lease.session_id == SESSION_ID and lease.epoch > first_epoch
+        recovery_epochs.append(lease.epoch)
+        created = store.read(SESSION_ID, limit=1).records[0].record
+        runtime.trusted_environment_binding = live
+        runtime.providers["bash"] = RecordingProvider(
+            principal=Principal.from_dict(created.payload["principal"]),
+            session_id=SESSION_ID,
+            runtime_id=live.capabilities.environment_id,
+            generation=live.capabilities.generation,
+            open_store=lambda: open_w3_reader(database, key_state, signed=True),
+            execute=host,
+        )
+
+    with open_w3_driver(database, key_state, None, signed=True, resume=True, environment=environment) as (
+        driver,
+        agent,
+        config,
+    ):
+        driver.bind_runtime_claim = bind_replacement
+        handle = driver.start(SESSION_ID, agent, config, None)
+        assert handle.run_id == turn_id
+        # Let the killed worker's real database lease expire without changing its row.
+        result = handle.result(timeout=90)
+
+    assert lookups == [(original.execution_id, original, LookupStatus.UNKNOWN)]
+    assert environment.scopes == [] and host.actions == [] and not host.receipt.exists()
+    assert json.loads(receipt.read_text()) == accepted and not receipt.with_suffix(".retry").exists()
+    with open_w3_reader(database, key_state, signed=True) as observer:
+        observer.verify_ledger(SESSION_ID)
+        snapshot = observer.read_state(SESSION_ID)
+        visible = thread_status(None, SESSION_ID, store=observer, snapshot=snapshot, pending=False)
+        records = logical_records(observer)
+
+    operation = [record for record in records if record.operation_id == original.operation_id]
+    assert [record.kind for record in operation] == ["op_planned", "op_prepared", "op_started", "op_unknown"]
+    unknown = operation[-1]
+    assert unknown.attempt == 1 and unknown.payload["retry"] == "stop"
+    assert unknown.payload["observation"]["lookup_status"] == "unknown"
+    assert unknown.payload["observation"]["lookup_evidence"] == ["sandbox-host:lookup-unconfirmed"]
+    (terminal,) = [record for record in records if record.kind == "turn_ended"]
+    assert terminal.turn_id == turn_id and terminal.payload["unconfirmed_operations"] == [original.operation_id]
+    assert visible["unconfirmedCount"] == 1
+    assert result.final_output == "done"
+    latest_model = next(
+        record for record in reversed(records) if record.kind == "op_planned" and record.payload["op_kind"] == "model"
+    )
+    (tool_message,) = [
+        message for message in latest_model.payload["request"]["messages"] if message.get("tool_call_id") == "bash-1"
+    ]
+    assert tool_message["content"] == TOOL_OUTCOME_UNKNOWN_CONTENT
+    record_property(
+        "w3_generation_recovery",
+        json.dumps(
+            {
+                "old_binding": accepted,
+                "new_environment_id": live.capabilities.environment_id,
+                "new_generation": live.capabilities.generation,
+                "new_operational_policy": live.operational_policy,
+                "old_lease_epoch": first_epoch,
+                "recovery_epochs": recovery_epochs,
+                "attachment_count": len(environment.scopes),
+                "provider_lookup_status": lookups[0][2].value,
+                "host_lookup_count": host.actions.count("lookup"),
+                "old_start_count": 1,
+                "new_start_count": host.actions.count("start"),
+                "terminal_status": terminal.payload["status"],
+                "unconfirmed_count": visible["unconfirmedCount"],
+                "tool_result": json.loads(tool_message["content"]),
+            },
+            sort_keys=True,
+        ),
+    )
 
 
 @pytest.mark.persistent_store
