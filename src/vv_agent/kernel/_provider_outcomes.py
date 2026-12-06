@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ._canonical_json import canonical_json_bytes
 from ._record_codec import validate
@@ -11,6 +11,9 @@ from ._record_schema import HANDLE
 from ._records import Record
 from ._tool_result_checks import validate_definitive_result
 from ._tool_values import ToolExecutionResult
+
+if TYPE_CHECKING:
+    from ._content import ContentLabels
 
 _PROVIDER_HANDLE_FIELDS = {
     "kind",
@@ -300,6 +303,7 @@ class Definitive:
     evidence: tuple[str, ...] = ("synchronous-return",)
     usage: dict[str, Any] = field(default_factory=dict)
     shared_state: dict[str, Any] | None = None
+    output_labels: ContentLabels | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)

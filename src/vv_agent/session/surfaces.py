@@ -29,6 +29,7 @@ from vv_agent.events import (
     ReasoningDeltaEvent,
     RunEvent,
 )
+from vv_agent.kernel._baseline_policy import approval_fields, requires_approval
 from vv_agent.kernel._child_store import _child_is_deleted
 from vv_agent.kernel._compaction_counting import _tokenizer_capability
 from vv_agent.kernel._content import (
@@ -53,6 +54,7 @@ from vv_agent.kernel._content_runtime import (
     _uses_postgres_objects,
     _uses_sqlite_objects,
 )
+from vv_agent.kernel._content_trust import input_content_labels
 from vv_agent.kernel._driver_inputs import (
     _held_child_result_handle,
     _input_held_in_state,
@@ -207,6 +209,8 @@ def _verified_routing_cache(
 
 
 def _without_retained_counting(requirements: SessionRequirements, *, route_level: int) -> SessionRequirements:
+    if requirements.level == 5:
+        return replace(requirements, level=route_level)
     if requirements.level != 4:
         return requirements
     return replace(
@@ -1071,14 +1075,18 @@ class SessionDriver:
         if not _supports_worker_level(level):
             raise UnsupportedFeatureLevel(f"unsupported worker feature level {level}")
         current = self._worker.support
-        if level == 3 and current.level != 3:
+        if level == 3 and current.level not in {3, 5}:
             raise UnsupportedFeatureLevel("W3 work requires an explicitly configured level-3 worker")
         if current.level == 3 and level == 4:
             raise UnsupportedFeatureLevel("level-3 workers cannot enable retained compaction counting")
+        if {current.level, level} == {4, 5}:
+            raise UnsupportedFeatureLevel("strict policy and retained counting require separate profiles")
         support_level = max(current.level, level)
         active = self.store if store is None else store
         _require_inline_counting_content(active, support_level)
         legacy_level = min(level, MAX_WORKER_FEATURE_LEVEL)
+        if level == 5 and self._temporary_store_directory is not None:
+            legacy_level = 5
         if legacy_level >= 2 and self._owns_store and isinstance(self._root_store, CoreSQLiteStore):
             write_level = cast(Any, active).max_feature_level
             if write_level < legacy_level:
@@ -3268,7 +3276,9 @@ class SessionDriver:
         return principal | {"attributes": ref.to_dict()}, ref
 
     def _prepare_item(self, sid: str, item: InboxItem, writer: SessionContentWriter) -> InboxItem:
-        return declare_input_content(writer, item).item
+        page = self.store.read(sid, limit=1)
+        labels = input_content_labels(item) if page.records and page.records[0].record.feature_level == 5 else None
+        return declare_input_content(writer, item, content_labels=labels).item
 
     def _session_principal(self, sid: str) -> Principal:
         page = self.store.read(sid, limit=1)
@@ -3287,8 +3297,11 @@ class SessionDriver:
         *,
         principal: PrincipalInput | None = None,
         w3_bootstrap: SessionRequirements | None = None,
+        strict_policy: bool = False,
     ) -> None:
-        """Create a session, optionally declaring a trusted W3 pre-admission bound."""
+        """Create a session with its trusted execution bound and optional strict format floor."""
+        if type(strict_policy) is not bool:
+            raise TypeError("strict_policy must be a boolean")
         if attributes is not None:
             seed = attributes.get("seed") if isinstance(attributes, Mapping) else None
             if isinstance(seed, Mapping) and "messages" in seed:
@@ -3310,7 +3323,10 @@ class SessionDriver:
                 handler_version=self._handler_version(bootstrap.handler_version),
                 capabilities=support.capabilities,
             )
-        if bootstrap is not None:
+        if strict_policy:
+            bootstrap = bootstrap or SessionRequirements(1, self.default_handler_version, self.capabilities)
+            self._prepare_strict_session(bootstrap)
+        elif bootstrap is not None:
             _require_inline_counting_content(self.store, bootstrap.level)
             if bootstrap.level == 1:
                 # L1 static capabilities bind the worker without a durable bootstrap.
@@ -3318,7 +3334,13 @@ class SessionDriver:
             elif _uses_postgres_objects(self.store):
                 raise ContentRuntimeUnavailable("PostgreSQL object creation supports level-one root sessions")
         self._create_session_receipt(
-            sid, str(workspace), attributes or {}, principal=principal, subject_id="local", bootstrap=bootstrap
+            sid,
+            str(workspace),
+            attributes or {},
+            principal=principal,
+            subject_id="local",
+            bootstrap=bootstrap,
+            strict_policy=strict_policy,
         )
         _DRIVERS[(self.tenant_id, sid)] = self
 
@@ -3331,6 +3353,7 @@ class SessionDriver:
         principal: PrincipalInput | None,
         subject_id: str,
         bootstrap: SessionRequirements | None,
+        strict_policy: bool = False,
     ) -> CreateReceipt:
         with _root_content_publication(self.store, ("session/create", sid)) as tx:
             writer = SessionContentWriter.bind(tx, tenant_id=self.tenant_id, session_id=sid)
@@ -3341,14 +3364,30 @@ class SessionDriver:
                     workspace=workspace,
                     attributes=attributes,
                     bootstrap=bootstrap,
+                    strict_policy=strict_policy,
                 )
 
             return writer._create_session_from_factory(creation_values, consumers=("events", "app_server", "traces"))
 
-    def _prepare_client_static_session(self, requirements: SessionRequirements) -> bool:
+    def _prepare_strict_session(self, bootstrap: SessionRequirements) -> None:
+        if bootstrap.level not in {1, 2, 3} or self._worker.support.level == 4:
+            raise UnsupportedFeatureLevel("strict policy and retained counting require separate profiles")
+        if _uses_postgres_objects(self.store):
+            raise ContentRuntimeUnavailable("PostgreSQL object publication does not support level-five root sessions")
+        support = self._worker.support
+        if bootstrap.level == 3 and support.level not in {3, 5}:
+            raise UnsupportedFeatureLevel("W3 work requires an explicitly configured level-3 worker")
+        if self._temporary_store_directory is None and self.store.max_feature_level < 5:
+            raise UnsupportedFeatureLevel("strict session requires database write level 5")
+        self._ensure_static_worker_support(level=5, capabilities=bootstrap.capabilities)
+
+    def _prepare_client_static_session(self, requirements: SessionRequirements, *, strict_policy: bool = False) -> bool:
         requirements = normalize_requirements(requirements)
         if requirements.level < 2:
             raise ValueError("App Server static bootstrap requires requirements.level >= 2")
+        if strict_policy:
+            self._prepare_strict_session(requirements)
+            return True
         if self._owns_store:
             self._ensure_static_worker_support(
                 level=requirements.level,
@@ -3476,6 +3515,8 @@ class SessionDriver:
                 raise ContentRuntimeUnavailable("PostgreSQL object drive requires initial input for a level-one root turn")
             cast(Any, self._root_store)._require_object_root_session(sid)
         state, source_records, inbox_seq = self.store.read_state(sid)
+        if config.strict_policy != state.strict_policy:
+            raise Conflict("runtime strict_policy does not match retained session activation")
         if state.closed or state.archived:
             raise RuntimeError("session is closed or archived")
         if any(handle.session_id == sid and handle._runtime_reservation is not None for handle in self.handles):
@@ -3520,7 +3561,7 @@ class SessionDriver:
         selected_handler = self._handler_version(handler_version)
         if content is not None and existing_registration is not None and not existing_registration.armed:
             raise Conflict("session already has an active RunHandle")
-        routed_resume = content is None and self._worker.support.level in {3, 4}
+        routed_resume = content is None and self._worker.support.level in {3, 4, 5}
         has_resume_work = False
         if content is not None:
             if state.active_turn_id is not None or any(
@@ -3716,7 +3757,7 @@ class SessionDriver:
             else None
         )
         needs_bound = registration is not None and (
-            registration.requirements.level >= 2 or routing.requirements.level == 4 or counting_capability is not None
+            registration.requirements.level >= 2 or routing.requirements.level in {4, 5} or counting_capability is not None
         )
         if route_level < 2 and item.kind != "model_selection" and not (needs_bound and ceiling >= 2):
             return item
@@ -4332,6 +4373,13 @@ class SessionDriver:
             target, _, wait = waits[0]
             state, _, _ = self._read_state(target)
             payload = {k: wait[k] for k in ("operation_id", "attempt", "request_id", "request_digest", "scope")}
+            attempt = state.operations[wait["operation_id"]].attempts[wait["attempt"]]
+            policy = attempt.execution_plan._payload.get("policy_decision")
+            if policy is not None and requires_approval(policy):
+                if decision.action == "allow_session":
+                    raise Conflict("This policy requires approval for the exact tool request")
+                assert attempt.wait is not None
+                payload.update(approval_fields(policy, attempt.wait["deadline_ms"]))
             payload.update(
                 decision="approve" if decision.action == "allow" else decision.action,
                 reason=decision.reason,

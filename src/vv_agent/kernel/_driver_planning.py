@@ -9,7 +9,9 @@ from dataclasses import dataclass, replace
 from enum import Enum, auto
 from typing import Any, Protocol
 
+from ._baseline_policy import BASELINE_DIGEST, decision
 from ._compaction_text import is_microcompacted_tool_content
+from ._content import ContentLabels
 from ._content_publication import declared_content_ref, make_record_before_publication
 from ._context import TOOL_OUTCOME_UNKNOWN_CONTENT, protected_start
 from ._context_messages import retained_start
@@ -85,6 +87,13 @@ class OrderedEndpoints:
 
 
 @dataclass(frozen=True, slots=True)
+class GovernedEndpoints:
+    preferred: str | None
+    labels: ContentLabels
+    regions: list[str] | None
+
+
+@dataclass(frozen=True, slots=True)
 class ProviderAvailable:
     name: str
 
@@ -130,6 +139,7 @@ PlanningRequest = (
     PlanningRead
     | ResolveModel
     | OrderedEndpoints
+    | GovernedEndpoints
     | ProviderAvailable
     | ResolveW3Command
     | BeforeCycle
@@ -181,14 +191,36 @@ def plan(
     dependencies: list[str] | None = None,
     capability: dict[str, Any] | None = None,
     purpose: str = "primary",
+    context_labels: ContentLabels | None = None,
 ) -> Generator[PlanningRequest, Any, Record]:
     try:
+        policy_fields: dict[str, Any] = {}
+        strict_model = kind == "model" and view.state.strict_policy
         if kind == "model":
-            yield ResolveModel(request, purpose)
             session = request["metadata"].get("vv_session", {})
+            if not strict_model or purpose != "output_repair":
+                yield ResolveModel(request, purpose)
             if purpose != "output_repair":
                 session = session | {"model_binding": (yield PlanningRead.MODEL_BINDING)}
-            if (yield PlanningRead.ENDPOINT_SUPPORT):
+            if strict_model:
+                from ._content_trust import effective_context_labels
+
+                start = view.state.turns[view.state.active_turn_id or ""].start
+                authority = view.hydrated_definition(start).policy_authority
+                candidates = {}
+                if (
+                    purpose != "output_repair"
+                    and start._payload.get("policy_digest") == BASELINE_DIGEST
+                    and authority is not None
+                ):
+                    candidates = yield GovernedEndpoints(
+                        view.state.preferred_endpoint_id,
+                        context_labels or effective_context_labels(view),
+                        authority["model_endpoints"]["allowed_regions"],
+                    )
+                session = session | {"endpoint_order": list(candidates), "endpoint_authority": candidates}
+                policy_fields["policy_decision"] = decision("W6A-07", "allow") if candidates else decision("W6A-06", "deny")
+            elif (yield PlanningRead.ENDPOINT_SUPPORT):
                 preferred = view.state.preferred_endpoint_id
                 order = yield OrderedEndpoints(preferred)
                 if order:
@@ -245,6 +277,7 @@ def plan(
                 "not_before_ms": None,
                 "provider_binding": binding,
                 "consumed_unknowns": _consumed_unknowns(view, request) if kind == "model" else [],
+                **policy_fields,
                 **command_fields,
             },
             feature_level=feature_level,
@@ -413,6 +446,8 @@ def resolve_command_records(driver: Any, tx: SessionTx, records: list[Record]) -
                 feature_level=record.feature_level,
             )
         )
+        if (labels := getattr(record, "_w7_result_labels", None)) is not None:
+            object.__setattr__(resolved[-1], "_w7_result_labels", labels)
     return resolved
 
 
@@ -529,6 +564,14 @@ def effective_model(view: PlanningView) -> Generator[PlanningRequest, Any, dict[
 
 def model_plan(view: PlanningView, messages: list[Message]) -> Generator[PlanningRequest, Any, Record | None]:
     try:
+        from ._content import join_content_labels
+        from ._content_trust import effective_context_labels
+
+        source_labels = (
+            {id(message): (message, copy_json(message.to_dict()), message._content_labels) for message in messages}
+            if view.state.strict_policy
+            else {}
+        )
         protection = protected_start(view.records, view.state)
         protected_source = [Message.from_dict(copy_json(m.to_dict())) for m in messages] if protection is not None else []
         tid = view.state.active_turn_id
@@ -607,6 +650,20 @@ def model_plan(view: PlanningView, messages: list[Message]) -> Generator[Plannin
             )
             + 1
         )
-        return (yield from plan(view, f"{tid}/model/primary/{number}", request, "model"))
+        message_labels = {}
+        context_labels = None
+        if view.state.strict_policy:
+            inherited = join_content_labels(
+                effective_context_labels(view), *(labels for _, _, labels in source_labels.values() if labels is not None)
+            )
+            for index, (message, value) in enumerate(zip(messages, request["messages"], strict=True)):
+                original = source_labels.get(id(message))
+                labels = original[2] if original is not None and original[1] == value else None
+                message_labels[f"request.messages[{index}]"] = labels or inherited
+            context_labels = join_content_labels(inherited, *message_labels.values())
+        planned = yield from plan(view, f"{tid}/model/primary/{number}", request, "model", context_labels=context_labels)
+        if context_labels is not None:
+            object.__setattr__(planned, "_w7_message_labels", {"request": context_labels} | message_labels)
+        return planned
     except StopIteration as error:
         raise _PlanningStopIteration(error) from error

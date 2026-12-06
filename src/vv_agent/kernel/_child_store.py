@@ -16,6 +16,7 @@ from vv_agent.kernel._content import (
     SESSION_PRINCIPAL_ATTRIBUTES,
     SESSION_WORKSPACE,
     ContentBindingMismatch,
+    ContentLabels,
     ContentRef,
     ContentSessionWriter,
     ContentUnavailable,
@@ -173,7 +174,9 @@ def cancel_children(store: SessionStore, tx: SessionTx, state: ExecutionState, s
     return []
 
 
-def create_child(tx: SessionTx, child: ChildSession, plan: Record, generation: int) -> dict[str, Any]:
+def create_child(
+    tx: SessionTx, child: ChildSession, plan: Record, generation: int, *, input_labels: ContentLabels | None = None
+) -> dict[str, Any]:
     if child.spec.parent_session_id not in {None, plan.session_id}:
         raise ValueError("child spec parent must match the admitting parent")
     handle = {
@@ -198,18 +201,26 @@ def create_child(tx: SessionTx, child: ChildSession, plan: Record, generation: i
         tx_store = getattr(getattr(tx, "_tx", None), "store", None)
     if tx_store is not None and _store_tenant_id(tx_store) != tenant_id:
         raise ValueError("child principal must use the parent transaction tenant")
+    parent_level = None
     if tx_store is not None:
         parent_page = tx_store.read(plan.session_id, limit=1)
         if not parent_page.records:
             raise ValueError("child admission requires a durable parent session")
         parent_created = parent_page.records[0].record
+        parent_level = parent_created.feature_level
         if parent_created.feature_level == 2 and (child.spec.feature_level != 2 or child.spec.bootstrap is None):
             raise ValueError("child admission in a level-2 parent requires an explicit trusted child bootstrap")
+    if parent_level == 5 and (child.spec.feature_level not in {2, 5} or child.spec.bootstrap is None):
+        raise ValueError("strict parent requires an explicit trusted child bootstrap")
+    if child.spec.feature_level == 5 and parent_level != 5:
+        raise ValueError("strict child admission requires its retained strict parent")
     requirements = None
-    if child.spec.feature_level == 2:
+    if child.spec.feature_level in {2, 5}:
         if child.spec.bootstrap is None:
-            raise ValueError("level-2 child admission requires bootstrap requirements")
+            raise ValueError("child admission requires bootstrap requirements")
         requirements = normalize_requirements(child.spec.bootstrap)
+        if parent_level == 5 and requirements.level not in {1, 2, 3}:
+            raise ValueError("strict policy and retained counting require separate profiles")
     parent_writer = _content_writer(tx, tenant_id=tenant_id, session_id=plan.session_id)
     child_writer = _content_writer(tx, tenant_id=tenant_id, session_id=child.spec.session_id)
     bind_child_admission = getattr(child_writer, "_bind_child_admission", None)
@@ -237,10 +248,15 @@ def create_child(tx: SessionTx, child: ChildSession, plan: Record, generation: i
             parent_session_id=plan.session_id,
             parent_operation_id=plan.operation_id,
             attributes=attributes,
+            feature_level=5 if parent_level == 5 else child.spec.feature_level,
         )
 
     child_writer.create_session(child_spec, consumers=(*child.consumers, "child_delivery"), parent_session_id=plan.session_id)
-    content_ref = child_writer.put_json(child.content)
+    content_ref = (
+        child_writer.put_json(child.content, labels=input_labels)
+        if input_labels is not None
+        else child_writer.put_json(child.content)
+    )
     actor, actor_attributes = child_writer.service_principal("child-admission")
     input_id = "start"
     tx.push(

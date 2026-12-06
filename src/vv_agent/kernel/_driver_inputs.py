@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any
 
+from ._baseline_policy import requires_approval, valid_approval_binding
 from ._boundary_hydration import hydrate_input, hydrate_record
 from ._budget_values import RunBudgetLimits
 from ._canonical_json import canonical_json_bytes
@@ -997,6 +998,7 @@ def apply_input(self: CoreDriver, *, one_turn: bool) -> Generator[object, Any, b
             hydrated_wait = _hydrated_provider_wait(self, attempt) if attempt and attempt.wait else None
             handle = hydrated_wait["handle"] if hydrated_wait is not None else {}
             wait = logical_item.payload["request_id"]
+            policy = attempt.execution_plan._payload.get("policy_decision") if attempt else None
             previous = attempt.approval_answer if attempt else None
             previous_item = (
                 hydrate_input(self, InboxItem(**previous._payload["input"]))
@@ -1020,6 +1022,13 @@ def apply_input(self: CoreDriver, *, one_turn: bool) -> Generator[object, Any, b
                 or any(handle[k] != logical_item.payload[k] for k in ("request_id", "request_digest", "scope"))
             ):
                 disposition, reason = "rejected", "approval identity or scope mismatch"
+            elif (
+                policy is not None
+                and requires_approval(policy)
+                and hydrated_wait is not None
+                and not valid_approval_binding(policy, hydrated_wait["deadline_ms"], logical_item.payload, decision=decision)
+            ):
+                disposition, reason = "rejected", "approval baseline policy, scope or expiry mismatch"
             elif (
                 attempt
                 and attempt.wait
@@ -1393,7 +1402,7 @@ def start_turn(self: CoreDriver) -> Generator[object, Any, bool]:
         bound = normalize_requirements(item["requirements"]) if item["feature_level"] == 2 else None
         if bound is None:
             created = self.records[0].record
-            if created.feature_level == 2:
+            if created.feature_level in {2, 5}:
                 bound = normalize_requirements(created._payload["bootstrap"])
         control = compaction_request(logical_item) is not None
         seed_attributes = attributes.get("seed")

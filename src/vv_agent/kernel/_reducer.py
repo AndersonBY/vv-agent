@@ -11,6 +11,13 @@ from hashlib import sha256
 from typing import Any, Protocol
 
 from vv_agent.kernel import _summary_compaction
+from vv_agent.kernel._baseline_policy import (
+    BASELINE_DIGEST,
+    decision,
+    requires_approval,
+    valid_approval_binding,
+    valid_tool_decision,
+)
 from vv_agent.kernel._compaction_text import build_compacted_tool_content
 from vv_agent.kernel._content_publication import declared_content_ref
 from vv_agent.kernel._context import InputProtection, message_ids, project_context, protected_start
@@ -295,7 +302,15 @@ def _input(state: ExecutionState, record: Record, consumed: dict[str, InboxItem]
             "approval application target mismatch",
         )
         require(attempt.approval is None, "approval already answered")
-        attempt.approval = normalize_approval_decision(answer["decision"])
+        decision = normalize_approval_decision(answer["decision"])
+        policy = attempt.execution_plan._payload.get("policy_decision")
+        if policy is not None and requires_approval(policy):
+            expiry = attempt.wait["deadline_ms"]
+            require(
+                valid_approval_binding(policy, expiry, answer, decision=decision),
+                "strict tool approval does not match its retained policy and expiry",
+            )
+        attempt.approval = decision
         attempt.approval_answer = record
 
 
@@ -502,6 +517,10 @@ def _operation(state: ExecutionState, record: Record) -> None:
     assert op is not None
     attempt, turn = op.attempts[number], state.turns[op.turn_id]
     execution_plan_payload = logical_payloads.get(attempt.execution_plan.record_id, attempt.execution_plan._payload)
+    if state.strict_policy:
+        require(turn.start._payload.get("policy_digest") == BASELINE_DIGEST, "strict turn has no current baseline policy")
+    strict_tool = state.strict_policy and op.kind != "model"
+    strict_model = state.strict_policy and op.kind == "model"
     if record.kind == "op_prepared":
         require(op.kind != "model" and attempt.state == "planned" and attempt.prepared is None, "invalid hook preparation")
         plan_payload = logical_payloads.get(attempt.plan.record_id, attempt.plan._payload)
@@ -535,6 +554,8 @@ def _operation(state: ExecutionState, record: Record) -> None:
                 "hook changed frozen capability",
             )
             require(p["op_kind"] == ("interaction" if p["request"]["name"] == "ask_user" else "tool"), "hook kind mismatch")
+        if strict_tool:
+            require(valid_tool_decision(p.get("policy_decision")), "strict tool preparation lacks a baseline decision")
         attempt.prepared = record
     elif record.kind == "op_started":
         require(
@@ -548,6 +569,25 @@ def _operation(state: ExecutionState, record: Record) -> None:
         require(number == max(op.attempts) and op.selected_attempt is None, "superseded dispatch")
         ready = attempt.state == "planned" or (attempt.state == "parked" and attempt.approval in {"approve", "allow_session"})
         require(ready, "start requires plan or approved before-dispatch wait")
+        if strict_tool:
+            policy = attempt.execution_plan._payload.get("policy_decision")
+            require(
+                attempt.prepared is not None
+                and policy is not None
+                and valid_tool_decision(policy)
+                and policy["effect"] != "deny",
+                "strict tool start lacks an allowing baseline decision",
+            )
+            if requires_approval(policy):
+                require(
+                    attempt.approval == "approve" and attempt.approval_answer is not None,
+                    "strict tool start lacks its operation-specific approval",
+                )
+        if strict_model:
+            require(
+                attempt.plan._payload.get("policy_decision") == decision("W6A-07", "allow"),
+                "strict model start lacks an allowing baseline decision",
+            )
         if attempt.plan.feature_level == 3:
             require(attempt.prepared is not None, "level-3 dispatch requires preparation")
         require(
@@ -619,6 +659,8 @@ def _operation(state: ExecutionState, record: Record) -> None:
                 before and handle["request_digest"] == execution_plan_payload["request_digest"],
                 "approval request mismatch",
             )
+            if strict_tool and requires_approval(attempt.execution_plan._payload.get("policy_decision")):
+                require(p["deadline_ms"] is not None, "strict tool approval lacks a finite deadline")
         if handle["kind"] == "provider":
             require(
                 handle["operation_id"] == oid
@@ -678,6 +720,20 @@ def _operation(state: ExecutionState, record: Record) -> None:
             and p["provider_binding"] == attempt.execution_plan._payload["provider_binding"],
             "result request/provider mismatch",
         )
+        if strict_tool:
+            require(
+                p.get("policy_decision") == attempt.execution_plan._payload.get("policy_decision"),
+                "strict tool result changed or omitted its retained baseline decision",
+            )
+        if strict_model:
+            planned_policy = attempt.plan._payload.get("policy_decision")
+            completed_policy = p.get("policy_decision")
+            allow, deny = decision("W6A-07", "allow"), decision("W6A-06", "deny")
+            require(
+                (planned_policy == completed_policy == allow)
+                or (not attempt.started and completed_policy == deny and planned_policy in (allow, deny)),
+                "strict model result changed or omitted its retained baseline decision",
+            )
         require(p["execution_started"] == attempt.started, "execution_started disagrees with dispatch")
         if attempt.started:
             require(bool(p["evidence"]), "dispatched result requires authenticated evidence reference")
@@ -1115,6 +1171,7 @@ class Fold:
             if kind == "session_created":
                 require(seq == 1, "session already created")
                 state.session_id = record.session_id
+                state.strict_policy = record.feature_level == 5
                 state._draft_counting_possible = record.feature_level == 2 and p["bootstrap"]["level"] >= 4
                 if p["attributes"].get("seed", {}).get("unseen_input_protection", False):
                     state._protection = InputProtection()
@@ -1128,6 +1185,11 @@ class Fold:
                     "turn start requires idle open session and a new turn identity",
                 )
                 assert tid is not None
+                if state.strict_policy:
+                    from ._baseline_policy import BASELINE_DIGEST
+
+                    require(p["policy_digest"] == BASELINE_DIGEST, "strict turn requires the retained baseline policy")
+                    require(p["requirements"]["level"] in {1, 2, 3}, "strict turn has an unsupported execution requirement")
                 require(len(p["input_ids"]) == len(set(p["input_ids"])), "duplicate turn input")
                 for input_id in p["input_ids"]:
                     require(input_id not in state.admitted_inputs, "input already admitted to a turn")
@@ -1150,6 +1212,7 @@ class Fold:
             elif kind == "input_applied":
                 incoming = p["input"]
                 if (incoming.get("requirements") or {}).get("level", 1) >= 4:
+                    require(not state.strict_policy, "strict policy and retained counting require separate profiles")
                     state._draft_counting_possible = True
                 self._own_turn(incoming["target_turn_id"])
                 self._own_turn(state.active_turn_id)

@@ -14,6 +14,7 @@ from . import _driver_inputs as inputs
 from . import _driver_outcomes as outcomes
 from . import _driver_planning as planning
 from . import _output_phase as output
+from ._baseline_policy import approval_fields, requires_approval
 from ._boundary_hydration import hydrate_input, hydrate_record
 from ._content_publication import make_retained_record_before_publication
 from ._context import protected_start
@@ -515,6 +516,8 @@ def _definition_matches(driver, start):
         "task": definition.task.to_dict(),
         "tools": list(definition.tools),
     }
+    if definition.policy_authority is not None:
+        frozen["policy_authority"] = definition.policy_authority
     current = facts.definitions.definition_digest(definition.task, facts.bindings, facts.catalog)
     return current == digest(frozen)
 
@@ -602,7 +605,12 @@ def _approval(driver: CoreDriver, attempt: Attempt):
     assert plan.turn_id is not None
     wait = _hydrated_wait(driver, attempt)
     handle = wait["handle"]
-    has_provider, has_broker = yield BeginApproval(plan, handle)
+    policy = plan._payload.get("policy_decision")
+    governed = requires_approval(policy)
+    if governed:
+        has_provider, has_broker = False, False
+    else:
+        has_provider, has_broker = yield BeginApproval(plan, handle)
     deadline = wait["deadline_ms"]
     decision = None
     if has_broker:
@@ -642,6 +650,9 @@ def _approval(driver: CoreDriver, attempt: Attempt):
         "reason": decision.reason,
         "metadata": decision.metadata,
     }
+    if governed:
+        assert policy is not None and deadline is not None
+        payload.update(approval_fields(policy, deadline))
     answer = InboxItem(
         f"approval/{plan.operation_id}/{plan.attempt}/answer/{digest(payload)}",
         "approval_answer",
@@ -654,6 +665,8 @@ def _approval(driver: CoreDriver, attempt: Attempt):
 
 
 def step(self: CoreDriver, *, one_turn: bool) -> Generator[object, Any, bool]:
+    from ._driver_dispatch import MODEL_ENDPOINT_DENIED
+
     try:
         yield Read.REFRESH
         if (
@@ -809,6 +822,9 @@ def step(self: CoreDriver, *, one_turn: bool) -> Generator[object, Any, bool]:
             rejected = None
             if op.kind == "model" and a.result is not None:
                 rejected = _result(self, a.result)
+            if rejected and rejected.get("error_code") == MODEL_ENDPOINT_DENIED and a.plan._payload["purpose"] == "primary":
+                yield from close(self, "failed", MODEL_ENDPOINT_DENIED, "No authorized model endpoint permits this context.")
+                return True
             if (
                 rejected
                 and (rejected.get("error_code") == "model_request_rejected")

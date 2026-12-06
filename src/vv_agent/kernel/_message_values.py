@@ -6,9 +6,12 @@ import json
 import posixpath
 import re
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from ._canonical_json import MAX_WIRE_INTEGER, canonical_json_bytes, validate_sha256
+
+if TYPE_CHECKING:
+    from ._content import ContentLabels
 
 Role = Literal["system", "user", "assistant", "tool"]
 
@@ -70,6 +73,7 @@ class Message:
     image_url: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
     artifact_ref: ToolArtifactRef | None = None
+    _content_labels: ContentLabels | None = field(default=None, init=False, repr=False, compare=False)
 
     def to_openai_message(self, *, include_reasoning_content: bool = True) -> dict[str, Any]:
         payload: dict[str, Any] = {"role": self.role, "content": self.content}

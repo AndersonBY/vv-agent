@@ -260,6 +260,7 @@ class RuntimeHookManager:
             handler = getattr(hook, "after_tool_call", None)
             if not callable(handler):
                 continue
+            previous_labels = current.output_labels
             patched = handler(
                 AfterToolCallEvent(
                     task=task,
@@ -271,4 +272,9 @@ class RuntimeHookManager:
             )
             if patched is not None:
                 current = patched
+            if previous_labels is not None:
+                from vv_agent.kernel._content import join_content_labels
+
+                labels = current.output_labels
+                current.output_labels = previous_labels if labels is None else join_content_labels(previous_labels, labels)
         return current

@@ -23,6 +23,7 @@ from ._content import (
     SESSION_ATTRIBUTES,
     SESSION_PRINCIPAL_ATTRIBUTES,
     SESSION_WORKSPACE,
+    ContentLabels,
     ContentRef,
     ContentSessionWriter,
 )
@@ -427,6 +428,7 @@ def publish_content_container(
     *,
     slot: str,
     nested: tuple[NestedContentSlot, ...] = (),
+    labels: Mapping[str, ContentLabels] | None = None,
 ) -> PublishedContentValue:
     """Publish one outer container and only its explicitly declared nested refs."""
 
@@ -449,7 +451,7 @@ def publish_content_container(
             changed = changed or nested_declared is None
             _set_path(prepared, path, nested_ref.to_dict())
             nested_links.append(PublishedNestedContentLink(nested_slot, nested_ref))
-        ref = writer.put_json(prepared) if changed else declared
+        ref = writer.put_json(prepared, labels=declared.labels) if changed else declared
         return PublishedContentValue(ref, tuple(nested_links))
 
     prepared = deepcopy(value)
@@ -458,13 +460,20 @@ def publish_content_container(
         if nested_value is _MISSING or nested_value is None:
             continue
         declared = _producer_ref(writer, nested_value)
-        nested_ref = writer.put_json(nested_value) if declared is None else declared
+        nested_labels = labels.get(nested_slot) if labels is not None else None
+        nested_ref = declared or (
+            writer.put_json(nested_value, labels=nested_labels) if nested_labels is not None else writer.put_json(nested_value)
+        )
         _set_path(prepared, path, nested_ref.to_dict())
         nested_links.append(PublishedNestedContentLink(nested_slot, nested_ref))
-    return PublishedContentValue(writer.put_json(prepared), tuple(nested_links))
+    outer_labels = labels.get(slot) if labels is not None else None
+    outer = writer.put_json(prepared, labels=outer_labels) if outer_labels is not None else writer.put_json(prepared)
+    return PublishedContentValue(outer, tuple(nested_links))
 
 
-def declare_input_content(writer: ContentSessionWriter, item: InboxItem) -> InputContentPublication:
+def declare_input_content(
+    writer: ContentSessionWriter, item: InboxItem, *, content_labels: ContentLabels | None = None
+) -> InputContentPublication:
     """Publish provider inbox values and retain their owner-slot declarations."""
 
     payload = deepcopy(item.payload)
@@ -474,7 +483,12 @@ def declare_input_content(writer: ContentSessionWriter, item: InboxItem) -> Inpu
             if value is _MISSING or value is None:
                 continue
             declared = producer_content_ref(value)
-            ref = writer.assert_input(item.input_id, declared, slot) if declared is not None else writer.put_json(value)
+            if declared is not None:
+                ref = writer.assert_input(item.input_id, declared, slot)
+            elif slot == INPUT_CONTENT and content_labels is not None:
+                ref = writer.put_json(value, labels=content_labels)
+            else:
+                ref = writer.put_json(value)
             _set_path(payload, path, ref.to_dict())
             links.append(DeclaredInputContentLink(item.input_id, slot, ref))
     return InputContentPublication(replace(item, payload=payload), tuple(links))
@@ -573,7 +587,12 @@ def has_record_content_payload(kind: str, payload: dict[str, Any]) -> bool:
     return any(value is not _MISSING and value is not None for _path, _slot, value in _payload_slots(kind, payload))
 
 
-def publish_record_content(writer: ContentSessionWriter, records: Iterable[Record]) -> RecordContentPublication:
+def publish_record_content(
+    writer: ContentSessionWriter,
+    records: Iterable[Record],
+    *,
+    labels: Mapping[str, Mapping[str, ContentLabels]] | None = None,
+) -> RecordContentPublication:
     """Publish declared producer fields and return immutable records plus links."""
 
     source = tuple(records)
@@ -598,6 +617,7 @@ def publish_record_content(writer: ContentSessionWriter, records: Iterable[Recor
                         value,
                         slot=slot,
                         nested=content_slot.nested,
+                        labels=labels.get(record.record_id) if labels is not None else None,
                     )
                 ref = published_content.ref
                 _set_path(payload, path, ref.to_dict())

@@ -17,7 +17,7 @@ from hashlib import sha256
 from typing import Any, Protocol, cast, runtime_checkable
 
 from ._budget_values import RunBudgetLimits
-from ._canonical_json import canonical_json_bytes, validate_sha256
+from ._canonical_json import canonical_json_bytes, utf16_sort_key, validate_sha256
 from ._content import (
     ContentBindingMismatch,
     ContentRef,
@@ -110,6 +110,7 @@ class DefinitionContent:
     capabilities: dict[str, dict[str, Any]]
     task: AgentTask
     tools: tuple[dict[str, Any], ...]
+    policy_authority: dict[str, Any] | None = None
 
 
 _BUDGET_FIELDS = frozenset(
@@ -220,7 +221,10 @@ def _parse_agent_task(value: Any) -> AgentTask:
 
 
 def _parse_definition(value: Any) -> DefinitionContent:
-    data = _exact_object(value, _DEFINITION_FIELDS, "definition")
+    fields = _DEFINITION_FIELDS
+    if type(value) is dict and "policy_authority" in value:
+        fields = fields | {"policy_authority"}
+    data = _exact_object(value, fields, "definition")
     agent_name = data["agent_name"]
     if not isinstance(agent_name, str) or not agent_name:
         raise TypedSchemaFailure("definition.agent_name must be a non-empty string")
@@ -239,6 +243,22 @@ def _parse_definition(value: Any) -> DefinitionContent:
     if type(tools) is not list or not all(type(item) is dict for item in tools):
         raise TypedSchemaFailure("definition.tools must be an array of objects")
     _validate_shared(data["model_binding"], DEFINITION_MODEL_BINDING, "definition.model_binding")
+    authority = data.get("policy_authority")
+    if "policy_authority" in data:
+        authority = _exact_object(authority, frozenset({"allow_tools", "model_endpoints"}), "definition.policy_authority")
+        model_authority = _exact_object(
+            authority["model_endpoints"], frozenset({"allowed_regions"}), "definition.policy_authority.model_endpoints"
+        )
+        check = [authority["allow_tools"]]
+        if model_authority["allowed_regions"] is not None:
+            check.append(model_authority["allowed_regions"])
+        if any(
+            type(values) is not list
+            or any(type(item) is not str or not item for item in values)
+            or values != sorted(set(cast(list[str], values)), key=utf16_sort_key)
+            for values in check
+        ):
+            raise TypedSchemaFailure("definition.policy_authority requires sorted, unique trusted names")
     return DefinitionContent(
         agent_name=agent_name,
         memory_settings=data["memory_settings"],
@@ -247,6 +267,7 @@ def _parse_definition(value: Any) -> DefinitionContent:
         capabilities=capabilities,
         task=_parse_agent_task(data["task"]),
         tools=tuple(tools),
+        policy_authority=authority,
     )
 
 

@@ -17,6 +17,7 @@ class AppServer:
         host: AppServerHost | None = None,
         store=None,
         content_key_provider=None,
+        worker_level: int = 1,
         state_manager: ThreadStateManager | None = None,
         router: OutgoingRouter | None = None,
         processor: MessageProcessor | None = None,
@@ -26,7 +27,7 @@ class AppServer:
 
         self.transport = transport or StdioJsonlTransport()
         self.host = host or DefaultAppServerHost()
-        self.kernel = SessionDriver(store=store, content_key_provider=content_key_provider)
+        self.kernel = SessionDriver(store=store, content_key_provider=content_key_provider, worker_level=worker_level)
         self.store = _KernelThreadStore(self.kernel)
         self.state_manager = state_manager or ThreadStateManager()
         self.router = router or OutgoingRouter()

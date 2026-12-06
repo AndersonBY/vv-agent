@@ -16,10 +16,14 @@ from vv_agent.kernel import _child_summary as summary
 from vv_agent.kernel import _driver_dispatch as core
 from vv_agent.kernel import _driver_planning as planning
 from vv_agent.kernel import _tool_admission as admission
+from vv_agent.kernel._baseline_policy import BASELINE_DIGEST
 from vv_agent.kernel._canonical_json import canonical_json_bytes
+from vv_agent.kernel._content import join_content_labels
+from vv_agent.kernel._content_trust import effective_context_labels, retained_request_labels
 from vv_agent.kernel._drive import _ReleaseDrive
 from vv_agent.kernel._records import copy_json
 from vv_agent.kernel._token_count import TokenCount
+from vv_agent.llm.errors import ModelEndpointDenied
 from vv_agent.memory.manager import MemoryManager
 from vv_agent.runtime.remote_environment import SandboxHostCommandProvider
 from vv_agent.tools.base import ToolContext
@@ -38,7 +42,7 @@ from ._dispatch_background import (
 )
 from ._dispatch_context import begin_context, finish_context, frozen_workspace_environment, requires_workspace_attachment
 from ._dispatch_delegation import ChildCompilationHost
-from ._dispatch_model import invoke_model
+from ._dispatch_model import invoke_model, model_context_labels
 from ._dispatch_tools import PreflightHost
 from ._driver_scope import _invoke
 from .children import ChildTool, SummaryChildTool
@@ -190,6 +194,7 @@ class _DispatchHost:
         self.prepared_attachment: _PreparedAttachment | None = None
         self.background: OriginalBackgroundCommand | None = None
         self.prepared_client = None
+        self.model_message_labels = None
         self.preflight = None
         self.manager: MemoryManager | None = None
         self.child_compiler: ChildCompilationHost | None = None
@@ -306,10 +311,25 @@ class _DispatchHost:
             assert self.context.ctx is not None
             self.context.ctx._approved_tool_approval = SimpleNamespace(call=request.call)
         elif isinstance(request, core.PrepareModel):
+            plan = request.plan
+            labels = regions = None
+            if driver.state.strict_policy:
+                start = driver.state.turns[plan.turn_id or ""].start
+                authority = driver.hydrated_definition(start).policy_authority
+                if start._payload.get("policy_digest") != BASELINE_DIGEST or authority is None:
+                    return core.MODEL_ENDPOINT_DENIED
+                stored = driver.stored_record(plan).record
+                self.model_message_labels = model_context_labels(driver, plan)
+                labels = join_content_labels(
+                    retained_request_labels(stored), effective_context_labels(driver), *self.model_message_labels
+                )
+                regions = authority["model_endpoints"]["allowed_regions"]
             try:
                 self.prepared_client = driver.runtime.prepare_model(
-                    request.plan._payload["request"], request.plan._payload["purpose"], request.plan.attempt or 1
+                    plan._payload["request"], plan._payload["purpose"], plan.attempt or 1, labels=labels, regions=regions
                 )
+            except ModelEndpointDenied:
+                return core.MODEL_ENDPOINT_DENIED
             except EndpointUnavailable:
                 return False
             return True
@@ -343,6 +363,8 @@ class _DispatchHost:
         elif isinstance(request, planning.ResolveW3Command):
             self.provider = _select_w3_command_provider(driver, planning.W3_COMMAND_TOOL, request.request)
             return _normalize_w3_command_spec(driver, request.request)
+        elif isinstance(request, core.UsesFrozenToolEnvironment):
+            return requires_workspace_attachment(driver, request.plan)
         elif isinstance(request, core.ValidateW3CommandProvider):
             self.provider = _select_w3_command_provider(
                 driver,
@@ -497,7 +519,15 @@ class _DispatchHost:
                 (lambda: provider.submit(submission_plan, context=self.context))
                 if request.has_provider
                 else (
-                    lambda: invoke_model(driver, request.plan, request.task, self.context, request.started, self.prepared_client)
+                    lambda: invoke_model(
+                        driver,
+                        request.plan,
+                        request.task,
+                        self.context,
+                        request.started,
+                        self.prepared_client,
+                        message_labels=self.model_message_labels,
+                    )
                 ),
                 driver.runtime.model_timeout if request.plan._payload["op_kind"] == "model" else driver.runtime.tool_timeout,
             )

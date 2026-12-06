@@ -124,7 +124,7 @@ class FunctionProvider:
             return Unknown("host interaction outcome requires a session provider adapter")
         if result.error_code == "tool_timeout":
             return Unknown("handler timeout; thread may still be running")
-        return Definitive(result.to_dict())
+        return Definitive(result.to_dict(), output_labels=result.output_labels)
 
     def query(self, handle: dict[str, Any]) -> Outcome:
         return Unknown("ordinary synchronous handlers have no query handle")

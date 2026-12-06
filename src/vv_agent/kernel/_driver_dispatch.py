@@ -12,10 +12,13 @@ from typing import Any
 from . import _child_delegation as delegation
 from . import _driver_outcomes as outcomes
 from . import _tool_admission as admission
+from ._baseline_policy import BASELINE_DIGEST, decision, requires_approval, tool_decision, tool_denial_code
 from ._boundary_hydration import hydrate_input
 from ._call_context import CompiledCallFacts
 from ._child_store import ChildSession, InvalidChildBatch, create_child
 from ._child_summary import child_summary
+from ._content import join_content_labels
+from ._content_trust import retained_request_labels
 from ._driver import CoreDriver
 from ._driver_planning import (
     InvalidW3Command,
@@ -29,7 +32,7 @@ from ._driver_planning import (
 from ._execution_values import AgentTask
 from ._interactions import InteractionError, user_interaction
 from ._provider_outcomes import Accepted, Definitive, ProviderResultInvalid, Unknown, validate_acceptance
-from ._records import InboxItem, Record, copy_json, inherited_seed_policies
+from ._records import InboxItem, Record, RecordError, copy_json, inherited_seed_policies
 from ._reducer import normalize_approval_decision
 from ._requirements import normalize_requirements
 from ._state import Attempt
@@ -78,6 +81,11 @@ class BeforeTool:
 
 
 @dataclass(frozen=True, slots=True)
+class UsesFrozenToolEnvironment:
+    plan: Record
+
+
+@dataclass(frozen=True, slots=True)
 class BindPreparedState:
     shared: dict[str, Any]
     task: AgentTask
@@ -98,6 +106,9 @@ class ApproveSessionCall:
 @dataclass(frozen=True, slots=True)
 class PrepareModel:
     plan: Record
+
+
+MODEL_ENDPOINT_DENIED = "model_endpoint_denied"
 
 
 @dataclass(frozen=True, slots=True)
@@ -248,20 +259,22 @@ def _task(driver: CoreDriver, *, copy: bool = False) -> AgentTask:
     return task if not copy else deepcopy(task)
 
 
-def preflight(plan: Record) -> Generator[object, Any, ToolExecutionResult | None]:
+def preflight(plan: Record, *, require_durable_approval: bool = False) -> Generator[object, Any, ToolExecutionResult | None]:
     try:
         blocked = admission.session_preflight_result(plan, handler_managed=(yield PreflightHandler(plan)))
         if blocked is not None:
             return blocked
         names = yield BeginPreflight(plan)
-        result = yield from _preflight_admission(plan, names)
+        result = yield from _preflight_admission(plan, names, require_durable_approval=require_durable_approval)
         yield EndPreflight.CLEANUP
         return result
     except StopIteration as error:
         raise _StopIterationTransport(error) from error
 
 
-def _preflight_admission(plan: Record, names: Any) -> Generator[object, Any, ToolExecutionResult | None]:
+def _preflight_admission(
+    plan: Record, names: Any, *, require_durable_approval: bool
+) -> Generator[object, Any, ToolExecutionResult | None]:
     try:
         call = ToolCall.from_dict(plan.payload["request"])
         arguments, parse_error = admission._parse_arguments(call.id, call.arguments)
@@ -276,7 +289,11 @@ def _preflight_admission(plan: Record, names: Any) -> Generator[object, Any, Too
         else:
             try:
                 decision = yield from admission.admit_steps(
-                    normalized_call, original_call=call, executor_present=True, allowed_tool_names=names
+                    normalized_call,
+                    original_call=call,
+                    executor_present=True,
+                    allowed_tool_names=names,
+                    require_durable_approval=require_durable_approval,
                 )
                 if isinstance(decision, admission.Dispatch):
                     ready, result = yield InvokePreflight(normalized_call, decision.mark_started)
@@ -300,13 +317,21 @@ def finalize_tool(driver: CoreDriver, plan: Record, outcome: Definitive) -> Gene
         call = ToolCall.from_dict(plan.payload["request"])
         yield DispatchRead.PREPARE_AFTER_TOOL
         yield PrepareAfterTool(_task(driver, copy=bool((yield DispatchRead.HAS_HOOKS))), call)
-        result = yield AfterTool(ToolExecutionResult.from_dict(outcome.result))
+        initial_result = ToolExecutionResult.from_dict(outcome.result)
+        initial_result.output_labels = outcome.output_labels
+        result = yield AfterTool(initial_result)
         if not result.tool_call_id.strip():
             result.tool_call_id = call.id
         stop = apply_tool_use_behavior(task=_task(driver), call=call, result=result)
         if stop is not None:
             result.metadata["completion_reason"] = stop.value
-        return replace(outcome, result=result.to_dict(), shared_state=(yield DispatchRead.DURABLE_CONTEXT))
+        labels = [label for label in (outcome.output_labels, result.output_labels) if label is not None]
+        return replace(
+            outcome,
+            result=result.to_dict(),
+            shared_state=(yield DispatchRead.DURABLE_CONTEXT),
+            output_labels=join_content_labels(*labels) if labels else None,
+        )
     except StopIteration as error:
         raise _StopIterationTransport(error) from error
 
@@ -341,8 +366,13 @@ def admit_children(driver: CoreDriver, tx: SessionTx, request: AdmitChildren) ->
             attributes.setdefault("seed", {}).update(inherited)
             inherited_specs.append(replace(child, spec=replace(child.spec, attributes=attributes)))
         authorize = getattr(tx, "_authorizing_child_admission", None)
+        input_labels = (
+            retained_request_labels(driver.stored_record(request.stored_plan or plan).record)
+            if driver.state.strict_policy
+            else None
+        )
         with authorize(driver.scope.lease) if callable(authorize) else nullcontext():
-            handles = [create_child(tx, child, plan, generation) for child in inherited_specs]
+            handles = [create_child(tx, child, plan, generation, input_labels=input_labels) for child in inherited_specs]
         handle = handles[0]
         if len(handles) > 1:
             handle = handle | {"siblings": [{k: h[k] for k in ("session_id", "turn_id", "generation")} for h in handles[1:]]}
@@ -360,10 +390,19 @@ def admit_children(driver: CoreDriver, tx: SessionTx, request: AdmitChildren) ->
         if specs[0].background:
             result = yield BackgroundAdmissionResult(plan, handles, parked._payload.get("delegation"))
             finalized = yield from finalize_tool(
-                driver, plan, Definitive(result.to_dict(), tuple(f"session/{h['session_id']}/created" for h in handles))
+                driver,
+                plan,
+                Definitive(
+                    result.to_dict(),
+                    tuple(f"session/{h['session_id']}/created" for h in handles),
+                    output_labels=result.output_labels,
+                ),
             )
             records.extend((yield from outcomes.completed_steps(driver, request.stored_plan or plan, finalized)))
-            records[-1] = replace(records[-1], payload=records[-1]._payload | {"execution_started": True})
+            completed = records[-1]
+            records[-1] = replace(completed, payload=completed._payload | {"execution_started": True})
+            if finalized.output_labels is not None:
+                object.__setattr__(records[-1], "_w7_result_labels", finalized.output_labels)
         return records
     except StopIteration as error:
         raise _StopIterationTransport(error) from error
@@ -377,8 +416,14 @@ def dispatch(driver: CoreDriver, attempt: Attempt) -> Generator[object, Any, Non
         approval = normalize_approval_decision(attempt.approval) if attempt.approval is not None else None
         w3_command = kind != "model" and is_w3_command_plan(driver, plan)
         assert driver.state.active_turn_id is not None
+        start = driver.state.turns[driver.state.active_turn_id].start
+        strict_tool = kind != "model" and driver.state.strict_policy
+        if strict_tool and start._payload.get("policy_digest") != BASELINE_DIGEST:
+            raise RecordError("Unsupported tool baseline policy digest")
         task = _task(driver) if kind == "model" and not (yield DispatchRead.HAS_HOOKS) else _task(driver, copy=True)
-        yield PrepareContext(task, plan, approval in {"approve", "allow_session"})
+        retained_approval_required = strict_tool and requires_approval(plan._payload.get("policy_decision"))
+        approved = approval == "approve" or (not retained_approval_required and approval == "allow_session")
+        yield PrepareContext(task, plan, approved)
         metadata = yield FinishContext(CompiledCallFacts(task, plan))
         metadata["fence_epoch"] = driver.scope.lease.epoch
         if kind != "model":
@@ -393,12 +438,15 @@ def dispatch(driver: CoreDriver, attempt: Attempt) -> Generator[object, Any, Non
             )
         if w3_command:
             yield ValidateW3CommandProvider(plan)
-        if kind != "model" and attempt.prepared is None and (w3_command or (yield DispatchRead.HAS_HOOKS)):
-            patched, short = yield BeforeTool(task, ToolCall.from_dict(plan.payload["request"]))
+        needs_preparation = kind != "model" and attempt.prepared is None
+        has_tool_hooks = needs_preparation and (w3_command or (yield DispatchRead.HAS_HOOKS))
+        if needs_preparation and (strict_tool or has_tool_hooks):
+            call = ToolCall.from_dict(plan.payload["request"])
+            patched, short = (yield BeforeTool(task, call)) if has_tool_hooks else (call, None)
             if w3_command:
                 assert_prepared_command_identity(driver, plan, patched)
-            start = driver.state.turns[plan.turn_id or ""].start
-            capabilities = driver.hydrated_definition(start).capabilities
+            definition = driver.hydrated_definition(start)
+            capabilities = definition.capabilities
             prepared = yield from plan_steps(
                 driver,
                 plan.operation_id or "",
@@ -410,36 +458,58 @@ def dispatch(driver: CoreDriver, attempt: Attempt) -> Generator[object, Any, Non
             if w3_command and prepared._payload["provider_binding"] != plan._payload["provider_binding"]:
                 raise InvalidW3Command("level-3 command changed provider during preparation")
             prepared_tool = capabilities.get(patched.name, {})
+            policy = None
+            if strict_tool:
+                if definition.policy_authority is None:
+                    raise RecordError("Strict turn did not retain its policy authority")
+                uses_environment = w3_command or (yield UsesFrozenToolEnvironment(prepared))
+                policy = tool_decision(
+                    patched.name,
+                    capabilities.get(patched.name),
+                    retained_request_labels(attempt.plan),
+                    start._payload.get("environment") if uses_environment else None,
+                    definition.policy_authority["allow_tools"],
+                )
+            prepared_record = driver.record(
+                "op_prepared",
+                {
+                    "request": prepared._payload["request"],
+                    "request_digest": prepared._payload["request_digest"],
+                    "tool": prepared_tool,
+                    "op_kind": prepared._payload["op_kind"],
+                    "provider_binding": prepared._payload["provider_binding"],
+                    "idempotency_key": prepared._payload["idempotency_key"],
+                    "hook_result": short.to_dict() if short else None,
+                    "shared_state": (yield DispatchRead.DURABLE_CONTEXT),
+                    "policy_decision": policy,
+                    **({"command_digest": None} if w3_command else {}),
+                },
+                plan,
+                feature_level=3 if w3_command else 1,
+            )
+            if short is not None and short.output_labels is not None:
+                object.__setattr__(prepared_record, "_w7_result_labels", short.output_labels)
+            yield CommitDispatch([prepared_record], guarded=True)
+            return
+        policy = plan._payload.get("policy_decision") if strict_tool else None
+        if strict_tool and (policy is None or policy["policy_digest"] != BASELINE_DIGEST):
+            raise RecordError("Strict tool dispatch has no retained baseline decision")
+        if policy is not None and policy["effect"] == "deny":
+            error_code = tool_denial_code(policy)
+            call_id = plan._payload["request"]["id"]
+            denied = admission._error_result(call_id, f"Tool rejected by {policy['rule_id']}.", error_code=error_code)
             yield CommitDispatch(
-                [
-                    driver.record(
-                        "op_prepared",
-                        {
-                            "request": prepared._payload["request"],
-                            "request_digest": prepared._payload["request_digest"],
-                            "tool": prepared_tool,
-                            "op_kind": prepared._payload["op_kind"],
-                            "provider_binding": prepared._payload["provider_binding"],
-                            "idempotency_key": prepared._payload["idempotency_key"],
-                            "hook_result": short.to_dict() if short else None,
-                            "shared_state": (yield DispatchRead.DURABLE_CONTEXT),
-                            "policy_decision": None,
-                            **({"command_digest": None} if w3_command else {}),
-                        },
-                        plan,
-                        feature_level=3 if w3_command else 1,
-                    )
-                ],
-                guarded=True,
+                (yield from outcomes.completed_steps(driver, stored_plan, Definitive(denied.to_dict(), ()))), guarded=True
             )
             return
+        mandatory = requires_approval(policy)
         if attempt.prepared is not None:
             shared = yield DispatchRead.CONTEXT_SHARED
             shared.clear()
             bound = yield BindPreparedState(copy_json(plan._payload["budget_admission"]["shared_state"]), task)
             shared.update(bound)
         hook_result = plan._payload["budget_admission"].get("hook_result")
-        if hook_result is not None:
+        if hook_result is not None and not mandatory:
             final = yield from finalize_tool(driver, plan, Definitive(hook_result))
             yield CommitDispatch((yield from outcomes.completed_steps(driver, stored_plan, final)), guarded=True)
             return
@@ -452,7 +522,7 @@ def dispatch(driver: CoreDriver, attempt: Attempt) -> Generator[object, Any, Non
             return
         if kind != "model":
             name = plan._payload["request"]["name"]
-            if any(
+            if not strict_tool and any(
                 r._payload["disposition"] == "applied"
                 and r._payload["input"]["kind"] == "approval_answer"
                 and normalize_approval_decision((answer := _approval_answer_payload(driver, r))["decision"]) == "allow_session"
@@ -460,7 +530,7 @@ def dispatch(driver: CoreDriver, attempt: Attempt) -> Generator[object, Any, Non
                 for r in driver.state.applied_inputs.values()
             ):
                 yield ApproveSessionCall(ToolCall.from_dict(plan.payload["request"]))
-            result = yield from preflight(plan)
+            result = yield from preflight(plan, require_durable_approval=mandatory)
             if result is not None:
                 if result.error_code == "tool_approval_required":
                     handle = {
@@ -471,21 +541,29 @@ def dispatch(driver: CoreDriver, attempt: Attempt) -> Generator[object, Any, Non
                     }
                     yield CommitDispatch([(yield from outcomes.parked_steps(driver, plan, handle, after=False))], guarded=True)
                 else:
-                    final = yield from finalize_tool(driver, plan, Definitive(result.to_dict(), ()))
+                    final = yield from finalize_tool(
+                        driver, plan, Definitive(result.to_dict(), (), output_labels=result.output_labels)
+                    )
                     yield CommitDispatch((yield from outcomes.completed_steps(driver, stored_plan, final)), guarded=True)
                 return
-        if kind == "model" and not (yield PrepareModel(plan)):
-            yield CommitDispatch(
-                (
-                    yield from outcomes.completed_steps(
-                        driver,
-                        stored_plan,
-                        Definitive({"content": "", "tool_calls": [], "error_code": "endpoint_unavailable"}, ()),
-                    )
-                ),
-                guarded=True,
+        if kind == "model":
+            readiness = (
+                MODEL_ENDPOINT_DENIED
+                if driver.state.strict_policy and plan._payload.get("policy_decision") != decision("W6A-07", "allow")
+                else (yield PrepareModel(plan))
             )
-            return
+            if readiness is not True:
+                denied = readiness == MODEL_ENDPOINT_DENIED
+                error_code = MODEL_ENDPOINT_DENIED if denied else "endpoint_unavailable"
+                result = {"content": "", "tool_calls": [], "error_code": error_code}
+                records = yield from outcomes.completed_steps(
+                    driver,
+                    stored_plan,
+                    Definitive(result, ()),
+                    policy_decision=decision("W6A-06", "deny") if denied else None,
+                )
+                yield CommitDispatch(records, guarded=True)
+                return
         evaluator = yield from outcomes.live_budget_steps(driver)
         exhaustion = None
         budget_records = []
@@ -517,6 +595,21 @@ def dispatch(driver: CoreDriver, attempt: Attempt) -> Generator[object, Any, Non
         poll = yield DispatchRead.POLL_LEASE
         if poll.inbox_seq != driver.watermark or (yield DispatchRead.CANCELLED):
             raise SequenceConflict("input arrived before dispatch")
+        if mandatory:
+            if approval != "approve" or attempt.wait is None or attempt.wait["deadline_ms"] is None:
+                raise RecordError("Strict tool dispatch lacks a bounded, operation-specific approval")
+            if poll.db_now_ms >= attempt.wait["deadline_ms"]:
+                denied = admission._error_result(
+                    plan._payload["request"]["id"], "Tool approval expired before dispatch.", error_code="tool_approval_timeout"
+                )
+                yield CommitDispatch(
+                    (yield from outcomes.completed_steps(driver, stored_plan, Definitive(denied.to_dict(), ()))), guarded=True
+                )
+                return
+            if hook_result is not None:
+                final = yield from finalize_tool(driver, plan, Definitive(hook_result))
+                yield CommitDispatch((yield from outcomes.completed_steps(driver, stored_plan, final)), guarded=True)
+                return
         if kind == "interaction" or plan._payload["request"].get("name") == "ask_user":
             outcome = yield SubmitInteraction(plan)
             if not isinstance(outcome, Definitive):
@@ -533,6 +626,8 @@ def dispatch(driver: CoreDriver, attempt: Attempt) -> Generator[object, Any, Non
                 after=False,
             )
             parked = replace(parked, payload=parked._payload | {"interaction_result": outcome.result})
+            if outcome.output_labels is not None:
+                object.__setattr__(parked, "_w7_result_labels", outcome.output_labels)
             assert plan.turn_id is not None
             try:
                 user_interaction(
@@ -612,6 +707,8 @@ def dispatch(driver: CoreDriver, attempt: Attempt) -> Generator[object, Any, Non
         hook_plan = plan
         if w3_command:
             plan = committed_command_plan(driver, started)
+            hook_plan = replace(plan, payload=copy_json(plan._payload))
+        elif kind == "model" and driver.state.strict_policy:
             hook_plan = replace(plan, payload=copy_json(plan._payload))
         yield DispatchHook("before_external_call", hook_plan)
         outcome = yield InvokeOperation(plan, started, task, has_provider)

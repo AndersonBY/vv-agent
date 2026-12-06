@@ -15,6 +15,7 @@ from vv_agent.kernel import _driver_outcomes as outcomes
 from vv_agent.kernel import _driver_planning as planning
 from vv_agent.kernel import _driver_recovery as core
 from vv_agent.kernel import _output_phase as output_core
+from vv_agent.kernel._baseline_policy import BASELINE_DIGEST
 from vv_agent.kernel._boundary_hydration import SessionHydration
 from vv_agent.kernel._budget import BudgetObservation
 from vv_agent.kernel._child_store import cancel_children
@@ -221,6 +222,9 @@ class _Host:
 
             return _draft_message_counting_binding(request.model_binding)
         if isinstance(request, inputs.PublishTurnStarted):
+            strict_policy = driver.state.strict_policy
+            if strict_policy != (request.definition.get("policy_authority") is not None):
+                raise Conflict("turn definition policy authority does not match retained session activation")
             requires_environment = request.requirements is not None and request.requirements["level"] == 3
             try:
                 environment = driver.runtime.turn_environment_binding(measure=requires_environment)
@@ -248,6 +252,7 @@ class _Host:
                     "binding": None,
                     "generation": request.generation,
                     "tokenizer_binding": request.tokenizer_binding,
+                    "policy_digest": BASELINE_DIGEST if strict_policy else None,
                 }
                 if request.requirements is not None:
                     payload["requirements"] = request.requirements
@@ -333,6 +338,12 @@ class _Host:
             if preferred not in {t.endpoint_id for t in client.endpoint_targets}:
                 preferred = None
             return [t.endpoint_id for t in client.ordered_targets(preferred)]
+        if isinstance(request, planning.GovernedEndpoints):
+            assert self.route is not None
+            client, resolved = self.route
+            return driver.runtime.eligible_model_endpoints(
+                client, resolved.model_id, request.preferred, request.labels, request.regions
+            )
         if isinstance(request, planning.ProviderAvailable):
             return request.name in driver.runtime.providers
         if request is planning.PlanningRead.HAS_HOOKS:

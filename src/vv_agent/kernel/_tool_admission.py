@@ -174,7 +174,12 @@ def _policy_steps(
 
 
 def admit_steps(
-    call: ToolCall, *, original_call: ToolCall, executor_present: bool, allowed_tool_names: Collection[str] | None
+    call: ToolCall,
+    *,
+    original_call: ToolCall,
+    executor_present: bool,
+    allowed_tool_names: Collection[str] | None,
+    require_durable_approval: bool = False,
 ) -> Generator[AdmissionRequest, Any, ToolExecutionResult | Dispatch]:
     try:
         if not executor_present:
@@ -197,6 +202,10 @@ def admit_steps(
             if not matches_preapproved_call(
                 approved, tool_call_id=query.tool_call_id, tool_name=query.tool_name, arguments=query.arguments
             ):
+                if require_durable_approval:
+                    return _error_result(
+                        call.id, "A bound approval is required for this tool request.", error_code="tool_approval_required"
+                    )
                 mode = str((yield Read.APPROVAL_MODE) or "default")
                 if mode != "never":
                     needs_approval = mode == "always"

@@ -7,6 +7,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from vv_agent.events import _project_provider_stream_payload
+from vv_agent.kernel._content_trust import render_model_context, retained_labels
 from vv_agent.llm.errors import (
     ModelStreamInterrupted,
     is_prompt_too_long_error,
@@ -23,15 +24,39 @@ from .records import Record, copy_json
 from .runtime import request_from_dict
 
 if TYPE_CHECKING:
+    from vv_agent.kernel._content import ContentLabels
+
     from .kernel import _Driver
 
 
-def invoke_model(self: _Driver, plan: Record, task, context, started: Record, prepared_client) -> Outcome:
+def model_context_labels(driver: _Driver, plan: Record) -> tuple[ContentLabels, ...]:
+    stored = driver.stored_record(plan)
+    owner = f"record:{stored.seq}"
+    container = driver.read_content_json(owner, "request", stored.record._payload["request"])
+    labels = []
+    for index, reference in enumerate(container["messages"]):
+        driver.read_content_json(owner, f"request.messages[{index}]", reference)
+        labels.append(retained_labels(reference))
+    return tuple(labels)
+
+
+def invoke_model(
+    self: _Driver,
+    plan: Record,
+    task,
+    context,
+    started: Record,
+    prepared_client,
+    *,
+    message_labels: tuple[ContentLabels, ...] | None = None,
+) -> Outcome:
     request = replace(request_from_dict(copy_json(plan._payload["request"])), principal=context.principal)
     request.metadata.update(
         {"operation_id": plan.operation_id, "attempt": plan.attempt, "call_id": f"{plan.operation_id}/{plan.attempt}"}
     )
     request.metadata["purpose"] = plan._payload["purpose"]
+    if self.state.strict_policy:
+        request.metadata["vv_session"].pop("endpoint_authority", None)
     response_policy = self.session_attributes().get("seed", {}).get("response_rejection", False)
     if started._payload.get("endpoint_id"):
         request.metadata.setdefault("vv_session", {})["endpoint_id"] = started._payload["endpoint_id"]
@@ -66,6 +91,7 @@ def invoke_model(self: _Driver, plan: Record, task, context, started: Record, pr
     if "shared_state" in request.metadata.get("vv_session", {}):
         context.shared_state.clear()
         context.shared_state.update(self.runtime.bind_state(request.metadata["vv_session"]["shared_state"], task))
+    provider_request = render_model_context(request, message_labels) if message_labels is not None else request
     stream_observed = False
     try:
         callback = None
@@ -89,7 +115,7 @@ def invoke_model(self: _Driver, plan: Record, task, context, started: Record, pr
                         stream(event)
 
         response = self.runtime.complete(
-            request,
+            provider_request,
             plan.attempt or 1,
             callback,
             planned_request=plan._payload["request"],

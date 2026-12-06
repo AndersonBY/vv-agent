@@ -34,6 +34,7 @@ class DefinitionBindings:
     memory_settings: dict[str, Any]
     child_tools: Sequence[str]
     model_binding: dict[str, Any]
+    policy_authority: dict[str, Any] | None = None
 
 
 class DefinitionCache:
@@ -79,6 +80,8 @@ class DefinitionCache:
             "child_tools": sorted(bindings.child_tools),
             "model_binding": model_binding,
         }
+        if bindings.policy_authority is not None:
+            value["policy_authority"] = bindings.policy_authority
         signature = catalog.planning_signature()
         # JSON fingerprints distinguish True from 1 and detach mutable cache inputs.
         binding_key = _fingerprint([value, signature])
@@ -119,7 +122,7 @@ class DefinitionCache:
                     )
             memory_settings["tool_result_retentions"] = retentions
             value["capabilities"] = {
-                n: metadata.to_dict()
+                n: metadata.to_dict(include_output_labels=bindings.policy_authority is not None)
                 for n in names
                 if catalog.has_executor(n) and (metadata := catalog.tool_metadata(n)) is not None
             }

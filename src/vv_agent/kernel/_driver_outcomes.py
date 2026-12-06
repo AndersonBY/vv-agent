@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any
 
+from vv_agent.kernel._baseline_policy import DEFAULT_APPROVAL_TIMEOUT_SECONDS, requires_approval
 from vv_agent.kernel._boundary_hydration import hydrate_input, hydrate_record
 from vv_agent.kernel._budget import BudgetObservation, CoreBudgetEvaluator
 from vv_agent.kernel._budget_values import BudgetExhaustion, BudgetUsageSnapshot, RunBudgetLimits
@@ -109,6 +110,8 @@ def parked_steps(
 ) -> Generator[OutcomeRequest, Any, Record]:
     try:
         timeout = (yield OutcomeRead.APPROVAL_TIMEOUT) if handle["kind"] == "approval" else None
+        if handle["kind"] == "approval" and requires_approval(plan._payload.get("policy_decision")) and timeout is None:
+            timeout = DEFAULT_APPROVAL_TIMEOUT_SECONDS
         now = (yield OutcomeRead.POLL_LEASE).db_now_ms if handle["kind"] == "provider" or timeout is not None else 0
         poll_at_ms = None
         if handle["kind"] == "provider":
@@ -254,6 +257,7 @@ def completed_steps(
     outcome: Definitive,
     *,
     yielded_by: str | None = None,
+    policy_decision: dict[str, str] | None = None,
 ) -> Generator[OutcomeRequest, Any, list[Record]]:
     try:
         stored_plan = plan
@@ -279,9 +283,14 @@ def completed_steps(
             "request_digest": plan._payload["request_digest"],
             "provider_binding": plan._payload["provider_binding"],
         }
+        policy_decision = policy_decision or attempt.execution_plan._payload.get("policy_decision")
+        if policy_decision is not None:
+            payload["policy_decision"] = policy_decision
         if yielded_by is not None:
             payload["yielded_by"] = yielded_by
         result = self.record("op_completed", payload, plan)
+        if outcome.output_labels is not None:
+            object.__setattr__(result, "_w7_result_labels", outcome.output_labels)
         records = [result, *(yield from completion_effects_steps(self, plan, outcome, context))]
         rejection = outcome.result.get("rejection", {})
         order = plan._payload["request"].get("metadata", {}).get("vv_session", {}).get("endpoint_order", [])

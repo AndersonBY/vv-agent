@@ -1338,6 +1338,8 @@ def _definition_value(definition: DefinitionContent, *, detach: bool = True) -> 
     if detach:
         for field_name in ("memory_settings", "model_binding", "capabilities", "tools"):
             projected[field_name] = copy_json(projected[field_name])
+    if definition.policy_authority is not None:
+        projected["policy_authority"] = copy_json(definition.policy_authority) if detach else definition.policy_authority
     return projected
 
 

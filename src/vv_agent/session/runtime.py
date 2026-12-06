@@ -23,7 +23,7 @@ from vv_agent.budget import (
 from vv_agent.config import ResolvedModelConfig
 from vv_agent.guardrails import GuardrailResult, apply_input_guardrails
 from vv_agent.kernel._canonical_json import canonical_json_bytes, validate_sha256
-from vv_agent.kernel._content import Principal
+from vv_agent.kernel._content import Classification, ContentLabels, Principal, classification_rank
 from vv_agent.kernel._definition import DefinitionBindings, DefinitionCache
 from vv_agent.kernel._definition import model_identity as _model_identity
 from vv_agent.kernel._hydration import ContentReader
@@ -37,6 +37,7 @@ from vv_agent.kernel._retained_budget import retained_budget_inputs
 from vv_agent.kernel._tool_policy import _apply_tool_policy_metadata
 from vv_agent.kernel._usage import model_usage as model_usage
 from vv_agent.llm.base import LLMClient, LlmRequest
+from vv_agent.llm.errors import ModelEndpointDenied
 from vv_agent.memory import MemoryManager
 from vv_agent.model import ModelRef, resolve_run_model
 from vv_agent.model_settings import ModelSettings, RetrySettings
@@ -142,8 +143,11 @@ class _EndpointClient(Protocol):
     max_retries_per_endpoint: int
     randomize_endpoints: bool
     debug_dump_dir: str | None
+    settings: Any
+    _frozen_endpoint_authority: dict[str, str] | None
 
     def ordered_targets(self, preferred: str | None = None) -> list[Any]: ...
+    def endpoint_authority(self, target: Any, model: str) -> dict[str, str] | None: ...
 
 
 def _is_vv_endpoint_client(client: object) -> bool:
@@ -715,7 +719,13 @@ class Runtime:
     def resolve_model(self, request: dict[str, Any]) -> tuple[LLMClient, ResolvedModelConfig]:
         """Resolve only the retained request; this binding must not submit provider work."""
         if self.model_resolver is not None:
-            client, resolved = self.model_resolver(copy_json(request))
+            selection = request
+            if self.config.strict_policy:
+                binding = request.get("metadata", {}).get("vv_session", {}).get("model_binding")
+                selection = {"model": request["model"], "route": request.get("route", {})}
+                if binding is not None:
+                    selection["metadata"] = {"vv_session": {"model_binding": binding}}
+            client, resolved = self.model_resolver(copy_json(selection))
         elif request["model"] == self.resolved.model_id and not request.get("route", {}):
             client, resolved = self.llm, self.resolved
         else:
@@ -740,13 +750,57 @@ class Runtime:
             "max_output_tokens": resolved.max_output_tokens,
         }
 
-    def prepare_model(self, planned_request: dict[str, Any], purpose: str, attempt: int) -> LLMClient:
+    def model_policy_authority(self) -> dict[str, list[str] | None]:
+        allowed = self.config.model_allowed_regions
+        return {"allowed_regions": None if allowed is None else list(allowed)}
+
+    def eligible_model_endpoints(
+        self, client: LLMClient, model: str, preferred: str | None, labels: ContentLabels, regions: Sequence[str] | None
+    ) -> dict[str, dict[str, str]]:
+        if not _is_vv_endpoint_client(client) or not self.config.strict_policy:
+            return {}
+        endpoint_client = cast(_EndpointClient, client)
+        targets = endpoint_client.endpoint_targets
+        by_id = {target.endpoint_id: target for target in targets}
+        allowed = {}
+        for target in endpoint_client.ordered_targets(preferred if preferred in by_id else None):
+            endpoint_id = target.endpoint_id
+            if by_id.get(endpoint_id) is not target or sum(item.endpoint_id == endpoint_id for item in targets) != 1:
+                continue
+            fact = endpoint_client.endpoint_authority(target, model)
+            if fact is not None and self._model_endpoint_allows(fact, labels, regions):
+                allowed[endpoint_id] = fact
+        return allowed
+
+    def _model_endpoint_allows(self, fact: Mapping[str, str], labels: ContentLabels, regions: Sequence[str] | None) -> bool:
+        current = self.config.model_allowed_regions
+        return (
+            (regions is None or fact["region"] in regions)
+            and (current is None or fact["region"] in current)
+            and classification_rank(labels.classification) <= classification_rank(Classification(fact["max_classification"]))
+        )
+
+    def prepare_model(
+        self,
+        planned_request: dict[str, Any],
+        purpose: str,
+        attempt: int,
+        *,
+        labels: ContentLabels | None = None,
+        regions: Sequence[str] | None = None,
+    ) -> LLMClient:
         """Bind one current endpoint before admitting a dispatch."""
 
+        if self.config.strict_policy and labels is None:
+            raise ModelEndpointDenied("The model request is missing its retained policy labels")
+        if labels is not None and (purpose == "output_repair" or not self.config.strict_policy):
+            raise ModelEndpointDenied("The model request does not have a governed endpoint")
         client, resolved = self.resolve_model(planned_request) if purpose == "primary" else self.model_route(purpose)
         retained = planned_request.get("metadata", {}).get("vv_session", {}).get("model_binding")
         if retained is not None and _model_identity(self.model_binding(client, resolved)) != _model_identity(retained):
             raise ValueError("Resolved model binding differs from the retained plan")
+        if labels is not None and not _is_vv_endpoint_client(client):
+            raise ModelEndpointDenied("The model client does not expose a governed endpoint")
         if _is_vv_endpoint_client(client):
             # One endpoint per logged attempt; never stack client fallback and kernel retries.
             endpoint_client = cast(_EndpointClient, copy(client))
@@ -757,7 +811,22 @@ class Runtime:
                 None,
             )
             if target is None:
+                if labels is not None:
+                    raise ModelEndpointDenied("The authorized model endpoint is unavailable")
                 raise EndpointUnavailable("The planned endpoint is no longer available")
+            if labels is not None:
+                frozen = planned_request["metadata"]["vv_session"].get("endpoint_authority", {}).get(endpoint_id)
+                actual = endpoint_client.endpoint_authority(target, planned_request["model"])
+                if (
+                    actual is None
+                    or actual != frozen
+                    or sum(item.endpoint_id == endpoint_id for item in endpoint_client.endpoint_targets) != 1
+                    or not self._model_endpoint_allows(actual, labels, regions)
+                ):
+                    raise ModelEndpointDenied("The authorized model endpoint does not permit this context")
+                endpoint_client._frozen_endpoint_authority = actual
+                endpoint_client.settings = deepcopy(endpoint_client.settings)
+                target = copy(target)
             endpoint_client.endpoint_targets = [target]
             endpoint_client.max_retries_per_endpoint = 1
             endpoint_client.randomize_endpoints = False
@@ -893,6 +962,12 @@ class Runtime:
             memory_settings=memory_settings,
             child_tools=list(self.children),
             model_binding=model_binding,
+            policy_authority={
+                "allow_tools": list(self.config.strict_policy_allowed_tools),
+                "model_endpoints": self.model_policy_authority(),
+            }
+            if self.config.strict_policy
+            else None,
         )
 
     def definition(self, task: AgentTask) -> dict[str, Any]:

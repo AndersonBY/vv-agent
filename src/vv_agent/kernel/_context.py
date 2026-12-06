@@ -10,6 +10,7 @@ from difflib import SequenceMatcher
 from heapq import heapify, heappop, heappush
 from typing import TYPE_CHECKING
 
+from vv_agent.kernel._content_trust import SYSTEM_LABELS, UNKNOWN_LABELS, applied_labels, retained_labels
 from vv_agent.kernel._context_messages import atomic_start, filter_empty_assistant_messages, retained_start
 from vv_agent.kernel._execution_values import AgentTask
 from vv_agent.kernel._message_values import Message
@@ -57,6 +58,25 @@ def project_context(
     def decode(value):
         return _message_cache.parse(value) if _message_cache is not None else Message.from_dict(copy_json(value))
 
+    def mark(message, labels):
+        if state.strict_policy:
+            message = deepcopy(message)
+            message._content_labels = labels
+        return message
+
+    def source(record):
+        return json.loads(record.encode())["payload"]
+
+    def produced(message, record, slot):
+        return mark(message, retained_labels(source(record)[slot])) if state.strict_policy else message
+
+    def replacements(values, refs):
+        return filter_empty_assistant_messages(
+            [mark(decode(value), retained_labels(ref)) for value, ref in zip(values, refs, strict=True)]
+            if state.strict_policy
+            else [decode(value) for value in values]
+        )
+
     start = 0
     task = _task
     if compacted and _initial is None:
@@ -73,7 +93,7 @@ def project_context(
         else {}
     )
     messages: list[Message] = (
-        filter_empty_assistant_messages([Message.from_dict(copy_json(m)) for m in seed["messages"]])
+        filter_empty_assistant_messages([mark(Message.from_dict(copy_json(m)), UNKNOWN_LABELS) for m in seed["messages"]])
         if seed.get("messages")
         else []
     )
@@ -87,35 +107,48 @@ def project_context(
         p = _business_payload(r)
         if r.kind == "boundary_recorded":
             if p["stage"] == "before_memory" and compacted:
-                messages = filter_empty_assistant_messages([decode(m) for m in p["data"]["messages"]])
+                refs = source(r)["data"]["messages"] if state.strict_policy else ()
+                messages = replacements(p["data"]["messages"], refs)
             elif p["stage"] == "after_cycle" and not p["data"]["error"]:
-                messages.extend(Message("user", text) for text in p["data"]["steering_messages"])
+                for position, text in enumerate(p["data"]["steering_messages"]):
+                    labels = retained_labels(source(r)["data"]["steering_messages"][position]) if state.strict_policy else None
+                    messages.append(mark(Message("user", text), labels))
         elif r.kind == "context_compacted" and compacted:
-            messages = filter_empty_assistant_messages([decode(m) for m in p["replacement"]])
+            refs = source(r)["replacement"] if state.strict_policy else ()
+            messages = replacements(p["replacement"], refs)
         elif r.kind == "turn_started":
             task = _record_task(r)
             if task.metadata.get("_vv_agent_app_server_compaction_only") and seen_turn:
                 continue
             seen_turn = True
-            history = filter_empty_assistant_messages(deepcopy(task.initial_messages)) if task.initial_messages else messages
+            history = (
+                filter_empty_assistant_messages([mark(deepcopy(m), UNKNOWN_LABELS) for m in task.initial_messages])
+                if task.initial_messages
+                else messages
+            )
             messages = [
-                Message("system", task.prompt_bundle.flatten(), metadata=copy_json(task.metadata)),
+                mark(Message("system", task.prompt_bundle.flatten(), metadata=copy_json(task.metadata)), SYSTEM_LABELS),
                 *[m for m in history if m.role != "system"],
             ]
             initial_input = task.metadata.get("vv_session", {}).get("input_messages")
+            labels = UNKNOWN_LABELS
+            if state.strict_policy and p["input_ids"]:
+                applied = state.applied_inputs[p["input_ids"][0]]
+                labels = applied_labels(source(applied)) or UNKNOWN_LABELS
             messages.extend(
                 []
                 if task.metadata.get("_vv_agent_app_server_compaction_only")
-                else filter_empty_assistant_messages([Message.from_dict(m) for m in initial_input])
+                else filter_empty_assistant_messages([mark(Message.from_dict(m), labels) for m in initial_input])
                 if initial_input
-                else [Message("user", task.user_prompt)]
+                else [mark(Message("user", task.user_prompt), labels)]
             )
         elif r.kind == "input_applied" and p["disposition"] == "applied" and p["input"]["kind"] == "steer":
             content = p["input"]["payload"]["content"]
+            labels = applied_labels(source(r)) if state.strict_policy else None
             messages.extend(
-                filter_empty_assistant_messages([Message.from_dict(m) for m in content["messages"]])
+                filter_empty_assistant_messages([mark(Message.from_dict(m), labels) for m in content["messages"]])
                 if isinstance(content, dict) and "messages" in content
-                else [Message("user", str(content))]
+                else [mark(Message("user", str(content)), labels)]
             )
         elif (
             r.kind == "input_applied"
@@ -123,7 +156,10 @@ def project_context(
             and p["input"]["kind"] == "child_result"
             and p["reason"] == "background child notification"
         ):
-            messages.append(Message("user", f"Child completed: {json.dumps(p['input']['payload'], ensure_ascii=False)}"))
+            labels = applied_labels(source(r)) if state.strict_policy else None
+            messages.append(
+                mark(Message("user", f"Child completed: {json.dumps(p['input']['payload'], ensure_ascii=False)}"), labels)
+            )
         elif (
             r.kind == "input_applied"
             and p["disposition"] == "applied"
@@ -131,13 +167,16 @@ def project_context(
             and p["target_wait_id"]
             and p["target_operation_id"] is None
         ):
-            messages.append(Message("user", str(p["input"]["payload"]["content"]["text"])))
+            labels = applied_labels(source(r)) if state.strict_policy else None
+            messages.append(mark(Message("user", str(p["input"]["payload"]["content"]["text"])), labels))
         elif r.kind == "op_completed" and r.operation_id:
             assert task is not None
             assert r.attempt is not None and r.turn_id is not None
             op = state.operations[r.operation_id]
             if op.kind != "model" and p["context"] == "correction":
-                messages.append(Message("user", f"Correction for {r.operation_id}: {p['result']['content']}"))
+                messages.append(
+                    produced(Message("user", f"Correction for {r.operation_id}: {p['result']['content']}"), r, "result")
+                )
             if (
                 op.kind != "model"
                 or p["context"] != "normal"
@@ -166,6 +205,7 @@ def project_context(
                 ]
                 or None,
             )
+            assistant = produced(assistant, r, "result")
             if isinstance(assistant.content, str) and assistant.content.strip():
                 messages.append(assistant)
             else:
@@ -178,11 +218,11 @@ def project_context(
                 a = tool.attempts[tool.selected_attempt or max(tool.attempts)]
                 if a.result and a.context == "normal":
                     result = ToolExecutionResult.from_dict(copy_json(a.result._payload["result"]))
-                    message = result.to_tool_message()
+                    message = produced(result.to_tool_message(), a.result, "result")
                     messages.append(message)
                     image = build_image_notification(result=result, include_image=task.native_multimodal)
                     if image is not None:
-                        images.append(image)
+                        images.append(produced(image, a.result, "result"))
                 elif a.wait and "interaction_result" in a.wait:
                     messages.append(ToolExecutionResult.from_dict(copy_json(a.wait["interaction_result"])).to_tool_message())
                 else:
@@ -197,7 +237,7 @@ def project_context(
                     or boundary._payload["data"]["action"] != "steer"
                 )
             ):
-                messages.append(Message("user", "Continue working on the task."))
+                messages.append(mark(Message("user", "Continue working on the task."), SYSTEM_LABELS))
     return messages
 
 

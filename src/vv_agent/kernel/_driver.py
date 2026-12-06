@@ -593,6 +593,13 @@ class CoreDriver:
                 if has_record_content(prepared_records):
                     with phase("publish"):
                         content_writer = require_record_link_writer(self.content_writer(tx))
+                        from ._content_trust import record_content_labels
+
+                        labels = None
+                        if new_records and self.state.strict_policy:
+                            labels = {}
+                            for index, record in enumerate(prepared_records):
+                                labels[record.record_id] = record_content_labels(self, record, prepared_records[:index], labels)
                         publication = publish_record_content(
                             content_writer,
                             (
@@ -607,6 +614,7 @@ class CoreDriver:
                                 )
                                 for record in prepared_records
                             ),
+                            labels=labels,
                         )
                         commit_records = list(publication.records)
                         declarations = publication.links

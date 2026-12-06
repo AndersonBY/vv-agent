@@ -5,10 +5,13 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ._canonical_json import MAX_WIRE_INTEGER, canonical_json_bytes, validate_sha256
 from ._message_values import Message, ToolArtifactRef, ToolResultCursor
+
+if TYPE_CHECKING:
+    from ._content import ContentLabels
 
 
 class ToolDirective(StrEnum):
@@ -73,6 +76,7 @@ class ToolExecutionResult:
     visible_bytes: int | None = None
     artifact: ToolArtifactRef | None = None
     cursor: ToolResultCursor | None = None
+    output_labels: ContentLabels | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         if not isinstance(self.status_code, ToolResultStatus):
@@ -82,6 +86,11 @@ class ToolExecutionResult:
         self._validate()
 
     def _validate(self) -> None:
+        if self.output_labels is not None:
+            from ._content import ContentLabels
+
+            if not isinstance(self.output_labels, ContentLabels):
+                raise TypeError("output_labels must be host ContentLabels")
         if not isinstance(self.tool_call_id, str) or not isinstance(self.content, str):
             raise ValueError("tool_result_invalid: tool_call_id and content must be strings")
         for value, name in (

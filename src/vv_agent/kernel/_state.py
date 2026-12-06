@@ -46,6 +46,8 @@ class Attempt:
             **{key: p[key] for key in ("request", "request_digest", "tool", "op_kind", "provider_binding", "idempotency_key")},
             "budget_admission": {"hook_result": p["hook_result"], "shared_state": p["shared_state"]},
         }
+        if p.get("policy_decision") is not None:
+            payload["policy_decision"] = p["policy_decision"]
         if "command_digest" in p:
             payload["command_digest"] = p["command_digest"]
         return replace(
@@ -88,6 +90,7 @@ class ExecutionState:
     _protection: InputProtection | None = field(default=None, init=False, repr=False, compare=False)
 
     session_id: str | None = None
+    strict_policy: bool = False
     operations: dict[str, Operation] = field(default_factory=dict)
     turns: dict[str, Turn] = field(default_factory=dict)
     active_turn_id: str | None = None
