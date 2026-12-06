@@ -18,6 +18,7 @@ from hashlib import sha256
 from typing import Any, Protocol, cast, runtime_checkable
 
 from ._canonical_json import _SHA256_RE, canonical_json_bytes
+from ._label_values import Classification, SourceKind
 from ._record_codec import RecordError, validate
 from ._record_schema import CONTENT_LABELS, CONTENT_REF, PRINCIPAL
 from ._records import InboxItem, Record, SessionSpec
@@ -174,21 +175,8 @@ def _validate_shared(value: dict[str, Any], schema: dict[str, Any], error: type[
         raise error(f"{label} does not match the contract schema") from exc
 
 
-class SourceKind(StrEnum):
-    SYSTEM = "system"
-    USER = "user"
-    INTERNAL = "internal"
-    UNTRUSTED = "untrusted"
-
-
-class Classification(StrEnum):
-    PUBLIC = "public"
-    INTERNAL = "internal"
-    CONFIDENTIAL = "confidential"
-    RESTRICTED = "restricted"
-
-
 _SOURCE_ORDER = {kind: index for index, kind in enumerate(SourceKind)}
+_CLASSIFICATION_ORDER = {level: index for index, level in enumerate(Classification)}
 
 
 @dataclass(frozen=True, slots=True)
@@ -217,6 +205,22 @@ class ContentLabels:
         payload = _closed_mapping(value, {"source", "classification"}, InvalidContentRef, "ContentLabels")
         _validate_shared(payload, CONTENT_LABELS, InvalidContentRef, "ContentLabels")
         return cls(tuple(SourceKind(item) for item in payload["source"]), Classification(payload["classification"]))
+
+
+def classification_rank(classification: Classification) -> int:
+    return _CLASSIFICATION_ORDER[classification]
+
+
+def join_content_labels(*labels: ContentLabels) -> ContentLabels:
+    """Join provenance sets and keep the highest classification."""
+    sources = {source for label in labels for source in label.source}
+    classification = max((label.classification for label in labels), key=classification_rank, default=Classification.PUBLIC)
+    return ContentLabels(tuple(kind for kind in SourceKind if kind in sources), classification)
+
+
+def effective_content_labels(labels: ContentLabels) -> ContentLabels:
+    """Treat a verified legacy reference with no provenance as untrusted."""
+    return labels if labels.source else replace(labels, source=(SourceKind.UNTRUSTED,))
 
 
 @dataclass(frozen=True, slots=True)

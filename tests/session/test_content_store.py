@@ -75,6 +75,34 @@ def test_labels_participate_in_identity_and_each_object_gets_fresh_randomness() 
     assert internal_stored.ciphertext != user_stored.ciphertext
 
 
+def test_join_content_labels_preserves_sources_and_highest_classification() -> None:
+    public = content.ContentLabels(classification=content.Classification.PUBLIC)
+    external = content.ContentLabels((content.SourceKind.UNTRUSTED,), content.Classification.PUBLIC)
+    system = content.ContentLabels((content.SourceKind.SYSTEM,), content.Classification.INTERNAL)
+    confidential = content.ContentLabels(
+        (content.SourceKind.USER, content.SourceKind.INTERNAL), content.Classification.CONFIDENTIAL
+    )
+    assert content.join_content_labels() == public
+    assert content.join_content_labels(external, system, confidential, external) == content.ContentLabels(
+        tuple(content.SourceKind), content.Classification.CONFIDENTIAL
+    )
+    assert [content.classification_rank(level) for level in content.Classification] == [0, 1, 2, 3]
+
+
+@pytest.mark.parametrize("classification", list(content.Classification))
+def test_effective_content_labels_keep_legacy_reference_unchanged(classification: content.Classification) -> None:
+    _provider, store = _store()
+    legacy = content.ContentLabels(classification=classification)
+    ref = store.put(TENANT, SESSION, b"legacy content", legacy)
+    original = ref.to_dict()
+    effective = content.effective_content_labels(ref.labels)
+
+    assert effective == content.ContentLabels((content.SourceKind.UNTRUSTED,), classification)
+    assert content.effective_content_labels(effective) is effective
+    assert ref.to_dict() == original
+    assert store.get(TENANT, SESSION, ref) == b"legacy content"
+
+
 @pytest.mark.parametrize("field", ["ciphertext", "nonce", "content_id", "size", "mac", "labels"])
 def test_tampered_backend_or_reference_is_rejected(field: str) -> None:
     _provider, store = _store()
