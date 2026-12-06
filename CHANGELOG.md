@@ -1,9 +1,16 @@
 # Changelog
 
-## 0.41.0 — Unreleased
+## 0.42.0 — Unreleased
 
-The W4 candidate uses a shared session driver for local and distributed execution
-on S1 storage. See the [candidate release notes](docs/releases/0.41.0.md).
+The W3 candidate adds opt-in execution on a host-authorized environment, with
+signed recovery of the original execution on S1 storage. See the
+[candidate release notes](docs/releases/0.42.0.md) and
+[upgrade instructions](docs/upgrading.md#0420--unreleased).
+
+## 0.41.0
+
+W4 uses a shared session driver for local and distributed execution on S1
+storage. See the [release notes](docs/releases/0.41.0.md).
 
 ## 0.40.0
 

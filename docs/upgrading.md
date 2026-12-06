@@ -308,6 +308,37 @@ old-version session.
 
 ## Version notes
 
+### 0.42.0 — Unreleased
+
+The W3 candidate uses the existing S1 SQL layout. Pre-S1 deployments still
+follow the [0.40.0 cutover](#0400).
+
+1. Upgrade the S1 workers and readers that need to handle W3 sessions. Keep
+   the previous write ceiling during the upgrade. Configure independent
+   inspection readers with `store.configure_reader(level=3)`.
+2. Configure the trusted host runtime factory and its per-claim store, signing
+   and content-key authorities. Declare the W3 worker with
+   `SessionDriver(..., worker_level=3, handler_versions=..., capabilities=...)`.
+   Bind its environment provider and command transport to the same authorized
+   environment and generation. Keep level-4 counting on its own workers.
+3. On the installed root `SQLiteStore` or the schema owner's root
+   `PostgresStore`, call `store.enable_w3_writes()` to raise the ceiling to
+   at least 3.
+4. Create new W3 sessions with the trusted level-3 `w3_bootstrap` requirements.
+   Route W3 work and retained level-3 records to compatible workers and
+   readers through recovery and rollback. Existing sessions keep their
+   stored records and bindings.
+
+See the [host integration guide](host-integration.md#runtime-factory) and
+[candidate scope](releases/0.42.0.md).
+
+### 0.41.0
+
+W4 uses the existing S1 layout and pins Contract 43.0.0. Hosts switching to
+the shared worker rebuild callbacks against the claimed drive store and
+declare their trusted worker support. W3 records remain readable by an
+explicit level-3 reader. See the [0.41.0 release notes](releases/0.41.0.md).
+
 ### 0.40.0
 
 **Store boundary**: P2 S1 changes the logical record and inbox envelopes from
