@@ -486,12 +486,39 @@ def test_public_worker_rejects_untrusted_live_command_environment(database: Data
         result = driver.start(SESSION_ID, agent, config, "run", input_id="initial").result(timeout=30)
         records = logical_records(driver.store)
 
-    assert len(environment.scopes) == (0 if scenario == "missing" else 1)
+    assert len(environment.scopes) == 1
     assert not provider.submissions and not provider.lookups
     assert result.raw_result.cycles[0].tool_results[0].error_code == "invalid_trusted_environment_binding"
     (prepared,) = [record for record in records if record.kind == "op_prepared"]
     (rejected,) = [record for record in records if record.operation_id == prepared.operation_id and record.kind == "op_completed"]
     assert rejected.payload["evidence"] == ["host:environment-attachment-rejected"]
+
+
+@pytest.mark.persistent_store
+def test_public_attach_readiness_defers_original_command_before_dispatch(database: Database, tmp_path: Path) -> None:
+    install_w3_store(database)
+    provider = CommandProvider()
+    key_state = tmp_path / "keys.sqlite"
+
+    class DelayedEnvironment(_CommandEnvironment):
+        def attach(self, descriptor: dict, *, principal: Principal, session_id: str) -> _Attachment:
+            attachment = super().attach(descriptor, principal=principal, session_id=session_id)
+            assert not provider.submissions and not provider.lookups
+            with open_w3_reader(database, key_state) as store:
+                records = logical_records(store)
+            (plan,) = [record for record in records if record.kind == "op_planned" and record.payload["op_kind"] == "tool"]
+            assert not any(record.kind == "op_started" and record.operation_id == plan.operation_id for record in records)
+            if len(self.scopes) == 1:
+                raise RuntimeNotReady(50)
+            return attachment
+
+    environment = DelayedEnvironment(_binding(), LocalWorkspaceBackend(tmp_path / "attached"))
+    with open_w3_driver(database, key_state, provider, environment=environment) as (driver, agent, config):
+        result = driver.start(SESSION_ID, agent, config, "run", input_id="initial").result(timeout=30)
+    assert result.raw_result.cycles[0].tool_results[0].content == "provider-ok"
+    assert len(environment.scopes) == 2 and not provider.lookups
+    (submitted,) = provider.submissions
+    assert submitted.attempt == 1
 
 
 @pytest.mark.persistent_store

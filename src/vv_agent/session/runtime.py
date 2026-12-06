@@ -564,13 +564,12 @@ class Runtime:
     def _attach_turn_environment_with_readiness(
         self, frozen: TrustedEnvironmentBinding, *, principal: Principal | None, session_id: str
     ) -> AttachedEnvironment | RuntimeNotReady:
-        # The Sandbox Host command adapter classifies the attachment GET, before any effect.
         attach = getattr(self.environment_provider, "_attach_w3_command", None)
-        if not callable(attach):
-            return self.attach_turn_environment(frozen, principal=principal, session_id=session_id)
-        if principal is None:
-            raise InvalidTrustedEnvironmentBinding("The turn has no authorized environment attachment.")
         try:
+            if not callable(attach):
+                return self.attach_turn_environment(frozen, principal=principal, session_id=session_id)
+            if principal is None:
+                raise InvalidTrustedEnvironmentBinding("The turn has no authorized environment attachment.")
             return _attach_and_match_environment(
                 lambda descriptor: attach(descriptor, principal=principal, session_id=session_id), frozen, principal
             )

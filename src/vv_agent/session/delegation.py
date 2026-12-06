@@ -384,8 +384,10 @@ class _ChildWorkspaceProvider:
 
 def authorize_child_environment(store: SessionStore, stored_child: StoredRecord, runtime: Runtime, scope: _Scope) -> None:
     """Authorize the child identity against its retained parent environment before driving."""
+    from vv_agent.kernel._drive import _ReleaseDrive
+
     from ._driver_scope import _invoke
-    from .runtime import InvalidTrustedEnvironmentBinding, TrustedEnvironmentBinding
+    from .runtime import InvalidTrustedEnvironmentBinding, RuntimeNotReady, TrustedEnvironmentBinding
 
     child = stored_child.record
     sid = child.session_id
@@ -426,17 +428,26 @@ def authorize_child_environment(store: SessionStore, stored_child: StoredRecord,
         and not (isinstance(provider, _ChildWorkspaceProvider) and provider.excluded == excluded)
     ):
         runtime.environment_provider = _ChildWorkspaceProvider(provider, excluded)
-    attachments: list[AttachedEnvironment] = []
+
+    attachments: list[AttachedEnvironment | RuntimeNotReady] = []
 
     def attach() -> Outcome:
-        attachments.append(runtime.attach_turn_environment(frozen, principal=principal, session_id=sid))
+        try:
+            attachments.append(runtime.attach_turn_environment(frozen, principal=principal, session_id=sid))
+        except RuntimeNotReady as exc:
+            attachments.append(exc)
         return Definitive({})
 
     outcome = _invoke(scope, attach, runtime.tool_timeout)
     if not isinstance(outcome, Definitive) or not attachments or scope.token.cancelled or scope.lost:
         raise InvalidTrustedEnvironmentBinding("The host did not authorize the child's execution environment.")
+    attached = attachments[0]
+    if isinstance(attached, RuntimeNotReady):
+        with scope.committing() as lease:
+            store.defer_drive(lease, retry_after_ms=attached.retry_after_ms)
+        raise _ReleaseDrive
     runtime.trusted_environment_binding = frozen
-    runtime.config = replace(runtime.config, workspace_backend=attachments[0].files, session_memory_enabled=False)
+    runtime.config = replace(runtime.config, workspace_backend=attached.files, session_memory_enabled=False)
     runtime.__dict__.pop("workspace_backend", None)
 
 

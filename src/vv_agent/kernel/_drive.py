@@ -264,9 +264,12 @@ def drive_core(
             if typed_failure is not None:
                 raise typed_failure
             raise LeaseLost("runtime heartbeat lost ownership") from scope.heartbeat_error
-        driver = binding.make_driver(store, session_id, runtime, scope)
+        try:
+            driver = binding.make_driver(store, session_id, runtime, scope)
+        except _ReleaseDrive:
+            driver = None
         draft_handoff = getattr(driver, "_draft_handoff_after_turn", None)
-        while not scope.lost:
+        while driver is not None and not scope.lost:
             _set_key_unavailable(runtime, False)
             try:
                 progressed = driver.step()

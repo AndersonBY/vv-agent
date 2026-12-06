@@ -393,6 +393,12 @@ the lease. It consumes no input, admits no turn and writes no failure. A turn
 that was already admitted keeps its frozen definition. Readiness is separate
 from input guardrails: a guardrail denial still fails the turn.
 
+A W3 `EnvironmentProvider.attach` can raise the same exception when its
+read-only attachment is temporarily unavailable. The worker releases the
+lease and tries the same operation or child again against its frozen binding.
+For an operation, this gate runs before recording dispatch. An authorization
+denial or a different live binding still rejects the attachment.
+
 If the factory or the driver raises any other exception, `drive` sets the same
 gate for `failure_backoff_ms` (default 1000) and re-raises to the worker. This
 only happens with the factory form; a drive given a `Runtime` instance raises

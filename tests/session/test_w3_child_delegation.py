@@ -16,14 +16,22 @@ from vv_agent.session.content_runtime import SessionContentWriter
 from vv_agent.session.content_store import LocalKeyProvider
 from vv_agent.session.kernel import drive
 from vv_agent.session.records import InboxItem, SessionSpec
-from vv_agent.session.runtime import InvalidTrustedEnvironmentBinding, static_session_requirements
+from vv_agent.session.runtime import InvalidTrustedEnvironmentBinding, RuntimeNotReady, static_session_requirements
 from vv_agent.session.surfaces import SessionDriver
 from vv_agent.tools import ToolRegistry, build_default_registry
 from vv_agent.types import LLMResponse, ToolCall
 from vv_agent.workspace import LocalWorkspaceBackend
 
 from .conftest import Database, open_store
-from .test_w3_command_producer import HOST_CAPABILITIES, MASTER_KEY, SESSION_ID, TENANT_ID, _binding, install_w3_store
+from .test_w3_command_producer import (
+    HOST_CAPABILITIES,
+    MASTER_KEY,
+    SESSION_ID,
+    TENANT_ID,
+    _binding,
+    install_w3_store,
+    open_w3_reader,
+)
 
 
 def _create_parent(driver: SessionDriver, workspace: Path, requirements: SessionRequirements) -> None:
@@ -43,8 +51,9 @@ def _create_parent(driver: SessionDriver, workspace: Path, requirements: Session
 
 
 @pytest.mark.persistent_store
-@pytest.mark.parametrize("authorized", [False, True], ids=["without-authority", "child-authorized"])
-def test_w3_child_does_not_inherit_the_parents_workspace(database: Database, tmp_path: Path, authorized: bool) -> None:
+@pytest.mark.parametrize("scenario", ["without-authority", "child-authorized", "not-ready"])
+def test_w3_child_does_not_inherit_the_parents_workspace(database: Database, tmp_path: Path, scenario: str) -> None:
+    authorized = scenario != "without-authority"
     child_files = LocalWorkspaceBackend(tmp_path / "authorized")
     child_files.write_text("child-only.txt", "child content")
     host_files = LocalWorkspaceBackend(tmp_path / "host")
@@ -66,12 +75,18 @@ def test_w3_child_does_not_inherit_the_parents_workspace(database: Database, tmp
     requirements = static_session_requirements(parent, config, level=3, handler_version="1", extra_capabilities=HOST_CAPABILITIES)
     frozen = _binding()
     attachments: list[tuple[Principal, str]] = []
+    key_state = tmp_path / "keys.sqlite"
 
     class Provider:
         def attach(self, descriptor, *, principal, session_id):
             assert descriptor == frozen.descriptor
             assert session_id.startswith(f"{SESSION_ID}/child/")
             attachments.append((principal, session_id))
+            if scenario == "not-ready" and len(attachments) <= 2:
+                with open_w3_reader(database, key_state) as store:
+                    assert [row.record.kind for row in store.read(session_id).records] == ["session_created"]
+                if len(attachments) == 1:
+                    raise RuntimeNotReady(50)
             return SimpleNamespace(
                 capabilities=frozen.capabilities,
                 descriptor=descriptor,
@@ -88,7 +103,7 @@ def test_w3_child_does_not_inherit_the_parents_workspace(database: Database, tmp
         return runtime
 
     install_w3_store(database)
-    with open_store(database) as store, closing(LocalKeyProvider(MASTER_KEY, state_path=tmp_path / "keys.sqlite")) as keys:
+    with open_store(database) as store, closing(LocalKeyProvider(MASTER_KEY, state_path=key_state)) as keys:
         driver = SessionDriver(
             store=store,
             content_key_provider=keys,

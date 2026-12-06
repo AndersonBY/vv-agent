@@ -15,18 +15,29 @@ from vv_agent.runtime import local_environment
 from vv_agent.session.content_runtime import SessionContentWriter
 from vv_agent.session.content_store import LocalKeyProvider
 from vv_agent.session.records import SessionSpec
-from vv_agent.session.runtime import static_session_requirements
+from vv_agent.session.runtime import RuntimeNotReady, static_session_requirements
 from vv_agent.session.surfaces import SessionDriver
 from vv_agent.tools import ToolRegistry, build_default_registry
 from vv_agent.types import LLMResponse, ToolCall, ToolResultStatus
 from vv_agent.workspace import LocalWorkspaceBackend
 
 from .conftest import Database, open_store
-from .test_w3_command_producer import HOST_CAPABILITIES, MASTER_KEY, SESSION_ID, TENANT_ID, _binding, install_w3_store
+from .test_w3_command_producer import (
+    HOST_CAPABILITIES,
+    MASTER_KEY,
+    SESSION_ID,
+    TENANT_ID,
+    _binding,
+    install_w3_store,
+    logical_records,
+    open_w3_reader,
+)
 
 
 @pytest.mark.persistent_store
-@pytest.mark.parametrize("scenario", ["attached", "missing", "denied", "generation", "descriptor", "policy", "principal"])
+@pytest.mark.parametrize(
+    "scenario", ["attached", "missing", "denied", "generation", "descriptor", "policy", "principal", "not-ready"]
+)
 def test_public_workspace_tools_use_only_the_frozen_attachment(
     database: Database, tmp_path: Path, scenario: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -43,6 +54,7 @@ def test_public_workspace_tools_use_only_the_frozen_attachment(
     authorized.write_text_exclusive(other_task_artifact, "private artifact")
     frozen = _binding()
     observed: list[str] = []
+    key_state = tmp_path / "keys.sqlite"
 
     class Provider:
         def attach(self, descriptor, *, principal, session_id):
@@ -51,6 +63,14 @@ def test_public_workspace_tools_use_only_the_frozen_attachment(
             observed.append(session_id)
             if scenario == "denied":
                 raise PermissionError("resource ACL rejected")
+            if scenario == "not-ready" and len(observed) <= 2:
+                with open_w3_reader(database, key_state) as store:
+                    records = logical_records(store)
+                plan = next(record for record in records if record.kind == "op_planned" and record.payload["op_kind"] == "tool")
+                assert not any(row.kind == "op_started" and row.operation_id == plan.operation_id for row in records)
+                assert not (authorized.root / "retry-write.txt").exists()
+                if len(observed) == 1:
+                    raise RuntimeNotReady(50)
             return SimpleNamespace(
                 capabilities=_binding(generation=8).capabilities if scenario == "generation" else frozen.capabilities,
                 descriptor={"provider": "foreign"} if scenario == "descriptor" else descriptor,
@@ -67,6 +87,8 @@ def test_public_workspace_tools_use_only_the_frozen_attachment(
         ToolCall("image", "read_image", {"path": "worker-only.png"}),
         ToolCall("foreign", "read_file", {"path": other_task_artifact}),
     ]
+    if scenario == "not-ready":
+        calls = [ToolCall("write", "write_file", {"path": "retry-write.txt", "content": "written once"})]
     registry = build_default_registry()
     agent = Agent(
         "w3-files", "Use the authorized workspace.", model="scripted", tools=[registry.get_executor(c.name) for c in calls]
@@ -87,7 +109,7 @@ def test_public_workspace_tools_use_only_the_frozen_attachment(
         return runtime
 
     install_w3_store(database)
-    with open_store(database) as store, closing(LocalKeyProvider(MASTER_KEY, state_path=tmp_path / "keys.sqlite")) as keys:
+    with open_store(database) as store, closing(LocalKeyProvider(MASTER_KEY, state_path=key_state)) as keys:
         driver = SessionDriver(
             store=store,
             content_key_provider=keys,
@@ -113,9 +135,22 @@ def test_public_workspace_tools_use_only_the_frozen_attachment(
                     consumers=("events",),
                 )
             result = driver.start(SESSION_ID, agent, config, "look up needle", input_id="initial").result(timeout=30)
+            records = logical_records(driver.store) if scenario == "not-ready" else []
 
     tool_results = {item.tool_call_id: item for item in result.raw_result.cycles[0].tool_results}
-    assert observed == ([] if scenario == "missing" else [SESSION_ID] * len(calls))
+    expected_attachments = 0 if scenario == "missing" else len(calls) + (scenario == "not-ready")
+    assert observed == [SESSION_ID] * expected_attachments
+    if scenario == "not-ready":
+        assert tool_results["write"].status_code == ToolResultStatus.SUCCESS
+        assert (authorized.root / "retry-write.txt").read_text() == "written once"
+        assert not (fallback.root / "retry-write.txt").exists()
+        (plan,) = [record for record in records if record.kind == "op_planned" and record.payload["op_kind"] == "tool"]
+        assert [record.kind for record in records if record.operation_id == plan.operation_id] == [
+            "op_planned",
+            "op_started",
+            "op_completed",
+        ]
+        return
     if scenario == "attached":
         assert json.loads(tool_results["find"].content)["files"] == ["authorized.txt"]
         assert tool_results["search"].metadata["files"] == ["authorized.txt"]

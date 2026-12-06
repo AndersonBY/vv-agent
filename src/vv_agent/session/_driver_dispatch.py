@@ -6,7 +6,7 @@ import base64
 import math
 import posixpath
 from collections.abc import Callable, Generator
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -30,7 +30,12 @@ from vv_agent.workspace.artifacts import is_artifact_namespace_path
 from vv_agent.workspace.resources import ToolResultResourceRef
 
 from ._artifact_metadata import ArtifactMetadataProvider, invoke_artifact_metadata, prepare_artifact_metadata
-from ._dispatch_background import background_denied, manage_background_execution, original_background_command
+from ._dispatch_background import (
+    OriginalBackgroundCommand,
+    background_denied,
+    manage_background_execution,
+    original_background_command,
+)
 from ._dispatch_context import begin_context, finish_context, frozen_workspace_environment, requires_workspace_attachment
 from ._dispatch_delegation import ChildCompilationHost
 from ._dispatch_model import invoke_model
@@ -43,7 +48,14 @@ from .environments import CommandSpec, EnvironmentCapabilities, InvalidCommandSp
 from .providers import Definitive, FunctionProvider, Outcome, Provider, Unknown
 from .records import Record
 from .reducer import Attempt
-from .runtime import EndpointUnavailable, InvalidTrustedEnvironmentBinding, RuntimeNotReady, TrustedEnvironmentBinding
+from .runtime import (
+    AttachedEnvironment,
+    EndpointUnavailable,
+    EnvironmentProvider,
+    InvalidTrustedEnvironmentBinding,
+    RuntimeNotReady,
+    TrustedEnvironmentBinding,
+)
 from .tool_results import resource_entries, result_owner
 
 if TYPE_CHECKING:
@@ -162,12 +174,21 @@ def _normalize_w3_command_spec(driver: _Driver, request: dict[str, Any]) -> dict
     return spec.to_dict()
 
 
+@dataclass(frozen=True, slots=True)
+class _PreparedAttachment:
+    result: AttachedEnvironment | Definitive | Unknown
+    provider: EnvironmentProvider | None
+    deadline: float
+
+
 class _DispatchHost:
     def __init__(self, driver: _Driver, *, context=None, binding=None):
         self.driver = driver
         self.context = cast(ToolContext, context)
         self.binding = binding
         self.provider: Provider | None = None
+        self.prepared_attachment: _PreparedAttachment | None = None
+        self.background: OriginalBackgroundCommand | None = None
         self.prepared_client = None
         self.preflight = None
         self.manager: MemoryManager | None = None
@@ -179,6 +200,41 @@ class _DispatchHost:
         from ._recovery_phase import run
 
         return run(self.driver, steps, dispatch_host=self)
+
+    def _prepare_attachment(self, frozen: TrustedEnvironmentBinding, plan: Record) -> _PreparedAttachment:
+        driver = self.driver
+        runtime, principal, token = driver.runtime, self.context.principal, driver.scope.token
+        provider = runtime.environment_provider
+        deadline = runtime.clock.monotonic() + runtime.tool_timeout
+
+        def attach() -> AttachedEnvironment | Definitive | RuntimeNotReady | Unknown:
+            if token.cancelled or runtime.clock.monotonic() >= deadline:
+                return Unknown("environment authorization expired before dispatch")
+            try:
+                return runtime.attach_turn_environment(frozen, principal=principal, session_id=driver.sid)
+            except RuntimeNotReady as exc:
+                return exc
+            except InvalidTrustedEnvironmentBinding as exc:
+                return self._attachment_denied(plan, str(exc))
+
+        result = cast(
+            AttachedEnvironment | Definitive | Unknown | RuntimeNotReady,
+            _invoke(driver.scope, cast(Callable[[], Outcome], attach), runtime.tool_timeout),
+        )
+        if isinstance(result, RuntimeNotReady):
+            if token.cancelled or runtime.clock.monotonic() >= deadline:
+                result = Unknown("environment authorization expired before dispatch")
+            else:
+                with driver.scope.committing() as lease:
+                    driver.store.defer_drive(lease, retry_after_ms=result.retry_after_ms)
+                raise _ReleaseDrive
+        return _PreparedAttachment(result, provider, deadline)
+
+    @staticmethod
+    def _attachment_denied(plan: Record, message: str) -> Definitive:
+        denied = builtin_error(message, InvalidTrustedEnvironmentBinding.code)
+        denied.tool_call_id = plan._payload["request"]["id"]
+        return Definitive(denied.to_dict(), ("host:environment-attachment-rejected",))
 
     def _handle(self, request):
         driver = self.driver
@@ -266,6 +322,23 @@ class _DispatchHost:
                         driver.store.defer_drive(lease, retry_after_ms=prepared.retry_after_ms)
                     raise _ReleaseDrive
                 self.prepared_artifact_metadata = prepared
+            elif self.provider is not None:
+                runtime = driver.runtime
+                if planning.is_w3_command_plan(driver, request.plan) and not callable(
+                    getattr(runtime.environment_provider, "_attach_w3_command", None)
+                ):
+                    descriptor, capabilities, policy = planning._frozen_environment(driver, request.plan.turn_id)
+                    frozen = TrustedEnvironmentBinding(EnvironmentCapabilities.from_dict(capabilities), descriptor, policy)
+                    self.prepared_attachment = self._prepare_attachment(frozen, request.plan)
+                elif (workspace := frozen_workspace_environment(driver, request.plan)) is not None:
+                    if request.plan._payload["request"]["name"] in planning.W3_BACKGROUND_TOOLS:
+                        self.background = original_background_command(driver, request.plan, workspace)
+                        if self.background is None or isinstance(
+                            runtime.providers.get(planning.W3_COMMAND_TOOL), SandboxHostCommandProvider
+                        ):
+                            return True
+                        workspace = self.background.environment
+                    self.prepared_attachment = self._prepare_attachment(workspace, request.plan)
             return self.provider is not None
         elif isinstance(request, planning.ResolveW3Command):
             self.provider = _select_w3_command_provider(driver, planning.W3_COMMAND_TOOL, request.request)
@@ -343,21 +416,28 @@ class _DispatchHost:
                 submission_plan = replace(request.plan, payload=copy_json(request.plan._payload))
                 runtime, context, session_id = driver.runtime, self.context, driver.sid
                 token = driver.scope.token
-                deadline = runtime.clock.monotonic() + runtime.tool_timeout
+                prepared = self.prepared_attachment
+                deadline = prepared.deadline if prepared is not None else runtime.clock.monotonic() + runtime.tool_timeout
 
                 def submit_command() -> Outcome | RuntimeNotReady:
                     if token.cancelled or runtime.clock.monotonic() >= deadline:
                         return Unknown("command authorization expired before dispatch")
+                    if prepared is not None and prepared.provider is not runtime.environment_provider:
+                        return self._attachment_denied(committed, "The authorized environment changed before dispatch.")
                     try:
-                        attached = runtime._attach_turn_environment_with_readiness(
-                            frozen, principal=context.principal, session_id=session_id
+                        attached = (
+                            prepared.result
+                            if prepared is not None
+                            else runtime._attach_turn_environment_with_readiness(
+                                frozen, principal=context.principal, session_id=session_id
+                            )
                         )
                     except InvalidTrustedEnvironmentBinding as exc:
-                        denied = builtin_error(str(exc), exc.code)
-                        denied.tool_call_id = committed._payload["request"]["id"]
-                        return Definitive(denied.to_dict(), ("host:environment-attachment-rejected",))
+                        return self._attachment_denied(committed, str(exc))
                     if token.cancelled or runtime.clock.monotonic() >= deadline:
                         return Unknown("command authorization expired before dispatch")
+                    if isinstance(attached, (Definitive, Unknown)):
+                        return attached
                     if isinstance(attached, RuntimeNotReady):
                         return attached
                     context.workspace_backend = attached.files
@@ -373,18 +453,13 @@ class _DispatchHost:
                         driver.store.defer_drive(lease, retry_after_ms=outcome.retry_after_ms)
                     raise _ReleaseDrive
                 return outcome
-            workspace_environment = frozen_workspace_environment(driver, request.plan)
-            if request.has_provider and workspace_environment is not None:
-                runtime, context, session_id = driver.runtime, self.context, driver.sid
+            if request.has_provider and requires_workspace_attachment(driver, request.plan):
+                runtime, context = driver.runtime, self.context
                 token = driver.scope.token
-                deadline = runtime.clock.monotonic() + runtime.tool_timeout
-                background = None
-                if submission_plan._payload["request"]["name"] in planning.W3_BACKGROUND_TOOLS:
-                    background = original_background_command(driver, submission_plan, workspace_environment)
-                    if background is None:
-                        return background_denied(
-                            submission_plan, "No authorized original background execution matches this handle."
-                        )
+                prepared, background = self.prepared_attachment, self.background
+                deadline = prepared.deadline if prepared is not None else runtime.clock.monotonic() + runtime.tool_timeout
+                if background is None and submission_plan._payload["request"]["name"] in planning.W3_BACKGROUND_TOOLS:
+                    return background_denied(submission_plan, "No authorized original background execution matches this handle.")
                 artifact = (
                     _retained_artifact_for_call(driver, submission_plan) if isinstance(provider, FunctionProvider) else None
                 )
@@ -396,16 +471,11 @@ class _DispatchHost:
                     commands = runtime.providers.get(planning.W3_COMMAND_TOOL)
                     if background is not None and isinstance(commands, SandboxHostCommandProvider):
                         return manage_background_execution(commands, background, submission_plan, authorized=authorized)
-                    try:
-                        attached = runtime.attach_turn_environment(
-                            background.environment if background is not None else workspace_environment,
-                            principal=context.principal,
-                            session_id=session_id,
-                        )
-                    except InvalidTrustedEnvironmentBinding as exc:
-                        result = builtin_error(str(exc), exc.code)
-                        result.tool_call_id = submission_plan._payload["request"]["id"]
-                        return Definitive(result.to_dict(), ("host:environment-attachment-rejected",))
+                    if prepared is None or prepared.provider is not runtime.environment_provider:
+                        return self._attachment_denied(submission_plan, "The authorized environment changed before dispatch.")
+                    attached = prepared.result
+                    if isinstance(attached, (Definitive, Unknown)):
+                        return attached
                     if not authorized():
                         return Unknown("workspace authorization expired before dispatch")
                     context.workspace_backend = attached.files
