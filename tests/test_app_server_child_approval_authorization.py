@@ -28,7 +28,9 @@ def _status_state(thread_id, waits=(), operations=None):
     turn_id = f"{thread_id}-turn"
     return SimpleNamespace(
         active_turn_id=turn_id,
-        turns={turn_id: SimpleNamespace(wait=None, suspended=False, start=SimpleNamespace(_payload={"generation": 0}))},
+        turns={
+            turn_id: SimpleNamespace(ended=False, wait=None, suspended=False, start=SimpleNamespace(_payload={"generation": 0}))
+        },
         closed=False,
         archived=False,
         phase="parked",
@@ -61,7 +63,10 @@ def test_parent_status_denies_child_before_reading_and_when_sending(background, 
         waits=() if background else [("op", handle)],
         operations={
             "op": SimpleNamespace(
-                turn_id="parent-turn", state="completed", attempts={1: SimpleNamespace(child_handle=handle, state="completed")}
+                turn_id="parent-turn",
+                state="completed",
+                attempts={1: SimpleNamespace(child_handle=handle, state="completed")},
+                unconfirmed=False,
             )
         }
         if background
