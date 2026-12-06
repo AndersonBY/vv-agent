@@ -15,7 +15,10 @@ import pytest
 
 from vv_agent.kernel._boundary_hydration import SessionHydration, hydrate_and_fold_records
 from vv_agent.kernel._content import Principal
+from vv_agent.kernel._content_publication import declare_input_content, link_declared_input_content
 from vv_agent.kernel._context import TOOL_OUTCOME_UNKNOWN_CONTENT
+from vv_agent.kernel._driver_inputs import provider_recovery_lookup_input_id
+from vv_agent.kernel._hydration import MissingContentLink
 from vv_agent.session.app_server import thread_status
 from vv_agent.session.content_runtime import INPUT_ACTOR_ATTRIBUTES, INPUT_CONTENT, SessionContentWriter, read_input_json
 from vv_agent.session.environments import LookupBinding, LookupStatus, ProviderLookupResult
@@ -41,6 +44,7 @@ from .test_w3_command_producer import (
     open_w3_reader,
     signed_w3_store,
 )
+from .test_w3_prepared_command_authority import _CommandPatch
 
 
 def _read_registry(path: Path) -> list[dict[str, Any]]:
@@ -146,6 +150,7 @@ def _worker_at_receipt(
     resume: bool,
     signed: bool,
     prepublished: bool,
+    prepared_command: str | None,
     pipe: Connection,
 ) -> None:
     provider = _RegistryLookupProvider(registry, status, lose_receipt=True)
@@ -166,6 +171,8 @@ def _worker_at_receipt(
                 agent,
                 config,
             ):
+                if prepared_command is not None:
+                    agent.hooks.append(_CommandPatch(prepared_command))
                 if resume or prepublished:
                     driver.start(SESSION_ID, agent, config, None).result(timeout=75)
                 else:
@@ -184,11 +191,13 @@ def _kill_while_receipt_is_uncommitted(
     signed: bool,
     resume: bool = False,
     prepublished: bool = False,
+    prepared_command: str | None = None,
 ) -> tuple[str, int]:
     context = multiprocessing.get_context("spawn")
     read, write = context.Pipe(duplex=False)
     process = context.Process(
-        target=_worker_at_receipt, args=(database, key_state, registry, status, resume, signed, prepublished, write)
+        target=_worker_at_receipt,
+        args=(database, key_state, registry, status, resume, signed, prepublished, prepared_command, write),
     )
     with read, write:
         process.start()
@@ -210,6 +219,105 @@ def _kill_while_receipt_is_uncommitted(
         assert lease_owner is not None
         owner._rows("UPDATE sk_session SET lease_until_ms=0 WHERE lease_owner IS NOT NULL")
     return execution_id, lease_epoch
+
+
+@pytest.mark.persistent_store
+def test_w3_signed_lookup_cold_read_requires_original_owner_slot_and_prepared_binding(database: Database, tmp_path: Path) -> None:
+    install_w3_store(database, signed=True)
+    key_state, registry = tmp_path / "keys.sqlite", tmp_path / "registry"
+    execution_id, _ = _kill_while_receipt_is_uncommitted(
+        database, key_state, registry, LookupStatus.EXITED, signed=True, prepared_command="printf 'prepared'"
+    )
+    (original,) = _read_registry(registry)
+    binding = original["binding"]
+    operation_id = binding["operation_id"]
+    assert original["effect_started"] and binding["execution_id"] == execution_id
+
+    with open_w3_reader(database, key_state, signed=True) as publisher:
+        publisher.verify_ledger(SESSION_ID)
+        records = logical_records(publisher)
+        (turn,) = [record for record in records if record.kind == "turn_started"]
+        turn_id = turn.turn_id
+        assert turn_id is not None
+        proposal, prepared, started = [record for record in records if record.operation_id == operation_id]
+        assert (proposal.kind, prepared.kind, started.kind) == ("op_planned", "op_prepared", "op_started")
+        assert binding["request_digest"] == prepared.payload["request_digest"] != proposal.payload["request_digest"]
+        assert binding["command_digest"] == prepared.payload["command_digest"] != proposal.payload["command_digest"]
+
+        # Give the lookup a valid signed envelope with the prepared request identity, but the proposal's command digest.
+        lookup = {
+            "schema_version": "vv-agent.provider-lookup.v1",
+            "status": "not_started",
+            "binding": binding | {"command_digest": proposal.payload["command_digest"]},
+            "outcome": None,
+            "evidence": ["test-registry:proposal-only"],
+        }
+        evidence_id = provider_recovery_lookup_input_id(operation_id, 1, binding["request_digest"], lookup)
+        with publisher.atomic() as tx:
+            writer = SessionContentWriter.bind(tx, tenant_id=TENANT_ID, session_id=SESSION_ID)
+            actor, _ = writer.service_principal("provider-recovery")
+            evidence = InboxItem(
+                evidence_id,
+                "provider_evidence",
+                {
+                    "operation_id": operation_id,
+                    "attempt": 1,
+                    "request_digest": binding["request_digest"],
+                    "provider_lookup": lookup,
+                },
+                actor=actor,
+                target_turn_id=turn_id,
+                generation=turn.payload["generation"],
+                feature_level=3,
+            )
+            publication = declare_input_content(writer, evidence)
+            tx.push(SESSION_ID, publication.item)
+            link_declared_input_content(writer, publication.item)
+
+    provider = _RegistryLookupProvider(registry, LookupStatus.EXITED)
+    with open_w3_driver(database, key_state, provider, signed=True, resume=True) as (driver, agent, config):
+        assert driver.start(SESSION_ID, agent, config, None).result(timeout=30).final_output == "done"
+    assert provider.lookups == [(execution_id, LookupBinding.from_dict(binding))]
+    assert not provider.submissions and _read_registry(registry) == [original]
+
+    with open_w3_reader(database, key_state, signed=True) as reader:
+        head = reader.verify_ledger(SESSION_ID)
+        state, source, _ = reader.read_state(SESSION_ID)
+        records = logical_records(reader)
+        rejected, accepted = [
+            record
+            for record in records
+            if record.kind == "input_applied" and record.payload["input"]["kind"] == "provider_evidence"
+        ]
+        assert rejected.payload["input"]["input_id"] == evidence_id
+        assert rejected.payload["disposition"] == "rejected" and rejected.payload["reason"] == "provider_result_invalid"
+        assert rejected.payload["input"]["payload"]["provider_lookup"] == lookup
+        assert accepted.payload["disposition"] == "applied"
+        assert accepted.payload["input"]["payload"]["provider_lookup"]["binding"] == binding
+        for applied in (rejected, accepted):
+            retained = next(row.record for row in source if row.record.record_id == applied.record_id)
+            assert retained.payload["input_proof"]["signature"]
+        assert list(state.operations[operation_id].attempts) == [1]
+        assert project_result(reader, SESSION_ID, turn_id).final_output == "done"
+
+    input_id = accepted.payload["input"]["input_id"]
+    for linked_input, linked_slot in (("initial", "provider_lookup"), (input_id, "provider.result")):
+        with signed_w3_store(database, signed=True) as store, store.atomic():
+            store._rows(
+                "UPDATE sk_content_link SET input_id=%s,slot=%s WHERE tenant_id=%s AND session_id=%s AND input_id=%s AND slot=%s",
+                (linked_input, linked_slot, TENANT_ID, SESSION_ID, input_id, "provider_lookup"),
+            )
+        with open_w3_reader(database, key_state, signed=True) as reader:
+            assert reader.verify_ledger(SESSION_ID) == head
+            with pytest.raises(MissingContentLink):
+                project_result(reader, SESSION_ID, turn_id)
+        with signed_w3_store(database, signed=True) as store, store.atomic():
+            store._rows(
+                "UPDATE sk_content_link SET input_id=%s,slot=%s WHERE tenant_id=%s AND session_id=%s AND input_id=%s AND slot=%s",
+                (input_id, "provider_lookup", TENANT_ID, SESSION_ID, linked_input, linked_slot),
+            )
+    with open_w3_reader(database, key_state, signed=True) as reader:
+        assert project_result(reader, SESSION_ID, turn_id).final_output == "done"
 
 
 @pytest.mark.persistent_store
