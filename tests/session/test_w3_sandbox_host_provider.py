@@ -230,6 +230,7 @@ def test_sandbox_host_worker_recovers_accepted_execution(database: Database, tmp
         (unknown,) = [record for record in records if record.kind == "op_unknown"]
         assert unknown.payload["retry"] == "stop"
         assert unknown.payload["observation"]["lookup_status"] == "unknown"
+        assert unknown.payload["observation"]["active_interval_missing"] is True
         assert not receipt.with_suffix(".retry").exists()
         return
 
@@ -262,6 +263,93 @@ def test_sandbox_host_worker_recovers_accepted_execution(database: Database, tmp
     assert parked.payload["handle"]["evidence"] == [acceptance]
     assert "execution_id" not in parked.payload["handle"]
     assert acceptance in terminal.payload["evidence"]
+
+
+@pytest.mark.persistent_store
+@pytest.mark.parametrize("lookup_status", ["running", "exited", "unknown", "not_started"])
+def test_sandbox_host_recovers_lost_start_reply_in_the_live_worker(
+    database: Database, tmp_path: Path, lookup_status: str
+) -> None:
+    install_w3_store(database, signed=True)
+    key_state, receipt = tmp_path / "keys.sqlite", tmp_path / "host-acceptance"
+    host = _Host(receipt)
+    host.status = lookup_status
+
+    def execute(**request):
+        response = host(**request)
+        if request["action"] == "start" and request["binding"]["attempt"] == 1:
+            assert response["status"] == "accepted"
+            raise RuntimeError("Host START reply was lost after admission")
+        return response
+
+    with open_w3_driver(
+        database,
+        key_state,
+        None,
+        signed=True,
+        provider_factory=lambda store: _provider(database, key_state, execute, store, signed=True),
+        command=_COMMAND,
+    ) as (driver, agent, config):
+        handle = driver.start(SESSION_ID, agent, config, "run", input_id="initial")
+        if lookup_status in {"running", "not_started"}:
+            _await_terminal(driver, handle, host)
+        result = handle.result(timeout=30)
+        records = logical_records(driver.store)
+        source = driver.store.read(SESSION_ID).records
+        driver.store.verify_ledger(SESSION_ID)
+
+    original = json.loads(receipt.read_text())
+    command = [record for record in records if record.operation_id == original["operation_id"]]
+    starts = [record.attempt for record in command if record.kind == "op_started"]
+    observations = [
+        record for record in records if record.kind == "input_applied" and record.payload["input"]["kind"] == "provider_evidence"
+    ]
+    if lookup_status == "unknown":
+        assert not observations
+    else:
+        (observation,) = observations
+        assert observation.payload["disposition"] == "applied"
+        lookup = observation.payload["input"]["payload"]["provider_lookup"]
+        assert lookup["status"] == lookup_status
+        assert lookup["binding"] == {key: value for key, value in original.items() if key != "operational_policy"}
+        epochs = {row.record.record_id: row.writer_epoch for row in source}
+        first_start = next(record for record in command if record.kind == "op_started")
+        assert epochs[observation.record_id] == epochs[first_start.record_id]
+    if lookup_status == "not_started":
+        assert host.actions == ["start", "lookup", "start", "initial"]
+        assert starts == [1, 2]
+        assert json.loads(receipt.with_suffix(".retry").read_text()) == original | {"attempt": 2}
+        (unknown,) = [record for record in command if record.kind == "op_unknown"]
+        assert unknown.payload["retry"] == "retry"
+        assert unknown.payload["observation"]["lookup_evidence"] == _NO_START
+        assert result.raw_result.cycles[0].tool_results[0].content == "host-probe"
+        return
+
+    assert starts == [1]
+    assert not receipt.with_suffix(".retry").exists()
+    if lookup_status == "unknown":
+        assert host.actions == ["start", "lookup"]
+        assert command[-1].kind == "op_unknown"
+        assert command[-1].payload["retry"] == "stop"
+        assert command[-1].payload["observation"]["lookup_status"] == "unknown"
+        assert command[-1].payload["observation"]["active_interval_missing"] is False
+        (terminal,) = [record for record in records if record.kind == "turn_ended"]
+        assert terminal.payload["unconfirmed_operations"] == [original["operation_id"]]
+        return
+
+    assert command[-1].kind == "op_completed", (host.actions, command[-1].payload)
+    (tool_result,) = result.raw_result.cycles[0].tool_results
+    acceptance = f"sandbox-host:accepted:{original['execution_id']}"
+    assert acceptance in command[-1].payload["evidence"]
+    if lookup_status == "running":
+        assert host.actions == ["start", "lookup", "initial"]
+        (parked,) = [record for record in command if record.kind == "op_parked"]
+        assert parked.payload["handle"]["evidence"] == [acceptance]
+        assert tool_result.metadata["session_id"] == original["execution_id"]
+    else:
+        assert host.actions == ["start", "lookup"]
+        assert tool_result.content == "host-probe"
+        assert tool_result.metadata["exit_code"] == 0
 
 
 @pytest.mark.persistent_store
@@ -638,8 +726,9 @@ def test_sandbox_host_routes_only_proven_start_rejection(database: Database, tmp
         records = logical_records(driver.store)
         stored = [row.record for row in driver.store.read(SESSION_ID).records]
 
-    assert actions == ["start"]
-    (binding,) = bindings
+    assert actions == (["start"] if case == "valid" else ["start", "lookup"])
+    binding = bindings[0]
+    assert all(observed == binding for observed in bindings)
     operation = [record for record in records if record.operation_id == binding.operation_id]
     terminal_kind = "op_completed" if case == "valid" else "op_unknown"
     assert [record.kind for record in operation] == ["op_planned", "op_prepared", "op_started", terminal_kind]

@@ -640,12 +640,11 @@ def dispatch(driver: CoreDriver, attempt: Attempt) -> Generator[object, Any, Non
             yield CommitDispatch((yield from outcomes.completed_steps(driver, stored_plan, outcome)))
         elif isinstance(outcome, Accepted):
             yield CommitDispatch([(yield from outcomes.accepted_steps(driver, stored_plan, outcome))])
+        elif w3_command:
+            # Recover the still-started attempt through its original execution binding.
+            return
         else:
             unknown = yield from outcomes.unknown_steps(driver, stored_plan, outcome.reason)
-            if w3_command:
-                from ._driver_recovery import stop_unknown
-
-                unknown = stop_unknown(unknown)
             yield CommitDispatch([unknown])
     except StopIteration as error:
         raise _StopIterationTransport(error) from error

@@ -415,7 +415,11 @@ def _lookup_recovery_unknown(
             status, evidence = "unknown", ("provider-lookup-dispatch-unknown",)
         else:
             status, evidence = "invalid", ("provider-lookup-result-invalid",)
-    unknown = yield from outcomes.unknown_steps(driver, attempt.execution_plan, "worker lost before durable result")
+    assert attempt.dispatch is not None
+    dispatch_epoch = driver.stored_record(attempt.dispatch).writer_epoch
+    lease_epoch = (yield outcomes.OutcomeRead.POLL_LEASE).lease.epoch
+    reason = "command submission was not confirmed" if dispatch_epoch == lease_epoch else "worker lost before durable result"
+    unknown = yield from outcomes.unknown_steps(driver, attempt.execution_plan, reason)
     return stop_unknown(
         unknown,
         observation={
