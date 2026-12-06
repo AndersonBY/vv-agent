@@ -209,14 +209,10 @@ class VvLlmClient(LLMClient):
     def endpoint_authority(self, target: EndpointTarget, model: str) -> dict[str, str] | None:
         """Read trusted local configuration for the actual transport destination."""
         region = target.region
-        if (
-            type(region) is not str
-            or not region
-            or any(c.isspace() or not c.isprintable() for c in region)
-            or target.endpoint_type not in {"default", "openai", "anthropic"}
-        ):
+        if type(region) is not str or not region or target.endpoint_type not in {"default", "openai", "anthropic"}:
             return None
         try:
+            region.encode("utf-8")
             classification = Classification(target.max_classification)
             endpoint = self._ensure_settings(model).get_endpoint(target.endpoint_id)
             expected = _endpoint_location(target.api_base)

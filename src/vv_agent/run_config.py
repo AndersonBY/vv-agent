@@ -101,10 +101,7 @@ class RunConfig:
         self.strict_policy_allowed_tools = tuple(sorted(set(names), key=utf16_sort_key))
         regions = self.model_allowed_regions
         if regions is not None:
-            if not isinstance(regions, tuple | list) or any(
-                type(region) is not str or not region or any(c.isspace() or not c.isprintable() for c in region)
-                for region in regions
-            ):
+            if not isinstance(regions, tuple | list) or any(type(region) is not str or not region for region in regions):
                 raise ValueError("RunConfig.model_allowed_regions requires exact nonempty region names")
             self.model_allowed_regions = tuple(sorted(set(regions), key=utf16_sort_key))
         if not isinstance(self.tool_providers, dict):
