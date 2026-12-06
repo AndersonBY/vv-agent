@@ -544,7 +544,9 @@ def test_sha256sums_covers_every_parity_fixture() -> None:
         entries[name] = digest
         listed_names.append(name)
 
-    fixture_names = sorted(path.name for path in FIXTURE_DIR.iterdir() if path.is_file() and path.name != "SHA256SUMS")
+    fixture_names = sorted(
+        path.relative_to(FIXTURE_DIR).as_posix() for path in FIXTURE_DIR.rglob("*") if path.is_file() and path != checksum_path
+    )
     assert listed_names == fixture_names
     for name in fixture_names:
         assert hashlib.sha256((FIXTURE_DIR / name).read_bytes()).hexdigest() == entries[name]
