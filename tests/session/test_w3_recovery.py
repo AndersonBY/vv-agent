@@ -288,9 +288,10 @@ def test_independent_signed_first_input_drives_without_resubmission(database: Da
         assert handle.result(timeout=30).final_output == repeated.result(timeout=30).final_output == "done"
 
     assert not provider.submissions
-    assert [reported for reported, _ in provider.lookups] == [execution_id]
     (launched,) = _read_registry(registry)
-    assert launched["effect_started"] and launched["binding"]["execution_id"] == execution_id
+    launch_binding = LookupBinding.from_dict(launched["binding"])
+    assert launched["effect_started"] and launch_binding.execution_id == execution_id
+    assert provider.lookups == [(execution_id, launch_binding)]
 
     cold_provider = CommandProvider()
     with open_w3_driver(database, key_state, cold_provider, signed=True, resume=True) as (driver, agent, config):
@@ -306,8 +307,26 @@ def test_independent_signed_first_input_drives_without_resubmission(database: Da
         retained = reader.read_input(SESSION_ID, input_id)
         assert retained is not None and retained.consumed_seq is not None
         assert replace(retained, consumed_seq=None) == original
-        (terminal,) = [row for row in reader.read(SESSION_ID).records if row.record.kind == "turn_ended"]
-        assert terminal.record.turn_id == turn_id and terminal.writer_epoch > first_epoch
+        records = reader.read(SESSION_ID).records
+        command = [row for row in records if row.record.operation_id == launch_binding.operation_id]
+        assert [row.record.kind for row in command] == ["op_planned", "op_prepared", "op_started", "op_completed"]
+        assert all(row.record.turn_id == turn_id and row.record.attempt == launch_binding.attempt == 1 for row in command)
+        plan, prepared, started, completed = command
+        assert plan.record.payload["execution_identity"]["execution_id"] == execution_id
+        assert all(row.record.payload["idempotency_key"] == launch_binding.idempotency_key for row in (plan, prepared))
+        assert all(row.record.payload["request_digest"] == launch_binding.request_digest for row in (plan, prepared, completed))
+        assert all(row.writer_epoch == first_epoch for row in (plan, prepared, started))
+        assert completed.record.payload["execution_started"] is True
+
+        (terminal,) = [row for row in records if row.record.kind == "turn_ended"]
+        assert terminal.record.turn_id == turn_id and completed.seq < terminal.seq
+        assert first_epoch < completed.writer_epoch <= terminal.writer_epoch
+        (adopted,) = [
+            result
+            for result in terminal.record.payload["adopted_results"]
+            if result["operation_id"] == launch_binding.operation_id
+        ]
+        assert adopted == {"operation_id": launch_binding.operation_id, "attempt": launch_binding.attempt}
     with signed_w3_store(database, signed=True) as store:
         assert store._rows(
             "SELECT input_id,input_seq FROM sk_inbox WHERE tenant_id=%s AND session_id=%s AND kind='user'",
