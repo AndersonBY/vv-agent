@@ -5,10 +5,13 @@ from dataclasses import replace
 from threading import Event
 from typing import cast
 
+import pytest
+
 from vv_agent import Agent, ScriptedModelProvider
 from vv_agent.kernel._baseline_policy import BASELINE_DIGEST
 from vv_agent.kernel._content import Classification, ContentRef, SourceKind
-from vv_agent.kernel._sql import stored_input_proof
+from vv_agent.kernel._sql import LedgerIntegrityError, SQLStore, stored_input_proof
+from vv_agent.kernel._store import LeaseLost
 from vv_agent.llm.vv_llm_client import VvLlmClient
 from vv_agent.session.kernel import _Driver
 from vv_agent.session.runtime import Runtime, static_worker_supports
@@ -117,3 +120,25 @@ def test_strict_root_policy_handoff_routes_signed_input_to_new_handler(database,
                 assert all(row.record.kind != "op_started" for row in turn)
                 assert len(requests) == 2
                 new_worker.store.verify_ledger(_SESSION)
+
+
+def test_strict_idle_handler_handoff_checks_lease_and_signed_route(database, tmp_path):
+    agent = Agent("policy-handoff", "Compare the synthetic records.")
+    config = _config(tmp_path, "http://127.0.0.1:1")
+    with _driver(database, tmp_path, agent, config) as driver:
+        driver.create(_SESSION, str(tmp_path), strict_policy=True)
+        store = cast(SQLStore, driver.store)
+        lease = store.acquire(_SESSION, owner="holder", ttl_ms=30_000)
+        assert lease is not None
+        try:
+            with store.atomic():
+                store._rows(
+                    "UPDATE sk_session SET handler_version=%s WHERE tenant_id=%s AND session_id=%s",
+                    ("unverified-handler", driver.tenant_id, _SESSION),
+                )
+            with pytest.raises(LeaseLost):
+                store.defer_idle_drive(replace(lease, owner="stale-holder"), poll_ms=250)
+            with pytest.raises(LedgerIntegrityError, match="routing cache"):
+                store.defer_idle_drive(lease, poll_ms=250)
+        finally:
+            assert store.release(lease)

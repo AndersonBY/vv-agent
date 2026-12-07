@@ -2770,26 +2770,50 @@ class SQLStore:
         """Defer a stale idle schedule without changing execution facts or future due work."""
         return self._defer_idle_drive(lease, poll_ms=poll_ms)
 
+    def _strict_idle_handler_mismatch(self, row: tuple[Any, ...]) -> bool:
+        handler = row[8]
+        return (
+            self.worker_level == row[6] == 5
+            and row[10] is None
+            and handler is not None
+            and handler not in self.worker_supports.handler_versions
+        )
+
     def _defer_idle_drive(self, lease: Lease, *, poll_ms: int, lease_guard: Callable[[], Lease] | None = None) -> bool:
         self._require_configured_ledger("idle drive deferral")
         _positive(poll_ms, "poll_ms")
         sid = lease.session_id
         captured = self._require_live(sid)
-        state = self._prefix(sid, captured).reducer.state
+        # Verify the prefix for the idle route without opening content.
+        prefix = self._prefix(sid, captured, require_worker=not self._strict_idle_handler_mismatch(captured))
+        state = prefix.reducer.state
         with self._transaction():
             if lease_guard is not None:
                 lease = lease_guard()
             row = self._lock(sid)
             now = self._now()
             self._check_lease(sid, lease, row, now)
-            self._require_worker_accepts_row(row)
+            same_prefix = (row[:3], row[6], row[8:11]) == (captured[:3], captured[6], captured[8:11])
+            if self._strict_idle_handler_mismatch(row):
+                if not same_prefix:
+                    raise SequenceConflict("head or inbox watermark changed")
+                routing = self._require_routing_cache(sid, row, prefix=prefix, now=now)
+                requirements = routing.requirements
+                handler = requirements.handler_version
+                if routing.active_turn_id is None and handler and handler not in self.worker_supports.handler_versions:
+                    return False
+                self._require_worker_supports(
+                    level=requirements.level, handler_version=handler, capabilities=requirements.capabilities
+                )
+            else:
+                self._require_worker_accepts_row(row)
             scheduled = self._one(
                 "SELECT next_drive_ms FROM sk_session WHERE tenant_id=%s AND session_id=%s",
                 (self.tenant_id, sid),
             )[0]
             if scheduled is None or scheduled > now:
                 return False
-            if (row[:3], row[6], row[8:11]) != (captured[:3], captured[6], captured[8:11]):
+            if not same_prefix:
                 raise SequenceConflict("head or inbox watermark changed")
             due = [now + poll_ms, *(t for t in state.due_ms if t > now)]
             available = self._one(
