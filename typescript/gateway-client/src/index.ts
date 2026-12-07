@@ -333,10 +333,6 @@ export class GatewayClient {
       for (const [threadId, subscription] of this.#subscriptions) {
         if (subscription.requestId === frame.requestId) {
           clearTimeout(subscription.acknowledgement);
-          if (frame.code === "connection_unavailable") {
-            connection.controller.abort(new GatewayDisconnectedError("Gateway owner unavailable"));
-            return;
-          }
           this.#subscriptions.delete(threadId);
           subscription.live.disconnect();
           this.options.onError?.(new Error(`Gateway subscription failed: ${frame.code}`), threadId);

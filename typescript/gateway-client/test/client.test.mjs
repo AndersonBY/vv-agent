@@ -190,6 +190,83 @@ for (const kind of ["websocket", "sse"]) {
     ]), [[1, "🍊", false], [1, "🍊a", true], [2, "新", false]]);
     assert.equal(live.at(-1).status, "cleared");
   });
+
+  test(`${kind} confines connection_unavailable to the failed subscription`, {timeout: 5000}, async (t) => {
+    const preview = deferred();
+    const caughtUp = deferred();
+    const reconnected = deferred();
+    const retried = deferred();
+    const healthyHead = {...cursor(1, 0), threadId: "healthy"};
+    const next = event(2, 1, "run_started", {session_id: "healthy"});
+    next.cursor.threadId = "healthy";
+    const failed = [];
+    const healthy = [];
+    const live = [];
+    const errors = [];
+    const resumed = [];
+    let failedRequestId;
+    const gateway = fakeGateways(kind, (connection, value) => {
+      if (value.kind === "rpc") {
+        if (connection.id === "connection-0") {
+          connection.emit(frame("error", {requestId: "unknown", code: "connection_unavailable"}));
+          connection.emit(frame("error", {requestId: failedRequestId, code: "connection_unavailable"}));
+          connection.emit(frame("checkpoint", {cursor: cursor(2, 0)}));
+          connection.emit(next);
+        }
+        connection.emit(rpc({id: value.message.id, result: {}}));
+        return;
+      }
+      assert.equal(value.kind, "subscribe");
+      if (connection.id !== "connection-0") {
+        resumed.push(value);
+        sendSubscribed(connection, value, value.afterCursor);
+      } else if (value.threadId === "thread") {
+        failedRequestId = value.requestId;
+        sendSubscribed(connection, value, cursor(1, 1));
+        connection.emit(event(1, 1, "run_started"));
+        sendDelta(connection, 1, 0, 1, "a");
+      } else {
+        sendSubscribed(connection, value, healthyHead);
+        connection.emit(frame("checkpoint", {cursor: healthyHead}));
+      }
+    });
+    const client = new GatewayClient({
+      origins, transport: gateway.transport, initialize: version, retry,
+      onConnected: (origin) => { if (origin === origins[1]) reconnected.resolve(); },
+      onError: (error, threadId) => errors.push([error.message, threadId]),
+    });
+    t.after(() => client.close());
+    client.subscribe("thread", {
+      apply: ({cursor}) => { failed.push(cursor); },
+      onLive(update) {
+        live.push(update.status);
+        if (update.status === "preview") preview.resolve();
+      },
+    });
+    client.subscribe("healthy", {
+      apply: ({cursor}) => { healthy.push(cursor); },
+      onCaughtUp: () => caughtUp.resolve(),
+    });
+    client.start();
+    await Promise.all([preview.promise, caughtUp.promise]);
+    const call = {method: "thread/read", params: {threadId: "healthy"}};
+    assert.deepEqual(await client.request(call), {});
+    assert.deepEqual(errors, [["Gateway subscription failed: connection_unavailable", "thread"]]);
+    assert.deepEqual(failed, [cursor(1, 1)]);
+    assert.deepEqual(live, ["preview", "cleared"]);
+    assert.deepEqual(healthy, [healthyHead, next.cursor]);
+    assert.equal(gateway.connections.length, 1);
+
+    gateway.connections[0].disconnect();
+    await reconnected.promise;
+    await client.request(call);
+    assert.deepEqual(resumed.map(({threadId, afterCursor}) => [threadId, afterCursor]), [["healthy", next.cursor]]);
+
+    client.subscribe("thread", {
+      afterCursor: failed[0], apply: assert.fail, onCaughtUp: retried.resolve,
+    });
+    assert.deepEqual(await retried.promise, cursor(1, 1));
+  });
 }
 
 test("an unaccounted durable offset stops before apply", {timeout: 5000}, async (t) => {
