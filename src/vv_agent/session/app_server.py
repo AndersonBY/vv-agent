@@ -578,7 +578,18 @@ class _KernelThreadStore:
         # ever reaching the session driver.
         if not self._thread_creation(thread_id)["attributes"].get("app_server"):
             raise KeyError(thread_id)
-        self.kernel.control(thread_id, "archive", "app_server/archive", actor=actor, _keep_waiting=keep_waiting)
+        input_id = "app_server/archive"
+        if keep_waiting is None:
+            self.kernel.control(thread_id, "archive", input_id, actor=actor)
+            return
+        self.kernel.push(
+            thread_id,
+            InboxItem(input_id, "control", {"action": "archive"}),
+            actor=actor,
+            actor_subject_id="local-control",
+            _notify_local=False,
+        )
+        self.kernel._wait_for_control_applied(thread_id, input_id, keep_waiting=keep_waiting)
 
     def append_item(self, item, *, run_event_id=None):
         del run_event_id

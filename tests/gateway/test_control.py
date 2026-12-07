@@ -20,11 +20,14 @@ def test_gateway_archive_commits_before_bounded_wait_and_recovers_on_retry(tmp_p
         factory = make_factory(stack, path, keys, lambda *_: True, lambda *_: True)
         observer, transport = open_connection(factory, "a", "observer")
         assert rpc(observer, transport, 2, "thread/start", {"inputId": "thread"})["result"]["accepted"]
+        existing_runtimes = set(observer.server.kernel._runtimes)
 
         params = {"threadId": "thread"}
         assert rpc(observer, transport, 3, "thread/archive", params)["error"]["code"] == -32001
         store = observer.server.kernel.store
         assert store.read_input("thread", "app_server/archive") is not None
+        assert set(observer.server.kernel._runtimes) == existing_runtimes
+        assert "thread" not in observer.server.kernel._worker.active_wake_sessions
         assert not store.read_state("thread")[0].archived
         assert rpc(observer, transport, 4, "thread/read", params)["result"]["thread"]["archivedAt"] is None
 

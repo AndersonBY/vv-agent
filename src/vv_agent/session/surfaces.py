@@ -3875,6 +3875,7 @@ class SessionDriver:
         *,
         actor: PrincipalInput | None = None,
         actor_subject_id: str = "local",
+        _notify_local: bool = True,
     ):
         if _uses_postgres_objects(self.store) and (
             item.kind != "user" or item.target_turn_id is not None or item.generation is not None or item.available_ms != 0
@@ -3893,8 +3894,9 @@ class SessionDriver:
         if receipt.replayed:
             return receipt
         self._publish_input_hint(sid, tx)
-        self._worker.wake(sid)
-        self._notify_session(sid)
+        if _notify_local:
+            self._worker.wake(sid)
+            self._notify_session(sid)
         return receipt
 
     def _prepare_client_turn(self, *, start: bool, runtime: Runtime | None) -> None:
@@ -4126,7 +4128,6 @@ class SessionDriver:
         *,
         runtime: Runtime | None = None,
         actor: PrincipalInput | None = None,
-        _keep_waiting: Callable[[], bool] | None = None,
     ):
         state, _, _ = self.store.read_state(sid)
         tid = None if action in {"archive", "close"} else state.active_turn_id
@@ -4167,7 +4168,7 @@ class SessionDriver:
             actor=actor,
             actor_subject_id="local-control",
         )
-        self._wait_for_control_applied(sid, input_id, keep_waiting=_keep_waiting)
+        self._wait_for_control_applied(sid, input_id)
         return receipt
 
     def _wait_for_control_applied(self, sid: str, input_id: str, *, keep_waiting: Callable[[], bool] | None = None) -> None:
