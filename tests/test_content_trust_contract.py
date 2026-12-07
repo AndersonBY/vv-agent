@@ -24,6 +24,7 @@ from vv_agent.kernel._content import (
     join_content_labels,
 )
 from vv_agent.kernel._content_trust import SYSTEM_LABELS, input_content_labels, record_content_labels
+from vv_agent.kernel._hydration import TypedSchemaFailure, _parse_definition
 from vv_agent.kernel._records import InboxItem, Record
 from vv_agent.kernel._reducer import Fold, TransitionError, _input, logical_inputs
 from vv_agent.kernel._state import Attempt, ExecutionState, Operation, Turn
@@ -280,6 +281,44 @@ def test_tool_policy_produces_the_canonical_decision(case: dict[str, Any]) -> No
 
 def _no_heartbeat() -> NoReturn:
     raise AssertionError("allocation route planning cannot start a worker")
+
+
+def test_policy_authority_uses_unicode_scalar_order() -> None:
+    bmp, supplementary = "\uff21", "\U00010000"
+    supplied = (supplementary, bmp, supplementary)
+    provider = ScriptedModelProvider.new("openai", _MODEL, [])
+    config = RunConfig(
+        strict_policy=True,
+        strict_policy_allowed_tools=supplied,
+        model_allowed_regions=supplied,
+        model_provider=provider,
+    )
+    tools = [function_tool(_create_notice, name=name) for name in (bmp, supplementary)]
+    agent = Agent("notice", "Summarize office hours.", tools=tools)
+    resolved = provider.resolve(provider.default_model_ref())
+    runtime = Runtime(agent, config, resolved, provider.llm, _no_heartbeat)
+    definition = runtime.definition(runtime.compile("Summarize office hours.", "notice-turn"))
+
+    scalar_order = [bmp, supplementary]
+    expected = {"allow_tools": scalar_order, "model_endpoints": {"allowed_regions": scalar_order}}
+    assert definition["policy_authority"] == expected
+    assert _parse_definition(json.loads(canonical_json_bytes(definition))).policy_authority == expected
+
+    utf16_order = [supplementary, bmp]
+    for authority in (
+        expected | {"allow_tools": utf16_order},
+        expected | {"model_endpoints": {"allowed_regions": utf16_order}},
+    ):
+        with pytest.raises(TypedSchemaFailure, match="sorted, unique trusted names"):
+            _parse_definition(definition | {"policy_authority": authority})
+
+    assert list(json.loads(canonical_json_bytes({bmp: None, supplementary: None}))) == utf16_order
+
+
+@pytest.mark.parametrize(("tools", "regions"), [(("\ud800",), None), ((), ("\udfff",))], ids=["tools", "regions"])
+def test_policy_authority_rejects_lone_surrogates(tools: tuple[str, ...], regions: tuple[str, ...] | None) -> None:
+    with pytest.raises(UnicodeEncodeError):
+        RunConfig(strict_policy=True, strict_policy_allowed_tools=tools, model_allowed_regions=regions)
 
 
 @pytest.mark.parametrize(

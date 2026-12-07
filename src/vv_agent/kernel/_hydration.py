@@ -17,7 +17,7 @@ from hashlib import sha256
 from typing import Any, Protocol, cast, runtime_checkable
 
 from ._budget_values import RunBudgetLimits
-from ._canonical_json import canonical_json_bytes, utf16_sort_key, validate_sha256
+from ._canonical_json import canonical_json_bytes, validate_sha256
 from ._content import (
     ContentBindingMismatch,
     ContentRef,
@@ -255,7 +255,7 @@ def _parse_definition(value: Any) -> DefinitionContent:
         if any(
             type(values) is not list
             or any(type(item) is not str or not item for item in values)
-            or values != sorted(set(cast(list[str], values)), key=utf16_sort_key)
+            or values != sorted(set(cast(list[str], values)), key=str.encode)
             for values in check
         ):
             raise TypedSchemaFailure("definition.policy_authority requires sorted, unique trusted names")

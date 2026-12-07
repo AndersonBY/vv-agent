@@ -10,7 +10,6 @@ from vv_agent.budget import HostCostMeter, RunBudgetLimits
 from vv_agent.context_providers import ContextProvider
 from vv_agent.event_store import _RunEventSink
 from vv_agent.events import RunEvent
-from vv_agent.kernel._canonical_json import utf16_sort_key
 from vv_agent.kernel._tool_policy import ApprovalPolicy as ApprovalPolicy
 from vv_agent.kernel._tool_policy import CanUseTool as CanUseTool
 from vv_agent.kernel._tool_policy import ToolPolicy as ToolPolicy
@@ -98,12 +97,13 @@ class RunConfig:
             raise ValueError("RunConfig.strict_policy_allowed_tools requires exact nonempty names without whitespace")
         if names and not self.strict_policy:
             raise ValueError("RunConfig.strict_policy_allowed_tools requires strict_policy")
-        self.strict_policy_allowed_tools = tuple(sorted(set(names), key=utf16_sort_key))
+        # Strict UTF-8 preserves Unicode scalar order and rejects surrogate code points.
+        self.strict_policy_allowed_tools = tuple(sorted(set(names), key=str.encode))
         regions = self.model_allowed_regions
         if regions is not None:
             if not isinstance(regions, tuple | list) or any(type(region) is not str or not region for region in regions):
                 raise ValueError("RunConfig.model_allowed_regions requires exact nonempty region names")
-            self.model_allowed_regions = tuple(sorted(set(regions), key=utf16_sort_key))
+            self.model_allowed_regions = tuple(sorted(set(regions), key=str.encode))
         if not isinstance(self.tool_providers, dict):
             raise TypeError("RunConfig.tool_providers must be a dict of exact tool names to providers")
         for name, provider in self.tool_providers.items():
