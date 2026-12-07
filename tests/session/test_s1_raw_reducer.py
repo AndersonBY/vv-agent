@@ -25,7 +25,7 @@ from vv_agent.session.reducer import fold
 from vv_agent.session.sqlite import SQLiteStore
 from vv_agent.session.surfaces import SessionDriver
 from vv_agent.tools.function import function_tool
-from vv_agent.types import LLMResponse
+from vv_agent.types import AgentTask, LLMResponse
 
 from .helpers import content_ref, record
 
@@ -56,6 +56,9 @@ class _ModelSelectionView:
 
     def hydrated_definition(self, record: Record) -> DefinitionContent:
         raise AssertionError(f"model selection must not hydrate {record.kind}")
+
+    def context_history_task(self, record: Record) -> AgentTask:
+        raise AssertionError(f"model selection must not read history from {record.kind}")
 
     def hydrate_record_field(self, record: Record, slot: str, ref: object) -> None:
         raise AssertionError(f"model selection must not hydrate {record.kind}/{slot}")
