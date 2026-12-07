@@ -35,8 +35,8 @@ ROOT = Path(__file__).resolve().parents[1]
 MODES = ("summary", "emergency", "micro")
 SLOT = "counting_evidence"
 SCHEMA = "vv-agent.session-compaction-counting-producer-capture.v1"
-# The 43.0.1 and 43.0.2 W3 evidence patches keep the A17 vectors and receipt schemas byte-identical.
-CAPTURE_CONTRACT_VERSIONS = frozenset({"42.0.0", "43.0.0", "43.0.1", "43.0.2"})
+# These releases retain the same level-4 A17 vectors and receipt semantics.
+CAPTURE_CONTRACT_VERSIONS = frozenset({"42.0.0", "43.0.0", "43.0.1", "43.0.2", "44.0.0"})
 KEY_ID = "vv-agent-a17-capture-fixture-ed25519-v1"
 PUBLIC_KEY = "TXinInq+fAvZvAI2Mc0jtcJsCNTjeQ2GAJ39k7VgC8E="
 FIXTURE_BLOCKS_PER_MODE = 1024
@@ -64,7 +64,7 @@ def capture_identity(contract: Path, source_revision: str) -> dict[str, str]:
     require(not git(ROOT, "status", "--porcelain", "--untracked-files=all"), "dirty Python checkout")
     require(not git(contract, "status", "--porcelain", "--untracked-files=all"), "dirty Contract checkout")
     locked = check_lock(ROOT, "contract.lock.json", source=contract)
-    require(locked["contract_version"] in CAPTURE_CONTRACT_VERSIONS, "capture requires a supported Contract 42 or 43 lock")
+    require(locked["contract_version"] in CAPTURE_CONTRACT_VERSIONS, "capture requires a reviewed Contract lock for A17")
     release = locked["contract_revision"]
     execution = git(contract, "rev-parse", "HEAD")
     # check_lock has already verified ancestry and compared all fixture bytes.

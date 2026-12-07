@@ -198,7 +198,7 @@ def test_canonical_counting_vectors():
         contract_version = lock["contract_version"]
         fixtures = python_root / lock["snapshot_path"]
     if contract_version not in capture.CAPTURE_CONTRACT_VERSIONS:
-        pytest.skip("requires the A17 allocation in Contract 42 or 43")
+        pytest.skip("requires a reviewed Contract lock for A17")
     vectors = json.loads((fixtures / "session_compaction_counting.json").read_text())
     assert vectors["contract_version"] == "42.0.0" and vectors["status"] == "contract-allocation-only"
     assert vectors["provenance"]["producer_capture"] is False and vectors["provenance"]["adoption_evidence"] is False
@@ -230,8 +230,9 @@ def test_canonical_counting_vectors():
         ("43.0.0", "scripts/session_validation.py\nsupport-matrix.json", "outside adoption metadata"),
         ("43.0.1", None, None),
         ("43.0.2", None, None),
-        ("43.0.3", None, "supported Contract 42 or 43 lock"),
-        ("41.1.0", None, "supported Contract 42 or 43 lock"),
+        ("44.0.0", None, None),
+        ("43.0.3", None, "reviewed Contract lock for A17"),
+        ("41.1.0", None, "reviewed Contract lock for A17"),
     ],
     ids=(
         "v42-release",
@@ -240,6 +241,7 @@ def test_canonical_counting_vectors():
         "v43-validator-change",
         "v43-w3-evidence-patch-1",
         "v43-w3-evidence-patch-2",
+        "v44-level-4-counting",
         "unreviewed-patch",
         "historical-draft",
     ),
