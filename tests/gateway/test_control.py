@@ -6,7 +6,7 @@ from test_asgi_routing import _initialize, _post, _sse, _wire
 from test_host import make_factory, open_connection, principal, rpc
 
 from vv_agent import Agent, RunConfig, ScriptedModelProvider, function_tool
-from vv_agent.app_server import DefaultAppServerHost
+from vv_agent.app_server import DefaultAppServerHost, processor
 from vv_agent.gateway.asgi import GatewayApp
 from vv_agent.session.content_store import LocalKeyProvider
 from vv_agent.types import LLMResponse, ToolCall
@@ -37,6 +37,33 @@ def test_gateway_archive_commits_before_bounded_wait_and_recovers_on_retry(tmp_p
         assert rpc(observer, transport, 5, "thread/archive", params)["result"] == {"threadId": "thread", "archived": True}
         controls = store.control_records("thread", through_seq=store.read("thread", limit=1).head_seq)
         assert len(controls) == 1
+
+
+def test_disconnect_releases_gateway_waiting_for_archive(tmp_path, monkeypatch):
+    async def run(app):
+        headers = [(b"authorization", b"a")]
+        async with AsyncExitStack() as stack:
+            stream, cid = await _sse(stack, app, headers)
+            await _initialize(app, stream, cid, headers)
+            start = {"jsonrpc": "2.0", "id": 2, "method": "thread/start", "params": {"inputId": "thread"}}
+            assert await _post(app, cid, headers, _wire("rpc", message=start)) == 202
+            assert (await stream.frame())["message"]["result"]["accepted"]
+            observer = app.host_factory._tenants["default"][0]
+            archive = {"jsonrpc": "2.0", "id": 3, "method": "thread/archive", "params": {"threadId": "thread"}}
+            assert await _post(app, cid, headers, _wire("rpc", message=archive)) == 202
+            await asyncio.to_thread(
+                eventually, lambda: observer.kernel.store.read_input("thread", "app_server/archive") is not None
+            )
+            await stream.close()
+            assert observer.kernel._is_closed
+            assert not app.host_factory._tenants
+
+    monkeypatch.setattr(processor, "_GATEWAY_ARCHIVE_WAIT_SECONDS", 30)
+    with ExitStack() as stack:
+        keys = LocalKeyProvider(b"d" * 32)
+        stack.callback(keys.close)
+        factory = make_factory(stack, tmp_path / "store", keys, lambda *_: True, lambda *_: True)
+        asyncio.run(run(GatewayApp(factory)))
 
 
 def test_gateway_approvals_require_current_outer_subscription(tmp_path):
