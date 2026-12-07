@@ -10,6 +10,7 @@ from typing import cast
 
 import pytest
 
+from tests.sim.world import Choices
 from vv_agent import Agent, ScriptedModelProvider
 from vv_agent.kernel import _driver_planning as planning
 from vv_agent.kernel._baseline_policy import BASELINE_DIGEST
@@ -188,24 +189,33 @@ def test_workspace_memory_cannot_confer_tool_approval(database, tmp_path, initia
             driver.store.verify_ledger(_SESSION)
 
 
-def test_warm_root_turn_uses_narrowed_model_clearance(database, tmp_path, monkeypatch):
+@pytest.mark.parametrize("seed", [1, 0])
+def test_warm_root_turn_uses_narrowed_model_clearance(database, tmp_path, monkeypatch, seed, record_property):
+    choices = Choices(seed)
+    cut = choices.choose("strict-root/old-lease-idle-refresh", ["input-before-idle-refresh", "input-after-idle-refresh"])
+    record_property("strict_root_handoff_schedule", json.dumps({"seed": seed, "decisions": choices.trace}, sort_keys=True))
+
     old_claim_idle = Event()
     release_old_claim = Event()
     compiled = []
-    original_step = _Driver.step
+    original_refresh = _Driver.refresh
     original_compile = Runtime.compile
 
-    def hold_old_claim(driver):
-        if not old_claim_idle.is_set() and driver.records[-1].record.kind == "turn_ended":
-            old_claim_idle.set()
-            assert release_old_claim.wait(30)
-        return original_step(driver)
+    def refresh_at_handoff(driver):
+        if old_claim_idle.is_set() or driver.records[-1].record.kind != "turn_ended":
+            return original_refresh(driver)
+        if cut == "input-after-idle-refresh":
+            original_refresh(driver)
+        old_claim_idle.set()
+        assert release_old_claim.wait(30)
+        if cut == "input-before-idle-refresh":
+            original_refresh(driver)
 
     def compile_turn(runtime, content, tid, **kwargs):
         compiled.append((tid, runtime.config.model_provider))
         return original_compile(runtime, content, tid, **kwargs)
 
-    monkeypatch.setattr(_Driver, "step", hold_old_claim)
+    monkeypatch.setattr(_Driver, "refresh", refresh_at_handoff)
     monkeypatch.setattr(Runtime, "compile", compile_turn)
 
     @function_tool(
@@ -239,8 +249,16 @@ def test_warm_root_turn_uses_narrowed_model_clearance(database, tmp_path, monkey
             second.result(timeout=30)
             assert first.result(timeout=30).final_output == "First."
             assert compiled == [(first.run_id, config.model_provider), (second.run_id, narrowed.model_provider)]
-            rows = [row for row in _stored(driver) if row.record.turn_id == second.run_id]
+            stored = _stored(driver)
+            (applied,) = [
+                row
+                for row in stored
+                if row.record.kind == "input_applied" and row.record.payload["input"]["input_id"] == "second"
+            ]
+            rows = [row for row in stored if row.record.turn_id == second.run_id]
             (plan,) = [row for row in rows if row.record.kind == "op_planned" and row.record.payload["op_kind"] == "model"]
+            assert plan.writer_epoch > epoch
+            assert (applied.writer_epoch == epoch) is (cut == "input-before-idle-refresh"), choices.trace
             assert ContentRef.from_dict(plan.record.payload["request"]).labels.classification is Classification.CONFIDENTIAL
             assert plan.record.payload["policy_decision"] == {
                 "policy_digest": BASELINE_DIGEST,
@@ -254,6 +272,14 @@ def test_warm_root_turn_uses_narrowed_model_clearance(database, tmp_path, monkey
 
 @pytest.mark.parametrize("allowed", [True, False], ids=["eligible", "denied"])
 def test_retained_memory_uses_authenticated_section_after_reopen(database, tmp_path, allowed):
+    claims = {}
+
+    def remember_claim(worker):
+        def bind(_store, _runtime, lease):
+            claims[lease.epoch] = (worker, lease.owner)
+
+        return bind
+
     @function_tool(
         tool_metadata=ToolMetadata(
             side_effect=ToolSideEffect.READ, output_source=SourceKind.UNTRUSTED, output_classification=Classification.RESTRICTED
@@ -285,6 +311,7 @@ def test_retained_memory_uses_authenticated_section_after_reopen(database, tmp_p
         )
         with _driver(database, tmp_path, agent, config) as first:
             first.create(_SESSION, str(tmp_path), strict_policy=True)
+            first.bind_runtime_claim = remember_claim("first")
             handle = first.start(_SESSION, agent, config, "Inspect the first fixture.", input_id="first")
             assert handle.result(timeout=30).final_output == "First."
             (saved,) = [
@@ -302,15 +329,20 @@ def test_retained_memory_uses_authenticated_section_after_reopen(database, tmp_p
             new_targets = targets if allowed else [replace(targets[0], max_classification="confidential"), targets[1]]
             resumed = replace(config, model_provider=provider(new_targets), metadata={"session_memory_min_tokens": 999999})
             assert first.open_store is not None
+            opener = first.open_store
+            keys = first.content_key_provider
+            first.close()
+            assert not first._worker.running
             with (
-                first.open_store() as cold_store,
+                opener() as cold_store,
                 closing(
                     SessionDriver(
                         store=cold_store,
-                        open_store=first.open_store,
-                        content_key_provider=first.content_key_provider,
+                        open_store=opener,
+                        content_key_provider=keys,
                         worker_level=5,
                         capabilities=static_worker_supports(agent, resumed),
+                        bind_runtime_claim=remember_claim("cold"),
                     )
                 ) as cold,
             ):
@@ -319,7 +351,12 @@ def test_retained_memory_uses_authenticated_section_after_reopen(database, tmp_p
                 followup = cold.start(_SESSION, agent, resumed, "Compare another fixture.", input_id="second")
                 result = followup.result(timeout=30)
                 rows = [row for row in _stored(cold) if row.record.turn_id == followup.run_id]
-                (plan,) = [row for row in rows if row.record.kind == "op_planned" and row.record.payload["op_kind"] == "model"]
+                plans = [row for row in rows if row.record.kind == "op_planned" and row.record.payload["op_kind"] == "model"]
+                diagnostic = [(row.record.payload["purpose"], row.writer_epoch, claims.get(row.writer_epoch)) for row in plans]
+                assert len(plans) == 1, f"model plans (purpose, epoch, worker): {diagnostic}"
+                (plan,) = plans
+                claimed_by = claims.get(plan.writer_epoch)
+                assert claimed_by is not None and claimed_by[0] == "cold" and plan.writer_epoch > saved.writer_epoch, diagnostic
                 text, _ = _retained_model_prompt(cold, plan)
                 assert ContentRef.from_dict(plan.record.payload["request"]).labels.classification is Classification.RESTRICTED
                 verdict = plan.record.payload["policy_decision"]

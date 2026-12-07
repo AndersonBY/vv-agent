@@ -812,8 +812,14 @@ Server host. A host serving both modes returns the configuration that matches
 each retained session. The [upgrade steps](upgrading.md#0430) cover rollout
 and recovery with older workers.
 
-Starting a new strict root turn with explicit content uses the configuration
-supplied to that call, including when the driver already ran the previous turn.
+An explicit start of a strict root turn registers that call's configuration on
+the submitting driver. Workers that share a handler version each resolve their
+own process-local configuration. When workers with different permissions overlap,
+declare distinct `handler_version` values and disjoint `handler_versions` sets.
+A level-2 or level-3 session bootstrap with an explicit handler requires that
+handler at `SessionDriver.start`. For changes that reuse a handler, take the
+workers with the previous permissions out of service and wait for their leases
+to release or expire before admitting work under the new permissions.
 
 Declare `ToolMetadata.side_effect` for each tool and set `output_source` and
 `output_classification` where the host knows the provenance. For example, a
