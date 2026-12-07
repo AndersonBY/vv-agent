@@ -201,8 +201,8 @@ def test_child_admission_business_and_session_increment_is_atomic(store, databas
     append = SQLSessionTx.append
     append_returned = []
 
-    def create_child(tx, child, plan, generation):
-        result = create(tx, child, plan, generation)
+    def create_child(tx, child, plan, generation, *, input_labels=None):
+        result = create(tx, child, plan, generation, input_labels=input_labels)
         if fault == "child_2" and child.spec.session_id == "business-1":
             raise RuntimeError("second child failed")
         return result

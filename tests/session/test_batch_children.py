@@ -117,8 +117,8 @@ def test_batch_kth_failure_rolls_back_host_rows_children_and_park(store, databas
     rt.children["child_task"] = admit
     create = _driver_dispatch.create_child
 
-    def create_child(tx, child, plan, generation):
-        handle = create(tx, child, plan, generation)
+    def create_child(tx, child, plan, generation, *, input_labels=None):
+        handle = create(tx, child, plan, generation, input_labels=input_labels)
         if child.spec.session_id == CHILDREN[1]:
             raise RuntimeError("create 2 failed")
         return handle

@@ -239,10 +239,10 @@ def test_public_local_worker_host_admission_commits_business_children_and_parent
     original_append = SQLSessionTx.append
     original_drive = kernel.drive
 
-    def create_child(tx, child, plan, generation):
+    def create_child(tx, child, plan, generation, *, input_labels=None):
         pid, transaction_id = _tx_evidence(tx)
         child_creates.append((child.spec.session_id, pid, transaction_id))
-        return original_create(tx, child, plan, generation)
+        return original_create(tx, child, plan, generation, input_labels=input_labels)
 
     def append(tx, sid, **kwargs):
         if any(record.kind == "op_parked" for record in kwargs["records"]):
@@ -367,10 +367,10 @@ def test_public_local_worker_host_admission_fault_rolls_back_every_part(
     original_append = SQLSessionTx.append
     original_drive = kernel.drive
 
-    def create_child(tx, child, plan, generation):
+    def create_child(tx, child, plan, generation, *, input_labels=None):
         pid, transaction_id = _tx_evidence(tx)
         child_creates.append((child.spec.session_id, pid, transaction_id))
-        result = original_create(tx, child, plan, generation)
+        result = original_create(tx, child, plan, generation, input_labels=input_labels)
         if fault == "create_second" and child.spec.session_id == CHILDREN[1]:
             raise RuntimeError("second child failed")
         return result
@@ -584,13 +584,13 @@ def test_public_local_worker_host_object_admission(object_primary, publication_a
     appended = []
     cuts = []
 
-    def create(tx, child, plan, generation):
+    def create(tx, child, plan, generation, *, input_labels=None):
         nonlocal child_deadline_ns
         persistence_deadline = _sql_tx(tx)._persistence_deadline
         assert persistence_deadline is not None
         child_deadline_ns, clock = persistence_deadline
         assert 0 < child_deadline_ns - clock() <= 15_000_000_000
-        receipt = create_child(tx, child, plan, generation)
+        receipt = create_child(tx, child, plan, generation, input_labels=input_labels)
         child_id = child.spec.session_id
         child_transactions.append((child_id, _tx_evidence(tx)))
         if cut == "success":
