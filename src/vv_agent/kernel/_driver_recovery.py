@@ -615,10 +615,12 @@ def _approval(driver: CoreDriver, attempt: Attempt):
     decision = None
     if has_broker:
         decision = yield ApprovalRead.DRAIN
-    if decision is None and deadline is not None and (yield outcomes.OutcomeRead.POLL_LEASE).db_now_ms >= deadline:
-        decision = yield ApprovalRead.TIMEOUT
-        if has_broker:
-            yield ApprovalRead.DISCARD
+    if decision is None and deadline is not None:
+        now = (yield outcomes.OutcomeRead.APPROVAL_DB_NOW) if governed else (yield outcomes.OutcomeRead.POLL_LEASE).db_now_ms
+        if now >= deadline:
+            decision = yield ApprovalRead.TIMEOUT
+            if has_broker:
+                yield ApprovalRead.DISCARD
     if decision is None and has_provider and has_broker:
         if (yield ApprovalRead.PENDING):
             return False

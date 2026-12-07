@@ -40,6 +40,7 @@ class OutcomeRead(Enum):
     ACTIVE_INTERVAL_NS = "active_interval_ns"
     BIND_BUDGET_METER = "bind_budget_meter"
     APPROVAL_TIMEOUT = "approval_timeout"
+    APPROVAL_DB_NOW = "approval_db_now"
     POLL_LEASE = "poll_lease"
     POLL_INTERVAL = "poll_interval"
 
@@ -110,9 +111,13 @@ def parked_steps(
 ) -> Generator[OutcomeRequest, Any, Record]:
     try:
         timeout = (yield OutcomeRead.APPROVAL_TIMEOUT) if handle["kind"] == "approval" else None
-        if handle["kind"] == "approval" and requires_approval(plan._payload.get("policy_decision")) and timeout is None:
+        governed = handle["kind"] == "approval" and requires_approval(plan._payload.get("policy_decision"))
+        if governed and timeout is None:
             timeout = DEFAULT_APPROVAL_TIMEOUT_SECONDS
-        now = (yield OutcomeRead.POLL_LEASE).db_now_ms if handle["kind"] == "provider" or timeout is not None else 0
+        if governed:
+            now = yield OutcomeRead.APPROVAL_DB_NOW
+        else:
+            now = (yield OutcomeRead.POLL_LEASE).db_now_ms if handle["kind"] == "provider" or timeout is not None else 0
         poll_at_ms = None
         if handle["kind"] == "provider":
             interval = yield OutcomeRead.POLL_INTERVAL

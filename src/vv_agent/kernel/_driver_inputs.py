@@ -17,6 +17,7 @@ from ._content_publication import declared_content_ref, make_retained_record_bef
 from ._content_runtime import _root_store, _uses_postgres_objects, _uses_sqlite_objects
 from ._definition import DefinitionBindings, DefinitionCache
 from ._driver import ConfiguredChildResultProjector, CoreDriver
+from ._driver_outcomes import OutcomeRead
 from ._environment_values import LookupBinding, LookupStatus, ProviderLookupResult
 from ._execution_values import AgentStatus, AgentTask, SubTaskOutcome
 from ._hydration import HydrationError
@@ -999,6 +1000,7 @@ def apply_input(self: CoreDriver, *, one_turn: bool) -> Generator[object, Any, b
             handle = hydrated_wait["handle"] if hydrated_wait is not None else {}
             wait = logical_item.payload["request_id"]
             policy = attempt.execution_plan._payload.get("policy_decision") if attempt else None
+            governed = requires_approval(policy)
             previous = attempt.approval_answer if attempt else None
             previous_item = (
                 hydrate_input(self, InboxItem(**previous._payload["input"]))
@@ -1024,19 +1026,22 @@ def apply_input(self: CoreDriver, *, one_turn: bool) -> Generator[object, Any, b
                 disposition, reason = "rejected", "approval identity or scope mismatch"
             elif (
                 policy is not None
-                and requires_approval(policy)
+                and governed
                 and hydrated_wait is not None
                 and not valid_approval_binding(policy, hydrated_wait["deadline_ms"], logical_item.payload, decision=decision)
             ):
                 disposition, reason = "rejected", "approval baseline policy, scope or expiry mismatch"
-            elif requires_approval(policy) and decision == "approve" and (logical_item.actor or {}).get("subject_kind") != "user":
+            elif governed and decision == "approve" and (logical_item.actor or {}).get("subject_kind") != "user":
                 disposition, reason = "rejected", "strict tool approval requires an authenticated user"
             elif (
                 attempt
                 and attempt.wait
                 and attempt.wait["deadline_ms"] is not None
                 and decision != "timeout"
-                and (yield InputSetting.POLL_NOW) >= attempt.wait["deadline_ms"]
+                and (
+                    (governed and stored.received_ms >= attempt.wait["deadline_ms"])
+                    or (yield (OutcomeRead.APPROVAL_DB_NOW if governed else InputSetting.POLL_NOW)) >= attempt.wait["deadline_ms"]
+                )
             ):
                 disposition, reason = "rejected", "approval deadline expired"
             elif attempt and attempt.approval:

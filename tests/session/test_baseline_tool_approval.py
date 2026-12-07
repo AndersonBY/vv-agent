@@ -264,7 +264,7 @@ def test_strict_approval_requires_explicit_same_tenant_user(signed_parked_approv
 
 
 @pytest.mark.sqlite_file
-@pytest.mark.parametrize("cut", ["expired", "dispatch_after_expiry"])
+@pytest.mark.parametrize("cut", ["expired", "apply_after_expiry", "dispatch_after_expiry"])
 def test_strict_approval_expiration_prevents_a_new_dispatch(signed_parked_approval, cut):
     case = signed_parked_approval
     driver = case.driver
@@ -274,13 +274,22 @@ def test_strict_approval_expiration_prevents_a_new_dispatch(signed_parked_approv
         case.jump(deadline)
     driver.approve(_SESSION, case.runtime(), request_id, "approve", "bounded-approval", actor=_reviewer(driver))
 
+    proposed_applies: list[Record] = []
     proposed_starts: list[Record] = []
 
     def expire_after_poll_before_append(point: str, record: Record | None) -> None:
+        if point != "before_commit" or record is None:
+            return
+        if (
+            cut == "apply_after_expiry"
+            and record.kind == "input_applied"
+            and record.payload["input"]["input_id"] == "bounded-approval"
+            and record.payload["disposition"] == "applied"
+        ):
+            proposed_applies.append(record)
+            case.jump(deadline)
         if (
             cut == "dispatch_after_expiry"
-            and point == "before_commit"
-            and record is not None
             and record.kind == "op_started"
             and record.operation_id == case.parked.record.operation_id
         ):
@@ -289,11 +298,18 @@ def test_strict_approval_expiration_prevents_a_new_dispatch(signed_parked_approv
 
     case.drive(expire_after_poll_before_append)
     applied = case.approval("bounded-approval")
-    if cut == "expired":
+    if cut in {"expired", "apply_after_expiry"}:
         assert proposed_starts == []
         assert applied.record.payload["disposition"] == "rejected"
         assert case.result_field(applied, "reason", "input_reason") == "approval deadline expired"
-        assert applied.record.payload["input_proof"]["received_ms"] == deadline
+        received_ms = applied.record.payload["input_proof"]["received_ms"]
+        if cut == "expired":
+            assert proposed_applies == []
+            assert received_ms == deadline
+        else:
+            assert len(proposed_applies) == 1
+            assert received_ms < deadline <= applied.created_ms
+            assert proposed_applies[0].payload["input_proof"] == applied.record.payload["input_proof"]
     else:
         assert len(proposed_starts) == 1
         assert applied.record.payload["disposition"] == "applied"
@@ -338,7 +354,8 @@ def test_strict_approval_expiry_preserves_started_operation_on_worker_takeover(s
     unknown = after[-1]
     assert started.writer_epoch < unknown.writer_epoch
     assert unknown.record.attempt == started.record.attempt == 1
-    assert unknown.record.payload["observation"]["code"] == "tool_outcome_unknown"
+    assert case.result_field(unknown, "observation", "op_unknown_observation")["code"] == "tool_outcome_unknown"
+    assert case.result_field(unknown, "dispatch_evidence", "op_unknown_dispatch_evidence") == [started.record.record_id]
     assert unknown.record.payload["retry"] == "stop"
     assert case.result_field(unknown, "reason", "op_unknown_reason") == "worker lost before durable result"
 

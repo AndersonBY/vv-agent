@@ -4541,6 +4541,16 @@ class SQLSessionTx:
                         deadline = attempt.approval_answer._payload["input"]["payload"]["expires_ms"]
                         if now >= deadline:
                             raise SequenceConflict("strict tool approval expired before dispatch append")
+                elif state.strict_policy and record.kind == "input_applied" and record._payload["disposition"] == "applied":
+                    incoming = record._payload["input"]
+                    if incoming["kind"] == "approval_answer" and incoming["payload"]["decision"] != "timeout":
+                        answer = incoming["payload"]
+                        attempt = state.operations[answer["operation_id"]].attempts[answer["attempt"]]
+                        if requires_approval(attempt.execution_plan._payload.get("policy_decision")):
+                            proof = record._payload["input_proof"]
+                            received_ms = proof["received_ms"] if proof is not None else now
+                            if max(now, received_ms) >= answer["expires_ms"]:
+                                raise SequenceConflict("strict tool approval expired before input application append")
                 chain_digest = _extend_chain_digest(previous_chain, seq, record.digest)
                 self._write(
                     record,

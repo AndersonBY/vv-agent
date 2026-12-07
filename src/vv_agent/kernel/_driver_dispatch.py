@@ -599,7 +599,7 @@ def dispatch(driver: CoreDriver, attempt: Attempt) -> Generator[object, Any, Non
         if mandatory:
             if approval != "approve" or attempt.wait is None or attempt.wait["deadline_ms"] is None:
                 raise RecordError("Strict tool dispatch lacks a bounded, operation-specific approval")
-            if poll.db_now_ms >= attempt.wait["deadline_ms"]:
+            if (yield outcomes.OutcomeRead.APPROVAL_DB_NOW) >= attempt.wait["deadline_ms"]:
                 denied = admission._error_result(
                     plan._payload["request"]["id"], "Tool approval expired before dispatch.", error_code="tool_approval_timeout"
                 )

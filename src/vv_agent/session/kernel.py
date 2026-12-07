@@ -51,8 +51,8 @@ from vv_agent.types import AgentTask, Message
 
 from . import _drive_phase, _driver_dispatch, _driver_inputs, _driver_planning, _driver_recovery
 from ._driver_scope import HeartbeatStopped as HeartbeatStopped
+from ._driver_scope import _lease_backend, _Scope
 from ._driver_scope import _LeaseHeartbeat as _LeaseHeartbeat
-from ._driver_scope import _Scope
 from .bindings import MissingHostBinding
 from .context import project_context
 from .projection import (
@@ -1304,6 +1304,8 @@ class _Driver(CoreDriver):
                     )
                 elif request is _driver_outcomes.OutcomeRead.APPROVAL_TIMEOUT:
                     response = self.runtime.config.approval_timeout_seconds
+                elif request is _driver_outcomes.OutcomeRead.APPROVAL_DB_NOW:
+                    response = _lease_backend(self.store)._now()
                 elif request is _driver_outcomes.OutcomeRead.POLL_LEASE:
                     response = self.scope.confirmed_poll()
                 elif request is _driver_outcomes.OutcomeRead.POLL_INTERVAL:

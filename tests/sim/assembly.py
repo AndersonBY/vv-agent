@@ -1434,6 +1434,8 @@ class SimDriver(CoreDriver):
             return self.clock.monotonic_ns()
         if request is outcomes.OutcomeRead.APPROVAL_TIMEOUT:
             return self.runtime.config.approval_timeout_seconds
+        if request is outcomes.OutcomeRead.APPROVAL_DB_NOW:
+            return self.clock.now_ms()
         if request is outcomes.OutcomeRead.POLL_LEASE:
             return self.scope.confirmed_poll()
         if request is outcomes.OutcomeRead.POLL_INTERVAL:
