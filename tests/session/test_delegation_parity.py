@@ -42,9 +42,11 @@ from vv_agent.runtime.cancellation import CancellationToken
 from vv_agent.session import surfaces
 from vv_agent.session.bindings import MissingHostBinding
 from vv_agent.session.children import child_delivery, child_handles
+from vv_agent.session.delegation import SubTaskStatusProvider
 from vv_agent.session.events import SessionRunEventStore
 from vv_agent.session.kernel import drive, read_state
 from vv_agent.session.projection import SessionHydration, hydrate_records
+from vv_agent.session.providers import Unknown
 from vv_agent.session.records import InboxItem, Record, RecordError, copy_json, digest
 from vv_agent.session.result import project_result
 from vv_agent.session.runtime import _resolved_model_binding, static_worker_supports
@@ -1275,7 +1277,7 @@ def test_configured_async_admission_status_and_late_delivery_parity(store, datab
 
 
 @pytest.mark.capability("sub-task-status")
-def test_sub_task_status_message_continuation_and_wait_projection_parity(store, database, tmp_path):
+def test_sub_task_status_message_continuation_and_wait_projection_parity(store, database, tmp_path, monkeypatch):
     def status(request):
         payload = json.loads(next(m.content for m in request.messages if m.role == "tool"))
         return LLMResponse(
@@ -1300,6 +1302,7 @@ def test_sub_task_status_message_continuation_and_wait_projection_parity(store, 
     old = Runner.run_sync(
         parent, "go", run_config=RunConfig(workspace=tmp_path, model_provider=routed(parent_steps, child_steps))
     )
+    assert (old.status, old.final_output) == (AgentStatus.COMPLETED, "parent done"), "Runner.run_sync did not finish"
     config = RunConfig(workspace=tmp_path, model_provider=routed(parent_steps, child_steps))
     admit(store, config)
     rt = runtime(store, database, parent, config, parent_llm(config))
@@ -1310,22 +1313,49 @@ def test_sub_task_status_message_continuation_and_wait_projection_parity(store, 
         child_delivery(store, tx, sid)
     rt = runtime(store, database, parent, config, rt.llm)
     assert drive(store, "control", runtime=rt)
-    state, _, _ = store.read_state("control")
-    assert any(wait["handle"].get("provider") == "sub_task_status" for wait in state.waits.values())
+    parent_turn_id = "control/turn/initial"
+    state, rows, _ = store.read_state("control")
+    ((wait_key, parked_wait),) = [
+        (key, wait) for key, wait in state.waits.items() if wait["handle"].get("provider") == "sub_task_status"
+    ]
+    parked = rows[-1]
+    assert parked.record.kind == "op_parked"
+    waiting = project_result(store, "control", parent_turn_id, runtime=rt)
+    assert (waiting.status, waiting.final_output) == (AgentStatus.WAIT_USER, "provider_pending")
     assert any(i.item.kind == "follow_up" for i in store.peek_inbox(sid))
     assert rt.child_tasks(store, "control").get(sid).is_running()
     store._fold_cache = None
     assert drive(store, sid, runtime=rt.child_runtime(store, sid))
 
-    with open_fixture_store(database) as reopened:
+    original_query = SubTaskStatusProvider.query
+    query_count = 0
+
+    def query_after_one_unavailable_observation(self, handle):
+        nonlocal query_count
+        query_count += 1
+        if query_count == 1:
+            return Unknown("synthetic unavailable observation")
+        return original_query(self, handle)
+
+    with open_fixture_store(database) as reopened, monkeypatch.context() as patch:
+        patch.setattr(SubTaskStatusProvider, "query", query_after_one_unavailable_observation)
         resumed = runtime(reopened, database, parent, config, rt.llm)
         deadline = monotonic() + 5
-        while (delay := reopened.next_drive_delay_ms("control")) != 0:
-            assert delay is not None and monotonic() < deadline, "sub_task_status provider poll did not become due"
-            sleep(min(delay / 1000, 0.1))
-        assert drive(reopened, "control", runtime=resumed)
-    new = project_result(store, "control", "control/turn/initial", runtime=rt)
-    assert new.final_output == old.final_output == "parent done"
+        while True:
+            state, rows, _ = reopened.read_state("control")
+            if state.turns[parent_turn_id].ended:
+                break
+            assert state.waits.get(wait_key) == parked_wait
+            delay = reopened.next_drive_delay_ms("control")
+            assert delay is not None and monotonic() < deadline, "sub_task_status did not finish through its scheduled polls"
+            if delay == 0:
+                assert drive(reopened, "control", runtime=resumed)
+            else:
+                sleep(min(delay / 1000, 0.1))
+        new = project_result(reopened, "control", parent_turn_id, runtime=resumed)
+    assert query_count >= 2
+    assert rows[-1].record.kind == "turn_ended" and rows[-1].writer_epoch >= parked.writer_epoch + 2
+    assert (new.status, new.final_output) == (AgentStatus.COMPLETED, old.final_output)
     assert tool_values(new) == tool_values(old)
     assert rt.child_tasks(store, "control").get(sid).outcome.final_answer == "second result"
     manager = rt.child_tasks(store, "control")
