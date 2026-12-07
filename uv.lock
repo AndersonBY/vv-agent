@@ -2354,7 +2354,7 @@ wheels = [
 
 [[package]]
 name = "vv-agent"
-version = "0.43.0"
+version = "1.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "cryptography" },
