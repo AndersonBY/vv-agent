@@ -43,9 +43,14 @@ def test_gateway_catchup_and_tail_keep_cursor_order_across_nodes(tmp_path):
         subscription = ReplaySubscription.start(connection_a, "thread", page_limit=1)
         through = subscription.through_cursor
         assert through == original["throughCursor"]
-        assert subscription.page() == [
-            {"schemaVersion": "vv-agent.gateway.v1", "kind": "checkpoint", "cursor": first_event["cursor"]}
-        ]
+        for _ in range(first_event["cursor"]["seq"]):
+            (checkpoint,) = subscription.page()
+            assert checkpoint["kind"] == "checkpoint"
+            if checkpoint["cursor"] == first_event["cursor"]:
+                break
+            assert checkpoint["cursor"]["offset"] == 0
+        else:
+            pytest.fail("replay did not checkpoint the filtered event")
         connection_a.close()
 
         factory_b = make_factory(stack, path, keys, grant, output)

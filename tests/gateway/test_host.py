@@ -11,6 +11,7 @@ from vv_agent.app_server.transport import ChannelTransport
 from vv_agent.gateway.host import GatewayError, GatewayHostFactory
 from vv_agent.session.content_store import LocalKeyProvider
 from vv_agent.session.sqlite import SQLiteStore
+from vv_agent.session.surfaces import SessionDriver
 
 
 def principal(tenant_id, subject_id="alice"):
@@ -129,6 +130,17 @@ def test_gateway_rpc_uses_trusted_actor_grants_and_same_missing_shape(tmp_path):
 
 
 def test_last_disconnect_releases_tenant_while_a_new_connection_opens(tmp_path, monkeypatch):
+    closing, release = Event(), Event()
+    retired_kernel = None
+    close = SessionDriver.close
+
+    def hold_close(kernel):
+        if kernel is retired_kernel:
+            closing.set()
+            assert release.wait(10)
+        close(kernel)
+
+    monkeypatch.setattr(SessionDriver, "close", hold_close)
     with ExitStack() as stack:
         keys = LocalKeyProvider(b"l" * 32)
         stack.callback(keys.close)
@@ -138,16 +150,8 @@ def test_last_disconnect_releases_tenant_while_a_new_connection_opens(tmp_path, 
         assert first.server is last.server
         first.close()
         assert not last.server.kernel._is_closed
+        retired_kernel = last.server.kernel
 
-        closing, release = Event(), Event()
-        close = last.server.kernel.close
-
-        def hold_close():
-            closing.set()
-            assert release.wait(10)
-            close()
-
-        monkeypatch.setattr(last.server.kernel, "close", hold_close)
         with ThreadPoolExecutor(max_workers=1) as pool:
             retired = pool.submit(last.close)
             try:
