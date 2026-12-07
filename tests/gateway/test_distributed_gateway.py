@@ -13,7 +13,7 @@ from contextlib import ExitStack, closing
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from queue import Empty, Queue
-from threading import Thread
+from threading import Event, Thread
 from time import monotonic
 
 import psycopg
@@ -66,9 +66,11 @@ class _Provisioned:
 def disposable_pg(postgres_admin_dsn):
     # Reuse role/database lifecycle from the RLS suite with the gate's PG17 TCP server.
     with psycopg.connect(postgres_admin_dsn, connect_timeout=3) as connection:
-        version, is_tcp = connection.execute(
+        result = connection.execute(
             "SELECT current_setting('server_version_num')::int, inet_client_addr() IS NOT NULL"
         ).fetchone()
+    assert result is not None
+    version, is_tcp = result
     assert is_tcp and 170000 <= version < 180000, (version, is_tcp)
     return postgres_admin_dsn
 
@@ -155,7 +157,7 @@ class _Model(VvLlmClient):
         return LLMResponse(_FINAL)
 
 
-def _host(config, worker=None, release_model=None, effect_committed=None, stop=None):
+def _host(config, worker=None, release_model=None, effect_committed=None, release_effect=None):
     def effect(context, _args):
         key = context.idempotency_key
         assert isinstance(key, str) and key and worker is not None
@@ -165,8 +167,10 @@ def _host(config, worker=None, release_model=None, effect_committed=None, stop=N
             )
             connection.execute("INSERT INTO gateway_test_attempts(writer, effect_key) VALUES (%s, %s)", (worker, key))
         if worker == "worker-a":
+            assert effect_committed is not None and release_effect is not None
             effect_committed.set()
-            assert stop.wait(_CHILD_TIMEOUT), "fault injection never killed the active worker"
+            # The active process is about to be killed. Keep the tool barrier local.
+            assert release_effect.wait(4 * _CHILD_TIMEOUT), "fault injection never killed the active worker"
         return "effect receipt"
 
     tool = FunctionTool(
@@ -267,11 +271,12 @@ def _worker_process(config, name, stop, ready, activate, release_model, effect_c
     ):
         root.configure_input_admission(_signer())
         ready.send("ready")
-        assert activate.wait(_CHILD_TIMEOUT) or stop.is_set()
+        assert activate.wait(85) or stop.is_set()
         if stop.is_set():
             return
+        release_effect = Event()
         server = AppServer(
-            host=_host(config, name, release_model, effect_committed, stop),
+            host=_host(config, name, release_model, effect_committed, release_effect),
             store=root.for_tenant(TENANT_A),
             content_key_provider=keys,
             transport=ChannelTransport(connection_id=name),
@@ -280,7 +285,7 @@ def _worker_process(config, name, stop, ready, activate, release_model, effect_c
             stream_bus=stream,
             authorize_stream=lambda key, labels: key.tenant_id == TENANT_A and labels.classification == Classification.INTERNAL,
         )
-        with closing(server.kernel):
+        with closing(server.kernel), pytest.MonkeyPatch.context() as patch:
             worker = server.kernel._worker
             worker.support = replace(worker.support, lease_ttl_ms=_LEASE_MS)
             build_runtime = server.kernel.runtime
@@ -290,17 +295,22 @@ def _worker_process(config, name, stop, ready, activate, release_model, effect_c
                 result.ttl_ms = _LEASE_MS
                 return result
 
-            server.kernel.runtime = runtime
+            patch.setattr(server.kernel, "runtime", runtime)
             ready.send(worker._owner)
-            stop.wait()
+            try:
+                stop.wait()
+            finally:
+                release_effect.set()
+                release_model.set()
 
 
 def _join(process, stop):
-    stop.set()
-    process.join(8)
     if process.is_alive():
-        process.kill()
-        process.join(5)
+        stop.set()
+        process.join(8)
+        if process.is_alive():
+            process.kill()
+            process.join(5)
     assert not process.is_alive(), process.name
 
 
@@ -334,13 +344,14 @@ def _start_client(stack, entry, transport, a, b):
         text=True,
     )
     messages = Queue()
+    stdout = client.stdout
+    assert stdout is not None
 
     def collect_stdout():
-        for line in client.stdout:
+        for line in stdout:
             messages.put(json.loads(line))
         messages.put(None)
 
-    assert client.stdout is not None
     reader = Thread(target=collect_stdout, name="gateway-client-receipts", daemon=True)
     reader.start()
 
@@ -349,7 +360,7 @@ def _start_client(stack, entry, transport, a, b):
             client.kill()
         client.wait(timeout=5)
         reader.join(5)
-        client.stdout.close()
+        stdout.close()
 
     stack.callback(close)
     return client, messages
@@ -431,7 +442,9 @@ def _assert_durable(config, applied, turn_id, before_epoch, after_epoch):
         bind_content_key_provider(root, keys)
         store = wrap_session_content_store(root, keys)
         input_row = store.read_input(_THREAD, "prompt")
-        assert input_row is not None and input_row.item.actor["subject_id"] == "member"
+        assert input_row is not None
+        actor = input_row.item.actor
+        assert actor is not None and actor["subject_id"] == "member"
         state, records, _ = store.read_state(_THREAD)
         assert state.active_turn_id is None
         assert project_result(store, _THREAD, turn_id).final_output == _FINAL
