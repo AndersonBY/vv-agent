@@ -462,7 +462,7 @@ def test_public_api_manifest_resolves_real_python_exports() -> None:
             for surface in fixture["surfaces"]
             for group in ("members", "protocol_operations", "supporting_operations")
         )
-        == 389
+        == 395
     )
     assert tuple(member["id"] for member in surfaces["app_server_host"]["members"]) == (
         "resolve_model",
@@ -482,6 +482,40 @@ def test_public_api_manifest_resolves_real_python_exports() -> None:
         for group in ("members", "protocol_operations", "supporting_operations"):
             for member in surface.get(group, []):
                 _verify_fixture_python_member(surface, member)
+
+
+def test_public_api_producer_adds_content_trust_members_idempotently() -> None:
+    from scripts._session_kernel_curation import public_api_source
+    from scripts._session_kernel_replacements import Author
+
+    author = Author(None, None, None)
+    catalogue = author.outputs["public_api.json"]
+    surfaces = {surface["id"]: surface for surface in catalogue["surfaces"]}
+    declared_fields = {
+        "run_config": {"strict_policy", "strict_policy_allowed_tools", "model_allowed_regions"},
+        "tool_metadata": {"output_source", "output_classification"},
+        "tool_execution_result": {"output_labels"},
+    }
+    for surface_id, names in declared_fields.items():
+        surface = surfaces[surface_id]
+        surface["members"] = [member for member in surface["members"] if member["id"] not in names]
+    handle = next(member for member in surfaces["run_handle"]["members"] if member["id"] == "approve")
+    parameters = handle["python"]["signature"]["parameters"]
+    parameters[:] = [parameter for parameter in parameters if parameter["name"] != "actor"]
+    interactive = deepcopy(next(member for member in surfaces["interactive_session"]["members"] if member["id"] == "approve"))
+
+    author.public_api()
+    assert handle["python"]["signature"]["parameters"][-1] == {"kind": "keyword_only", "name": "actor", "required": False}
+    assert next(member for member in surfaces["interactive_session"]["members"] if member["id"] == "approve") == interactive
+    for surface_id, names in declared_fields.items():
+        surface = surfaces[surface_id]
+        members = [member for member in surface["members"] if member["id"] in names]
+        assert {member["id"] for member in members} == names
+        for member in members:
+            _verify_fixture_python_member(surface, member)
+    first = public_api_source(catalogue)
+    author.public_api()
+    assert public_api_source(catalogue) == first
 
 
 def test_prompt_bundle_manifest_uses_real_prompt_producers() -> None:

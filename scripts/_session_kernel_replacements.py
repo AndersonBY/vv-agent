@@ -756,6 +756,9 @@ class Author:
         drive_surface = next(surface for surface in d["surfaces"] if surface["id"] == "session_drive")
         drive_member = next(member for member in drive_surface["members"] if member["id"] == "drive")
         drive_member["python"]["signature"] = signature(resolve("vv_agent.session.kernel").drive)
+        handle_surface = next(surface for surface in d["surfaces"] if surface["id"] == "run_handle")
+        approve = next(member for member in handle_surface["members"] if member["id"] == "approve")
+        approve["python"]["signature"] = signature(resolve(handle_surface["python_target"]).approve)
         d["surfaces"] = [s for s in d["surfaces"] if s["id"] != "session_Provider"]
         d["surfaces"].append(
             {
@@ -1054,6 +1057,9 @@ class Author:
             ("session_Accepted", ("yield_on_steer",)),
             ("session_ChildTool", ("admit", "on_yield")),
             ("session_SummaryChildTool", ("on_yield",)),
+            ("run_config", ("strict_policy", "strict_policy_allowed_tools", "model_allowed_regions")),
+            ("tool_metadata", ("output_source", "output_classification")),
+            ("tool_execution_result", ("output_labels",)),
         ):
             surface = next(s for s in d["surfaces"] if s["id"] == surface_id)
             declared = {item.name for item in fields(resolve(surface["python_target"]))}
