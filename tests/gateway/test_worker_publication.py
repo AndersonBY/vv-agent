@@ -4,16 +4,18 @@ from contextlib import ExitStack, closing, contextmanager
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from support.interactions import text_action
+from support.interactions import target_of, text_action
 
 from tests.session.test_content_trust_acceptance import _config
 from tests.test_app_server_distributed import eventually, node, request, submission
 from vv_agent import Agent, RunConfig, ScriptedModelProvider, function_tool
 from vv_agent.app_server import AppServer, ChannelTransport, DefaultAppServerHost
 from vv_agent.gateway.bus import InProcessStreamBus, InProcessWakeBus
+from vv_agent.interaction import InteractionAnswer, derive_controller_command_id
 from vv_agent.kernel._content import ContentLabels
 from vv_agent.llm.vv_llm_client import VvLlmClient
 from vv_agent.session.content_store import LocalKeyProvider
+from vv_agent.session.interactions import reply_content
 from vv_agent.session.ledger import Ed25519LedgerSigner
 from vv_agent.session.records import InboxItem
 from vv_agent.session.sqlite import SQLiteStore
@@ -134,7 +136,23 @@ def test_gateway_worker_cold_recovers_a_committed_child_input(tmp_path, monkeypa
                     "action": text_action(wait["interaction"], "Yes"),
                 },
             )
-            assert response.get("result", {}).get("accepted")
+            assert response["error"]["message"] == "stale_interaction"
+            target = target_of(wait["interaction"])
+            input_id = "controller/" + derive_controller_command_id("thread", root_turn_id, reply_id)
+            assert store.read_input(child_id, input_id) is None
+            # Seed the already-authorized child reply at the trusted host's durable ingress.
+            ingress.kernel.push(
+                child_id,
+                InboxItem(
+                    input_id,
+                    "user",
+                    {"content": reply_content(target, InteractionAnswer("text", text="Yes"))},
+                    target.turn_id,
+                    target.generation,
+                ),
+                actor=ingress.run_adapter._controller_actor_payload("thread", None),
+                actor_subject_id="interaction-reply",
+            )
         else:
             response = request(
                 ingress,
