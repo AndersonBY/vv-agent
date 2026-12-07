@@ -496,6 +496,7 @@ def test_parent_unsubscribe_preserves_independent_child_subscriptions():
 
 def test_parent_unsubscribe_preserves_replacement_child_callback(monkeypatch):
     adapter = object.__new__(_KernelRunAdapter)
+    adapter._gateway_approval_eligible = None
     state = adapter._state_manager = ThreadStateManager()
     router = adapter._router = OutgoingRouter()
     adapter._notification_positions = {}
@@ -528,6 +529,7 @@ def test_parent_unsubscribe_preserves_replacement_child_callback(monkeypatch):
 @pytest.mark.parametrize("write_failure", [False, True], ids=["disconnect", "write-failure"])
 def test_transport_disconnect_preserves_replacement_approval(monkeypatch, write_failure):
     adapter = object.__new__(_KernelRunAdapter)
+    adapter._gateway_approval_eligible = None
     state = adapter._state_manager = ThreadStateManager()
     router = adapter._router = OutgoingRouter()
     adapter.kernel = SimpleNamespace(store=SimpleNamespace(lease_status=lambda _sid: (1, 1, 0)))
