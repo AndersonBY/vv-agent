@@ -17,9 +17,16 @@ export interface Transport {
 
 export class GatewayAuthenticationError extends Error {}
 
-const maxFrameLength = 1_048_576;
+// The gateway's default tenant output budget includes the encoded JSON frame.
+const maxReceivedFrameBytes = 4 * 1024 * 1024;
+const maxQueuedBytes = 2 * maxReceivedFrameBytes;
+const maxQueuedFrames = 32;
+const maxPendingSendBytes = 1024 * 1024;
+const sseDataPrefixBytes = 6;
+const utf8BomBytes = 3;
+const encoder = new TextEncoder();
 
-function websocketFrames(socket: WebSocket, signal: AbortSignal): ReadableStream<string> {
+function websocketFrames(socket: WebSocket, signal: AbortSignal): ReadableStream<{text: string; charge: number}> {
   return new ReadableStream({
     start(controller) {
       let done = false;
@@ -38,12 +45,22 @@ function websocketFrames(socket: WebSocket, signal: AbortSignal): ReadableStream
       };
       const abort = () => fail(signal.reason);
       const message = (event: MessageEvent) => {
-        if (typeof event.data !== "string" || event.data.length > maxFrameLength ||
-          (controller.desiredSize ?? 0) <= 0) {
-          fail(new Error("Invalid frame or exhausted WebSocket receive buffer"));
+        if (typeof event.data !== "string" || event.data.length > maxReceivedFrameBytes) {
+          fail(new Error("Invalid WebSocket frame or frame exceeds the byte limit"));
           return;
         }
-        controller.enqueue(event.data);
+        const bytes = encoder.encode(event.data).byteLength;
+        if (bytes > maxReceivedFrameBytes) {
+          fail(new Error("WebSocket frame exceeds the byte limit"));
+          return;
+        }
+        // Each entry has a minimum charge so the byte budget also bounds the message count.
+        const charge = Math.max(bytes, maxQueuedBytes / maxQueuedFrames);
+        if (charge > (controller.desiredSize ?? 0)) {
+          fail(new Error("Exhausted WebSocket receive buffer"));
+          return;
+        }
+        controller.enqueue({text: event.data, charge});
       };
       const close = (event: CloseEvent) => {
         if ([1008, 4401, 4403].includes(event.code)) {
@@ -64,16 +81,16 @@ function websocketFrames(socket: WebSocket, signal: AbortSignal): ReadableStream
     cancel() {
       socket.close();
     },
-  }, {highWaterMark: 32});
+  }, {highWaterMark: maxQueuedBytes, size: ({charge}) => charge});
 }
 
-async function* readFrames(stream: ReadableStream<string>): AsyncGenerator<string> {
+async function* readFrames(stream: ReadableStream<{text: string}>): AsyncGenerator<string> {
   const reader = stream.getReader();
   try {
     while (true) {
       const result = await reader.read();
       if (result.done) return;
-      yield result.value;
+      yield result.value.text;
     }
   } finally {
     await reader.cancel().catch(() => {});
@@ -82,12 +99,15 @@ async function* readFrames(stream: ReadableStream<string>): AsyncGenerator<strin
 }
 
 async function* sseFrames(body: ReadableStream<Uint8Array>, signal: AbortSignal): AsyncGenerator<string> {
-  const decoder = new TextDecoder("utf-8", {fatal: true});
+  const decoder = new TextDecoder("utf-8", {fatal: true, ignoreBOM: true});
   const reader = body.getReader();
   let cancellation: Promise<void> | undefined;
   const cancel = () => (cancellation ??= reader.cancel(signal.reason).catch(() => {}));
-  let pending = "";
-  let data: string[] = [];
+  let line = new Uint8Array(4096);
+  let lineBytes = 0;
+  let firstLine = true;
+  let skipLf = false;
+  let parts: string[] = [];
   let size = 0;
   signal.addEventListener("abort", cancel, {once: true});
   try {
@@ -95,25 +115,45 @@ async function* sseFrames(body: ReadableStream<Uint8Array>, signal: AbortSignal)
       signal.throwIfAborted();
       const next = await reader.read();
       if (next.done) return;
-      pending += decoder.decode(next.value, {stream: true});
-      let separator: number;
-      while ((separator = pending.search(/[\r\n]/)) >= 0) {
-        const ending = pending[separator];
-        if (ending === "\r" && separator === pending.length - 1) break;
-        const line = pending.slice(0, separator);
-        pending = pending.slice(separator + (ending === "\r" && pending[separator + 1] === "\n" ? 2 : 1));
-        if (!line) {
-          if (data.length) yield data.join("\n");
-          data = [];
+      const chunk = next.value;
+      let start = 0;
+      while (start < chunk.length) {
+        if (skipLf && chunk[start] === 10) start++;
+        skipLf = false;
+        let end = start;
+        while (end < chunk.length && chunk[end] !== 10 && chunk[end] !== 13) end++;
+        const requiredBytes = lineBytes + end - start;
+        const lineByte = (index: number) => index < lineBytes ? line[index] : chunk[start + index - lineBytes];
+        const hasBom = firstLine && requiredBytes >= utf8BomBytes &&
+          lineByte(0) === 239 && lineByte(1) === 187 && lineByte(2) === 191;
+        const beginning = hasBom ? utf8BomBytes : 0;
+        const lineLimit = maxReceivedFrameBytes + sseDataPrefixBytes + beginning;
+        if (requiredBytes > lineLimit) throw new Error("Gateway SSE line exceeds the byte limit");
+        if (requiredBytes > line.length) {
+          const grown = new Uint8Array(Math.min(lineLimit, Math.max(line.length * 2, requiredBytes)));
+          grown.set(line.subarray(0, lineBytes));
+          line = grown;
+        }
+        line.set(chunk.subarray(start, end), lineBytes);
+        lineBytes = requiredBytes;
+        if (end === chunk.length) break;
+        skipLf = chunk[end] === 13;
+        start = end + 1;
+        const text = decoder.decode(line.subarray(beginning, lineBytes));
+        const textBytes = lineBytes - beginning;
+        firstLine = false;
+        lineBytes = 0;
+        if (!text) {
+          if (parts.length) yield parts.join("\n");
+          parts = [];
           size = 0;
-        } else if (line === "data" || line.startsWith("data:")) {
-          const value = line.slice(5).replace(/^ /, "");
-          size += value.length + 1;
-          if (size > maxFrameLength) throw new Error("Gateway SSE event exceeds the frame limit");
-          data.push(value);
+        } else if (text === "data" || text.startsWith("data:")) {
+          const prefixBytes = text === "data" ? 4 : text[5] === " " ? sseDataPrefixBytes : 5;
+          size += textBytes - prefixBytes + Number(parts.length > 0);
+          if (size > maxReceivedFrameBytes) throw new Error("Gateway SSE frame exceeds the byte limit");
+          parts.push(text.slice(prefixBytes));
         }
       }
-      if (pending.length > maxFrameLength) throw new Error("Gateway SSE line exceeds the frame limit");
     }
   } finally {
     signal.removeEventListener("abort", cancel);
@@ -146,7 +186,7 @@ export async function openTransport(
       frames,
       async send(frame) {
         signal.throwIfAborted();
-        if (socket.readyState !== 1 || socket.bufferedAmount > maxFrameLength) {
+        if (socket.readyState !== 1 || socket.bufferedAmount > maxPendingSendBytes) {
           throw new Error("Gateway WebSocket cannot accept the frame");
         }
         socket.send(frame);
