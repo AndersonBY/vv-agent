@@ -3695,12 +3695,13 @@ class SessionDriver:
                 state, _, _ = self.store.read_state(sid)
                 if state.closed or state.archived:
                     raise RuntimeError("session is closed or archived")
+                # A queued start or follow-up can leave the inbox before its turn starts.
                 if (
                     state.active_turn_id is not None
                     or any(entry.item.kind in {"user", "follow_up"} for entry in self.store.peek_inbox(sid))
-                    or (
-                        state.strict_policy
-                        and any(row._payload["input"]["kind"] == "user" for _, row in queued_turn_inputs(state))
+                    or any(
+                        queued_id != item.input_id or state.strict_policy or row._payload["input"]["kind"] != "user"
+                        for queued_id, row in queued_turn_inputs(state)
                     )
                 ):
                     raise Conflict("session already has an active RunHandle or pending input")

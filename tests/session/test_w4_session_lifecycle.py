@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
+from collections.abc import Callable
 from contextlib import ExitStack
 from gc import collect
 from pathlib import Path
-from threading import Barrier, Event, Thread, current_thread
+from threading import Event, current_thread
 from threading import enumerate as thread_enumerate
 from time import monotonic, sleep
 from typing import Any, cast
@@ -13,6 +15,7 @@ from typing import Any, cast
 import pytest
 
 import vv_agent.session.surfaces as surface_module
+from tests.sim.world import Choices
 from vv_agent import Agent, RunConfig, Runner
 from vv_agent.events import AssistantDeltaEvent
 from vv_agent.kernel._content import ContentRef, Principal
@@ -27,7 +30,7 @@ from vv_agent.session.children import ChildSession, InvalidChildBatch
 from vv_agent.session.content_runtime import SessionContentWriter, bind_content_key_provider
 from vv_agent.session.content_store import LocalKeyProvider
 from vv_agent.session.deletion import SessionDeletionStore
-from vv_agent.session.records import InboxItem, SessionSpec
+from vv_agent.session.records import InboxItem, Record, SessionSpec
 from vv_agent.session.runtime import (
     static_session_requirements,
     static_worker_supports,
@@ -1106,57 +1109,127 @@ def test_closing_unstarted_handle_releases_runtime_reservation() -> None:
         driver.close()
 
 
-def test_concurrent_starts_use_one_sql_admission(store, database, tmp_path: Path) -> None:
-    del database
+def _pause_after_commit(
+    driver: SessionDriver, monkeypatch: pytest.MonkeyPatch, matches: Callable[[Record], bool]
+) -> tuple[Event, Event]:
+    cut_reached, release_worker = Event(), Event()
+    original_runtime = driver.runtime
+
+    def pause_at_cut(point: str, committed: Record | None) -> None:
+        if point == "after_commit" and not cut_reached.is_set() and committed is not None and matches(committed):
+            cut_reached.set()
+            assert release_worker.wait(timeout=15), "the competing start did not finish"
+
+    def runtime_with_pause(*args, **kwargs):
+        runtime = original_runtime(*args, **kwargs)
+        runtime.hook = pause_at_cut
+        return runtime
+
+    monkeypatch.setattr(driver, "runtime", runtime_with_pause)
+    return cut_reached, release_worker
+
+
+@pytest.mark.parametrize("seed", [1, 0])
+def test_concurrent_starts_use_one_sql_admission(store, tmp_path: Path, monkeypatch, seed, record_property) -> None:
+    choices = Choices(seed)
+    cut = choices.choose("w4/competing-start-after-commit", ["input_applied", "turn_started"])
+    record_property("w4_start_admission_schedule", json.dumps({"seed": seed, "decisions": choices.trace}, sort_keys=True))
     driver = SessionDriver(
         store=store,
         content_key_provider=LocalKeyProvider(b"r" * 32),
     )
-    driver.create("race", str(tmp_path))
-    barrier = Barrier(3)
-    results: dict[str, str] = {}
-    errors: dict[str, BaseException] = {}
+    cut_reached, release_worker = _pause_after_commit(driver, monkeypatch, lambda record: record.kind == cut)
+    config = RunConfig(
+        model_provider=ScriptedModelProvider.new("scripted", "m", [LLMResponse("first"), LLMResponse("second")]),
+    )
 
-    def launch(label: str, input_id: str) -> None:
-        provider = ScriptedModelProvider.new("scripted", "m", [LLMResponse(label)])
-        barrier.wait()
-        try:
-            handle = driver.start(
-                "race",
-                Agent(label, "Answer.", model="m"),
-                RunConfig(model_provider=provider),
-                label,
-                input_id=input_id,
-            )
-            results[label] = handle.result(timeout=8).final_output or ""
-        except BaseException as exc:
-            errors[label] = exc
+    def start(label: str, content: str | None = None) -> RunHandle:
+        return driver.start(
+            "race", Agent(label, "Answer.", model="m"), config, label if content is None else content, input_id=f"{label}-input"
+        )
 
-    threads = [
-        Thread(target=launch, args=("first", "first-input"), name="start-first"),
-        Thread(target=launch, args=("second", "second-input"), name="start-second"),
-    ]
     try:
-        for thread in threads:
-            thread.start()
-        barrier.wait()
-        for thread in threads:
-            thread.join(timeout=10)
-            assert not thread.is_alive()
+        driver.create("race", str(tmp_path))
+        first = start("first")
+        assert cut_reached.wait(timeout=8), f"worker did not reach the commit of {cut}"
+        state, rows, inbox_seq = driver.store.read_state("race")
+        assert rows[-1].record.kind == cut
+        record_property("w4_start_admission_observed_cut", cut)
+        assert list(state.applied_inputs) == ["first-input"]
+        assert state.applied_inputs["first-input"]._payload["disposition"] == "queued"
+        assert driver.store.peek_inbox("race") == ()
+        if cut == "input_applied":
+            assert not state.turns and not state.admitted_inputs
+        else:
+            assert state.active_turn_id == first.run_id
+            assert state.admitted_inputs == {"first-input"}
 
-        assert len(results) == 1
-        assert len(errors) == 1
-        assert isinstance(next(iter(errors.values())), Conflict)
-        winner = next(iter(results))
+        with pytest.raises(Conflict, match="active RunHandle or pending input"):
+            start("second")
+        if cut == "input_applied":
+            assert start("first").run_id == first.run_id
+            with pytest.raises(Conflict, match="input identity has different bytes"):
+                start("first", "changed content")
+        assert driver.store.read_state("race")[2] == inbox_seq
+        assert driver.store.peek_inbox("race") == ()
+
+        release_worker.set()
+        assert first.result(timeout=8).final_output == "first"
         state, _, _ = driver.store.read_state("race")
-        applied = [
-            record._payload["input"] for record in state.applied_inputs.values() if record._payload["input"]["kind"] == "user"
-        ]
-        assert [item["input_id"] for item in applied] == [f"{winner}-input"]
+        assert list(state.applied_inputs) == ["first-input"]
+        assert state.admitted_inputs == {"first-input"}
+        assert list(state.turns) == ["race/turn/first-input"] and state.turns["race/turn/first-input"].ended
         registration = driver._runtime_registration("race")
         assert registration.armed
-        assert registration.agent.name == winner
+        assert registration.agent.name == "first"
+
+        second = start("second")
+        assert second.result(timeout=8).final_output == "second"
+        state, _, _ = driver.store.read_state("race")
+        assert list(state.applied_inputs) == ["first-input", "second-input"]
+        assert state.admitted_inputs == {"first-input", "second-input"}
+        assert list(state.turns) == ["race/turn/first-input", "race/turn/second-input"]
+        assert all(turn.ended for turn in state.turns.values())
     finally:
+        release_worker.set()
+        driver.close()
+
+
+def test_start_rejects_queued_follow_up(store, tmp_path: Path, monkeypatch) -> None:
+    driver = SessionDriver(store=store, content_key_provider=LocalKeyProvider(b"r" * 32))
+    cut_reached, release_worker = _pause_after_commit(
+        driver, monkeypatch, lambda record: record.kind == "input_applied" and record._payload["input"]["kind"] == "follow_up"
+    )
+    agent = Agent("agent", "Answer.", model="m")
+    config = RunConfig(
+        model_provider=ScriptedModelProvider.new("scripted", "m", [LLMResponse("first"), LLMResponse("follow-up")]),
+    )
+    try:
+        driver.create("race", str(tmp_path))
+        first = driver.start("race", agent, config, "first", input_id="first-input")
+        assert first.result(timeout=8).final_output == "first"
+        first.follow_up("follow-up")
+        assert cut_reached.wait(timeout=8), "the follow-up input was not consumed"
+
+        state, rows, inbox_seq = driver.store.read_state("race")
+        queued = rows[-1].record
+        follow_up_id = queued._payload["input"]["input_id"]
+        assert queued._payload["disposition"] == "queued"
+        assert state.active_turn_id is None and state.admitted_inputs == {"first-input"}
+        assert driver.store.peek_inbox("race") == ()
+        with pytest.raises(Conflict, match="active RunHandle or pending input"):
+            driver.start("race", agent, config, "competing start", input_id="competing-input")
+        assert driver.store.read_state("race")[2] == inbox_seq
+
+        follow_up = driver.start("race", agent, config, None)
+        release_worker.set()
+        assert follow_up.result(timeout=8).final_output == "follow-up"
+        assert follow_up.run_id == f"race/turn/{follow_up_id}"
+        state, _, _ = driver.store.read_state("race")
+        assert list(state.applied_inputs) == ["first-input", follow_up_id]
+        assert state.admitted_inputs == {"first-input", follow_up_id}
+    finally:
+        release_worker.set()
         driver.close()
 
 
