@@ -81,14 +81,18 @@ async function* readFrames(stream: ReadableStream<string>): AsyncGenerator<strin
   }
 }
 
-async function* sseFrames(body: ReadableStream<Uint8Array>): AsyncGenerator<string> {
+async function* sseFrames(body: ReadableStream<Uint8Array>, signal: AbortSignal): AsyncGenerator<string> {
   const decoder = new TextDecoder("utf-8", {fatal: true});
   const reader = body.getReader();
+  let cancellation: Promise<void> | undefined;
+  const cancel = () => (cancellation ??= reader.cancel(signal.reason).catch(() => {}));
   let pending = "";
   let data: string[] = [];
   let size = 0;
+  signal.addEventListener("abort", cancel, {once: true});
   try {
     while (true) {
+      signal.throwIfAborted();
       const next = await reader.read();
       if (next.done) return;
       pending += decoder.decode(next.value, {stream: true});
@@ -112,7 +116,8 @@ async function* sseFrames(body: ReadableStream<Uint8Array>): AsyncGenerator<stri
       if (pending.length > maxFrameLength) throw new Error("Gateway SSE line exceeds the frame limit");
     }
   } finally {
-    await reader.cancel().catch(() => {});
+    signal.removeEventListener("abort", cancel);
+    await cancel();
     reader.releaseLock();
   }
 }
@@ -152,11 +157,16 @@ export async function openTransport(
   const fetcher = options.fetch ?? globalThis.fetch;
   const request = async (url: URL, method: "GET" | "POST", frame?: string) => {
     const headers = new Headers(await options.headers?.(new URL(url), signal));
+    signal.throwIfAborted();
     headers.set("accept", method === "GET" ? "text/event-stream" : "application/json");
     if (method === "POST") headers.set("content-type", "application/json");
     const result = await fetcher(url, {
       method, headers, body: frame, signal, redirect: "error", credentials: options.credentials ?? "same-origin",
     });
+    if (signal.aborted) {
+      await result.body?.cancel(signal.reason).catch(() => {});
+      signal.throwIfAborted();
+    }
     if (result.status === 401 || result.status === 403) {
       await result.body?.cancel().catch(() => {});
       throw new GatewayAuthenticationError("Gateway HTTP access refused");
@@ -170,7 +180,7 @@ export async function openTransport(
     throw new Error("Gateway did not open an SSE stream");
   }
   return {
-    frames: sseFrames(response.body),
+    frames: sseFrames(response.body, signal),
     async send(frame, id) {
       const url = new URL(`/gateway/v1/connections/${encodeURIComponent(id)}/messages`, base);
       const result = await request(url, "POST", frame);

@@ -209,3 +209,37 @@ test("an unaccounted durable offset stops before apply", {timeout: 5000}, async 
   assert.deepEqual(applied, []);
   assert.equal(gateway.connections.length, 1);
 });
+
+test("closing an SSE client cancels an idle response even when fetch does not forward abort", {timeout: 5000}, async (t) => {
+  const connected = deferred();
+  const cancelled = deferred();
+  let stream;
+  const emit = (value) => stream.enqueue(encoder.encode(`data: ${JSON.stringify(value)}\n\n`));
+  const body = new ReadableStream({
+    start(controller) {
+      stream = controller;
+      emit(frame("ready", {connectionId: "fixed"}));
+    },
+    cancel(reason) {
+      cancelled.resolve(reason);
+    },
+  });
+  const client = new GatewayClient({
+    origins,
+    transport: {kind: "sse", async fetch(_url, init) {
+      if (init.method === "GET") return new Response(body, {headers: {"content-type": "text/event-stream"}});
+      const {message} = JSON.parse(init.body);
+      if (message.method === "initialize") emit(rpc({id: message.id, result: {protocolVersion: "v5"}}));
+      return new Response(null, {status: 202});
+    }},
+    initialize: version,
+    onConnected: () => connected.resolve(),
+  });
+  t.after(() => client.close());
+  client.start();
+  await connected.promise;
+  client.close();
+  assert.ok(await cancelled.promise instanceof GatewayDisconnectedError);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(body.locked, false);
+});

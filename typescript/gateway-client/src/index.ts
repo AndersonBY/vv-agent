@@ -248,7 +248,6 @@ export class GatewayClient {
     const readyDeadline = setTimeout(() => controller.abort(new GatewayDisconnectedError("Gateway handshake timed out")), this.#timeout);
     try {
       const transport = await openTransport(this.options.transport, origin, signal);
-      signal.throwIfAborted();
       const connection: Connection = {
         controller, transport, initialized: false, writes: Promise.resolve(), unsubscribes: new Map(), pending: new Map(),
       };
@@ -260,6 +259,7 @@ export class GatewayClient {
       signal.addEventListener("abort", disconnected, {once: true});
       try {
         const first = await iterator.next();
+        signal.throwIfAborted();
         if (first.done) throw new GatewayDisconnectedError("Gateway closed before ready");
         const frame = decodeFrame(first.value);
         if (frame.kind !== "ready") throw new GatewayProtocolError("Gateway ready frame must be first");
@@ -282,7 +282,7 @@ export class GatewayClient {
         controller.abort();
         disconnected();
         for (const {timer} of connection.unsubscribes.values()) clearTimeout(timer);
-        void iterator.return?.().catch(() => {});
+        await iterator.return?.().catch(() => {});
       }
     } catch (error) {
       if (signal.reason instanceof GatewayAuthenticationError) throw signal.reason;
