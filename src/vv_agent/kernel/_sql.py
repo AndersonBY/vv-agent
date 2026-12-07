@@ -15,6 +15,7 @@ from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Protocol, cast
 from weakref import WeakSet
 
+from vv_agent.kernel._baseline_policy import requires_approval
 from vv_agent.kernel._canonical_json import _stdlib_compatible, canonical_json_bytes, validate_sha256
 from vv_agent.kernel._content import (
     ContentBindingMismatch,
@@ -4527,9 +4528,19 @@ class SQLSessionTx:
                         raise Conflict("dispatch epoch does not match writer")
                     assert record.operation_id is not None and record.attempt is not None
                     op = state.operations[record.operation_id]
-                    planned = op.attempts[record.attempt].plan
-                    if (planned._payload["not_before_ms"] or 0) > now:
+                    attempt = op.attempts[record.attempt]
+                    if (attempt.plan._payload["not_before_ms"] or 0) > now:
                         raise Conflict("dispatch before not-before")
+                    if (
+                        state.strict_policy
+                        and op.kind != "model"
+                        and requires_approval(attempt.execution_plan._payload.get("policy_decision"))
+                    ):
+                        # The fold bound this answer's expiry to the wait. Recheck under the append lock.
+                        assert attempt.approval_answer is not None
+                        deadline = attempt.approval_answer._payload["input"]["payload"]["expires_ms"]
+                        if now >= deadline:
+                            raise SequenceConflict("strict tool approval expired before dispatch append")
                 chain_digest = _extend_chain_digest(previous_chain, seq, record.digest)
                 self._write(
                     record,

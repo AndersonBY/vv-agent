@@ -274,24 +274,28 @@ def test_strict_approval_expiration_prevents_a_new_dispatch(signed_parked_approv
         case.jump(deadline)
     driver.approve(_SESSION, case.runtime(), request_id, "approve", "bounded-approval", actor=_reviewer(driver))
 
-    def expire_after_answer_before_dispatch(point: str, record: Record | None) -> None:
+    proposed_starts: list[Record] = []
+
+    def expire_after_poll_before_append(point: str, record: Record | None) -> None:
         if (
             cut == "dispatch_after_expiry"
-            and point == "after_commit"
+            and point == "before_commit"
             and record is not None
-            and record.kind == "input_applied"
-            and record.payload["input"]["input_id"] == "bounded-approval"
+            and record.kind == "op_started"
+            and record.operation_id == case.parked.record.operation_id
         ):
-            assert record.payload["disposition"] == "applied"
+            proposed_starts.append(record)
             case.jump(deadline)
 
-    case.drive(expire_after_answer_before_dispatch)
+    case.drive(expire_after_poll_before_append)
     applied = case.approval("bounded-approval")
     if cut == "expired":
+        assert proposed_starts == []
         assert applied.record.payload["disposition"] == "rejected"
         assert case.result_field(applied, "reason", "input_reason") == "approval deadline expired"
         assert applied.record.payload["input_proof"]["received_ms"] == deadline
     else:
+        assert len(proposed_starts) == 1
         assert applied.record.payload["disposition"] == "applied"
         assert applied.created_ms < deadline
     attempt = case.attempt()
