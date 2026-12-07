@@ -6,7 +6,8 @@ from tomllib import load as load_toml
 
 COLAB_041_TIMING = "colab-0.41.0"
 COLAB_042_TIMING = "colab-0.42.0"
-COLAB_TIMING_PROFILES = (COLAB_041_TIMING, COLAB_042_TIMING)
+COLAB_043_TIMING = "colab-0.43.0"
+COLAB_TIMING_PROFILES = (COLAB_041_TIMING, COLAB_042_TIMING, COLAB_043_TIMING)
 
 
 def require_colab_runtime(test_file: str, workload: str, profile: str) -> None:
