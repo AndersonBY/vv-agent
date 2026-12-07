@@ -795,6 +795,57 @@ Treat a completion with `execution_started=false`, empty usage and
 to reconcile. A removed endpoint on an already-started attempt still needs the
 ordinary receipt and Unknown handling.
 
+## Strict policy for new sessions
+
+Enable strict policy on a new session from trusted configuration. On an
+installed owner store, call `store.enable_strict_policy_writes()` before
+admission. Use a file-backed SQLite store or PostgreSQL with inline SQL
+content. Configure `SessionDriver(..., worker_level=5)` or
+`AppServer(..., worker_level=5)` on each process that will recover that
+session. Configure independent readers with `store.configure_reader(level=5)`.
+Keep the original worker and content-key setup on fresh connections.
+
+For `SessionDriver`, create the session with `strict_policy=True` and provide a
+matching `RunConfig(strict_policy=True)` to `start`, including when reattaching
+with `content=None`. Use the same `RunConfig` option through Runner or the App
+Server host. A host serving both modes returns the configuration that matches
+each retained session. The [upgrade steps](upgrading.md#0430) cover rollout
+and recovery with older workers.
+
+Declare `ToolMetadata.side_effect` for each tool and set `output_source` and
+`output_classification` where the host knows the provenance. For example, a
+public catalogue read can declare `side_effect="read"`,
+`output_source="untrusted"` and `output_classification="public"`. A trusted
+tool result can add `ToolExecutionResult.output_labels` for a single result.
+The kernel joins that value with the tool declaration and invocation labels.
+
+`RunConfig.strict_policy_allowed_tools` lists exact tools the host authorizes
+under the default approval rule. After untrusted input, external and network
+tools require approval even when explicitly allowed. The same safeguard
+applies to an execute tool that can reach the network, and an execute tool
+with unknown egress always requires approval. Confidential or restricted
+context cannot be dispatched into an open execution environment.
+
+Submit an affirmative approval with the authenticated human actor. With an
+SDK handle, use `handle.approve(request_id, ApprovalDecision.allow(), actor=actor)`.
+The host supplies a same-tenant user principal in `actor`. With App Server,
+resolve the actor through the host's trusted principal resolver for
+`approval/resolve`. One approval binds the operation, attempt, prepared
+request, scope, policy rule and expiry. `RunConfig.approval_timeout_seconds`
+can set the finite timeout. The default is 900 seconds from the first durable
+park, and recovery preserves that deadline.
+
+Set `max_classification` and `region` on each eligible model endpoint in host
+settings or its `EndpointTarget`. Classification is one of `public`, `internal`,
+`confidential` or `restricted`. `RunConfig.model_allowed_regions` adds an exact
+region filter. `None` leaves region selection unrestricted and an empty list
+permits no region. Configure primary and fallback endpoints independently.
+The governed `VvLlmClient` transport checks the actual endpoint before sending.
+A route with missing authority, a mismatched destination, or insufficient
+clearance yields an undispatched `model_endpoint_denied` result when no eligible
+route can be used. Callbacks and adapters that cannot expose a governed route
+are refused before sending strict-session content.
+
 ## Billing
 
 Bill from canonical per-call usage, keyed by the stable `call_id`. Read it from

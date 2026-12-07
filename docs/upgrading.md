@@ -44,23 +44,8 @@ no execution authority and an incompatible worker cannot acquire or claim new
 work. The worker support set is a capability gate; it does not replace the
 database write ceiling or the exact schema checks.
 
-For strict policy on inline SQLite or PostgreSQL, configure the worker for
-level 5 and call `enable_strict_policy_writes()` using the installed database
-owner's connection. Create a new session with `RunConfig(strict_policy=True)`
-in the Runner or App Server host, or call
-`SessionDriver.create(..., strict_policy=True)` and use the same opt-in when
-starting or recovering it. The durable level-5 creation keeps the session's
-format floor at 5. W3 execution still uses its own trusted level-3 requirements
-and capabilities. Level-4 retained counting requires its own worker profile,
-and a strict worker rejects that combination before starting work.
-Configure each App Server that reads or resumes an existing strict thread
-with `AppServer(..., worker_level=5)` and a host that retains the strict opt-in.
-
-Strict parent sessions admit strict children through the existing child
-admission and result paths. The current `thread/fork` entry accepts only levels
-1 and 2 and rejects a strict source before copying artifacts or creating a
-destination. The PostgreSQL object-backed root and child execution entry
-points keep their existing feature-level limits and reject strict creation.
+The [0.43.0 strict policy rollout](#0430) adds an opt-in level-5 format floor
+for new sessions and retains the installed S1 layout.
 
 A host moving a worker to `SessionDriver` must replace any cached runtime with
 its per-claim `runtime_factory` and rebuild callbacks against that claim's drive
@@ -325,6 +310,41 @@ session table when you create it. Never let a new-version worker drive an
 old-version session.
 
 ## Version notes
+
+### 0.43.0
+
+The P4 candidate uses the existing S1 layout and reads stored S1 records in
+their original form. Pre-S1 deployments follow the [0.40.0 cutover](#0400).
+
+1. Configure level-5 workers for the workloads that will use strict policy.
+   An App Server that reads or resumes a strict thread needs
+   `AppServer(..., worker_level=5)` and a host that supplies the matching run
+   configuration. Configure independent inspection readers with
+   `store.configure_reader(level=5)`.
+2. Declare endpoint clearance and region, tool metadata and authorized human
+   approvers before enabling new strict work. W3 sessions still require their
+   trusted level-3 bootstrap and capabilities. Use a separate worker profile
+   for level-4 retained counting.
+3. On the installed owner `SQLiteStore` or `PostgresStore`, call
+   `store.enable_strict_policy_writes()`. Create a new session with
+   `RunConfig(strict_policy=True)` through Runner or an App Server host, or use
+   `SessionDriver.create(..., strict_policy=True)` and pass the matching run
+   configuration when starting and reattaching. Existing sessions continue
+   with their original mode and worker requirements.
+
+File-backed SQLite and PostgreSQL with inline SQL content support strict
+execution. Strict parents admit strict children through the existing child
+admission path. Ordinary compaction carries the labels forward. Level-4
+retained counting, PostgreSQL object-backed execution, and App Server
+`thread/fork` from a strict source reject this mode.
+
+For rollback, stop creating new strict sessions and keep a level-5 runtime for
+work already admitted. The creation record holds the format floor at 5 for the
+life of the session, including after the turn ends. Keep a compatible reader
+for its retained results and audit records.
+
+See [host configuration](host-integration.md#strict-policy-for-new-sessions)
+and the [0.43.0 candidate notes](releases/0.43.0.md).
 
 ### 0.42.0
 

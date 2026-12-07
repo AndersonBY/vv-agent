@@ -563,6 +563,31 @@ result, and only after checking it belongs to the child it started.
 
 See [session-kernel.md](session-kernel.md) for store transactions and recovery.
 
+## Content trust and strict policy
+
+Strict policy starts with a level-5 `session_created` record. Its format level
+stays with the session throughout execution and recovery. Worker routing still
+checks the nested execution requirements, including level 3 for W3 commands.
+The existing SQL routing cache combines these checks.
+
+The kernel derives trust from authenticated `ContentRef` labels. It joins sources
+as a set and takes the highest classification across context used by the session.
+Model output, tool arguments, tool results, child delivery and compaction carry
+those labels forward. A replacement worker can derive them from the retained log.
+Only the provider-facing projection adds the untrusted-text delimiters and
+their system instruction. Retained content remains in its original form.
+
+Each strict turn freezes the `w6a-v1` policy digest and the host's authority in
+its encrypted definition. A tool decision applies to its prepared request. The
+worker records any required human approval and checks its binding and expiry
+before starting the effect. Model operations bind eligible endpoints and check
+the selected transport before each send. These checks use the existing S1
+operation and inbox records. An already-started effect follows the usual receipt
+and Unknown handling.
+
+See [strict policy for new sessions](host-integration.md#strict-policy-for-new-sessions)
+for host configuration and [the 0.43.0 upgrade notes](upgrading.md#0430) for activation.
+
 ## Tool boundaries
 
 Tool definitions and behavior live in separate modules:
