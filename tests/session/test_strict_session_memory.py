@@ -4,6 +4,7 @@ import json
 from collections import Counter
 from contextlib import closing
 from dataclasses import replace
+from threading import Event
 from types import SimpleNamespace
 from typing import cast
 
@@ -25,6 +26,7 @@ from vv_agent.memory.session_memory import SessionMemory
 from vv_agent.prompt import PromptBundle, PromptSection
 from vv_agent.session import compaction
 from vv_agent.session._recovery_phase import _Host
+from vv_agent.session.kernel import _Driver
 from vv_agent.session.runtime import Runtime, static_worker_supports
 from vv_agent.session.surfaces import SessionDriver
 from vv_agent.tools.function import function_tool
@@ -183,6 +185,70 @@ def test_workspace_memory_cannot_confer_tool_approval(database, tmp_path, initia
             assert "labels" not in initial["entries"][0]
             assert len(requests) == len(initial_replies) + 1
             _assert_provider_memory(requests[-1][1], text)
+            driver.store.verify_ledger(_SESSION)
+
+
+def test_warm_root_turn_uses_narrowed_model_clearance(database, tmp_path, monkeypatch):
+    old_claim_idle = Event()
+    release_old_claim = Event()
+    compiled = []
+    original_step = _Driver.step
+    original_compile = Runtime.compile
+
+    def hold_old_claim(driver):
+        if not old_claim_idle.is_set() and driver.records[-1].record.kind == "turn_ended":
+            old_claim_idle.set()
+            assert release_old_claim.wait(30)
+        return original_step(driver)
+
+    def compile_turn(runtime, content, tid, **kwargs):
+        compiled.append((tid, runtime.config.model_provider))
+        return original_compile(runtime, content, tid, **kwargs)
+
+    monkeypatch.setattr(_Driver, "step", hold_old_claim)
+    monkeypatch.setattr(Runtime, "compile", compile_turn)
+
+    @function_tool(
+        tool_metadata=ToolMetadata(
+            side_effect=ToolSideEffect.READ, output_source=SourceKind.INTERNAL, output_classification=Classification.CONFIDENTIAL
+        )
+    )
+    def read_fixture() -> str:
+        return "Confidential synthetic receipt."
+
+    agent = Agent("memory-test", _INSTRUCTIONS, tools=[read_fixture])
+    with _local_model(_call("read_fixture"), {"content": "First."}) as (url, requests):
+        config = _config(tmp_path, url)
+        with _driver(database, tmp_path, agent, config) as driver:
+            driver.create(_SESSION, str(tmp_path), strict_policy=True)
+            try:
+                first = driver.start(_SESSION, agent, config, "Read the fixture.", input_id="first")
+                assert old_claim_idle.wait(10)
+                assert len(requests) == 2
+
+                provider = cast(ScriptedModelProvider, config.model_provider)
+                (target,) = cast(VvLlmClient, provider.llm).endpoint_targets
+                client = VvLlmClient([replace(target, max_classification=Classification.INTERNAL)], timeout_seconds=5)
+                narrowed = replace(config, model_provider=replace(provider, llm=client))
+                _, epoch, _ = driver.store.lease_status(_SESSION)
+                second = driver.start(_SESSION, agent, narrowed, "Compare another fixture.", input_id="second")
+                _, pending_epoch, remaining_ms = driver.store.lease_status(_SESSION)
+                assert pending_epoch == epoch and remaining_ms > 0
+            finally:
+                release_old_claim.set()
+            second.result(timeout=30)
+            assert first.result(timeout=30).final_output == "First."
+            assert compiled == [(first.run_id, config.model_provider), (second.run_id, narrowed.model_provider)]
+            rows = [row for row in _stored(driver) if row.record.turn_id == second.run_id]
+            (plan,) = [row for row in rows if row.record.kind == "op_planned" and row.record.payload["op_kind"] == "model"]
+            assert ContentRef.from_dict(plan.record.payload["request"]).labels.classification is Classification.CONFIDENTIAL
+            assert plan.record.payload["policy_decision"] == {
+                "policy_digest": BASELINE_DIGEST,
+                "rule_id": "W6A-06",
+                "effect": "deny",
+            }
+            assert all(row.record.kind != "op_started" for row in rows)
+            assert len(requests) == 2
             driver.store.verify_ledger(_SESSION)
 
 

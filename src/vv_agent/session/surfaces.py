@@ -84,7 +84,7 @@ from vv_agent.kernel._sql import (
     _TenantSQLStore,
 )
 from vv_agent.kernel._sqlite import SQLiteStore as CoreSQLiteStore
-from vv_agent.kernel._state import queued_input_starts_turn
+from vv_agent.kernel._state import queued_input_starts_turn, queued_turn_inputs
 from vv_agent.kernel._store import DEFAULT_TENANT_ID, LeaseRetryExhausted, WorkerSupports
 from vv_agent.memory import MemoryManager
 from vv_agent.model import ModelError, resolve_model_selection, resolve_run_model
@@ -1508,6 +1508,12 @@ class SessionDriver:
                     return True
                 select(turn_id)
                 return False
+
+        elif not child_chain and registration.config.strict_policy:
+
+            def accept_turn(_turn_id: str) -> bool:
+                # A new explicit start may replace the registration before this lease exits.
+                return self._runtimes.get(sid) is registration
 
         runtime = self._runtime_for_session(
             store,
@@ -3605,10 +3611,13 @@ class SessionDriver:
         registration: _RuntimeRegistration | None = None
         try:
             if identity is not None:
-                registration = (
-                    existing_registration
-                    if existing_registration is not None and existing_registration.armed
-                    else self._static_registration(
+                strict_root = state.strict_policy and source_records[0].record._payload.get("parent_session_id") is None
+                if existing_registration is not None and existing_registration.armed and not strict_root:
+                    registration = existing_registration
+                else:
+                    if strict_root and handler_version is None and existing_registration is not None:
+                        selected_handler = existing_registration.handler_version
+                    registration = self._static_registration(
                         sid,
                         agent,
                         config,
@@ -3616,7 +3625,6 @@ class SessionDriver:
                         handler_version=selected_handler,
                         snapshot=(state, source_records, inbox_seq),
                     )
-                )
 
                 def submission() -> None:
                     assert registration is not None
@@ -3687,8 +3695,13 @@ class SessionDriver:
                 state, _, _ = self.store.read_state(sid)
                 if state.closed or state.archived:
                     raise RuntimeError("session is closed or archived")
-                if state.active_turn_id is not None or any(
-                    entry.item.kind in {"user", "follow_up"} for entry in self.store.peek_inbox(sid)
+                if (
+                    state.active_turn_id is not None
+                    or any(entry.item.kind in {"user", "follow_up"} for entry in self.store.peek_inbox(sid))
+                    or (
+                        state.strict_policy
+                        and any(row._payload["input"]["kind"] == "user" for _, row in queued_turn_inputs(state))
+                    )
                 ):
                     raise Conflict("session already has an active RunHandle or pending input")
                 self._runtimes[sid] = armed

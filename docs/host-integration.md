@@ -812,6 +812,9 @@ Server host. A host serving both modes returns the configuration that matches
 each retained session. The [upgrade steps](upgrading.md#0430) cover rollout
 and recovery with older workers.
 
+Starting a new strict root turn with explicit content uses the configuration
+supplied to that call, including when the driver already ran the previous turn.
+
 Declare `ToolMetadata.side_effect` for each tool and set `output_source` and
 `output_classification` where the host knows the provenance. For example, a
 public catalogue read can declare `side_effect="read"`,
