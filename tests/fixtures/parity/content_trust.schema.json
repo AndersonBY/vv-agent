@@ -1,0 +1,600 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "enum": [
+        "vv-agent.content-trust.v1"
+      ]
+    },
+    "contract_version": {
+      "type": "string",
+      "enum": [
+        "44.0.0"
+      ]
+    },
+    "feature_level": {
+      "type": "integer",
+      "const": 5
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "contract-allocation-only"
+      ]
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "producer_capture": {
+          "type": "boolean",
+          "const": false
+        },
+        "capture": {
+          "type": "string",
+          "enum": [
+            "none"
+          ]
+        },
+        "adoption_evidence": {
+          "type": "boolean",
+          "const": false
+        }
+      },
+      "required": [
+        "producer_capture",
+        "capture",
+        "adoption_evidence"
+      ]
+    },
+    "baseline": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "version": {
+          "type": "string",
+          "enum": [
+            "w6a-v1"
+          ]
+        },
+        "rules": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "W6A-01",
+              "W6A-02",
+              "W6A-03",
+              "W6A-04",
+              "W6A-05",
+              "W6A-06",
+              "W6A-07"
+            ]
+          },
+          "uniqueItems": true
+        },
+        "digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64
+        }
+      },
+      "required": [
+        "version",
+        "rules",
+        "digest"
+      ]
+    },
+    "ingress_defaults": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "system_prompt": {
+          "$ref": "#/$defs/ContentLabels"
+        },
+        "user_input": {
+          "$ref": "#/$defs/ContentLabels"
+        },
+        "undeclared_tool_result": {
+          "$ref": "#/$defs/ContentLabels"
+        }
+      },
+      "required": [
+        "system_prompt",
+        "user_input",
+        "undeclared_tool_result"
+      ]
+    },
+    "legacy_labels": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "stored": {
+          "$ref": "#/$defs/ContentLabels"
+        },
+        "effective": {
+          "$ref": "#/$defs/ContentLabels"
+        }
+      },
+      "required": [
+        "stored",
+        "effective"
+      ]
+    },
+    "label_vectors": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "values": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/ContentLabels"
+            }
+          },
+          "joined": {
+            "$ref": "#/$defs/ContentLabels"
+          }
+        },
+        "required": [
+          "name",
+          "values",
+          "joined"
+        ]
+      }
+    },
+    "prompt": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "section_id": {
+          "type": "string",
+          "enum": [
+            "w7_untrusted_content"
+          ]
+        },
+        "instruction": {
+          "type": "string",
+          "minLength": 1
+        },
+        "text": {
+          "type": "string"
+        },
+        "rendered": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "section_id",
+        "instruction",
+        "text",
+        "rendered"
+      ]
+    },
+    "decision_cases": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "tool"
+                ]
+              },
+              "context": {
+                "$ref": "#/$defs/ContentLabels"
+              },
+              "side_effect": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "enum": [
+                      "unknown",
+                      "none",
+                      "read",
+                      "write",
+                      "execute",
+                      "network",
+                      "external"
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "host_allow": {
+                "type": "boolean"
+              },
+              "environment_network": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "enum": [
+                      "none",
+                      "allowlist",
+                      "open"
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "expected": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "rule_id": {
+                    "type": "string",
+                    "enum": [
+                      "W6A-01",
+                      "W6A-02",
+                      "W6A-03",
+                      "W6A-04",
+                      "W6A-05",
+                      "W6A-06",
+                      "W6A-07"
+                    ]
+                  },
+                  "effect": {
+                    "type": "string",
+                    "enum": [
+                      "allow",
+                      "deny",
+                      "require_approval"
+                    ]
+                  },
+                  "error_code": {
+                    "type": "string",
+                    "enum": [
+                      "tool_metadata_required",
+                      "tool_baseline_policy_denied"
+                    ]
+                  }
+                },
+                "required": [
+                  "rule_id",
+                  "effect"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "kind",
+              "context",
+              "side_effect",
+              "host_allow",
+              "environment_network",
+              "expected"
+            ]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "model"
+                ]
+              },
+              "context": {
+                "$ref": "#/$defs/ContentLabels"
+              },
+              "max_classification": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "enum": [
+                      "public",
+                      "internal",
+                      "confidential",
+                      "restricted"
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "region": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "allowed_regions": {
+                "anyOf": [
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "uniqueItems": true
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "expected": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "rule_id": {
+                    "type": "string",
+                    "enum": [
+                      "W6A-01",
+                      "W6A-02",
+                      "W6A-03",
+                      "W6A-04",
+                      "W6A-05",
+                      "W6A-06",
+                      "W6A-07"
+                    ]
+                  },
+                  "effect": {
+                    "type": "string",
+                    "enum": [
+                      "allow",
+                      "deny",
+                      "require_approval"
+                    ]
+                  }
+                },
+                "required": [
+                  "rule_id",
+                  "effect"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "kind",
+              "context",
+              "max_classification",
+              "region",
+              "allowed_regions",
+              "expected"
+            ]
+          }
+        ]
+      }
+    },
+    "approval": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "default_timeout_seconds": {
+          "type": "integer",
+          "const": 900
+        },
+        "binding": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "tenant_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "session_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "turn_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "operation_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "attempt": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "request_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "request_digest": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "maxLength": 64
+            },
+            "scope": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "uniqueItems": true
+            },
+            "policy_digest": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "maxLength": 64
+            },
+            "rule_id": {
+              "type": "string",
+              "enum": [
+                "W6A-01",
+                "W6A-02",
+                "W6A-03",
+                "W6A-04",
+                "W6A-05",
+                "W6A-06",
+                "W6A-07"
+              ]
+            },
+            "expires_ms": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "tenant_id",
+            "session_id",
+            "turn_id",
+            "operation_id",
+            "attempt",
+            "request_id",
+            "request_digest",
+            "scope",
+            "policy_digest",
+            "rule_id",
+            "expires_ms"
+          ]
+        },
+        "approving_principal": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "tenant_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "subject_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "subject_kind": {
+              "type": "string",
+              "enum": [
+                "user"
+              ]
+            },
+            "attributes": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {},
+              "required": []
+            }
+          },
+          "required": [
+            "tenant_id",
+            "subject_id",
+            "subject_kind",
+            "attributes"
+          ]
+        },
+        "received_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "decision": {
+          "type": "string",
+          "enum": [
+            "approve"
+          ]
+        },
+        "rejection_cases": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "changed_operation",
+              "changed_attempt",
+              "changed_request_id",
+              "changed_request_digest",
+              "changed_scope",
+              "changed_policy_digest",
+              "changed_rule_id",
+              "changed_expiry",
+              "expired",
+              "dispatch_after_expiry",
+              "different_tenant",
+              "allow_session",
+              "unauthenticated_actor"
+            ]
+          },
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "default_timeout_seconds",
+        "binding",
+        "approving_principal",
+        "received_ms",
+        "decision",
+        "rejection_cases"
+      ]
+    }
+  },
+  "required": [
+    "schema_version",
+    "contract_version",
+    "feature_level",
+    "status",
+    "provenance",
+    "baseline",
+    "ingress_defaults",
+    "legacy_labels",
+    "label_vectors",
+    "prompt",
+    "decision_cases",
+    "approval"
+  ],
+  "$defs": {
+    "ContentLabels": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "system",
+              "user",
+              "internal",
+              "untrusted"
+            ]
+          },
+          "uniqueItems": true
+        },
+        "classification": {
+          "type": "string",
+          "enum": [
+            "public",
+            "internal",
+            "confidential",
+            "restricted"
+          ]
+        }
+      },
+      "required": [
+        "source",
+        "classification"
+      ]
+    }
+  }
+}

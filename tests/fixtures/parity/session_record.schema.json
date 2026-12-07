@@ -274,6 +274,24 @@
     {
       "allOf": [
         {
+          "$ref": "#/$defs/RecordEnvelopeLevel5"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "session_created"
+            },
+            "payload": {
+              "$ref": "#/$defs/SessionCreatedPayloadLevel5"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "allOf": [
+        {
           "$ref": "#/$defs/RecordEnvelopeLevel3"
         },
         {
@@ -4427,6 +4445,161 @@
         "operation_id",
         "attempt",
         "payload"
+      ]
+    },
+    "RecordEnvelopeLevel5": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {
+          "const": "S1",
+          "type": "string"
+        },
+        "feature_level": {
+          "const": 5,
+          "type": "integer"
+        },
+        "record_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "turn_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "operation_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "attempt": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "payload": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "schema_version",
+        "feature_level",
+        "record_id",
+        "kind",
+        "session_id",
+        "turn_id",
+        "operation_id",
+        "attempt",
+        "payload"
+      ]
+    },
+    "SessionRequirementsLevel5Creation": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "level": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3
+        },
+        "handler_version": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "level",
+        "handler_version",
+        "capabilities"
+      ]
+    },
+    "SessionCreatedPayloadLevel5": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "principal": {
+          "$ref": "#/$defs/Principal"
+        },
+        "workspace": {
+          "$ref": "#/$defs/ContentRef"
+        },
+        "parent_session_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "parent_operation_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "attributes": {
+          "$ref": "#/$defs/ContentRef"
+        },
+        "bootstrap": {
+          "$ref": "#/$defs/SessionRequirementsLevel5Creation"
+        }
+      },
+      "required": [
+        "principal",
+        "workspace",
+        "parent_session_id",
+        "parent_operation_id",
+        "attributes",
+        "bootstrap"
       ]
     },
     "ContextCompactedPayloadLevel4": {
