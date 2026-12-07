@@ -329,7 +329,7 @@ class _Connection:
                 delta=text,
             )
             if not self.host.allows_output(thread_id, "delta", frame):
-                raise PermissionError
+                continue
             if len(subscription.offsets) >= self.quota.limits.pending_frames and key not in subscription.offsets:
                 subscription.offsets.pop(next(iter(subscription.offsets)))
             subscription.offsets[key] = frame["nextOffset"]
@@ -353,8 +353,8 @@ class _Connection:
         kind = entry.wire["kind"]
         if kind == "event" and not self.host.allows_output(thread_id, kind, entry.wire["event"]):
             raise PermissionError
-        if kind == "delta" and not self.host.allows_output(thread_id, kind, entry.wire):
-            raise PermissionError
+        if kind == "delta":
+            return self.host.allows_output(thread_id, kind, entry.wire)
         return True
 
     def fail_delivery(self, entry: _Outbound, code: str) -> None:

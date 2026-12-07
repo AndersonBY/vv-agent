@@ -16,6 +16,7 @@ from test_host import make_factory
 from vv_agent import ScriptedModelProvider
 from vv_agent.gateway import replay as gateway_replay
 from vv_agent.gateway.asgi import GatewayApp
+from vv_agent.gateway.bus import InProcessStreamBus, StreamKey
 from vv_agent.gateway.host import GatewayHostFactory
 from vv_agent.gateway.limits import GatewayLimits
 from vv_agent.gateway.replay import ReplaySubscription
@@ -358,6 +359,91 @@ def test_subscription_faults_preserve_other_replay_on_the_same_connection(tmp_pa
         eventually(lambda: (turn := store.read_state("revoked")[0].turns.get(turn_id)) is not None and turn.ended)
         healthy_head = list_events(store, "healthy", limit=256)["throughCursor"]
         asyncio.run(run(GatewayApp(make_factory(stack, path, keys, authorize, authorize_output)), producer, healthy_head))
+
+
+@pytest.mark.parametrize("deny_on_check", [1, 2], ids=["before-queue", "before-send"])
+def test_delta_clearance_denial_preserves_durable_subscription(tmp_path, deny_on_check):
+    denied = Event()
+    model_ready = Event()
+    finish_model = Event()
+    preview_checks = []
+    call_ids = []
+    private = "restricted preview"
+    final = "authorized final output"
+
+    def complete(model_request):
+        call_ids.append(model_request.metadata["call_id"])
+        model_ready.set()
+        assert finish_model.wait(15)
+        return LLMResponse(final)
+
+    def authorize_output(actor, thread_id, kind, payload):
+        if kind == "delta" and payload["delta"] == private:
+            preview_checks.append(payload["startOffset"])
+            if len(preview_checks) >= deny_on_check:
+                denied.set()
+                return False
+        return True
+
+    async def run(app, producer, bus, head):
+        headers = [(b"authorization", b"a")]
+        store = producer.kernel.store
+        async with AsyncExitStack() as stack:
+            stream, connection_id = await _sse(stack, app, headers)
+            await _initialize(app, stream, connection_id, headers)
+            subscribe = _wire("subscribe", requestId="sub", threadId="thread", afterCursor=head)
+            assert await _post(app, connection_id, headers, subscribe) == 202
+            assert await stream.frame() == _wire("subscribed", requestId="sub", threadId="thread", throughCursor=head)
+
+            accepted = await asyncio.to_thread(request, producer, 2, "turn/start", submission())
+            assert accepted["result"]["accepted"]
+            turn_id = accepted["result"]["turnId"]
+            assert await asyncio.to_thread(model_ready.wait, 4)
+            _, epoch, _ = await asyncio.to_thread(store.lease_status, "thread")
+            key = StreamKey("default", "thread", turn_id, call_ids[0], epoch)
+            bus.publish(key, 0, private.encode())
+            assert await asyncio.to_thread(denied.wait, 4)
+            bus.publish(key, len(private), b"safe preview")
+
+            cursor = head
+            events = []
+            while True:
+                frame = await stream.frame()
+                assert private not in json.dumps(frame)
+                if frame["kind"] == "delta":
+                    assert not finish_model.is_set()
+                    assert frame["delta"] == "safe preview"
+                    assert frame["startOffset"] == len(private)
+                    assert preview_checks == [0] * deny_on_check
+                    finish_model.set()
+                    continue
+                assert frame["kind"] in {"event", "checkpoint"}
+                next_cursor = frame["cursor"]
+                assert next_cursor["threadId"] == "thread"
+                assert (next_cursor["seq"], next_cursor["offset"]) > (cursor["seq"], cursor["offset"])
+                cursor = next_cursor
+                if frame["kind"] == "event":
+                    events.append(frame)
+                    if frame["event"]["type"] == "run_completed":
+                        assert finish_model.is_set()
+                        assert frame["event"]["final_output"] == final
+                        break
+            expected = await asyncio.to_thread(list_events, store, "thread", limit=256, after=head, through=cursor)
+            assert events == [_wire("event", **item) for item in expected["events"]]
+
+    path = tmp_path / "store"
+    with ExitStack() as stack:
+        keys = LocalKeyProvider(b"d" * 32)
+        stack.callback(keys.close)
+        producer = node(
+            stack, path, "worker", ScriptedModelProvider.from_callback("test", "m", complete), content_key_provider=keys
+        )
+        stack.callback(finish_model.set)
+        assert request(producer, 1, "thread/start", {"inputId": "thread"})["result"]["accepted"]
+        head = list_events(producer.kernel.store, "thread", limit=256)["throughCursor"]
+        bus = stack.enter_context(InProcessStreamBus())
+        factory = make_factory(stack, path, keys, lambda *_: True, authorize_output)
+        asyncio.run(run(GatewayApp(factory, stream_bus=bus), producer, bus, head))
 
 
 def test_cancelled_handshake_releases_route_and_late_host():
