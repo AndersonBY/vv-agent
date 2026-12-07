@@ -17,12 +17,12 @@ from .test_model_response_completion import response_for
 from .test_recovery_matrix import runtime
 
 
-def test_model_regions_intersect_runner_and_run_regions_in_utf16_order():
+def test_model_regions_intersect_runner_and_run_regions_in_unicode_scalar_order():
     run = RunConfig(strict_policy=True, model_allowed_regions=("\uff21", "\U00010000", "\uff21", "extra"))
     defaults = RunConfig(strict_policy=True, model_allowed_regions=("\uff21", "\U00010000", "runner-only"))
     agent = runtime(None, []).agent
     merged = effective_run_config(agent, run, runner_defaults=defaults)
-    assert merged.model_allowed_regions == ("\U00010000", "\uff21")
+    assert merged.model_allowed_regions == ("\uff21", "\U00010000")
     assert effective_run_config(agent, RunConfig(model_allowed_regions=()), runner_defaults=defaults).model_allowed_regions == ()
 
 
