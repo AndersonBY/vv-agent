@@ -4376,6 +4376,8 @@ class SessionDriver:
             target, item = previous
             if item.kind != "approval_answer":
                 raise Conflict("input_id reused with different bytes")
+            if authorize_target is not None:
+                authorize_target(target, item.target_turn_id)
             payload = item.payload | {
                 "request_id": request_id,
                 "decision": "approve" if decision.action == "allow" else decision.action,
@@ -4388,6 +4390,8 @@ class SessionDriver:
             if len(waits) != 1:
                 raise KeyError(f"Unknown approval request: {request_id}")
             target, _, wait = waits[0]
+            if authorize_target is not None:
+                authorize_target(target, wait["turn_id"])
             state, _, _ = self._read_state(target)
             payload = {k: wait[k] for k in ("operation_id", "attempt", "request_id", "request_digest", "scope")}
             attempt = state.operations[wait["operation_id"]].attempts[wait["attempt"]]
@@ -4409,8 +4413,6 @@ class SessionDriver:
                 wait["turn_id"],
                 state.turns[wait["turn_id"]].start._payload["generation"],
             )
-        if authorize_target is not None:
-            authorize_target(target, item.target_turn_id)
         if previous:
             stored = self.store.read_input(target, input_id)
             if stored is None or stored.item.kind != "approval_answer":

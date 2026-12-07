@@ -216,17 +216,8 @@ def test_parent_approval_requires_current_authority_for_owning_child(monkeypatch
     driver.store = store
     monkeypatch.setattr(driver, "_retained_reply", Mock(return_value=previous))
     monkeypatch.setattr(driver, "waits", Mock(return_value=[("child", None, wait)]))
-    monkeypatch.setattr(
-        driver,
-        "_read_state",
-        Mock(
-            return_value=(
-                SimpleNamespace(turns={"child-turn": SimpleNamespace(start=SimpleNamespace(_payload={"generation": 0}))}),
-                [],
-                0,
-            )
-        ),
-    )
+    read_policy = Mock(side_effect=AssertionError("a denied approval must never read the child's execution policy"))
+    monkeypatch.setattr(driver, "_read_state", read_policy)
     push = Mock(side_effect=AssertionError("a denied approval must never reach the inbox"))
     monkeypatch.setattr(driver, "push", push)
     adapter = object.__new__(_KernelRunAdapter)
@@ -250,6 +241,8 @@ def test_parent_approval_requires_current_authority_for_owning_child(monkeypatch
     host.authorize.assert_called_once_with(
         "observer", "approval/resolve", {**params, "threadId": "child", "turnId": "child-turn"}
     )
+    read_policy.assert_not_called()
+    store.read_input.assert_not_called()
     push.assert_not_called()
     router.cancel_server_request.assert_not_called()
 
