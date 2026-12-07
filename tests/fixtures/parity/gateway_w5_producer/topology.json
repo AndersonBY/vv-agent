@@ -1,0 +1,110 @@
+{
+  "schema_version": "vv-agent.gateway-w5-producer-capture.v1",
+  "contract_version": "44.2.0",
+  "status": "producer-captured",
+  "observation": "pytest-gateway-topology-property",
+  "provenance": {
+    "profile": "p5-unpublished-source-focused",
+    "adoption_evidence": false,
+    "contract_source_revision": "a1c58e686bc572611a86c1e1e789e99becd5b229",
+    "contract_source_tree": "c6a437bc4da06137be9e5da620f4ae5b3483e561",
+    "python_revision": "5cb50cf75be99b512f79d2dd01ab6cf91c50bef3",
+    "python_locked_contract_revision": "534d7fb3df5f66711f451e7a90c5188257480a84",
+    "source_fixture_manifest_sha256": "2dbfb6b961c37d6ef9fceedf2c930ac668b98c3de30e801a27a153cbb3378b0d",
+    "source_artifacts_sha256": {
+      "draft-source.json": "2df8b8a63ea06d6c0221c0d1876ce0b19ad00f8119cc5e726d016769b5f2563b",
+      "manifest.json": "897969b9be610022c87a0eb3f2196a657e010025f7fbc11ba9b4624919a3f9f0",
+      "pytest.xml": "fb3e468ce15da4476e11897b70494f0a3563894d4751085d4bc32bc3ca65c3f5"
+    }
+  },
+  "cases": {
+    "websocket": {
+      "pytest_node": "tests/gateway/test_distributed_gateway.py::test_distributed_gateway_reconnect_and_worker_takeover[websocket]",
+      "observed": {
+        "client_processes": 1,
+        "cross_tenant_old_cursor_rejected": true,
+        "cut_cursor": {
+          "offset": 1,
+          "recordDigest": "27f9dee7029b036e800830b212c778d2a03bf9fe172a79419ab9fe5871e40c4c",
+          "seq": 9,
+          "threadId": "distributed-w5"
+        },
+        "dropped_wake": true,
+        "durable_event_count": 21,
+        "effect_rows": 1,
+        "exit_status": {
+          "client": 0,
+          "gateway_a": 0,
+          "gateway_b": 0,
+          "worker_a": -9,
+          "worker_b": 0
+        },
+        "gateway_processes": 2,
+        "lease_ms": 8000,
+        "postgres_server_version_num": 170012,
+        "resume_cursor": {
+          "offset": 2,
+          "recordDigest": "27f9dee7029b036e800830b212c778d2a03bf9fe172a79419ab9fe5871e40c4c",
+          "seq": 9,
+          "threadId": "distributed-w5"
+        },
+        "schedule": "model-preview / durable-mid-record-disconnect / effect-commit / SIGKILL / lease-expiry / model-preview",
+        "transport": "websocket",
+        "worker_a_signal": "SIGKILL",
+        "worker_b_live_gap": {
+          "omitted_utf8_bytes": 6,
+          "preview": "🌊"
+        },
+        "worker_processes": 2,
+        "writer_epochs": [
+          1,
+          2
+        ]
+      }
+    },
+    "sse": {
+      "pytest_node": "tests/gateway/test_distributed_gateway.py::test_distributed_gateway_reconnect_and_worker_takeover[sse]",
+      "observed": {
+        "client_processes": 1,
+        "cross_tenant_old_cursor_rejected": true,
+        "cut_cursor": {
+          "offset": 1,
+          "recordDigest": "7febfe6cc9efa59d06637fba99bfa4f0325a6b0eb1b2d90bad9667b9b1fb8e1a",
+          "seq": 9,
+          "threadId": "distributed-w5"
+        },
+        "dropped_wake": true,
+        "durable_event_count": 21,
+        "effect_rows": 1,
+        "exit_status": {
+          "client": 0,
+          "gateway_a": 0,
+          "gateway_b": 0,
+          "worker_a": -9,
+          "worker_b": 0
+        },
+        "gateway_processes": 2,
+        "lease_ms": 8000,
+        "postgres_server_version_num": 170012,
+        "resume_cursor": {
+          "offset": 2,
+          "recordDigest": "7febfe6cc9efa59d06637fba99bfa4f0325a6b0eb1b2d90bad9667b9b1fb8e1a",
+          "seq": 9,
+          "threadId": "distributed-w5"
+        },
+        "schedule": "model-preview / durable-mid-record-disconnect / effect-commit / SIGKILL / lease-expiry / model-preview",
+        "transport": "sse",
+        "worker_a_signal": "SIGKILL",
+        "worker_b_live_gap": {
+          "omitted_utf8_bytes": 6,
+          "preview": "🌊"
+        },
+        "worker_processes": 2,
+        "writer_epochs": [
+          1,
+          2
+        ]
+      }
+    }
+  }
+}

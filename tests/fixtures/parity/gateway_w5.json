@@ -1,0 +1,416 @@
+{
+  "schema_version": "vv-agent.gateway-w5-vectors.v1",
+  "contract_version": "44.2.0",
+  "status": "contract-allocation-only",
+  "provenance": {
+    "producer_capture": false,
+    "adoption_evidence": false
+  },
+  "endpoints": {
+    "websocket": "/gateway/v1/ws",
+    "sse": "/gateway/v1/events",
+    "post": "/gateway/v1/connections/{connectionId}/messages"
+  },
+  "valid_frames": [
+    {
+      "schemaVersion": "vv-agent.gateway.v1",
+      "kind": "ready",
+      "connectionId": "node-b-connection"
+    },
+    {
+      "schemaVersion": "vv-agent.gateway.v1",
+      "kind": "rpc",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "thread/events/list",
+        "params": {
+          "threadId": "approval",
+          "limit": 32,
+          "afterCursor": {
+            "threadId": "approval",
+            "seq": 18,
+            "offset": 1,
+            "recordDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        }
+      }
+    },
+    {
+      "schemaVersion": "vv-agent.gateway.v1",
+      "kind": "subscribe",
+      "requestId": "subscribe-b",
+      "threadId": "approval",
+      "afterCursor": {
+        "threadId": "approval",
+        "seq": 18,
+        "offset": 0,
+        "recordDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    {
+      "schemaVersion": "vv-agent.gateway.v1",
+      "kind": "subscribed",
+      "requestId": "subscribe-b",
+      "threadId": "approval",
+      "throughCursor": {
+        "threadId": "approval",
+        "seq": 18,
+        "offset": 2,
+        "recordDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    {
+      "schemaVersion": "vv-agent.gateway.v1",
+      "kind": "checkpoint",
+      "cursor": {
+        "threadId": "approval",
+        "seq": 18,
+        "offset": 1,
+        "recordDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    {
+      "schemaVersion": "vv-agent.gateway.v1",
+      "kind": "event",
+      "cursor": {
+        "threadId": "approval",
+        "seq": 18,
+        "offset": 2,
+        "recordDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "event": {
+        "action": "allow_session",
+        "agent_name": "fixture",
+        "created_at": 1001,
+        "event_id": "sk/868316fdad719fd8e269e1a14dbc5c68f12521dcb028297a8fbaaa25584eaa2f/event",
+        "metadata": {
+          "decision_metadata": {},
+          "reason": "",
+          "session_seq": 18
+        },
+        "request_id": "approval/approval/turn/initial/model/primary/1/attempt/1/tool/0/1",
+        "run_id": "approval/turn/initial",
+        "session_id": "approval",
+        "tool_call_id": "approved",
+        "tool_name": "approved",
+        "trace_id": "approval/turn/initial",
+        "type": "approval_resolved",
+        "version": "v6"
+      }
+    },
+    {
+      "schemaVersion": "vv-agent.gateway.v1",
+      "kind": "checkpoint",
+      "cursor": {
+        "threadId": "approval",
+        "seq": 19,
+        "offset": 0,
+        "recordDigest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      }
+    },
+    {
+      "schemaVersion": "vv-agent.gateway.v1",
+      "kind": "delta",
+      "threadId": "approval",
+      "turnId": "approval/turn/initial",
+      "callId": "approval/turn/initial/model/primary/1/1",
+      "writerEpoch": 2,
+      "lane": "assistant",
+      "startOffset": 0,
+      "nextOffset": 2,
+      "delta": "é"
+    },
+    {
+      "schemaVersion": "vv-agent.gateway.v1",
+      "kind": "delta",
+      "threadId": "approval",
+      "turnId": "approval/turn/initial",
+      "callId": "approval/turn/initial/model/primary/1/1",
+      "writerEpoch": 2,
+      "lane": "assistant",
+      "startOffset": 2,
+      "nextOffset": 6,
+      "delta": "🦊"
+    },
+    {
+      "schemaVersion": "vv-agent.gateway.v1",
+      "kind": "delta",
+      "threadId": "approval",
+      "turnId": "approval/turn/initial",
+      "callId": "approval/turn/initial/model/primary/1/1",
+      "writerEpoch": 2,
+      "lane": "assistant",
+      "startOffset": 8,
+      "nextOffset": 9,
+      "delta": "!"
+    },
+    {
+      "schemaVersion": "vv-agent.gateway.v1",
+      "kind": "unsubscribe",
+      "requestId": "stop-b",
+      "threadId": "approval"
+    },
+    {
+      "schemaVersion": "vv-agent.gateway.v1",
+      "kind": "unsubscribed",
+      "requestId": "stop-b",
+      "threadId": "approval"
+    },
+    {
+      "schemaVersion": "vv-agent.gateway.v1",
+      "kind": "error",
+      "requestId": "foreign",
+      "code": "thread_not_found"
+    },
+    {
+      "schemaVersion": "vv-agent.gateway.v1",
+      "kind": "error",
+      "requestId": "absent",
+      "code": "thread_not_found"
+    }
+  ],
+  "invalid_frames": [
+    {
+      "reason": "outer_version",
+      "frame": {
+        "schemaVersion": "vv-agent.gateway.v2",
+        "kind": "ready",
+        "connectionId": "connection"
+      }
+    },
+    {
+      "reason": "unknown_kind",
+      "frame": {
+        "schemaVersion": "vv-agent.gateway.v1",
+        "kind": "auth",
+        "principal": "user"
+      }
+    },
+    {
+      "reason": "caller_tenant",
+      "frame": {
+        "schemaVersion": "vv-agent.gateway.v1",
+        "kind": "subscribe",
+        "requestId": "s",
+        "threadId": "approval",
+        "tenantId": "foreign"
+      }
+    },
+    {
+      "reason": "nested_cursor_unknown_field",
+      "frame": {
+        "schemaVersion": "vv-agent.gateway.v1",
+        "kind": "subscribe",
+        "requestId": "s",
+        "threadId": "approval",
+        "afterCursor": {
+          "threadId": "approval",
+          "seq": 18,
+          "offset": 1,
+          "recordDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "tenantId": "foreign"
+        }
+      }
+    },
+    {
+      "reason": "invalid_record_digest",
+      "frame": {
+        "schemaVersion": "vv-agent.gateway.v1",
+        "kind": "subscribe",
+        "requestId": "s",
+        "threadId": "approval",
+        "afterCursor": {
+          "threadId": "approval",
+          "seq": 18,
+          "offset": 1,
+          "recordDigest": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        }
+      }
+    },
+    {
+      "reason": "private_lane",
+      "frame": {
+        "schemaVersion": "vv-agent.gateway.v1",
+        "kind": "delta",
+        "threadId": "approval",
+        "turnId": "approval/turn/initial",
+        "callId": "approval/turn/initial/model/primary/1/1",
+        "writerEpoch": 2,
+        "lane": "reasoning",
+        "startOffset": 0,
+        "nextOffset": 9,
+        "delta": "reasoning"
+      }
+    },
+    {
+      "reason": "invalid_epoch",
+      "frame": {
+        "schemaVersion": "vv-agent.gateway.v1",
+        "kind": "delta",
+        "threadId": "approval",
+        "turnId": "approval/turn/initial",
+        "callId": "approval/turn/initial/model/primary/1/1",
+        "writerEpoch": 0,
+        "lane": "assistant",
+        "startOffset": 0,
+        "nextOffset": 1,
+        "delta": "a"
+      }
+    },
+    {
+      "reason": "unsafe_offset",
+      "frame": {
+        "schemaVersion": "vv-agent.gateway.v1",
+        "kind": "delta",
+        "threadId": "approval",
+        "turnId": "approval/turn/initial",
+        "callId": "approval/turn/initial/model/primary/1/1",
+        "writerEpoch": 2,
+        "lane": "assistant",
+        "startOffset": 9007199254740991,
+        "nextOffset": 9007199254740992,
+        "delta": "a"
+      }
+    },
+    {
+      "reason": "offset_not_utf8",
+      "frame": {
+        "schemaVersion": "vv-agent.gateway.v1",
+        "kind": "delta",
+        "threadId": "approval",
+        "turnId": "approval/turn/initial",
+        "callId": "approval/turn/initial/model/primary/1/1",
+        "writerEpoch": 2,
+        "lane": "assistant",
+        "startOffset": 0,
+        "nextOffset": 1,
+        "delta": "é"
+      }
+    }
+  ],
+  "producer_cases": [
+    {
+      "id": "reconnect_fixed_head",
+      "transports": [
+        "websocket",
+        "http_sse"
+      ],
+      "actions": [
+        "receive-part-of-record-on-a",
+        "disconnect",
+        "authenticate-on-b",
+        "subscribe-after-full-cursor",
+        "filter-intermediate-record-event",
+        "commit-during-replay"
+      ],
+      "expected": [
+        "fresh-connection",
+        "remaining-same-record-event-once-applied",
+        "fixed-head",
+        "zero-event-checkpoint",
+        "positive-offset-checkpoint-without-hidden-body",
+        "post-head-event-delivered"
+      ]
+    },
+    {
+      "id": "cross_node_sse_post",
+      "transports": [
+        "http_sse"
+      ],
+      "actions": [
+        "open-sse-on-a",
+        "post-on-b",
+        "send-rpc-response-via-b",
+        "post-with-mismatched-principal",
+        "disconnect-owner",
+        "post-to-stale-connection"
+      ],
+      "expected": [
+        "owner-delivers-only-bound-messages",
+        "no-client-affinity",
+        "mismatch-and-stale-rejected"
+      ]
+    },
+    {
+      "id": "tenant_isolation",
+      "transports": [
+        "websocket",
+        "http_sse"
+      ],
+      "actions": [
+        "read-missing-thread",
+        "read-foreign-thread",
+        "subscribe-foreign-thread",
+        "supply-foreign-cursor",
+        "attempt-private-delta"
+      ],
+      "expected": [
+        "same-not-found-for-missing-and-foreign",
+        "zero-foreign-records",
+        "zero-private-deltas"
+      ]
+    },
+    {
+      "id": "wake_loss_worker_takeover",
+      "transports": [
+        "websocket",
+        "http_sse"
+      ],
+      "actions": [
+        "commit-inbox",
+        "drop-wake",
+        "drive-on-worker-one",
+        "kill-worker-one",
+        "expire-lease",
+        "drive-on-worker-two"
+      ],
+      "expected": [
+        "durable-discoverability",
+        "fenced-takeover",
+        "one-definitive-terminal",
+        "no-duplicate-admission"
+      ]
+    },
+    {
+      "id": "stream_gap_and_epoch",
+      "transports": [
+        "websocket",
+        "http_sse"
+      ],
+      "actions": [
+        "deliver-first-utf8-chunk",
+        "repeat-first-chunk",
+        "drop-next-chunk",
+        "deliver-gapped-chunk",
+        "take-over",
+        "deliver-stale-epoch-chunk",
+        "emit-durable-completion"
+      ],
+      "expected": [
+        "byte-offsets",
+        "no-duplicate-append",
+        "gap-marked-incomplete",
+        "stale-epoch-suppressed",
+        "durable-output-reconciled"
+      ]
+    },
+    {
+      "id": "bounded_tenant_delivery",
+      "transports": [
+        "websocket",
+        "http_sse"
+      ],
+      "actions": [
+        "stall-first-tenant-reader",
+        "fill-first-tenant-delivery-buffer",
+        "drive-second-tenant"
+      ],
+      "expected": [
+        "bounded-tenant-buffer",
+        "second-tenant-makes-progress",
+        "durable-replay-recovers"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,348 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/Ready"
+    },
+    {
+      "$ref": "#/$defs/Rpc"
+    },
+    {
+      "$ref": "#/$defs/Subscribe"
+    },
+    {
+      "$ref": "#/$defs/Unsubscribe"
+    },
+    {
+      "$ref": "#/$defs/Subscribed"
+    },
+    {
+      "$ref": "#/$defs/Unsubscribed"
+    },
+    {
+      "$ref": "#/$defs/Error"
+    },
+    {
+      "$ref": "#/$defs/Event"
+    },
+    {
+      "$ref": "#/$defs/Checkpoint"
+    },
+    {
+      "$ref": "#/$defs/Delta"
+    }
+  ],
+  "$defs": {
+    "Version": {
+      "const": "vv-agent.gateway.v1"
+    },
+    "Id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "Offset": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "PositiveInteger": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "EventCursor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "threadId",
+        "seq",
+        "offset",
+        "recordDigest"
+      ],
+      "properties": {
+        "threadId": {
+          "$ref": "#/$defs/Id"
+        },
+        "seq": {
+          "$ref": "#/$defs/PositiveInteger"
+        },
+        "offset": {
+          "$ref": "#/$defs/Offset"
+        },
+        "recordDigest": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "Ready": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "kind",
+        "connectionId"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "$ref": "#/$defs/Version"
+        },
+        "kind": {
+          "const": "ready"
+        },
+        "connectionId": {
+          "$ref": "#/$defs/Id"
+        }
+      }
+    },
+    "Rpc": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "kind",
+        "message"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "$ref": "#/$defs/Version"
+        },
+        "kind": {
+          "const": "rpc"
+        },
+        "message": {
+          "type": "object"
+        }
+      }
+    },
+    "Subscribe": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "kind",
+        "requestId",
+        "threadId"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "$ref": "#/$defs/Version"
+        },
+        "kind": {
+          "const": "subscribe"
+        },
+        "requestId": {
+          "$ref": "#/$defs/Id"
+        },
+        "threadId": {
+          "$ref": "#/$defs/Id"
+        },
+        "afterCursor": {
+          "$ref": "#/$defs/EventCursor"
+        }
+      }
+    },
+    "Unsubscribe": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "kind",
+        "requestId",
+        "threadId"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "$ref": "#/$defs/Version"
+        },
+        "kind": {
+          "const": "unsubscribe"
+        },
+        "requestId": {
+          "$ref": "#/$defs/Id"
+        },
+        "threadId": {
+          "$ref": "#/$defs/Id"
+        }
+      }
+    },
+    "Subscribed": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "kind",
+        "requestId",
+        "threadId",
+        "throughCursor"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "$ref": "#/$defs/Version"
+        },
+        "kind": {
+          "const": "subscribed"
+        },
+        "requestId": {
+          "$ref": "#/$defs/Id"
+        },
+        "threadId": {
+          "$ref": "#/$defs/Id"
+        },
+        "throughCursor": {
+          "$ref": "#/$defs/EventCursor"
+        }
+      }
+    },
+    "Unsubscribed": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "kind",
+        "requestId",
+        "threadId"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "$ref": "#/$defs/Version"
+        },
+        "kind": {
+          "const": "unsubscribed"
+        },
+        "requestId": {
+          "$ref": "#/$defs/Id"
+        },
+        "threadId": {
+          "$ref": "#/$defs/Id"
+        }
+      }
+    },
+    "Error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "kind",
+        "requestId",
+        "code"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "$ref": "#/$defs/Version"
+        },
+        "kind": {
+          "const": "error"
+        },
+        "requestId": {
+          "$ref": "#/$defs/Id"
+        },
+        "code": {
+          "enum": [
+            "invalid_frame",
+            "thread_not_found",
+            "permission_denied",
+            "invalid_cursor",
+            "limit_exceeded",
+            "connection_unavailable"
+          ]
+        }
+      }
+    },
+    "Event": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "kind",
+        "cursor",
+        "event"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "$ref": "#/$defs/Version"
+        },
+        "kind": {
+          "const": "event"
+        },
+        "cursor": {
+          "$ref": "#/$defs/EventCursor"
+        },
+        "event": {
+          "type": "object"
+        }
+      }
+    },
+    "Checkpoint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "kind",
+        "cursor"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "$ref": "#/$defs/Version"
+        },
+        "kind": {
+          "const": "checkpoint"
+        },
+        "cursor": {
+          "$ref": "#/$defs/EventCursor"
+        }
+      }
+    },
+    "Delta": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "kind",
+        "threadId",
+        "turnId",
+        "callId",
+        "writerEpoch",
+        "lane",
+        "startOffset",
+        "nextOffset",
+        "delta"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "$ref": "#/$defs/Version"
+        },
+        "kind": {
+          "const": "delta"
+        },
+        "threadId": {
+          "$ref": "#/$defs/Id"
+        },
+        "turnId": {
+          "$ref": "#/$defs/Id"
+        },
+        "callId": {
+          "$ref": "#/$defs/Id"
+        },
+        "writerEpoch": {
+          "$ref": "#/$defs/PositiveInteger"
+        },
+        "lane": {
+          "const": "assistant"
+        },
+        "startOffset": {
+          "$ref": "#/$defs/Offset"
+        },
+        "nextOffset": {
+          "$ref": "#/$defs/PositiveInteger"
+        },
+        "delta": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+  }
+}
