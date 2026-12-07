@@ -497,19 +497,24 @@ def declare_input_content(
 def publish_session_created_content(
     writer: ContentSessionWriter,
     *,
-    principal: dict[str, Any],
+    principal: dict[str, Any] | str,
     workspace: Any,
     attributes: Any,
 ) -> SessionCreatedContent:
     """Publish creation values while keeping declared message arrays as owned child objects."""
 
-    published_principal = copy_json(principal)
-    principal_attributes = publish_content_container(
-        writer,
-        published_principal["attributes"],
-        slot=SESSION_PRINCIPAL_ATTRIBUTES,
-        nested=_SEED_MESSAGES,
-    )
+    if isinstance(principal, str):
+        # A freshly produced default principal has no nested seed slots.
+        published_principal, default_attributes = writer.service_principal(principal)
+        principal_attributes = PublishedContentValue(default_attributes)
+    else:
+        published_principal = copy_json(principal)
+        principal_attributes = publish_content_container(
+            writer,
+            published_principal["attributes"],
+            slot=SESSION_PRINCIPAL_ATTRIBUTES,
+            nested=_SEED_MESSAGES,
+        )
     published_principal["attributes"] = principal_attributes.ref.to_dict()
     workspace_ref = publish_json(writer, workspace)
     published_attributes = publish_content_container(

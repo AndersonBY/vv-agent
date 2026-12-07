@@ -3220,16 +3220,7 @@ class SessionDriver:
         self._close_callbacks.append(callback)
         _STORE_CLOSERS.setdefault(self._root_store, []).append(callback)
 
-    def _bound_principal(
-        self,
-        principal: PrincipalInput | None,
-        *,
-        subject_id: str,
-        writer: CoreSessionContentWriter,
-    ) -> dict[str, Any]:
-        if principal is None:
-            bound, _ = writer.service_principal(subject_id)
-            return bound
+    def _bound_principal(self, principal: PrincipalInput) -> dict[str, Any]:
         if isinstance(principal, Principal):
             raise ValueError("session creation requires a host ingress principal mapping")
         if not isinstance(principal, Mapping):
@@ -3364,9 +3355,9 @@ class SessionDriver:
         with _root_content_publication(self.store, ("session/create", sid)) as tx:
             writer = SessionContentWriter.bind(tx, tenant_id=self.tenant_id, session_id=sid)
 
-            def creation_values(content: CoreSessionContentWriter) -> _RootSessionCreation:
+            def creation_values(_content: CoreSessionContentWriter) -> _RootSessionCreation:
                 return _RootSessionCreation(
-                    principal=self._bound_principal(principal, subject_id=subject_id, writer=content),
+                    principal=subject_id if principal is None else self._bound_principal(principal),
                     workspace=workspace,
                     attributes=attributes,
                     bootstrap=bootstrap,

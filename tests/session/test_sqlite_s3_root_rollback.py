@@ -217,7 +217,7 @@ def test_rustfs_reclaims_confirmed_rolled_back_root_after_reopen(enrolled_bucket
                     def spec(content):
                         created = publish_session_created_content(
                             content,
-                            principal=driver._bound_principal(None, subject_id="local", writer=content),
+                            principal=content.service_principal("local")[0],
                             workspace=f"/{session_id}",
                             attributes={},
                         )

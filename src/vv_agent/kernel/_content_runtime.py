@@ -113,7 +113,7 @@ class ContentRuntimeBinding:
 
 @dataclass(frozen=True, slots=True)
 class _RootSessionCreation:
-    principal: dict[str, Any]
+    principal: dict[str, Any] | str
     workspace: str
     attributes: dict[str, Any]
     bootstrap: SessionRequirements | None
@@ -1032,10 +1032,12 @@ class SessionContentWriter:
         supplied = spec_factory(factory_writer)
         created_content: SessionCreatedContent | None = None
         if isinstance(supplied, _RootSessionCreation):
-            # Use the inventory from the same publication that builds this spec.
+            principal = supplied.principal
+            if existing and isinstance(principal, str):
+                principal, _ = factory_writer.service_principal(principal)
             created_content = publish_session_created_content(
                 factory_writer,
-                principal=supplied.principal,
+                principal=principal,
                 workspace=supplied.workspace,
                 attributes=supplied.attributes,
             )
