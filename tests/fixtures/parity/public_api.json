@@ -2189,6 +2189,33 @@
 "kind": "field",
 "name": "tool_providers"
 }
+},
+{
+"id": "strict_policy",
+"kind": "field",
+"python": {
+"declaration": "dataclass_field",
+"kind": "field",
+"name": "strict_policy"
+}
+},
+{
+"id": "strict_policy_allowed_tools",
+"kind": "field",
+"python": {
+"declaration": "dataclass_field",
+"kind": "field",
+"name": "strict_policy_allowed_tools"
+}
+},
+{
+"id": "model_allowed_regions",
+"kind": "field",
+"python": {
+"declaration": "dataclass_field",
+"kind": "field",
+"name": "model_allowed_regions"
+}
 }
 ],
 "python_target": "vv_agent.RunConfig"
@@ -2528,6 +2555,11 @@
 "kind": "positional_or_keyword",
 "name": "decision",
 "required": true
+},
+{
+"kind": "keyword_only",
+"name": "actor",
+"required": false
 }
 ]
 }
@@ -3847,6 +3879,24 @@
 "kind": "field",
 "name": "cost_dimensions"
 }
+},
+{
+"id": "output_source",
+"kind": "field",
+"python": {
+"declaration": "dataclass_field",
+"kind": "field",
+"name": "output_source"
+}
+},
+{
+"id": "output_classification",
+"kind": "field",
+"python": {
+"declaration": "dataclass_field",
+"kind": "field",
+"name": "output_classification"
+}
 }
 ],
 "python_target": "vv_agent.ToolMetadata"
@@ -3978,6 +4028,15 @@
 "declaration": "dataclass_field",
 "kind": "field",
 "name": "cursor"
+}
+},
+{
+"id": "output_labels",
+"kind": "field",
+"python": {
+"declaration": "dataclass_field",
+"kind": "field",
+"name": "output_labels"
 }
 }
 ],

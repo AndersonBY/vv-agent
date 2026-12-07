@@ -128,7 +128,9 @@
       "terminal",
       "result_retention",
       "capability_tags",
-      "cost_dimensions"
+      "cost_dimensions",
+      "output_source",
+      "output_classification"
     ],
     "capability_tags_semantics": "opaque exact-match labels; the SDK does not interpret task or domain meaning",
     "closed_fields": [
@@ -137,7 +139,9 @@
       "terminal",
       "result_retention",
       "capability_tags",
-      "cost_dimensions"
+      "cost_dimensions",
+      "output_source",
+      "output_classification"
     ],
     "cost_dimensions_semantics": "opaque names of resources a tool may consume; declarations are not measurements, prices, or budget observations",
     "defaults": {
@@ -157,6 +161,20 @@
     "missing_metadata_result_retention": "archive",
     "model_visible": false,
     "optional": true,
+    "optional_output_fields": {
+      "output_classification": [
+        "public",
+        "internal",
+        "confidential",
+        "restricted"
+      ],
+      "output_source": [
+        "system",
+        "user",
+        "internal",
+        "untrusted"
+      ]
+    },
     "result_retention_is_not_inferred": true,
     "result_retention_semantics": "archive makes old results eligible for artifact-backed proactive microcompaction; preserve excludes them only from proactive microcompaction",
     "result_retention_values": [
@@ -862,7 +880,7 @@
       "type": "vv_agent::ToolMetadata"
     }
   },
-  "schema_version": "vv-agent.tool-metadata.v3",
+  "schema_version": "vv-agent.tool-metadata.v4",
   "task_independence": {
     "cost_dimensions_create_budget_measurements": false,
     "forbidden_core_fields": [
