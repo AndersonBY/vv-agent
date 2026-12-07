@@ -120,6 +120,7 @@ let cut;
 let resumed = false;
 const applied = [];
 const previews = new Map();
+let repairedPreview;
 let complete;
 const finished = new Promise((resolve, reject) => { complete = {resolve, reject}; });
 
@@ -168,9 +169,12 @@ const client = new GatewayClient({
           if (event.type === "run_completed") complete.resolve();
         },
         onLive(update) {
-          const target = origin === originA ? "初" : "接手🌊";
+          const target = origin === originA ? "初" : "🌊";
+          if (update.status === "final" && origin === originB && update.text === "接手🌊完成") {
+            repairedPreview = update;
+          }
           if (update.status !== "preview" || update.text !== target || previews.has(origin)) return;
-          assert.equal(update.incomplete, false);
+          assert.equal(update.incomplete, origin === originB);
           previews.set(origin, update);
           send(origin === originA ? "preview-a" : "preview-b", update);
         },
@@ -187,6 +191,8 @@ try {
   await finished;
   assert.equal(resumed, true);
   assert.deepEqual([...previews.keys()], origins);
+  assert.equal(repairedPreview?.callId, previews.get(originB).callId);
+  assert.equal(repairedPreview.incomplete, false);
   client.close();
   if (kind === "sse") {
     assert.deepEqual([...sseRequestSignals.keys()], origins);

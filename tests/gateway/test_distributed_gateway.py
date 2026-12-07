@@ -15,6 +15,7 @@ from pathlib import Path
 from queue import Empty, Queue
 from threading import Event, Thread
 from time import monotonic
+from typing import Any
 
 import psycopg
 import pytest
@@ -27,7 +28,7 @@ from test_s1_postgres_rls import rls_database as rls_database
 from vv_agent import Agent, RunConfig, ScriptedModelProvider
 from vv_agent.app_server import AppServer, ChannelTransport, DefaultAppServerHost
 from vv_agent.gateway.asgi import GatewayApp
-from vv_agent.gateway.bus import PostgresStreamBus, PostgresWakeBus
+from vv_agent.gateway.bus import PostgresStreamBus, PostgresWakeBus, StreamChunk, WakeHint
 from vv_agent.gateway.host import GatewayHostFactory
 from vv_agent.gateway.routing import PostgresConnectionRouter
 from vv_agent.kernel._content import Classification, SourceKind
@@ -209,12 +210,42 @@ class _Authenticator:
         return {"tenant_id": tenant, "subject_id": subject, "subject_kind": "user", "attributes": {}}
 
 
-def _gateway_process(config, sock, stop, ready):
+class _FaultWakeBus(PostgresWakeBus):
+    def __init__(self, config, dropped):
+        super().__init__(config.broker, namespace=_NAMESPACE, trusted_broker=True)
+        self._dropped = dropped
+
+    def _send(self, hint: WakeHint) -> None:
+        if self._dropped is not None and hint == (TENANT_A, _THREAD):
+            self._dropped.set()
+            return
+        super()._send(hint)
+
+
+class _FaultStreamBus(PostgresStreamBus):
+    def __init__(self, config, dropped):
+        super().__init__(config.broker, namespace=_NAMESPACE, trusted_broker=True)
+        self._dropped = dropped
+
+    def _send(self, message: StreamChunk) -> None:
+        key, offset, delta = message
+        if (
+            self._dropped is not None
+            and (key.tenant_id, key.session_id) == (TENANT_A, _THREAD)
+            and offset == 0
+            and delta == "接手".encode()
+        ):
+            self._dropped.set()
+            return
+        super()._send(message)
+
+
+def _gateway_process(config, sock, stop, ready, dropped_wake):
     import uvicorn
 
     with ExitStack() as stack:
         keys = stack.enter_context(closing(_keys(config)))
-        wake = stack.enter_context(PostgresWakeBus(config.broker, namespace=_NAMESPACE, trusted_broker=True))
+        wake = stack.enter_context(_FaultWakeBus(config, dropped_wake))
         stream = stack.enter_context(PostgresStreamBus(config.broker, namespace=_NAMESPACE, trusted_broker=True))
 
         def server_factory(tenant_id, host):
@@ -262,12 +293,12 @@ def _gateway_process(config, sock, stop, ready):
         asyncio.run(serve())
 
 
-def _worker_process(config, name, stop, ready, activate, release_model, effect_committed):
+def _worker_process(config, name, stop, ready, activate, release_model, effect_committed, dropped_delta):
     with (
         PostgresStore.worker_standalone(config.worker) as root,
         closing(_keys(config)) as keys,
         PostgresWakeBus(config.broker, namespace=_NAMESPACE, trusted_broker=True) as wake,
-        PostgresStreamBus(config.broker, namespace=_NAMESPACE, trusted_broker=True) as stream,
+        _FaultStreamBus(config, dropped_delta) as stream,
     ):
         root.configure_input_admission(_signer())
         ready.send("ready")
@@ -326,12 +357,12 @@ def _start_process(context, stack, name, target, *args, active_args=()):
     return process, receiver
 
 
-def _start_gateway(context, stack, config, name):
+def _start_gateway(context, stack, config, name, dropped_wake=None):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         sock.listen()
         port = sock.getsockname()[1]
-        process, _ = _start_process(context, stack, name, _gateway_process, config, sock)
+        process, _ = _start_process(context, stack, name, _gateway_process, config, sock, active_args=(dropped_wake,))
     return process, f"http://127.0.0.1:{port}"
 
 
@@ -379,54 +410,64 @@ def _wait_message(messages, step, retained):
     return retained[step]
 
 
-def _assert_outsider_denied(origin):
-    from websockets.sync.client import connect
-
-    url = f"{origin.replace('http://', 'ws://')}/gateway/v1/ws"
-    with connect(url, additional_headers=_OUTSIDER_HEADERS) as client:
-        assert json.loads(client.recv(timeout=5))["kind"] == "ready"
-        client.send(
-            json.dumps(
-                {
-                    "schemaVersion": _VERSION,
-                    "kind": "rpc",
-                    "message": {
-                        "jsonrpc": "2.0",
-                        "id": 1,
-                        "method": "initialize",
-                        "params": {"clientInfo": {"name": "outsider"}},
-                    },
-                }
-            )
-        )
-        initialized = json.loads(client.recv(timeout=5))
-        assert initialized["message"]["result"]["protocolVersion"] == "v5"
-        client.send(
-            json.dumps(
-                {
-                    "schemaVersion": _VERSION,
-                    "kind": "rpc",
-                    "message": {"jsonrpc": "2.0", "method": "initialized"},
-                }
-            )
-        )
-        for identity, thread_id in (("foreign", _THREAD), ("absent", "nonexistent")):
-            client.send(
-                json.dumps(
-                    {
-                        "schemaVersion": _VERSION,
-                        "kind": "subscribe",
-                        "requestId": identity,
-                        "threadId": thread_id,
-                    }
-                )
-            )
-            assert json.loads(client.recv(timeout=5)) == {
+def _assert_hidden_subscriptions(send, receive, old_cursor):
+    send(
+        {
+            "schemaVersion": _VERSION,
+            "kind": "rpc",
+            "message": {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": "outsider"}}},
+        }
+    )
+    assert receive()["message"]["result"]["protocolVersion"] == "v5"
+    send({"schemaVersion": _VERSION, "kind": "rpc", "message": {"jsonrpc": "2.0", "method": "initialized"}})
+    for identity, thread_id in (("foreign", _THREAD), ("absent", "nonexistent")):
+        for request_id, cursor in ((identity, None), (f"{identity}-cursor", {**old_cursor, "threadId": thread_id})):
+            frame: dict[str, Any] = {
+                "schemaVersion": _VERSION,
+                "kind": "subscribe",
+                "requestId": request_id,
+                "threadId": thread_id,
+            }
+            if cursor is not None:
+                frame["afterCursor"] = cursor
+            send(frame)
+            assert receive() == {
                 "schemaVersion": _VERSION,
                 "kind": "error",
-                "requestId": identity,
+                "requestId": request_id,
                 "code": "thread_not_found",
             }
+
+
+def _assert_outsider_denied(origin, transport, old_cursor):
+    if transport == "websocket":
+        from websockets.sync.client import connect
+
+        url = f"{origin.replace('http://', 'ws://')}/gateway/v1/ws"
+        with connect(url, additional_headers=_OUTSIDER_HEADERS) as ws:
+            assert json.loads(ws.recv(timeout=5))["kind"] == "ready"
+            _assert_hidden_subscriptions(
+                lambda frame: ws.send(json.dumps(frame)), lambda: json.loads(ws.recv(timeout=5)), old_cursor
+            )
+        return
+
+    import httpx
+
+    with (
+        httpx.Client(base_url=origin, headers=_OUTSIDER_HEADERS, timeout=5, trust_env=False) as client,
+        client.stream("GET", "/gateway/v1/events", headers={"accept": "text/event-stream"}) as response,
+    ):
+        assert response.status_code == 200
+        assert response.headers["content-type"].split(";")[0] == "text/event-stream"
+        frames = (json.loads(line[6:]) for line in response.iter_lines() if line.startswith("data: "))
+        ready = next(frames)
+        assert ready["kind"] == "ready"
+        path = f"/gateway/v1/connections/{ready['connectionId']}/messages"
+
+        def send(frame):
+            assert client.post(path, json=frame).status_code == 202
+
+        _assert_hidden_subscriptions(send, lambda: next(frames), old_cursor)
 
 
 def _current_lease(config):
@@ -482,11 +523,13 @@ def test_distributed_gateway_reconnect_and_worker_takeover(_provisioned, transpo
     assert entry.is_file()
     config = _provisioned
     context = multiprocessing.get_context("spawn")
-    activate_a, activate_b, release_a, release_b, effect_committed = (context.Event() for _ in range(5))
+    activate_a, activate_b, release_a, release_b, effect_committed, dropped_wake, dropped_delta = (
+        context.Event() for _ in range(7)
+    )
     activate_a.set()
     evidence = {}
     with ExitStack() as stack:
-        gateway_a, origin_a = _start_gateway(context, stack, config, "gateway-a")
+        gateway_a, origin_a = _start_gateway(context, stack, config, "gateway-a", dropped_wake)
         gateway_b, origin_b = _start_gateway(context, stack, config, "gateway-b")
         worker_a, ready_a = _start_process(
             context,
@@ -495,7 +538,7 @@ def test_distributed_gateway_reconnect_and_worker_takeover(_provisioned, transpo
             _worker_process,
             config,
             "worker-a",
-            active_args=(activate_a, release_a, effect_committed),
+            active_args=(activate_a, release_a, effect_committed, None),
         )
         worker_b, ready_b = _start_process(
             context,
@@ -504,18 +547,19 @@ def test_distributed_gateway_reconnect_and_worker_takeover(_provisioned, transpo
             _worker_process,
             config,
             "worker-b",
-            active_args=(activate_b, release_b, effect_committed),
+            active_args=(activate_b, release_b, effect_committed, dropped_delta),
         )
         assert ready_a.poll(_CHILD_TIMEOUT), worker_a.exitcode
         owner_a = ready_a.recv()
         client, messages = _start_client(stack, entry, transport, origin_a, origin_b)
         turn_id = _wait_message(messages, "accepted", evidence)
+        assert dropped_wake.wait(_CHILD_TIMEOUT)
         live_a = _wait_message(messages, "preview-a", evidence)
         release_a.set()
         assert effect_committed.wait(_CHILD_TIMEOUT)
         assert _current_lease(config) == (owner_a, live_a["writerEpoch"])
         resumed = _wait_message(messages, "resumed", evidence)
-        _assert_outsider_denied(origin_b)
+        _assert_outsider_denied(origin_b, transport, evidence["cut"])
 
         activate_b.set()
         assert ready_b.poll(_CHILD_TIMEOUT), worker_b.exitcode
@@ -524,11 +568,13 @@ def test_distributed_gateway_reconnect_and_worker_takeover(_provisioned, transpo
         worker_a.join(5)
         assert worker_a.exitcode == -signal.SIGKILL
         live_b = _wait_message(messages, "preview-b", evidence)
+        assert dropped_delta.is_set() and live_b["incomplete"] is True
         assert live_b["turnId"] == turn_id == live_a["turnId"]
         assert live_b["writerEpoch"] == live_a["writerEpoch"] + 1
         assert _current_lease(config) == (owner_b, live_b["writerEpoch"])
         release_b.set()
         applied = _wait_message(messages, "finished", evidence)
+        assert len(applied) == 21
         assert client.wait(timeout=5) == 0
         _assert_durable(config, applied, turn_id, live_a["writerEpoch"], live_b["writerEpoch"])
 
@@ -561,6 +607,9 @@ def test_distributed_gateway_reconnect_and_worker_takeover(_provisioned, transpo
                 "resume_cursor": resumed,
                 "writer_epochs": [live_a["writerEpoch"], live_b["writerEpoch"]],
                 "durable_event_count": len(applied),
+                "dropped_wake": dropped_wake.is_set(),
+                "worker_b_live_gap": {"omitted_utf8_bytes": len("接手".encode()), "preview": live_b["text"]},
+                "cross_tenant_old_cursor_rejected": True,
                 "effect_rows": 1,
             },
             sort_keys=True,
