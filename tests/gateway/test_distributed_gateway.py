@@ -449,7 +449,8 @@ def _assert_durable(config, applied, turn_id, before_epoch, after_epoch):
         state, records, _ = store.read_state(_THREAD)
         assert state.active_turn_id is None
         assert project_result(store, _THREAD, turn_id).final_output == _FINAL
-        assert any(row.record.kind == "turn_completed" and row.writer_epoch == after_epoch for row in records)
+        (terminal,) = (row for row in records if row.record.kind == "turn_ended" and row.record.turn_id == turn_id)
+        assert terminal.record.payload["status"] == "completed" and terminal.writer_epoch == after_epoch
         attempts = [
             (row.record.kind, row.record.attempt, row.writer_epoch, row.record.operation_id)
             for row in records
