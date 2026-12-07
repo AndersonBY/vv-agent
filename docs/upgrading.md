@@ -311,6 +311,16 @@ old-version session.
 
 ## Version notes
 
+### W5 gateway development
+
+W5 adds an optional network process and a separate broker schema for routing
+SSE connection messages. It uses the existing S1 data and App Server v5
+protocol. Enable it from a development checkout with session database roles
+for the observer and worker, a dedicated broker database, and a host
+authenticator and output policy. Existing client stores can save the full
+durable event cursor before reconnecting to another gateway. See the
+[gateway integration guide](gateway.md) for setup.
+
 ### 0.43.0
 
 The P4 candidate uses the existing S1 layout and reads stored S1 records in

@@ -522,6 +522,7 @@ cycle reported that metric.
 | `src/vv_agent/types.py` | Existing exports of the actual kernel-owned value objects. Execution/task/usage/result definitions live in `src/vv_agent/kernel/_execution_values.py`. |
 | `src/vv_agent/session/` | Session kernel, SQLite and PostgreSQL stores, `SessionDriver`, `LocalWorker`, child sessions, and projections. See [session-kernel.md](session-kernel.md). |
 | `src/vv_agent/app_server/` | App Server protocol, transport, and thread mapping. See [app-server.md](app-server.md). |
+| `src/vv_agent/gateway/` | W5 network connections, tenant-scoped replay, routing and best-effort buses. See [gateway.md](gateway.md). |
 | `src/vv_agent/llm/` | Model protocol adapters, scripted test clients, prompt cache behavior, and the `vv-llm` client bridge. |
 | `src/vv_agent/runtime/` | Compiler, hooks, lifecycle, cancellation, tool planning and results, token usage, and process management. |
 | `src/vv_agent/tools/` | Tool registry, OpenAI-compatible schemas, dispatcher, and built-in handlers. |
@@ -562,6 +563,15 @@ user, that wait stays on the child. The parent accepts only the child's final
 result, and only after checking it belongs to the child it started.
 
 See [session-kernel.md](session-kernel.md) for store transactions and recovery.
+
+### Network gateway
+
+The development gateway binds each connection to an authenticated principal
+and tenant. It uses a non-driving App Server instance to admit inbox writes
+and project authorized records. Independent workers scan the same store,
+claim leases and publish permitted live model text. Wake and stream hints may
+be lost. The store scan recovers pending work, and replay resumes from the
+client's record cursor. See [gateway.md](gateway.md) for setup and trust boundaries.
 
 ## Content trust and strict policy
 

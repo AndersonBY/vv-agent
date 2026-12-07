@@ -22,6 +22,7 @@ place to start if you are new.
 | Document | Read it when you want to |
 | --- | --- |
 | [host-integration.md](host-integration.md) | Run sessions on many workers against one PostgreSQL database. |
+| [gateway.md](gateway.md) | Try the W5 WebSocket and HTTP/SSE gateway with separate workers. |
 | [session-model-selection.md](session-model-selection.md) | Let users switch the model of a running session. |
 | [upgrading.md](upgrading.md) | Move a host with stored sessions to a newer release. |
 | [app-server.md](app-server.md) | Talk to vv-agent over the JSONL App Server protocol. |

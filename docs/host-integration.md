@@ -6,9 +6,10 @@ every step in a durable log. The host owns everything around that: the queue
 and workers, database connections, authentication, how a runtime is built, and
 the product tables it projects into.
 
-vv-agent ships no Celery or Redis code and no integration extra. The Celery
-example below lives in the host. A single-process host can use SQLite instead
-of PostgreSQL.
+The Celery example below lives in the host. The optional network gateway
+and notification buses are available in the W5 development checkout.
+See [gateway.md](gateway.md) for gateway and worker setup. Embedded
+single-process hosts can use SQLite.
 
 The core relocation to `vv_agent.kernel` does not require host SQL or API
 changes. Contract 39 changes a failed closed-session diagnostic to exactly
@@ -263,6 +264,10 @@ drive it woke. If a wake is lost, the `LocalWorker` scan or a host
 `RunHandle` and App Server ingress follow the same boundary. They write inbox
 inputs and wake the worker; their cursor reads never turn the caller into the
 lease holder.
+
+The W5 gateway publishes a tenant and session wake hint after its inbox
+transaction commits. A host that joins its own outer transaction publishes
+only after that transaction commits. The worker scan recovers lost hints.
 
 An input with a future `available_ms` is not applied before that time. The
 `LocalWorker` scan or host tick picks it up when it becomes due.
