@@ -173,12 +173,11 @@ delivery to the connection owner. The actual JSON-RPC result arrives on SSE.
 
 ## TypeScript reconnect and replay
 
-Build the development client from this checkout. The SDK lock still pins
-Contract 44.1.0, so point the generator at the sibling 44.2.0 draft schema.
-Use Node.js 22 or later.
+Build the client from this checkout using Node.js 22 or later. The generator
+reads the Contract 44.2.0 schema from the SDK's vendored snapshot.
 
 ```sh
-uv run python scripts/generate_gateway_client.py --schema ../vv-agent-contract/fixtures/gateway_w5.schema.json
+uv run python scripts/generate_gateway_client.py
 npm --prefix typescript/gateway-client ci
 npm --prefix typescript/gateway-client run build
 ```
