@@ -25,6 +25,7 @@ from vv_agent.kernel._provider_outcomes import ProviderResultInvalid
 from vv_agent.kernel._requirements import SessionRequirements, normalize_requirements
 from vv_agent.kernel._sql import MAX_WORKER_FEATURE_LEVEL, UnsupportedFeatureLevel
 from vv_agent.kernel._state import child_handles, queued_input_starts_turn, queued_turn_inputs
+from vv_agent.kernel._store import WorkCursor
 from vv_agent.model import ModelError
 from vv_agent.types import AgentStatus, Message
 
@@ -624,7 +625,7 @@ def _result_fields(result):
 class _KernelRunAdapter(RunAdapter):
     _store: _KernelThreadStore
 
-    def __init__(self, *, kernel, **kwargs):
+    def __init__(self, *, kernel, recover_gateway_work: bool = False, **kwargs):
         super().__init__(**kwargs)
         self.kernel = kernel
         self.clock = self._store.clock
@@ -632,6 +633,8 @@ class _KernelRunAdapter(RunAdapter):
         self.kernel._app_server_claim_binding = self._resolve_claim_binding
         self._notification_positions: dict[str, _NotificationPosition] = {}
         self._scheduled_host_wakes: set[str] = set()
+        self._recover_gateway_work = recover_gateway_work
+        self._gateway_work_cursor: WorkCursor | None = None
         self._turn_connections: dict[tuple[str, str], str | None] = {}
         self._observe_with_driver, self._detach_observer = self.kernel._install_client_observer(
             self._observe_client, on_local_turn_bound=self._prepare_local_turn_connection
@@ -1046,6 +1049,12 @@ class _KernelRunAdapter(RunAdapter):
         self.kernel._schedule_client_observation(self._observe_with_driver, ignore_stopped=True)
 
     def _observe_client(self, store) -> None:
+        if self._recover_gateway_work and self.kernel._worker.drive_available:
+            limit = self.kernel._worker.support.page_size
+            due = store.list_runnable(limit=limit, after=self._gateway_work_cursor, work_kinds=("drive",))
+            self._gateway_work_cursor = due[-1].cursor if len(due) == limit else None
+            for item in due:
+                self._recover_scheduled_host_wake(store, item.session_id, root_only=True)
         for sid in self._scheduled_host_wakes.copy():
             self._recover_scheduled_host_wake(store, sid)
         for parent_id in tuple(self._notification_positions):
@@ -1062,12 +1071,14 @@ class _KernelRunAdapter(RunAdapter):
         for sid in active_threads:
             self._reconcile_local_turn(sid, store)
 
-    def _recover_scheduled_host_wake(self, store, sid: str) -> None:
+    def _recover_scheduled_host_wake(self, store, sid: str, *, root_only: bool = False) -> None:
         if not self.kernel._can_drive_client_sessions:
             self._scheduled_host_wakes.discard(sid)
             return
         try:
             state, records, _ = store.read_state(sid)
+            if root_only and (not records or records[0].record._payload.get("parent_session_id") is not None):
+                return
             if state.closed or state.archived:
                 self._scheduled_host_wakes.discard(sid)
                 return

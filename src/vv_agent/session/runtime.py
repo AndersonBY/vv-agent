@@ -57,6 +57,7 @@ from vv_agent.types import AgentTask, LLMResponse, Message
 from vv_agent.workspace.base import WorkspaceBackend
 from vv_agent.workspace.local import LocalWorkspaceBackend
 
+from ._gateway_stream import GatewayStream
 from .bindings import bind_shared_state, durable_shared_state
 from .children import ChildSession, ChildTool, SummaryChildTool
 from .environments import EnvironmentCapabilities
@@ -419,6 +420,7 @@ class Runtime:
     clock: Clock = field(default_factory=SystemClock)
     lease_keeper: LeaseKeeper = field(default_factory=ThreadLeaseKeeper)
     invoker: Invoker = field(default_factory=ThreadInvoker)
+    _gateway_stream: GatewayStream | None = field(default=None, init=False, repr=False, compare=False)
     _dynamic_enablement_turn_id: str | None = field(default=None, init=False, repr=False)
     _requirements_bound: SessionRequirements | None = field(default=None, init=False, repr=False)
     _key_unavailable: bool = field(default=False, init=False, repr=False)

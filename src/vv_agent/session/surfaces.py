@@ -29,6 +29,7 @@ from vv_agent.events import (
     ReasoningDeltaEvent,
     RunEvent,
 )
+from vv_agent.gateway.bus import StreamBus, WakeBus
 from vv_agent.kernel._baseline_policy import BASELINE_DIGEST, approval_fields, requires_approval
 from vv_agent.kernel._child_store import _child_is_deleted
 from vv_agent.kernel._compaction_counting import _tokenizer_capability
@@ -95,6 +96,7 @@ from vv_agent.tracing import trace_processors
 from vv_agent.types import AgentTask, Message
 
 from ._driver_scope import _sqlite_lock_error
+from ._gateway_stream import AuthorizeStream, GatewayStream
 from .children import child_delivery, child_handles
 from .content_runtime import (
     INPUT_CONTENT,
@@ -814,11 +816,18 @@ class SessionDriver:
         worker_level: int = 1,
         handler_versions: tuple[str, ...] = ("1",),
         capabilities: tuple[str, ...] = (),
+        wake_bus: WakeBus | None = None,
+        stream_bus: StreamBus | None = None,
+        authorize_stream: AuthorizeStream | None = None,
     ) -> None:
         if runtime_factory is not None and not callable(runtime_factory):
             raise TypeError("runtime_factory must be callable or None")
         if bind_runtime_claim is not None and not callable(bind_runtime_claim):
             raise TypeError("bind_runtime_claim must be callable or None")
+        if (stream_bus is None) != (authorize_stream is None) or (
+            authorize_stream is not None and not callable(authorize_stream)
+        ):
+            raise TypeError("stream_bus requires an authorize_stream callback")
         if claim_owner is not None:
             try:
                 valid_owner = isinstance(claim_owner, str) and bool(claim_owner) and "\x00" not in claim_owner
@@ -846,6 +855,10 @@ class SessionDriver:
         self.model_resolver = model_resolver
         self.runtime_factory = runtime_factory
         self.bind_runtime_claim = bind_runtime_claim
+        self._wake_bus = wake_bus
+        self._gateway_stream = (
+            GatewayStream(stream_bus, authorize_stream) if stream_bus is not None and authorize_stream is not None else None
+        )
         self.open_store = open_store
         self.handler_versions = normalized_handlers
         self.default_handler_version = normalized_handlers[0]
@@ -971,6 +984,8 @@ class SessionDriver:
                 _local_drive_roots=self._armed_runtime_roots,
             ),
             _claim_owner=claim_owner,
+            wake_bus=wake_bus if self._execution_capable else None,
+            wake_tenant_id=self.tenant_id,
         )
         self._closed = False
 
@@ -1684,6 +1699,11 @@ class SessionDriver:
         for handle in tuple(self.handles):
             if handle.session_id == sid:
                 handle.notify()
+
+    def _publish_input_hint(self, sid: str, tx) -> None:
+        if self._wake_bus is not None and getattr(getattr(tx, "_tx", tx), "_owns_commit", False):
+            with suppress(Exception):
+                self._wake_bus.publish(self.tenant_id, sid)
 
     @property
     def _can_drive_client_sessions(self) -> bool:
@@ -2445,6 +2465,7 @@ class SessionDriver:
             def make_runtime(selected_session_id: str) -> Runtime:
                 nonlocal runtime
                 selected = self._build_runtime_for_claim(store, selected_session_id)
+                selected._gateway_stream = self._gateway_stream
                 bind_claim = self.bind_runtime_claim
                 if bind_claim is not None:
                     if (
@@ -3728,6 +3749,8 @@ class SessionDriver:
                 raise
         self._errors.pop(sid, None)
 
+        self._publish_input_hint(sid, tx)
+
     def _route_inbox_item(
         self,
         sid: str,
@@ -3865,6 +3888,7 @@ class SessionDriver:
             )
         if receipt.replayed:
             return receipt
+        self._publish_input_hint(sid, tx)
         self._worker.wake(sid)
         self._notify_session(sid)
         return receipt
@@ -3940,6 +3964,8 @@ class SessionDriver:
                     # Keep the runtime out of the scan while ingress owns the shared object slot.
                     self._observer_cursors.setdefault(sid, records[-1].seq)
                     self._publish_client_turn_runtime(sid, start_registration, self.store)
+                if not receipt.replayed:
+                    self._publish_input_hint(sid, tx)
                 return receipt
             except _RetainedObjectSubmission as replay:
                 retained = replay.stored
@@ -3978,7 +4004,7 @@ class SessionDriver:
                     continue
                 if self.store.read_input(sid, item.input_id) is None:
                     check_current(state, context_version)
-                return self._push_in_transaction(
+                receipt = self._push_in_transaction(
                     tx,
                     sid,
                     item,
@@ -3986,6 +4012,9 @@ class SessionDriver:
                     actor_subject_id="app-server",
                     writer=writer,
                 )
+            if not receipt.replayed:
+                self._publish_input_hint(sid, tx)
+            return receipt
 
     def _input_admission_writer(self, tx, sid: str) -> SessionContentWriter:
         writer = SessionContentWriter.bind(tx, tenant_id=self.tenant_id, session_id=sid)
@@ -4348,6 +4377,7 @@ class SessionDriver:
             )
         # A caller that owns an enclosing transaction also owns its wake.
         if writer.tx._owns_commit and not receipt.replayed:
+            self._publish_input_hint(target.session_id, tx)
             self._wake_session(target.session_id)
         return receipt
 

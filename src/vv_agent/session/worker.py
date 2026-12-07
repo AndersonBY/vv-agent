@@ -5,12 +5,12 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, nullcontext, suppress
 from dataclasses import dataclass
 from queue import Empty, Queue
 from threading import Condition, Event, Thread, current_thread
 from time import monotonic
-from typing import Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
 from uuid import uuid4
 
 from vv_agent.kernel._sql import (
@@ -24,6 +24,9 @@ from vv_agent.kernel._worker_observation import _UnmatchedWorkObserver
 from .content_runtime import _require_inline_counting_content
 from .store import Lease, LeaseLost, SessionStore
 from .supervisor import _tick
+
+if TYPE_CHECKING:
+    from vv_agent.gateway.bus import Subscription, WakeBus, WakeHint
 
 
 class DriveCallback(Protocol):
@@ -109,6 +112,8 @@ class LocalWorker:
         scan_interval: float = 0.25,
         name: str = "session-local-worker",
         _claim_owner: str | None = None,
+        wake_bus: WakeBus | None = None,
+        wake_tenant_id: str | None = None,
     ) -> None:
         if isinstance(scan_interval, bool) or not isinstance(scan_interval, (int, float)) or scan_interval <= 0:
             raise ValueError("scan_interval must be positive")
@@ -133,6 +138,8 @@ class LocalWorker:
         self._coordinate_pass = 0
         self._name = name
         self._owner = f"local-worker/{uuid4().hex}" if _claim_owner is None else _claim_owner
+        self._wake_bus = wake_bus
+        self._wake_tenant_id = wake_tenant_id
 
     @property
     def started(self) -> bool:
@@ -587,6 +594,13 @@ class LocalWorker:
         return _DriveCompletion()
 
     def _run(self) -> None:
+        hints = None
+        listener = None
+        if self._wake_bus is not None:
+            with suppress(Exception):
+                hints = self._wake_bus.subscribe()
+                listener = Thread(target=self._listen_wakes, args=(hints,), name=f"{self._name}-wake", daemon=True)
+                listener.start()
         try:
             while not self._stop.is_set():
                 try:
@@ -603,6 +617,11 @@ class LocalWorker:
                     self._wake.wait(self.scan_interval)
                     self._wake.clear()
         finally:
+            if hints is not None:
+                with suppress(Exception):
+                    hints.close()
+            if listener is not None and listener.ident is not None:
+                listener.join()
             with self._state:
                 executor = self._executor
                 inflight_pending = self._inflight is not None
@@ -628,6 +647,14 @@ class LocalWorker:
                 self._fail_observations(RuntimeError("LocalWorker stopped before accepted observations could run"))
             with self._state:
                 self._state.notify_all()
+
+    def _listen_wakes(self, hints: Subscription[WakeHint]) -> None:
+        with suppress(Exception):
+            while not self._stop.is_set() and not hints.closed:
+                hint = hints.receive(self.scan_interval)
+                if hint is not None and (self._wake_tenant_id is None or hint[0] == self._wake_tenant_id):
+                    # The normal scan selects runnable sessions from the durable store.
+                    self._wake.set()
 
     def _coordinate(self, store: SessionStore) -> None:
         while True:

@@ -7,14 +7,16 @@ from contextlib import suppress
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
-from vv_agent.events import _project_provider_stream_payload
+from vv_agent.events import AssistantDeltaEvent, _project_provider_stream_payload
+from vv_agent.gateway.bus import StreamKey
 from vv_agent.kernel._canonical_json import canonical_json_bytes
-from vv_agent.kernel._content import SourceKind
+from vv_agent.kernel._content import SourceKind, join_content_labels
 from vv_agent.kernel._content_trust import (
     SYSTEM_LABELS,
     UNKNOWN_LABELS,
     host_prompt_text,
     retained_labels,
+    retained_request_labels,
     session_memory_prompt_section,
 )
 from vv_agent.llm.errors import (
@@ -172,13 +174,26 @@ def invoke_model(
         render_model_context(request, message_labels, memory_labels=memory_labels) if message_labels is not None else request
     )
     stream_observed = False
+    gateway = self.runtime._gateway_stream
+    gateway_key = gateway_labels = None
+    offset = 0
+    live = True
+    if gateway is not None and plan._payload["purpose"] == "primary" and plan.turn_id is not None:
+        with suppress(Exception):
+            lease = self.scope.lease
+            if lease.session_id == self.sid and self.stored_record(started).writer_epoch == lease.epoch:
+                labels = retained_request_labels(self.stored_record(plan).record)
+                gateway_labels = join_content_labels(
+                    labels, *(message_labels or ()), *((memory_labels,) if memory_labels is not None else ())
+                )
+                gateway_key = StreamKey(lease.tenant_id, self.sid, plan.turn_id, request.metadata["call_id"], lease.epoch)
     try:
         callback = None
         stream = self.runtime.config.stream
-        if stream is not None and plan._payload["purpose"] == "primary":
+        if (stream is not None or gateway_key is not None) and plan._payload["purpose"] == "primary":
 
             def callback(payload):
-                nonlocal stream_observed
+                nonlocal offset, stream_observed
                 stream_observed = True
                 event = _project_provider_stream_payload(
                     payload | {"cycle": context.cycle_index},
@@ -190,8 +205,21 @@ def invoke_model(
                 )
                 if event is not None and not self.scope.token.cancelled:
                     object.__setattr__(event, "version", "v6")
-                    with suppress(Exception):
-                        stream(event)
+                    if stream is not None:
+                        with suppress(Exception):
+                            stream(event)
+                    if (
+                        live
+                        and gateway is not None
+                        and gateway_key is not None
+                        and gateway_labels is not None
+                        and isinstance(event, AssistantDeltaEvent)
+                    ):
+                        with suppress(Exception):
+                            delta = event.delta.encode("utf-8")
+                            previous, offset = offset, offset + len(delta)
+                            if self.scope.confirmed_poll().lease.epoch == gateway_key.writer_epoch:
+                                gateway.publish(gateway_key, gateway_labels, previous, delta)
 
         response = self.runtime.complete(
             provider_request,
@@ -217,6 +245,8 @@ def invoke_model(
                 }
             )
         raise
+    finally:
+        live = False
     # A fully observed response-level conclusion is definitive even after deltas.
     # Exception-based request rejection above still yields to observed stream output.
     if response_policy:
