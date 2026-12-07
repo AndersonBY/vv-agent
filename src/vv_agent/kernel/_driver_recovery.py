@@ -607,10 +607,10 @@ def _approval(driver: CoreDriver, attempt: Attempt):
     handle = wait["handle"]
     policy = plan._payload.get("policy_decision")
     governed = requires_approval(policy)
+    has_provider, has_broker = yield BeginApproval(plan, handle)
     if governed:
+        # The SDK still needs the retained handle to look for a signed inbox answer.
         has_provider, has_broker = False, False
-    else:
-        has_provider, has_broker = yield BeginApproval(plan, handle)
     deadline = wait["deadline_ms"]
     decision = None
     if has_broker:
