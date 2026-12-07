@@ -61,8 +61,8 @@ class _HostFactory:
         return _Host(principal, transport)
 
 
-def _app(router=None, limits=None):
-    return GatewayApp(cast(GatewayHostFactory, _HostFactory()), router=router, limits=limits)
+def _app(router=None, limits=None, *, allowed_origins=()):
+    return GatewayApp(cast(GatewayHostFactory, _HostFactory()), router=router, limits=limits, allowed_origins=allowed_origins)
 
 
 class _Exchange:
@@ -164,6 +164,44 @@ def test_websocket_rejects_binary_and_honors_tenant_connection_quota():
             assert (await socket.read())["type"] == "websocket.close"
         finally:
             await asyncio.gather(other.close(), socket.close())
+
+    asyncio.run(run())
+
+
+def test_origin_allowlist_applies_to_websocket_and_both_sse_endpoints():
+    async def run():
+        origin = b"https://agent.example"
+        trusted = [*_headers(), (b"origin", origin)]
+        untrusted = [*_headers(), (b"origin", b"https://other.example"), (b"host", b"other.example")]
+        app = _app(allowed_origins=(origin.decode(),))
+        default = _Exchange(_app(), SSE, trusted)
+        denied = _Exchange(app, SSE, untrusted)
+        duplicate = _Exchange(app, SSE, [*trusted, (b"origin", origin)])
+        anonymous = _Exchange(app, SSE, [(b"origin", origin)])
+        for exchange, status in [(default, 403), (denied, 403), (duplicate, 400), (anonymous, 401)]:
+            assert (await exchange.read())["status"] == status
+            await exchange.close()
+
+        socket = _Exchange(app, WS, untrusted, websocket=True)
+        socket.send(type="websocket.connect")
+        assert await socket.read() == {"type": "websocket.close", "code": 1008}
+        await socket.close()
+        socket = _Exchange(app, WS, trusted, websocket=True)
+        socket.send(type="websocket.connect")
+        assert (await socket.read())["type"] == "websocket.accept"
+        assert (await socket.frame())["kind"] == "ready"
+        await socket.close()
+
+        stream = _Exchange(app, SSE, trusted)
+        try:
+            assert (await stream.read())["status"] == 200
+            connection_id = (await stream.frame())["connectionId"]
+            rpc = _wire("rpc", message={"jsonrpc": "2.0", "id": 1, "method": "model/list"})
+            assert await _post(app, connection_id, untrusted, rpc) == 403
+            assert await _post(app, connection_id, trusted, rpc) == 202
+            assert (await stream.frame())["message"]["id"] == 1
+        finally:
+            await stream.close()
 
     asyncio.run(run())
 

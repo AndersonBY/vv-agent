@@ -6,7 +6,7 @@ import asyncio
 import json
 import re
 from collections import deque
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
 from threading import Lock
@@ -78,7 +78,7 @@ def _bound_headers(scope: Wire) -> dict[str, str]:
     decoded = [(name.decode("ascii").lower(), value.decode("latin-1")) for name, value in scope.get("headers", ())]
     headers = {}
     for name, value in decoded:
-        if name in headers and headers[name] != value:
+        if name in headers and (name == "origin" or headers[name] != value):
             raise ValueError("ambiguous request header")
         headers[name] = value
     return headers
@@ -364,11 +364,15 @@ class GatewayApp:
         router: ConnectionRouter | None = None,
         limits: GatewayLimits | None = None,
         stream_bus: StreamBus | None = None,
+        allowed_origins: Iterable[str] = (),
     ) -> None:
         self.host_factory = host_factory
         self.router = router if router is not None else InProcessConnectionRouter()
         self.limits = limits or GatewayLimits()
         self.stream = stream_bus
+        self._allowed_origins = frozenset(allowed_origins)
+        if any(not origin.startswith(("https://", "http://")) for origin in self._allowed_origins):
+            raise ValueError("allowed_origins must contain exact HTTP or HTTPS origins")
         self._quota = DeliveryQuota(self.limits)
         self._owner = uuid4().hex
         self._owned: dict[str, tuple[ConnectionIdentity, _Transport]] = {}
@@ -398,6 +402,13 @@ class GatewayApp:
             return
         try:
             headers = _bound_headers(scope)
+        except (TypeError, ValueError):
+            await self._reject(send, ws, 400)
+            return
+        if "origin" in headers and headers["origin"] not in self._allowed_origins:
+            await self._reject(send, ws, 403)
+            return
+        try:
             principal = await asyncio.to_thread(self.host_factory.authenticate, headers)
             identity = ConnectionIdentity.from_principal(principal) if principal is not None else None
         except (GatewayError, KeyError, TypeError, ValueError, PermissionError):
