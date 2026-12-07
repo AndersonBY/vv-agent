@@ -162,8 +162,18 @@
     "model_visible": false,
     "optional": true,
     "optional_output_fields": {
-      "output_source": ["system", "user", "internal", "untrusted"],
-      "output_classification": ["public", "internal", "confidential", "restricted"]
+      "output_classification": [
+        "public",
+        "internal",
+        "confidential",
+        "restricted"
+      ],
+      "output_source": [
+        "system",
+        "user",
+        "internal",
+        "untrusted"
+      ]
     },
     "result_retention_is_not_inferred": true,
     "result_retention_semantics": "archive makes old results eligible for artifact-backed proactive microcompaction; preserve excludes them only from proactive microcompaction",
