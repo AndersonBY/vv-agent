@@ -103,7 +103,7 @@ def test_worker_claims_legacy_work_but_never_reads_or_claims_a_strict_floor(stor
         legacy.configure_worker(level=3)
         legacy.configure_reader(level=4)
         (claim,) = legacy.claim_runnable(owner="legacy", ttl_ms=10_000, work_kinds=("drive",))
-        assert claim.item.session_id == "legacy" and claim.lease is not None
+        assert claim.work.session_id == "legacy" and claim.lease is not None
         monkeypatch.setattr(legacy, "_verified_records", unexpected_decode)
         with pytest.raises(UnsupportedFeatureLevel, match="exceeds reader feature level 4"):
             legacy.read_state("strict")
