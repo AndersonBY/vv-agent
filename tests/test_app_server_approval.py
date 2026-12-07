@@ -381,6 +381,7 @@ def test_pending_approval_replay_respects_database_clock_and_durable_answer(
     store = Store()
     router = Router()
     adapter = object.__new__(_KernelRunAdapter)
+    adapter._gateway_approval_eligible = None
     adapter.kernel = Kernel()
     adapter._router = router
     adapter._turn_connections = {("thread_1", "turn_1"): "conn_1"}
@@ -442,6 +443,7 @@ def test_pending_approval_without_durable_wait_is_skipped(monkeypatch: pytest.Mo
 
     router = Router()
     adapter = object.__new__(_KernelRunAdapter)
+    adapter._gateway_approval_eligible = None
     adapter.kernel = Kernel()
     adapter._router = router
     adapter._turn_connections = {("thread_1", "turn_1"): "conn_1"}
