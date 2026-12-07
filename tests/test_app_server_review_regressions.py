@@ -651,29 +651,46 @@ def test_action_conflict_and_replay_precede_a_later_active_turn(tmp_path):
 
 def test_observer_cannot_overtake_local_completion_between_clear_and_notify(tmp_path, monkeypatch):
     cleared = Event()
+    sid, input_id = "thread", "prompt"
+    tid = f"{sid}/turn/{input_id}"
     with ExitStack() as stack:
         server = node(stack, tmp_path / "store", "A", ScriptedModelProvider.new("test", "m", [LLMResponse("done")]))
         messages = record_output(server, monkeypatch)
         clear = server.state_manager.clear_active_turn
 
-        def barrier_clear(*args, **kwargs):
-            result = clear(*args, **kwargs)
-            cleared.set()
+        def barrier_clear(thread_id, turn_id, *, handle):
+            result = clear(thread_id, turn_id, handle=handle)
+            if result and (thread_id, turn_id) == (sid, tid):
+                cleared.set()
             return result
 
         monkeypatch.setattr(server.state_manager, "clear_active_turn", barrier_clear)
-        request(server, 1, "thread/start", {"inputId": "thread"})
-        request(server, 2, "turn/start", submission())
+        request(server, 1, "thread/start", {"inputId": sid})
+        assert request(server, 2, "turn/start", submission(sid, input_id))["result"]["turnId"] == tid
         assert cleared.wait(5)
-        assert sum(message.get("method") == "turn/completed" for message in messages) == 1
+
+        # The coordinator can clear against a newer snapshot than its notification page.
+        completed, _ = _until(
+            server.transport,
+            lambda message: (
+                message.get("method") == "turn/completed"
+                and message["params"]["threadId"] == sid
+                and message["params"]["turnId"] == tid
+            ),
+        )
+        assert completed["params"]["status"] == "completed"
         server.run_adapter.join()
-        assert sum(message.get("method") == "turn/completed" for message in messages) == 1
-        lifecycle = [m for m in messages if m.get("method") in {"turn/started", "turn/completed"}]
-        assert [m["method"] for m in lifecycle] == ["turn/started", "turn/completed"]
+        lifecycle = [
+            (m["method"], m["params"]["threadId"], m["params"]["turnId"])
+            for m in messages
+            if m.get("method") in {"turn/started", "turn/completed"}
+        ]
+        assert lifecycle == [("turn/started", sid, tid), ("turn/completed", sid, tid)]
         terminal = next(
             i
             for i, m in enumerate(messages)
-            if m.get("method") == "thread/status/changed" and m["params"]["status"] == "terminal"
+            if m.get("method") == "thread/status/changed"
+            and m["params"]["threadId"] == sid
+            and m["params"]["status"] == "terminal"
         )
-        completed = next(i for i, m in enumerate(messages) if m.get("method") == "turn/completed")
-        assert terminal < completed
+        assert terminal < messages.index(completed)
