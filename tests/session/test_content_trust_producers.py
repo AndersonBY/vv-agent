@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -26,7 +27,7 @@ def test_completion_joins_tool_declaration_and_typed_result(declaration, output_
     plan = Record(
         "plan", "op_planned", "session", "turn", "tool", 1, {"op_kind": "tool", "request": request_ref, "tool": "owned"}
     )
-    view = SimpleNamespace(
+    view = Mock(
         state=SimpleNamespace(operations={"tool": SimpleNamespace(attempts={1: SimpleNamespace(plan=plan, prepared=None)})}),
         stored_record=lambda record: SimpleNamespace(record=record),
         hydrate_record_field=lambda *_: declaration,

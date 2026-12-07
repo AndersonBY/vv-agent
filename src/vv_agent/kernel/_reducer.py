@@ -494,16 +494,25 @@ def _plan(state: ExecutionState, record: Record, *, tenant_id: str, history: Seq
         if not source_attempt.proved_not_started:
             source_attempt.unknown_consumed = True
     retained_request = _is_retained(p["request"], "operation request contains a malformed ContentRef")
-    order = None if retained_request else p["request"].get("metadata", {}).get("vv_session", {}).get("endpoint_order")
-    if order is not None:
+    session = {} if retained_request else p["request"].get("metadata", {}).get("vv_session", {})
+    order = session.get("endpoint_order")
+    governed_model = state.strict_policy and op.kind == "model"
+    if order is not None or (governed_model and not retained_request):
+        if not isinstance(order, list):
+            raise TransitionError("invalid frozen endpoint order")
         require(
-            op.kind == "model"
-            and isinstance(order, list)
-            and bool(order)
-            and all(isinstance(e, str) and bool(e) for e in order)
-            and len(set(order)) == len(order),
+            op.kind == "model" and all(isinstance(e, str) and bool(e) for e in order) and len(set(order)) == len(order),
             "invalid frozen endpoint order",
         )
+        if governed_model:
+            authority = session.get("endpoint_authority")
+            expected = decision("W6A-07", "allow") if order else decision("W6A-06", "deny")
+            require(
+                isinstance(authority, dict) and set(authority) == set(order) and p.get("policy_decision") == expected,
+                "strict model plan disagrees with its frozen endpoint authorization",
+            )
+        else:
+            require(bool(order), "invalid frozen endpoint order")
     op.attempts[number] = Attempt(record, prepared=previous.prepared if number > 1 else None)
 
 
