@@ -572,13 +572,13 @@ class _KernelThreadStore:
             threads.append(self._thread_metadata(sid, state, records))
         return threads
 
-    def archive_thread(self, thread_id, *, actor: PrincipalInput | None = None):
+    def archive_thread(self, thread_id, *, actor: PrincipalInput | None = None, keep_waiting: Callable[[], bool] | None = None):
         # Archiving is a durable control. Reading the full projection first can
         # surface an unfinished provider failure and prevent that control from
         # ever reaching the session driver.
         if not self._thread_creation(thread_id)["attributes"].get("app_server"):
             raise KeyError(thread_id)
-        self.kernel.control(thread_id, "archive", "app_server/archive", actor=actor)
+        self.kernel.control(thread_id, "archive", "app_server/archive", actor=actor, _keep_waiting=keep_waiting)
 
     def append_item(self, item, *, run_event_id=None):
         del run_event_id
@@ -635,6 +635,7 @@ class _KernelRunAdapter(RunAdapter):
         self._scheduled_host_wakes: set[str] = set()
         self._recover_gateway_work = recover_gateway_work
         self._gateway_work_cursor: WorkCursor | None = None
+        self._gateway_approval_eligible: Callable[[str, dict[str, Any]], bool] | None = None
         self._turn_connections: dict[tuple[str, str], str | None] = {}
         self._observe_with_driver, self._detach_observer = self.kernel._install_client_observer(
             self._observe_client, on_local_turn_bound=self._prepare_local_turn_connection
@@ -915,7 +916,10 @@ class _KernelRunAdapter(RunAdapter):
         *,
         restore_errors_as_warning: bool = False,
         resume_position: tuple[int, int] | None = None,
+        gateway_subscription: bool = False,
     ) -> bool:
+        if self._gateway_approval_eligible is not None and not gateway_subscription:
+            return True
         state, records, _ = self.kernel.store.read_state(thread_id)
         start = state.turns[state.active_turn_id].start if state.active_turn_id else None
         position = next(r.seq for r in records if r.record == start) - 1 if start else records[-1].seq
@@ -925,6 +929,8 @@ class _KernelRunAdapter(RunAdapter):
             self._notification_positions.setdefault(thread_id, _NotificationPosition(position, due=0.0))
             self._claim_disconnected_turn_owner(connection_id, thread_id, state, allow_missing=True)
             self._state_manager.subscribe(thread_id, connection_id)
+            if gateway_subscription:
+                self._request_approval_replay(thread_id)
         if self.kernel._can_drive_client_sessions:
             try:
                 self._restore_worker_support(thread_id, state=state, records=records)
@@ -994,6 +1000,12 @@ class _KernelRunAdapter(RunAdapter):
         self._state_manager.unsubscribe(thread_id, connection_id, on_unsubscribe=release_routes)
         for owned_thread, turn_id in released:
             self._router._cancel_matching_server_requests(connection_id, thread_id=owned_thread, turn_id=turn_id)
+        if self._gateway_approval_eligible is not None:
+            if self._discard_unsubscribed_cursor(thread_id):
+                self._clear_turn_connections(thread_id)
+            elif released:
+                self._request_approval_replay(thread_id)
+            return
         if self._discard_unsubscribed_cursor(thread_id):
             state, _, _ = self.kernel.store.read_state(thread_id)
             self._settle_turn_connections(thread_id, state, self.kernel.store)
@@ -1573,7 +1585,12 @@ class _KernelRunAdapter(RunAdapter):
         *,
         allow_missing: bool = False,
     ) -> bool:
-        if state.active_turn_id is None or connection_id is None or not self._router.is_registered(connection_id):
+        if (
+            self._gateway_approval_eligible is not None
+            or state.active_turn_id is None
+            or connection_id is None
+            or not self._router.is_registered(connection_id)
+        ):
             return False
         owner_key = (thread_id, state.active_turn_id)
         if owner_key not in self._turn_connections and not allow_missing:
@@ -1719,7 +1736,7 @@ class _KernelRunAdapter(RunAdapter):
     def _ensure_child_observation(
         self, child_id: str, store, *, parent_id: str, owner: str | None = None, expected_turn: str | None = None
     ) -> None:
-        if child_id in self._notification_positions:
+        if self._gateway_approval_eligible is not None or child_id in self._notification_positions:
             return
         if expected_turn is None and self._state_manager.notification_generation(child_id):
             return
@@ -1855,6 +1872,7 @@ class _KernelRunAdapter(RunAdapter):
         }
         now_ms = _database_now_ms(store)
         delivery = None
+        gateway_eligible = self._gateway_approval_eligible
         for request_id, event in events.items():
             event_seq = event.metadata["session_seq"]
             if event_seq > through_seq or (event_seq <= after_seq and not replay_approvals):
@@ -1872,16 +1890,17 @@ class _KernelRunAdapter(RunAdapter):
             if self._approval_answered(store, sid, request_id):
                 continue
             owner = self._turn_connections.get((sid, turn_id))
-            if owner is None:
-                self._ensure_turn_connection(sid, turn_id, store=store)
-                owner = self._turn_connections.get((sid, turn_id))
-            if owner is None or not self._router.is_registered(owner):
-                if delivery is None:
-                    delivery = _ApprovalDelivery.UNROUTED
-                continue
+            if gateway_eligible is None:
+                if owner is None:
+                    self._ensure_turn_connection(sid, turn_id, store=store)
+                    owner = self._turn_connections.get((sid, turn_id))
+                if owner is None or not self._router.is_registered(owner):
+                    if delivery is None:
+                        delivery = _ApprovalDelivery.UNROUTED
+                    continue
             if self._router.get_pending_server_request(RequestId(request_id)) is not None:
                 continue
-            if is_child and not self._can_read_child(owner, sid):
+            if gateway_eligible is None and is_child and (owner is None or not self._can_read_child(owner, sid)):
                 continue
             if store.lease_status(sid)[2] > 0:
                 return _ApprovalDelivery.BLOCKED
@@ -1895,6 +1914,21 @@ class _KernelRunAdapter(RunAdapter):
                 preview=event.message or f"Approval required for tool {event.tool_name}.",
                 arguments=arguments,
             ).to_dict()
+            if gateway_eligible is not None:
+                owner = next(
+                    (
+                        candidate
+                        for candidate in sorted(self._state_manager.subscribers(sid))
+                        if self._router.is_registered(candidate) and gateway_eligible(candidate, request_params)
+                    ),
+                    None,
+                )
+                if owner is None:
+                    if delivery is None:
+                        delivery = _ApprovalDelivery.UNROUTED
+                    continue
+                self._turn_connections[(sid, turn_id)] = owner
+            assert owner is not None
             if not replay_approvals and getattr(self, "_state_manager", None) is not None:
                 if is_child:
                     for connection in self._state_manager.subscribers(sid, publishing=True):
@@ -1933,6 +1967,10 @@ class _KernelRunAdapter(RunAdapter):
                 if not str(exc).startswith("Duplicate server request id:"):
                     raise
             else:
+                if gateway_eligible is not None and self._router.get_pending_server_request(RequestId(request_id)) is None:
+                    if delivery is None:
+                        delivery = _ApprovalDelivery.UNROUTED
+                    continue
                 # A failed transport write unregisters the owner in the router.
                 if position is not None and unrouted is not None and self._router.is_registered(owner):
                     position.unrouted_approval = None
@@ -2125,7 +2163,11 @@ class _KernelRunAdapter(RunAdapter):
             "accepted": True,
             "replayed": receipt.replayed,
         }
-        if kind in {"start", "follow_up"} and self._router.is_registered(connection_id):
+        if (
+            self._gateway_approval_eligible is None
+            and kind in {"start", "follow_up"}
+            and self._router.is_registered(connection_id)
+        ):
             key = (thread_id, tid)
             owner = self._turn_connections.get(key)
             if kind == "start" or owner is None:
@@ -2156,7 +2198,7 @@ class _KernelRunAdapter(RunAdapter):
         )
         if replayed is not None:
             turn_id = f"{thread_id}/turn/{input_id}"
-            if self._router.is_registered(connection_id):
+            if self._gateway_approval_eligible is None and self._router.is_registered(connection_id):
                 key = (thread_id, turn_id)
                 owner = self._turn_connections.get(key)
                 if owner is None or not self._router.is_registered(owner):
@@ -2467,7 +2509,8 @@ class _KernelRunAdapter(RunAdapter):
 
     def recover(self, connection_id, thread_id, *, follow_up_only=False, lease_retry=True, watch_scheduled=False):
         if not self.kernel._can_drive_client_sessions:
-            self.kernel._schedule_client_observation(self._observe_with_driver)
+            if self._gateway_approval_eligible is None or self._state_manager.is_subscribed(thread_id, connection_id):
+                self.kernel._schedule_client_observation(self._observe_with_driver)
             return
         try:
             with self._state_manager.turn_lock(thread_id):

@@ -20,7 +20,9 @@ from vv_agent.app_server.protocol import (
     JsonRpcError,
     JsonRpcMessage,
     JsonRpcRequest,
+    JsonRpcResponse,
     ModelListRequest,
+    RequestId,
 )
 from vv_agent.app_server.server import AppServer
 from vv_agent.app_server.transport import OutboundAppServerTransport
@@ -105,6 +107,14 @@ class _ConnectionHost:
         if connection is None:
             raise PermissionError("connection_unavailable")
         return connection.principal
+
+    def is_connected(self, connection_id: str) -> bool:
+        connection = self.connections.get(connection_id)
+        return connection is not None and connection._is_connected()
+
+    def can_offer_approval(self, connection_id: str, params: dict[str, Any]) -> bool:
+        connection = self.connections.get(connection_id)
+        return connection is not None and connection._can_offer_approval(params)
 
     def authorize_tool_result_resource(self, request: ToolResultResourceAuthorizationRequest) -> bool:
         return request.connection_id in self.connections and self._host.authorize_tool_result_resource(request)
@@ -191,6 +201,8 @@ class GatewayHostFactory:
                             resources.close()
 
         server.router.set_disconnect_handler(disconnected)
+        server.processor._gateway_connected = host.is_connected
+        server.run_adapter._gateway_approval_eligible = host.can_offer_approval
         return server, host
 
     def close(self) -> None:
@@ -219,6 +231,7 @@ class GatewayConnection:
         self._transport = transport
         self._output_authorizer = output_authorizer
         self._requests: dict[str | int, tuple[str, str | None, dict[str, Any]]] = {}
+        self._approval_subscriptions: dict[str, object] = {}
         self._dispatch_lock = Lock()
 
     @property
@@ -227,6 +240,10 @@ class GatewayConnection:
 
     def _is_open(self) -> bool:
         return self._host.connections.get(self.connection_id) is self
+
+    def _is_connected(self) -> bool:
+        is_open = getattr(self._transport, "is_open", None)
+        return self._is_open() and (not callable(is_open) or is_open())
 
     def _check_open(self) -> None:
         if not self._is_open():
@@ -274,6 +291,25 @@ class GatewayConnection:
         else:
             self._transport.write_outbound(payload)
 
+    def subscribe_approvals(self, thread_id: str, subscription: object) -> None:
+        self._approval_subscriptions[thread_id] = subscription
+        self.server.run_adapter.subscribe(thread_id, self.connection_id, gateway_subscription=True)
+
+    def unsubscribe_approvals(self, thread_id: str) -> None:
+        if self._approval_subscriptions.pop(thread_id, None) is not None:
+            self.server.run_adapter.unsubscribe(thread_id, self.connection_id)
+
+    def _can_offer_approval(self, params: dict[str, Any]) -> bool:
+        thread_id = params["threadId"]
+        if thread_id not in self._approval_subscriptions or not self._is_connected():
+            return False
+        try:
+            self.authorize_thread(thread_id)
+        except GatewayError:
+            return False
+        payload = {"jsonrpc": "2.0", "id": params["requestId"], "method": "approval/request", "params": params}
+        return self._permits_delivery(thread_id, "approval/resolve", params, payload)
+
     def dispatch(self, payload: dict[str, Any]) -> None:
         with self._dispatch_lock:
             self._check_open()
@@ -282,6 +318,18 @@ class GatewayConnection:
             except (KeyError, TypeError, ValueError):
                 self.server.processor.process_message(self.connection_id, payload)
                 return
+            if isinstance(message, (JsonRpcResponse, JsonRpcError)) and message.id.to_wire() is not None:
+                pending = self.server.router.get_pending_server_request(message.id)
+                if (
+                    pending is not None
+                    and pending.method == "approval/request"
+                    and (
+                        pending.connection_id != self.connection_id
+                        or pending.params is None
+                        or not self._can_offer_approval(pending.params)
+                    )
+                ):
+                    return
             if not isinstance(message, JsonRpcRequest) or message.method not in CLIENT_METHODS:
                 self.server.processor.process_message(self.connection_id, payload)
                 return
@@ -326,17 +374,24 @@ class GatewayConnection:
             if method != "approval/request":
                 return
             params = payload["params"]
-            thread_id = params["threadId"]
-            try:
-                self.authorize_thread(thread_id, "approval/resolve", params=params)
-            except GatewayError:
-                return
+            approval_thread_id: str = params["threadId"]
+            subscription = self._approval_subscriptions.get(approval_thread_id)
 
             def permits_approval() -> bool:
-                return self._permits_delivery(thread_id, "approval/resolve", params, payload)
+                return (
+                    subscription is not None
+                    and self._approval_subscriptions.get(approval_thread_id) is subscription
+                    and self._can_offer_approval(params)
+                )
 
             if permits_approval():
-                self._write_guarded(payload, permits_approval)
+                write_approval = getattr(self._transport, "write_approval", None)
+                if callable(write_approval):
+                    write_approval(payload, permits_approval, subscription)
+                else:
+                    self._write_guarded(payload, permits_approval)
+            else:
+                self.server.router.cancel_server_request(RequestId(params["requestId"]))
             return
         request_id = payload.get("id")
         scope = self._requests.get(request_id) if request_id is not None else None

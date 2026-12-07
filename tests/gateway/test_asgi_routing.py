@@ -51,6 +51,12 @@ class _Host:
     def allows_output(self, thread_id, kind, payload):
         return True
 
+    def subscribe_approvals(self, thread_id, subscription):
+        pass
+
+    def unsubscribe_approvals(self, thread_id):
+        pass
+
     def close(self):
         pass
 

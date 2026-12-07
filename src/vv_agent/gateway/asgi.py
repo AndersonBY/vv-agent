@@ -115,6 +115,14 @@ class _Transport:
     def write_guarded(self, payload: Wire, permits: Callable[[], bool]) -> None:
         self.emit(_frame("rpc", message=payload), authorization=permits)
 
+    def write_approval(self, payload: Wire, permits: Callable[[], bool], subscription: _Subscription) -> None:
+        self.emit(
+            _frame("rpc", message=payload),
+            thread_id=subscription.replay.thread_id,
+            authorization=permits,
+            subscription=subscription,
+        )
+
     def emit(
         self,
         wire: Wire,
@@ -202,15 +210,20 @@ class _Connection:
         subscription = self.subscriptions.pop(thread_id, None)
         if subscription is None:
             return
-        self.transport.discard(thread_id)
-        self.quota.unsubscribe(self.host.tenant_id)
-        if subscription.live is not None:
-            subscription.live.close()
+        try:
+            self.host.unsubscribe_approvals(thread_id)
+        finally:
+            self.transport.discard(thread_id)
+            self.quota.unsubscribe(self.host.tenant_id)
+            if subscription.live is not None:
+                subscription.live.close()
 
     def close(self) -> None:
-        for thread_id in tuple(self.subscriptions):
-            self.unsubscribe(thread_id)
-        self.host.close()
+        try:
+            for thread_id in tuple(self.subscriptions):
+                self.unsubscribe(thread_id)
+        finally:
+            self.host.close()
 
     def error(self, request_id: str, code: str) -> None:
         self.transport.emit(_frame("error", requestId=request_id, code=code))
@@ -255,6 +268,11 @@ class _Connection:
                 thread_id=thread_id,
                 subscription=subscription,
             )
+            try:
+                self.host.subscribe_approvals(thread_id, subscription)
+            except Exception:
+                self.unsubscribe(thread_id)
+                raise
         except GatewayError as error:
             self.error(request_id, error.code)
         except PermissionError:
@@ -318,19 +336,24 @@ class _Connection:
             self.transport.emit(frame, thread_id=thread_id, delta_key=key, subscription=subscription)
 
     def permit(self, entry: _Outbound) -> bool:
+        thread_id = entry.thread_id
+        if (
+            thread_id is not None
+            and entry.subscription is not None
+            and self.subscriptions.get(thread_id) is not entry.subscription
+        ):
+            return False
         if entry.authorization is not None and not entry.authorization():
             raise PermissionError
-        if entry.thread_id is None:
+        if thread_id is None:
             return True
-        if entry.subscription is not None and self.subscriptions.get(entry.thread_id) is not entry.subscription:
-            return False
-        self.host.authorize_thread(entry.thread_id)
+        self.host.authorize_thread(thread_id)
         if entry.delta_key is not None and not _is_live_delta(self.host, entry.delta_key):
             return False
         kind = entry.wire["kind"]
-        if kind == "event" and not self.host.allows_output(entry.thread_id, kind, entry.wire["event"]):
+        if kind == "event" and not self.host.allows_output(thread_id, kind, entry.wire["event"]):
             raise PermissionError
-        if kind == "delta" and not self.host.allows_output(entry.thread_id, kind, entry.wire):
+        if kind == "delta" and not self.host.allows_output(thread_id, kind, entry.wire):
             raise PermissionError
         return True
 

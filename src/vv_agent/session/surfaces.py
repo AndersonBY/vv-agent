@@ -170,6 +170,10 @@ class _RetainedObjectSubmission(Exception):
         self.stored = stored
 
 
+class _ControlApplicationPending(TimeoutError):
+    pass
+
+
 class _JoinDriveState(StrEnum):
     LOCAL_LEASE = "local_lease"
     REMOTE_LEASE = "remote_lease"
@@ -4122,6 +4126,7 @@ class SessionDriver:
         *,
         runtime: Runtime | None = None,
         actor: PrincipalInput | None = None,
+        _keep_waiting: Callable[[], bool] | None = None,
     ):
         state, _, _ = self.store.read_state(sid)
         tid = None if action in {"archive", "close"} else state.active_turn_id
@@ -4162,11 +4167,11 @@ class SessionDriver:
             actor=actor,
             actor_subject_id="local-control",
         )
-        self._wait_for_control_applied(sid, input_id)
+        self._wait_for_control_applied(sid, input_id, keep_waiting=_keep_waiting)
         return receipt
 
-    def _wait_for_control_applied(self, sid: str, input_id: str) -> None:
-        while True:
+    def _wait_for_control_applied(self, sid: str, input_id: str, *, keep_waiting: Callable[[], bool] | None = None) -> None:
+        while keep_waiting is None or keep_waiting():
             head = self.store.read(sid, limit=1).head_seq
             if any(
                 record.record._payload["input"]["input_id"] == input_id
@@ -4187,6 +4192,7 @@ class SessionDriver:
             if self._closed:
                 raise RuntimeError("SessionDriver closed before the control was applied")
             sleep(0.01)
+        raise _ControlApplicationPending("Control application is pending")
 
     def messages(self, sid: str) -> list[Message]:
         state, records, _ = self._read_state(sid)

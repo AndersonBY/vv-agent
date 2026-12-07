@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
+from time import monotonic
 from typing import Any, cast
 
 from vv_agent.app_server.host import AppServerHost, DefaultAppServerHost, TrustedPrincipal
@@ -44,7 +45,7 @@ from vv_agent.session.app_server import (
 from vv_agent.session.interactions import InteractionError
 from vv_agent.session.runtime import static_session_requirements
 from vv_agent.session.store import Conflict
-from vv_agent.session.surfaces import _principal_payload
+from vv_agent.session.surfaces import _ControlApplicationPending, _principal_payload
 
 CLIENT_METHODS: tuple[str, ...] = (
     "initialize",
@@ -92,6 +93,7 @@ SERVER_NOTIFICATION_METHODS: tuple[str, ...] = (
 )
 
 SERVER_REQUEST_METHODS: tuple[str, ...] = ("approval/request",)
+_GATEWAY_ARCHIVE_WAIT_SECONDS = 2.0
 
 SERVER_CAPABILITIES: dict[str, object] = {
     "modelList": True,
@@ -137,6 +139,7 @@ class MessageProcessor:
             router=self._router,
         )
         self._connections: dict[str, ConnectionState] = {}
+        self._gateway_connected: Callable[[str], bool] | None = None
         self._router.set_notification_filter(self._should_send_notification)
         self._router.set_disconnect_handler(self._handle_disconnect)
 
@@ -916,8 +919,18 @@ class MessageProcessor:
         thread_id = self._required_string_param(connection_id, request, params, "threadId")
         if not thread_id:
             return
+        connected = self._gateway_connected
         try:
-            self._store.archive_thread(thread_id, actor=principal)
+            if connected is None:
+                self._store.archive_thread(thread_id, actor=principal)
+            else:
+                deadline = monotonic() + _GATEWAY_ARCHIVE_WAIT_SECONDS
+                self._store.archive_thread(
+                    thread_id, actor=principal, keep_waiting=lambda: monotonic() < deadline and connected(connection_id)
+                )
+        except _ControlApplicationPending:
+            self._router.send_error(connection_id, request.id, AppServerError.server_overloaded())
+            return
         except KeyError:
             self._router.send_error(connection_id, request.id, AppServerError.thread_not_found())
             return
@@ -944,7 +957,8 @@ class MessageProcessor:
         except KeyError:
             self._router.send_error(connection_id, request.id, AppServerError.thread_not_found())
             return
-        self._run_adapter.unsubscribe(thread_id, connection_id)
+        if self._gateway_connected is None:
+            self._run_adapter.unsubscribe(thread_id, connection_id)
         self._router.send_response(connection_id, request.id, {"threadId": thread_id, "subscribed": False})
 
     def _submission_params(self, connection_id, request):
