@@ -199,6 +199,7 @@ def test_compaction_during_running_turn_preserves_concurrent_input_or_cancel(tmp
             release.set()
         a.run_adapter.join()
         b.run_adapter.join()
+        eventually(lambda: a.kernel.store.read_state("thread")[0].turns[start["turnId"]].ended)
         state, records, _ = read_fixture_state(a.kernel.store, "thread")
         if cancel:
             assert state.turns[start["turnId"]].ended
@@ -363,6 +364,7 @@ def test_input_arriving_during_summary_cannot_be_overwritten(tmp_path, cancel):
             release_summary.set()
         a.run_adapter.join()
         b.run_adapter.join()
+        eventually(lambda: a.kernel.store.read_state("thread")[0].turns[turn].ended)
         state, records, _ = read_fixture_state(a.kernel.store, "thread")
         if cancel:
             assert next(r.record for r in reversed(records) if r.record.kind == "turn_ended")._payload["status"] == "cancelled"

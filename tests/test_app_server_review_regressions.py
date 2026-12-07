@@ -135,14 +135,22 @@ def test_nonholder_acquires_once_and_both_nodes_observe_each_durable_turn(tmp_pa
         b.run_adapter.join()
         assert len(claim_attempts) > first_claim_count  # Each explicit wake reaches the worker claim boundary.
         release.set()
-        a.run_adapter.join()
-        b.run_adapter.join()
-        expected = [(method, turn) for turn in (tid, "thread/turn/next") for method in ("turn/started", "turn/completed")]
+        turn_ids = (tid, "thread/turn/next")
+        methods = ("turn/started", "turn/completed")
+        expected = [(method, turn) for turn in turn_ids for method in methods]
+
+        def lifecycle(messages):
+            return [(m["method"], m["params"]["turnId"]) for m in messages if m.get("method") in methods]
+
+        def terminal_and_observed():
+            state, _, _ = b.kernel.store.read_state("thread")
+            return all(turn in state.turns and state.turns[turn].ended for turn in turn_ids) and all(
+                len(lifecycle(messages)) >= len(expected) for messages in outputs
+            )
+
+        eventually(terminal_and_observed)
         for messages in outputs:
-            actual = [
-                (m["method"], m["params"]["turnId"]) for m in messages if m.get("method") in {"turn/started", "turn/completed"}
-            ]
-            assert actual == expected
+            assert lifecycle(messages) == expected
         assert calls == ["m", "m"]
         assert request(b, 5, "thread/start", {"inputId": "thread"})["result"]["status"] == "terminal"
 

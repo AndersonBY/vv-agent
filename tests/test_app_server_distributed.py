@@ -18,6 +18,7 @@ from support.s1_fixture_values import append_fixture_records, push_fixture_input
 from vv_agent import Agent, RunConfig, ScriptedModelProvider, function_tool
 from vv_agent.app_server import AppServer, ChannelTransport, DefaultAppServerHost
 from vv_agent.app_server.host import AgentResolutionRequest
+from vv_agent.interaction import derive_controller_command_id
 from vv_agent.kernel._content import KeyUnavailable
 from vv_agent.kernel._hydration import HydrationError
 from vv_agent.kernel._requirements import SessionRequirements
@@ -296,12 +297,15 @@ def test_steer_and_followup_receipts_survive_turn_completion(tmp_path):
             receipts[method] = request(b, method, method, params)["result"]
             assert request(a, method, method, params)["result"] == receipts[method] | {"replayed": True}
         release.set()
-        a.run_adapter.join()
-        b.run_adapter.join()
+        store = b.kernel.store
+        follow_up = receipts["turn/followUp"]["turnId"]
+        eventually(
+            lambda: {turn_id for turn_id, turn in store.read_state("thread")[0].turns.items() if turn.ended} >= {tid, follow_up}
+        )
         for method, identity in (("turn/steer", "context"), ("turn/followUp", "next")):
             params = submission(identity=identity, expected=tid)
             assert request(b, "replay-" + method, method, params)["result"] == receipts[method] | {"replayed": True}
-        assert len(b.kernel.store.read_state("thread")[0].turns) == 2
+        assert list(store.read_state("thread")[0].turns) == [tid, follow_up]
 
 
 def test_live_steer_cancel_read_and_reconnect_share_one_wal_session(tmp_path, monkeypatch):
@@ -664,21 +668,31 @@ def test_interrupt_without_local_handle_is_durable(tmp_path):
         b = node(stack, tmp_path / "store", "B", provider)
         request(a, 1, "thread/start", {"inputId": "thread"})
         tid = request(a, 2, "turn/start", submission())["result"]["turnId"]
-        a.run_adapter.join()
-        eventually(lambda: "thread/turn/prompt" in a.kernel.store.read_state("thread")[0].turns)
+        eventually(lambda: a.kernel.store.read_state("thread")[0].active_turn_id == tid)
         a.processor.disconnect_connection("A")
         assert b.state_manager.active_turn("thread") is None
-        result = request(b, 3, "turn/interrupt", {"threadId": "thread", "expectedTurnId": tid, "actionId": "cancel"})["result"]
-        assert result["accepted"]
-        b.run_adapter.join()
-        state, records, _ = b.kernel.store.read_state("thread")
-        assert state.turns[tid].ended
-        assert any(
-            r.record.kind == "input_applied"
-            and r.record.payload["input"]["kind"] == "control"
-            and r.record.payload["input"]["payload"]["action"] == "cancel"
-            for r in records
-        )
+        params = {"threadId": "thread", "expectedTurnId": tid, "actionId": "cancel"}
+        result = request(b, 3, "turn/interrupt", params)["result"]
+        assert result["accepted"] and result["turnId"] == tid and result["actionId"] == "cancel"
+        store = b.kernel.store
+        # A's worker can still own the turn after its client disconnects.
+        eventually(lambda: store.read_state("thread")[0].turns[tid].ended)
+        assert request(b, 4, "turn/interrupt", params)["result"] == result
+
+        state, records, _ = store.read_state("thread")
+        assert list(state.turns) == [tid] and state.turns[tid].cancelled
+        (applied,) = [
+            row for row in records if row.record.kind == "input_applied" and row.record.payload["input"]["kind"] == "control"
+        ]
+        input_id = "controller/" + derive_controller_command_id("thread", tid, "cancel")
+        retained = store.read_input("thread", input_id)
+        assert retained is not None and retained.consumed_seq == applied.seq
+        assert applied.record.turn_id == retained.item.target_turn_id == tid
+        assert retained.item.payload == {"action": "cancel"}
+        assert applied.record.payload["disposition"] == "applied"
+        (terminal,) = [row for row in records if row.record.kind == "turn_ended"]
+        assert terminal.record.turn_id == tid and terminal.record.payload["status"] == "cancelled"
+        assert terminal.seq > applied.seq
 
 
 def test_paged_replay_matches_full_producer_and_bounds_reads(tmp_path, monkeypatch):
