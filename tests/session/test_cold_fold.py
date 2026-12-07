@@ -98,12 +98,22 @@ def test_cold_snapshot_matches_030_field_by_field(store, steps):
     state = fold.state
     rows = tuple(fold.history)
     assert state._draft_counting_possible is False
+    assert state.strict_policy is False
     for f in fields(state):
-        if f.name in {"_protection", "_draft_counting_possible"}:
+        if f.name in {"_protection", "_draft_counting_possible", "strict_policy"}:
             continue
         assert snapshot_value(getattr(state, f.name)) == expected[f.name], f.name
     assert list(saved) == [stored.record for stored in fold.history]
-    assert [m.to_dict() for m in project_context(rows, state)] == expected["messages"]
+    for turn in state.turns.values():
+        payload = turn.start.payload
+        assert "policy_digest" not in payload
+        assert "policy_authority" not in payload["definition"]
+    for operation in state.operations.values():
+        for attempt in operation.attempts.values():
+            assert "policy_decision" not in attempt.execution_plan.payload
+    messages = project_context(rows, state)
+    assert [m.to_dict() for m in messages] == expected["messages"]
+    assert all(m._content_labels is None for m in messages)
 
 
 @pytest.mark.parametrize("enabled", [False, True])
