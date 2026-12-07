@@ -110,7 +110,7 @@ def test_microcompaction_import_and_callbacks_without_outer_sdk(tmp_path, site_f
             "vv_agent.kernel._canonical_json", "vv_agent.kernel._microcompaction_policy",
             "vv_agent.kernel._tool_metadata", "vv_agent.kernel._summary_compaction",
             "vv_agent.kernel._compaction_threshold", "vv_agent.kernel._context_messages",
-            "vv_agent.kernel._tool_values", "vv_agent.kernel._token_count",
+            "vv_agent.kernel._tool_values", "vv_agent.kernel._token_count", "vv_agent.kernel._label_values",
         }
     """)
     result = subprocess.run(
