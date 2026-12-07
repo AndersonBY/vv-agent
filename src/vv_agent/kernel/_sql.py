@@ -4422,7 +4422,7 @@ class SQLSessionTx:
                 prefix = s._prefix(session_id, row, require_worker=False)
             if s._draft_worker_rejects_w3(prefix):
                 raise UnsupportedFeatureLevel("draft compaction counting worker cannot execute W3 work")
-            if s.worker_level not in {3, 5} and any(_w3_record(record) for record in records):
+            if not _supports_required_level(s.worker_level, 3) and any(_w3_record(record) for record in records):
                 raise UnsupportedFeatureLevel("W3 record publication requires worker feature level 3")
             admission_now = None
             if counting_start is not None:

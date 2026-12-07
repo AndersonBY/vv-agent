@@ -351,8 +351,9 @@ def admit_children(driver: CoreDriver, tx: SessionTx, request: AdmitChildren) ->
         assert specs is not None
         parent_turn = driver.state.turns[plan.turn_id or ""].start
         minimum_requirements = delegation.child_environment_requirements(parent_turn)
+        allowed_creation_levels = {2, 5} if driver.state.strict_policy else {2}
         if minimum_requirements is not None and any(
-            child.spec.feature_level != 2
+            child.spec.feature_level not in allowed_creation_levels
             or child.spec.bootstrap is None
             or not delegation.supports_parent_environment(normalize_requirements(child.spec.bootstrap), minimum_requirements)
             for child in specs

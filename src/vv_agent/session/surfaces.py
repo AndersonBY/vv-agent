@@ -1075,7 +1075,7 @@ class SessionDriver:
         if not _supports_worker_level(level):
             raise UnsupportedFeatureLevel(f"unsupported worker feature level {level}")
         current = self._worker.support
-        if level == 3 and current.level not in {3, 5}:
+        if level == 3 and not _supports_required_level(current.level, 3):
             raise UnsupportedFeatureLevel("W3 work requires an explicitly configured level-3 worker")
         if current.level == 3 and level == 4:
             raise UnsupportedFeatureLevel("level-3 workers cannot enable retained compaction counting")
@@ -3375,7 +3375,7 @@ class SessionDriver:
         if _uses_postgres_objects(self.store):
             raise ContentRuntimeUnavailable("PostgreSQL object publication does not support level-five root sessions")
         support = self._worker.support
-        if bootstrap.level == 3 and support.level not in {3, 5}:
+        if bootstrap.level == 3 and not _supports_required_level(support.level, 3):
             raise UnsupportedFeatureLevel("W3 work requires an explicitly configured level-3 worker")
         if self._temporary_store_directory is None and self.store.max_feature_level < 5:
             raise UnsupportedFeatureLevel("strict session requires database write level 5")

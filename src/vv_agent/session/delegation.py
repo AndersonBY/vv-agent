@@ -352,7 +352,10 @@ def _w3_parent_turn(store: SessionStore, child: Record) -> StoredRecord | None:
     minimum = child_environment_requirements(start)
     if minimum is None:
         return None
-    if child.feature_level != 2 or not supports_parent_environment(normalize_requirements(child._payload["bootstrap"]), minimum):
+    creation_level = 5 if state.strict_policy else 2
+    if child.feature_level != creation_level or not supports_parent_environment(
+        normalize_requirements(child._payload["bootstrap"]), minimum
+    ):
         raise InvalidTrustedEnvironmentBinding("The child does not retain its parent turn's environment requirements.")
     return next(row for row in records if row.record.record_id == start.record_id)
 
