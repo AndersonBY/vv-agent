@@ -24,7 +24,7 @@ from vv_agent.kernel._child_store import (
 )
 from vv_agent.kernel._content import ContentLabels, Principal, join_content_labels
 from vv_agent.kernel._content_runtime import read_input_json, read_record_json
-from vv_agent.kernel._content_trust import UNKNOWN_LABELS, applied_labels, retained_labels
+from vv_agent.kernel._content_trust import UNKNOWN_LABELS, applied_labels, retained_context_labels, retained_labels
 from vv_agent.kernel._cycles import turn_result_prefix
 from vv_agent.kernel._requirements import normalize_requirements
 from vv_agent.kernel._sql import UnsupportedFeatureLevel
@@ -562,6 +562,59 @@ def outcome(
     )
 
 
+def _child_projection_labels(
+    state: ExecutionState,
+    records: tuple[StoredRecord, ...],
+    turn_id: str,
+    *,
+    running: bool = False,
+    has_todos: bool = False,
+) -> ContentLabels | None:
+    if not state.strict_policy:
+        return None
+    labels = []
+    for input_id in state.turns[turn_id].start._payload["input_ids"]:
+        applied = state.applied_inputs.get(input_id)
+        if applied is not None and (label := applied_labels(applied._payload)) is not None:
+            labels.append(label)
+    if running:
+        return join_content_labels(*labels) if labels else UNKNOWN_LABELS
+
+    terminal, prefix = turn_result_prefix(records, turn_id)
+    if terminal is not None:
+        result = terminal._payload["result"]
+        if result is not None:
+            labels.append(retained_labels(result))
+        if terminal._payload["status"] != "completed" and (reason := terminal._payload["reason"]) is not None:
+            labels.append(retained_labels(reason))
+        if result is not None and not has_todos:
+            return join_content_labels(*labels)
+    if terminal is not None or has_todos:
+        # Shared state and status text can be projected without a labelled result.
+        labels.append(UNKNOWN_LABELS)
+    labels.extend(retained_context_labels(prefix))
+    if has_todos:
+        for row in reversed(prefix):
+            record = row.record
+            if record.turn_id != turn_id:
+                continue
+            payload = record._payload
+            state_ref = None
+            if record.kind == "op_completed" and payload["context"] == "normal":
+                state_ref = payload.get("shared_state")
+            elif record.kind == "boundary_recorded":
+                state_ref = payload["data"].get("shared_state")
+            if state_ref is not None:
+                labels.append(retained_labels(state_ref))
+                break
+    if terminal is None:
+        for row in prefix:
+            record = row.record
+            if record.turn_id == turn_id and record.kind == "turn_parked" and record._payload["question"] is not None:
+                labels.append(retained_labels(record._payload["question"]))
+    return join_content_labels(*labels) if labels else UNKNOWN_LABELS
+
+
 def result_for_children(
     store: SessionStore, plan: Record, handles: list[dict[str, Any]], runtime: Runtime
 ) -> ToolExecutionResult:
@@ -572,12 +625,17 @@ def result_for_children(
     if admission is None:
         return ordinary_result_for_children(store, plan, handles, first_snapshot=first)
     mode = admission["mode"]
+    labels = []
     if mode == "configured":
         outcomes = []
         for i, h in enumerate(handles):
             snapshot = first if i == 0 else store.read_state(h["session_id"])
             rt = reconstruct(runtime, store, h["session_id"])
-            outcomes.append(outcome(store, h["session_id"], rt, h["turn_id"], snapshot=snapshot))
+            child_outcome = outcome(store, h["session_id"], rt, h["turn_id"], snapshot=snapshot)
+            outcomes.append(child_outcome)
+            label = _child_projection_labels(snapshot[0], snapshot[1], h["turn_id"], has_todos=bool(child_outcome.todo_list))
+            if label is not None:
+                labels.append(label)
         values = iter(outcomes)
         ctx = SimpleNamespace(
             sub_task_runner=lambda _request: next(values), run_context=None, ctx=None, tool_call_id="", workspace_backend=None
@@ -589,6 +647,9 @@ def result_for_children(
         h = handles[0]
         rt = reconstruct(runtime, store, h["session_id"])
         projected = project_result(store, h["session_id"], h["turn_id"], runtime=rt, snapshot=first)
+        label = _child_projection_labels(first[0], first[1], h["turn_id"])
+        if label is not None:
+            labels.append(label)
         result = ToolExecutionResult(
             "",
             projected.final_output or "",
@@ -610,6 +671,8 @@ def result_for_children(
                     or "handoff failed"
                 )
     result.tool_call_id = plan._payload["request"]["id"]
+    if labels:
+        result.output_labels = join_content_labels(*labels)
     return result
 
 
@@ -701,48 +764,27 @@ class ChildTasks:
         pending: tuple[StoredInput, ...],
         turn_id: str | None,
         running: bool,
+        *,
+        has_todos: bool,
     ) -> ContentLabels | None:
         if not state.strict_policy:
             return None
-        if turn_id is None:
-            for queued in pending:
-                item = queued.item
-                if item.input_id == "start" and item.kind == "user":
-                    reference = item.payload["content"]
-                    read_input_json(
-                        self.store,
-                        tenant_id=_store_tenant_id(self.store),
-                        session_id=task_id,
-                        input_id=item.input_id,
-                        ref=reference,
-                        slot=INPUT_CONTENT,
-                    )
-                    return retained_labels(reference)
-            return UNKNOWN_LABELS
-        labels: list[ContentLabels] = []
-        for input_id in state.turns[turn_id].start._payload["input_ids"]:
-            applied = state.applied_inputs.get(input_id)
-            if applied is not None and (label := applied_labels(applied._payload)) is not None:
-                labels.append(label)
-        if not running:
-            terminal, prefix = turn_result_prefix(records, turn_id)
-            if terminal is not None:
-                if terminal._payload["result"] is not None:
-                    labels.append(retained_labels(terminal._payload["result"]))
-            else:
-                # A waiting observation can expose the current partial result or question.
-                for row in prefix:
-                    record = row.record
-                    if record.turn_id != turn_id:
-                        continue
-                    payload = record._payload
-                    if record.kind == "op_completed" and payload["context"] != "audit":
-                        labels.append(retained_labels(payload["result"]))
-                    elif record.kind == "op_parked" and payload.get("interaction_result") is not None:
-                        labels.append(retained_labels(payload["interaction_result"]))
-                    elif record.kind == "turn_parked" and payload["question"] is not None:
-                        labels.append(retained_labels(payload["question"]))
-        return join_content_labels(*labels) if labels else UNKNOWN_LABELS
+        if turn_id is not None:
+            return _child_projection_labels(state, records, turn_id, running=running, has_todos=has_todos)
+        for queued in pending:
+            item = queued.item
+            if item.input_id == "start" and item.kind == "user":
+                reference = item.payload["content"]
+                read_input_json(
+                    self.store,
+                    tenant_id=_store_tenant_id(self.store),
+                    session_id=task_id,
+                    input_id=item.input_id,
+                    ref=reference,
+                    slot=INPUT_CONTENT,
+                )
+                return retained_labels(reference)
+        return UNKNOWN_LABELS
 
     def get(self, task_id: str):
         try:
@@ -773,6 +815,7 @@ class ChildTasks:
             stored_start = next(row for row in snapshot[1] if row.record.record_id == latest_turn.start.record_id)
             hydrated_start = _hydrated_records(self.store, task_id, (stored_start,))[0].record
             task_title = AgentTask.from_dict(hydrated_start.payload["definition"]["task"]).user_prompt
+        running = value.status in {AgentStatus.PENDING, AgentStatus.RUNNING}
         return SimpleNamespace(
             task_id=task_id,
             session_id=task_id,
@@ -782,9 +825,15 @@ class ChildTasks:
             parent_tool_call_id=task.metadata.get("parent_tool_call_id"),
             outcome=value,
             output_labels=self._status_labels(
-                task_id, state, snapshot[1], pending, turn_id, value.status in {AgentStatus.PENDING, AgentStatus.RUNNING}
+                task_id,
+                state,
+                snapshot[1],
+                pending,
+                turn_id,
+                running,
+                has_todos=not running and bool(value.todo_list),
             ),
-            is_running=lambda: value.status in {AgentStatus.PENDING, AgentStatus.RUNNING},
+            is_running=lambda: running,
             current_cycle_index=value.cycles or None,
             latest_cycle={"cycle_index": value.cycles, "status": value.status.value} if value.cycles else None,
             workspace_backend=rt.config.workspace_backend,

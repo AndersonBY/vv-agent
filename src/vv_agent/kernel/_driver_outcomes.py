@@ -523,7 +523,7 @@ def yield_results_steps(
                     yield from completed_steps(
                         self,
                         stored_plan,
-                        Definitive(result.to_dict(), evidence),
+                        Definitive(result.to_dict(), evidence, output_labels=result.output_labels),
                         yielded_by=item.input_id,
                     )
                 )

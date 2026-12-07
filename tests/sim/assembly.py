@@ -1089,7 +1089,7 @@ class SimDriver(CoreDriver):
             self.context_plan = request.plan
             return None
         if isinstance(request, inputs.ChildResult):
-            return ordinary_result_for_children(self.store, request.plan, request.handles).to_dict()
+            return ordinary_result_for_children(self.store, request.plan, request.handles)
         if request is inputs.InputSetting.POLL_NOW:
             return self.scope.confirmed_poll().db_now_ms
         if request is inputs.InputSetting.POLL_MS:

@@ -309,7 +309,7 @@ class _Host:
             return None
         if isinstance(request, inputs.ChildResult):
             plan = driver.hydrate_plan(request.plan)
-            return result_for_children(driver.store, plan, request.handles, driver.runtime).to_dict()
+            return result_for_children(driver.store, plan, request.handles, driver.runtime)
         if request is inputs.InputSetting.POLL_NOW:
             return driver.scope.confirmed_poll().db_now_ms
         if request is inputs.InputSetting.POLL_MS:

@@ -1230,17 +1230,19 @@ def apply_child(self: CoreDriver, item: InboxItem) -> Generator[object, Any, tup
     sdk = a.wait and a.wait.get("delegation")
     completions = tuple(delivered[handle["session_id"]] for handle in handles)
     delegation = sdk if isinstance(sdk, dict) else None
+    projected: ToolExecutionResult
     if any(completion.from_parent_copy for completion in completions):
         plan = self.hydrate_plan(a.execution_plan) if self.content_reader is not None else a.execution_plan
-        result = result_for_parent_copies(
+        projected = result_for_parent_copies(
             plan,
             handles,
             completions,
             delegation,
             configured_projector=self._project_configured_child_results,
-        ).to_dict()
+        )
     else:
-        result = yield ChildResult(a.execution_plan, handles)
+        projected = yield ChildResult(a.execution_plan, handles)
+    result = projected.to_dict()
     if a.result:
         return (
             target,
@@ -1251,6 +1253,7 @@ def apply_child(self: CoreDriver, item: InboxItem) -> Generator[object, Any, tup
     outcome = Definitive(
         result,
         tuple(f"child/{completion.terminal_seq}/{completion.terminal_digest}" for completion in delivered.values()),
+        output_labels=projected.output_labels,
     )
     if sdk and not turn.cancelled and not turn.ended and self.state.active_turn_id == op.turn_id:
         yield PrepareToolContext(a.execution_plan, include_store=False)

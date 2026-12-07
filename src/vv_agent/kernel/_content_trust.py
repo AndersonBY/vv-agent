@@ -9,12 +9,14 @@ from ._canonical_json import canonical_json_bytes
 from ._content import ContentLabels, ContentRef, effective_content_labels, join_content_labels
 from ._content_publication import declared_content_ref
 from ._label_values import Classification, SourceKind
+from ._state import child_handles
 
 if TYPE_CHECKING:
     from ._driver_planning import PlanningView
     from ._message_values import Message
     from ._prompt_values import PromptBundle, PromptSection
     from ._records import InboxItem, Record
+    from ._store import StoredRecord
 
 SYSTEM_LABELS = ContentLabels((SourceKind.SYSTEM,), Classification.INTERNAL)
 USER_LABELS = ContentLabels((SourceKind.USER,), Classification.INTERNAL)
@@ -98,17 +100,11 @@ def applied_labels(payload: dict[str, Any]) -> ContentLabels | None:
     return None
 
 
-def effective_context_labels(view: PlanningView) -> ContentLabels:
-    """Use the retained prefix so compaction and worker takeover cannot lower trust."""
-    labels = [SYSTEM_LABELS]
-    if (turn_id := view.state.active_turn_id) is not None:
-        task = view.hydrated_definition(view.state.turns[turn_id].start).task
-        if task.initial_messages or task.metadata.get("vv_session", {}).get("memory_initial_state", {}).get("entries"):
-            labels.append(UNKNOWN_LABELS)
-    admitted = {
-        input_id for row in view.records if row.record.kind == "turn_started" for input_id in row.record._payload["input_ids"]
-    }
-    for row in view.records:
+def retained_context_labels(records: Sequence[StoredRecord]) -> list[ContentLabels]:
+    """Read labels from the producer-owned content slots of a verified prefix."""
+    labels = []
+    admitted = {input_id for row in records if row.record.kind == "turn_started" for input_id in row.record._payload["input_ids"]}
+    for row in records:
         record = row.record
         payload = record._payload
         if record.kind == "input_applied" and (payload["disposition"] == "applied" or payload["input"]["input_id"] in admitted):
@@ -127,7 +123,26 @@ def effective_context_labels(view: PlanningView) -> ContentLabels:
         elif record.kind == "boundary_recorded" and payload["stage"] in {"before_memory", "after_cycle"}:
             key = "messages" if payload["stage"] == "before_memory" else "steering_messages"
             labels.extend(retained_labels(value) for value in payload["data"][key])
-    return join_content_labels(*labels)
+    return labels
+
+
+def effective_context_labels(view: PlanningView) -> ContentLabels:
+    """Use the retained prefix so compaction and worker takeover cannot lower trust."""
+    labels = [SYSTEM_LABELS]
+    active_turn_id = view.state.active_turn_id
+    if active_turn_id is not None:
+        task = view.hydrated_definition(view.state.turns[active_turn_id].start).task
+        if task.initial_messages or task.metadata.get("vv_session", {}).get("memory_initial_state", {}).get("entries"):
+            labels.append(UNKNOWN_LABELS)
+    labels.extend(retained_context_labels(view.records))
+    aggregate = join_content_labels(*labels)
+    if SourceKind.UNTRUSTED not in aggregate.source and any(
+        view.context_history_task(turn.start).initial_messages
+        for turn_id, turn in view.state.turns.items()
+        if turn_id != active_turn_id
+    ):
+        aggregate = join_content_labels(aggregate, UNKNOWN_LABELS)
+    return aggregate
 
 
 def _attempt_request(view: PlanningView, plan: Record) -> Record:
@@ -198,13 +213,27 @@ def record_content_labels(
             inherited.append(retained_labels(plan._payload["hook_result"]))
         if (extra := getattr(record, "_w7_result_labels", None)) is not None:
             inherited.append(extra)
-        for source in earlier:
-            if (
-                source.kind == "input_applied"
-                and source._payload["disposition"] == "applied"
-                and source._payload["target_operation_id"] == record.operation_id
-                and (label := applied_labels(source._payload)) is not None
-            ):
+        sources = earlier
+        if kind == "op_completed":
+            assert record.operation_id is not None and record.attempt is not None
+            attempt = view.state.operations[record.operation_id].attempts[record.attempt]
+            if attempt.child_handle:
+                completions = view.state.child_completions or {}
+                sources = earlier.copy()
+                for child in child_handles(attempt.child_handle):
+                    receipt = completions.get((record.operation_id, record.attempt, child["session_id"]))
+                    if receipt is not None:
+                        sources.append(view.stored_record(receipt).record)
+        for source in sources:
+            if source.kind != "input_applied":
+                continue
+            source_payload = source._payload
+            if source_payload["disposition"] != "applied" or source_payload["target_operation_id"] != record.operation_id:
+                continue
+            item = source_payload["input"]
+            if kind == "op_completed" and item["kind"] == "child_result" and item["payload"]["attempt"] != record.attempt:
+                continue
+            if (label := applied_labels(source_payload)) is not None:
                 inherited.append(label)
         return {slot: join_content_labels(*inherited)}
     if kind == "boundary_recorded" and payload["stage"] == "session_memory_saved":

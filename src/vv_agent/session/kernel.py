@@ -841,7 +841,7 @@ class _Driver(CoreDriver):
         reused_fingerprints = {
             key: fingerprint
             for key, fingerprint in self._logical_prefix_fingerprints.items()
-            if key[3] in _REUSED_LOGICAL_CONTENT_SLOTS
+            if key[3] in _REUSED_LOGICAL_CONTENT_SLOTS or (prefix.state.strict_policy and key[3] == "definition")
         }
         if any(
             slot == COUNTING_EVIDENCE and (hydration.tenant_id, hydration.session_id, owner, slot, ref) not in reused_fingerprints
@@ -1110,6 +1110,18 @@ class _Driver(CoreDriver):
 
     def hydrated_definition(self, record: Record) -> DefinitionContent:
         return super().hydrated_definition(self.stored_record(record).record)
+
+    def context_history_task(self, record: Record) -> AgentTask:
+        # Publication briefly uses the raw state. Reuse the same authenticated task as planning.
+        if self._logical_scope_depth and not self._logical_dirty and self._active_logical_fold is not None:
+            turn = self._active_logical_fold.state.turns.get(record.turn_id or "")
+            if turn is not None and turn.start._task_value is not None:
+                stored = self.stored_record(record)
+                if turn.start.encode() == stored.record.encode() and self._logical_record_is_frame_verified(
+                    stored, ("definition",)
+                ):
+                    return turn.start._task_value
+        return super().context_history_task(record)
 
     def record_content_ref(self, record: Record, slot: str) -> ContentRef | None:
         stored = self._optional_stored_record(record)

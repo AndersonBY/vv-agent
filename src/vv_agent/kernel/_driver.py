@@ -463,6 +463,9 @@ class CoreDriver:
             raise RecordError("turn definition cannot be null")
         return self.hydrator_for(stored.seq).definition(ref, expected_reference_digest=record._payload["definition_digest"])
 
+    def context_history_task(self, record: Record) -> AgentTask:
+        return self.hydrated_definition(record).task
+
     def session_attributes(self) -> dict[str, Any]:
         """Hydrate the creation record's attributes."""
 

@@ -6,6 +6,7 @@ import pytest
 from support.sdk_runtime import SDKWorld
 
 from vv_agent.kernel import _driver_outcomes as core
+from vv_agent.kernel._content_trust import UNKNOWN_LABELS
 from vv_agent.session.records import InboxItem
 from vv_agent.types import ToolDirective, ToolExecutionResult
 
@@ -49,7 +50,7 @@ def test_provider_yield_validation_and_fallback_use_actual_completed_owner(tmp_p
                 raise StopIteration("private callback details")
             if mode == "error":
                 raise RuntimeError("private callback details")
-            result = ToolExecutionResult(plan._payload["request"]["id"], "custom interruption")
+            result = ToolExecutionResult(plan._payload["request"]["id"], "custom interruption", output_labels=UNKNOWN_LABELS)
             if mode == "wrong-id":
                 result.tool_call_id = "unrelated"
             elif mode == "finish":
@@ -63,6 +64,7 @@ def test_provider_yield_validation_and_fallback_use_actual_completed_owner(tmp_p
         provider.on_yield = None if mode == "none" else callback
         records = worker.yield_results([attempt], item)
         assert len(completions) == 1 and completions[0][0] is worker
+        assert completions[0][2].output_labels == (UNKNOWN_LABELS if mode == "valid" else None)
         receipts = [record for record in records if record.kind == "op_completed"]
         assert len(receipts) == 1
         receipt = receipts[0]
