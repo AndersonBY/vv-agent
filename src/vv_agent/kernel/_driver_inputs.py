@@ -1029,6 +1029,8 @@ def apply_input(self: CoreDriver, *, one_turn: bool) -> Generator[object, Any, b
                 and not valid_approval_binding(policy, hydrated_wait["deadline_ms"], logical_item.payload, decision=decision)
             ):
                 disposition, reason = "rejected", "approval baseline policy, scope or expiry mismatch"
+            elif requires_approval(policy) and decision == "approve" and (logical_item.actor or {}).get("subject_kind") != "user":
+                disposition, reason = "rejected", "strict tool approval requires an authenticated user"
             elif (
                 attempt
                 and attempt.wait

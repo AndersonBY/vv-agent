@@ -17,7 +17,7 @@ from vv_agent.session.records import InboxItem
 if TYPE_CHECKING:
     from vv_agent.session.runtime import Runtime
     from vv_agent.session.store import SessionStore
-    from vv_agent.session.surfaces import SessionDriver, _ProjectionRuntime
+    from vv_agent.session.surfaces import PrincipalInput, SessionDriver, _ProjectionRuntime
 
 RunHandleStatus = Literal[
     "pending",
@@ -226,14 +226,14 @@ class RunHandle:
         cancelled = bool(result.completion_reason and result.completion_reason.value == "cancelled")
         return RunHandleState("cancelled" if cancelled else result.status.value, True, cancelled)
 
-    def approve(self, request_id: str, decision) -> None:
+    def approve(self, request_id: str, decision, *, actor: PrincipalInput | None = None) -> None:
         self.kernel.approve(
             self.session_id,
             self.runtime,
             request_id,
             decision,
             f"approval/{request_id}/answer",
-            actor=None,
+            actor=actor,
         )
 
     def steer(self, message: str) -> None:

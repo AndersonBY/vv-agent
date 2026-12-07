@@ -310,6 +310,10 @@ def _input(state: ExecutionState, record: Record, consumed: dict[str, InboxItem]
                 valid_approval_binding(policy, expiry, answer, decision=decision),
                 "strict tool approval does not match its retained policy and expiry",
             )
+            require(
+                decision != "approve" or (item.actor or {}).get("subject_kind") == "user",
+                "strict tool approval lacks an authenticated user",
+            )
         attempt.approval = decision
         attempt.approval_answer = record
 

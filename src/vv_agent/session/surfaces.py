@@ -29,7 +29,7 @@ from vv_agent.events import (
     ReasoningDeltaEvent,
     RunEvent,
 )
-from vv_agent.kernel._baseline_policy import approval_fields, requires_approval
+from vv_agent.kernel._baseline_policy import BASELINE_DIGEST, approval_fields, requires_approval
 from vv_agent.kernel._child_store import _child_is_deleted
 from vv_agent.kernel._compaction_counting import _tokenizer_capability
 from vv_agent.kernel._content import (
@@ -4001,6 +4001,23 @@ class SessionDriver:
         writer: SessionContentWriter | None = None,
     ):
         _reject_public_provider_ingress(item, actor=actor, actor_subject_id=actor_subject_id)
+        if (
+            item.kind == "approval_answer"
+            and item.payload.get("policy_digest") == BASELINE_DIGEST
+            and item.payload["decision"] in {"approve", "approve_once"}
+        ):
+            if actor is None and item.admission_proof is not None:
+                original = self.store.read_input(sid, item.input_id)
+                if (
+                    original is not None
+                    and (original.item.actor or {}).get("subject_kind") == "user"
+                    and original.item.admission_proof == item.admission_proof
+                    and original.item.encode() == item.encode()
+                ):
+                    return InputReceipt(item.input_id, original.input_seq, original.received_ms, replayed=True)
+            subject_kind = actor.subject_kind if isinstance(actor, Principal) else actor.get("subject_kind") if actor else None
+            if subject_kind != "user":
+                raise PermissionError("Strict tool approval requires an explicit authenticated user")
         if writer is None:
             writer = self._input_admission_writer(tx, sid)
         item = self._route_inbox_item(sid, item, registration=registration, ceiling=ceiling)
