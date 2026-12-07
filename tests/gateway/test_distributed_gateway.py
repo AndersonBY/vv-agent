@@ -43,7 +43,7 @@ from vv_agent.tools.metadata import ToolIdempotency, ToolMetadata, ToolSideEffec
 from vv_agent.types import LLMResponse, ToolCall
 
 _THREAD = "distributed-w5"
-_NAMESPACE = "w5-fault-schedule"
+_NAMESPACE = "w5_fault_schedule"
 _MODEL = "gpt-4o-mini"
 _FINAL = "接手🌊完成"
 _LEASE_MS = 8_000
