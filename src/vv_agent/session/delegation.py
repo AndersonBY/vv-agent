@@ -22,8 +22,10 @@ from vv_agent.kernel._child_store import (
     _store_tenant_id,
     ordinary_result_for_children,
 )
-from vv_agent.kernel._content import Principal
-from vv_agent.kernel._content_runtime import read_record_json
+from vv_agent.kernel._content import ContentLabels, Principal, join_content_labels
+from vv_agent.kernel._content_runtime import read_input_json, read_record_json
+from vv_agent.kernel._content_trust import UNKNOWN_LABELS, applied_labels, retained_labels
+from vv_agent.kernel._cycles import turn_result_prefix
 from vv_agent.kernel._requirements import normalize_requirements
 from vv_agent.kernel._sql import UnsupportedFeatureLevel
 from vv_agent.kernel._state import queued_input_starts_turn
@@ -72,10 +74,10 @@ from .content_runtime import (
 from .environments import EnvironmentCapabilities
 from .projection import SessionHydration, hydrate_records
 from .providers import Accepted, Definitive, Outcome, Unknown
-from .records import CHILD_ADMISSION, InboxItem, Record, copy_json, validate
+from .records import CHILD_ADMISSION, InboxItem, Record, RecordError, copy_json, digest, validate
 from .reducer import ExecutionState
 from .result import project_result
-from .store import Conflict, SessionStore, StoredRecord
+from .store import Conflict, SessionStore, StoredInput, StoredRecord
 
 if TYPE_CHECKING:
     from vv_agent.result import RunResult
@@ -130,13 +132,30 @@ def status_with_store(context: ToolContext, arguments: dict[str, Any]) -> ToolEx
         return status_error(f"Sub-task {target} not found.", error_code="sub_task_not_found", details={"task_id": target})
     if record.outcome.status == AgentStatus.MAX_CYCLES:
         return error("sub_task_max_cycles_reached", f"Sub-task {target} reached max cycles and cannot continue.")
-    action = manager.message(target, f"message/{context.idempotency_key}", message.strip())
+    action = _status_message(manager, context, arguments, target, message.strip())
     if arguments.get("wait_for_response", False):
         manager.wait(target)
     result = sub_task_status(context, arguments | {"message": "", "wait_for_response": False})
     result.metadata["interaction"] = {"task_id": target, "action": action, "previous_status": record.outcome.status.value}
     result.content = json.dumps(result.metadata, ensure_ascii=False)
     return result
+
+
+def _status_message(
+    tasks: ChildTasks,
+    context: ToolContext,
+    arguments: dict[str, Any],
+    target: str,
+    text: str,
+    *,
+    plan: Record | None = None,
+) -> str:
+    key = context.idempotency_key
+    labels = tasks._status_request_labels(key, arguments, plan=plan)
+    input_id = f"message/{key}"
+    if labels is None:
+        return tasks.message(target, input_id, text)
+    return tasks.message(target, input_id, text, labels=labels)
 
 
 def register_handoffs(runtime: Runtime, registry: ToolRegistry) -> None:
@@ -647,6 +666,84 @@ class ChildTasks:
     parent_id: str
     runtime: Runtime
 
+    def _status_request_labels(self, key: str | None, arguments: dict[str, Any], *, plan: Record | None) -> ContentLabels | None:
+        created = self.store.read(self.parent_id, limit=1).records[0].record
+        if created.feature_level != 5:
+            return None
+        if key is None:
+            raise RecordError("Strict child status message requires a retained request")
+        _, records, _ = self.store.read_state(self.parent_id)
+        for row in reversed(records):
+            source = row.record
+            if source.kind not in {"op_prepared", "op_planned"} or source._payload["idempotency_key"] != key:
+                continue
+            if plan is not None and (source.operation_id, source.attempt) != (plan.operation_id, plan.attempt):
+                continue
+            reference = source._payload["request"]
+            request = read_record_json(
+                self.store,
+                tenant_id=_store_tenant_id(self.store),
+                session_id=self.parent_id,
+                record_seq=row.seq,
+                ref=reference,
+                slot="request",
+            )
+            if request["name"] == SUB_TASK_STATUS_TOOL_NAME and digest(request["arguments"]) == digest(arguments):
+                return retained_labels(reference)
+            break
+        raise RecordError("Strict child status message differs from its retained request")
+
+    def _status_labels(
+        self,
+        task_id: str,
+        state: ExecutionState,
+        records: tuple[StoredRecord, ...],
+        pending: tuple[StoredInput, ...],
+        turn_id: str | None,
+        running: bool,
+    ) -> ContentLabels | None:
+        if not state.strict_policy:
+            return None
+        if turn_id is None:
+            for queued in pending:
+                item = queued.item
+                if item.input_id == "start" and item.kind == "user":
+                    reference = item.payload["content"]
+                    read_input_json(
+                        self.store,
+                        tenant_id=_store_tenant_id(self.store),
+                        session_id=task_id,
+                        input_id=item.input_id,
+                        ref=reference,
+                        slot=INPUT_CONTENT,
+                    )
+                    return retained_labels(reference)
+            return UNKNOWN_LABELS
+        labels: list[ContentLabels] = []
+        for input_id in state.turns[turn_id].start._payload["input_ids"]:
+            applied = state.applied_inputs.get(input_id)
+            if applied is not None and (label := applied_labels(applied._payload)) is not None:
+                labels.append(label)
+        if not running:
+            terminal, prefix = turn_result_prefix(records, turn_id)
+            if terminal is not None:
+                if terminal._payload["result"] is not None:
+                    labels.append(retained_labels(terminal._payload["result"]))
+            else:
+                # A waiting observation can expose the current partial result or question.
+                for row in prefix:
+                    record = row.record
+                    if record.turn_id != turn_id:
+                        continue
+                    payload = record._payload
+                    if record.kind == "op_completed" and payload["context"] != "audit":
+                        labels.append(retained_labels(payload["result"]))
+                    elif record.kind == "op_parked" and payload.get("interaction_result") is not None:
+                        labels.append(retained_labels(payload["interaction_result"]))
+                    elif record.kind == "turn_parked" and payload["question"] is not None:
+                        labels.append(retained_labels(payload["question"]))
+        return join_content_labels(*labels) if labels else UNKNOWN_LABELS
+
     def get(self, task_id: str):
         try:
             created = self.store.read(task_id, limit=1).records[0].record
@@ -669,7 +766,8 @@ class ChildTasks:
             value = replace(value, status=AgentStatus.RUNNING)
         attributes = _created_record(self.store, task_id).payload["attributes"]
         task = AgentTask.from_dict(attributes["child_admission"]["definition"]["task"])
-        latest_turn = state.turns[next(reversed(state.turns))] if state.turns else None
+        turn_id = state.active_turn_id or next(reversed(state.turns), None)
+        latest_turn = state.turns[turn_id] if turn_id is not None else None
         task_title = task.user_prompt
         if latest_turn is not None:
             stored_start = next(row for row in snapshot[1] if row.record.record_id == latest_turn.start.record_id)
@@ -683,6 +781,9 @@ class ChildTasks:
             parent_run_id=task.metadata.get("parent_run_id"),
             parent_tool_call_id=task.metadata.get("parent_tool_call_id"),
             outcome=value,
+            output_labels=self._status_labels(
+                task_id, state, snapshot[1], pending, turn_id, value.status in {AgentStatus.PENDING, AgentStatus.RUNNING}
+            ),
             is_running=lambda: value.status in {AgentStatus.PENDING, AgentStatus.RUNNING},
             current_cycle_index=value.cycles or None,
             latest_cycle={"cycle_index": value.cycles, "status": value.status.value} if value.cycles else None,
@@ -730,26 +831,28 @@ class ChildTasks:
             )
             writer.link_input(input_id, actor_attributes, INPUT_ACTOR_ATTRIBUTES)
 
-    def message(self, task_id: str, input_id: str, text: str) -> str:
+    def message(self, task_id: str, input_id: str, text: str, *, labels: ContentLabels | None = None) -> str:
         if self.get(task_id) is None:
             raise KeyError(task_id)
         state, _, _ = self.store.read_state(task_id)
         applied = state.applied_inputs.get(input_id)
         pending = next((i.item for i in self.store.peek_inbox(task_id) if i.item.input_id == input_id), None)
         previous = InboxItem(**applied._payload["input"]) if applied else pending
-        target = state.active_turn_id
-        generation = state.turns[target].start._payload["generation"] if target else None
-        action = "message_queued" if target else "continued"
-        kind = ("steer", "follow_up")[target is None]
+        if previous is not None:
+            target, generation, kind = previous.target_turn_id, previous.generation, previous.kind
+        else:
+            target = state.active_turn_id
+            generation = state.turns[target].start._payload["generation"] if target else None
+            kind = "steer" if target else "follow_up"
         with self.store.atomic() as tx:
             writer = SessionContentWriter.bind(
                 tx,
                 tenant_id=_store_tenant_id(self.store),
                 session_id=task_id,
             )
-            content = writer.put_json(text)
+            content = writer.put_json(text, labels=labels) if labels is not None else writer.put_json(text)
             actor, actor_attributes = writer.service_principal("child-tasks")
-            tx.push(
+            receipt = tx.push(
                 task_id,
                 InboxItem(
                     input_id,
@@ -762,8 +865,9 @@ class ChildTasks:
             )
             writer.link_input(input_id, content, INPUT_CONTENT)
             writer.link_input(input_id, actor_attributes, INPUT_ACTOR_ATTRIBUTES)
-        if previous is not None:
-            return "continued" if previous.kind == "follow_up" else "message_queued"
+        action = "continued" if kind == "follow_up" else "message_queued"
+        if receipt.replayed:
+            return action
         self.runtime.wake(task_id)
         self.runtime.hook("after_input", None)
         return action
@@ -790,7 +894,7 @@ class SubTaskStatusProvider:
     @staticmethod
     def _result(plan: Record, result: ToolExecutionResult, evidence: str) -> Definitive:
         result.tool_call_id = plan._payload["request"]["id"]
-        return Definitive(result.to_dict(), (evidence,))
+        return Definitive(result.to_dict(), (evidence,), output_labels=result.output_labels)
 
     def _handle(self, plan: Record, state: dict[str, Any]) -> dict[str, Any]:
         operation_id = plan.operation_id
@@ -874,7 +978,9 @@ class SubTaskStatusProvider:
                         error_code="sub_task_max_cycles_reached",
                     )
                     return self._result(plan, error, f"sub-task-status/{plan.operation_id}/{plan.attempt}")
-                action = tasks.message(target, f"message/{context.idempotency_key}", request.message)
+                action = _status_message(
+                    tasks, context, plan._payload["request"]["arguments"], target, request.message, plan=plan
+                )
                 interaction = {"task_id": target, "action": action, "previous_status": target_status}
                 waiting = set(waiting_ids)
                 if request.wait_for_response or action == "continued":
@@ -1002,7 +1108,7 @@ class SubTaskStatusProvider:
                 )
                 snapshot.content = json.dumps(snapshot.metadata, ensure_ascii=False)
             snapshot.tool_call_id = tool_call_id
-            return Definitive(snapshot.to_dict(), (handle["evidence"],))
+            return Definitive(snapshot.to_dict(), (handle["evidence"],), output_labels=snapshot.output_labels)
 
     def cancel(self, handle: dict[str, Any]) -> Outcome:
         return self.query(handle)

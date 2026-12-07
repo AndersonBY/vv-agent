@@ -4,6 +4,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+from vv_agent.kernel._content import ContentLabels, join_content_labels
 from vv_agent.tools.base import ToolContext
 from vv_agent.tools.handlers.common import to_json, trim_portable_whitespace
 from vv_agent.types import AgentStatus, ToolExecutionResult, ToolResultStatus
@@ -51,12 +52,13 @@ def _error(message: str, *, error_code: str, details: dict[str, Any] | None = No
     )
 
 
-def _success(payload: dict[str, Any]) -> ToolExecutionResult:
+def _success(payload: dict[str, Any], labels: ContentLabels | None) -> ToolExecutionResult:
     return ToolExecutionResult(
         tool_call_id="",
         status_code=ToolResultStatus.SUCCESS,
         content=to_json(payload),
         metadata=payload,
+        output_labels=labels,
     )
 
 
@@ -173,16 +175,22 @@ def _build_status_entries(
     task_ids: list[str],
     detail_level: str,
     workspace_file_limit: int,
-) -> list[dict[str, Any]]:
-    return [
-        _build_status_entry(
-            task_id=task_id,
-            record=manager.get(task_id),
-            detail_level=detail_level,
-            workspace_file_limit=workspace_file_limit,
+) -> tuple[list[dict[str, Any]], ContentLabels | None]:
+    entries = []
+    labels = []
+    for task_id in task_ids:
+        record = manager.get(task_id)
+        entries.append(
+            _build_status_entry(
+                task_id=task_id,
+                record=record,
+                detail_level=detail_level,
+                workspace_file_limit=workspace_file_limit,
+            )
         )
-        for task_id in task_ids
-    ]
+        if (label := getattr(record, "output_labels", None)) is not None:
+            labels.append(label)
+    return entries, join_content_labels(*labels) if labels else None
 
 
 def _wait_for_sub_task_completion(
@@ -192,9 +200,9 @@ def _wait_for_sub_task_completion(
     detail_level: str,
     workspace_file_limit: int,
     max_wait_seconds: int,
-) -> tuple[list[dict[str, Any]], list[str], bool]:
+) -> tuple[list[dict[str, Any]], ContentLabels | None, list[str], bool]:
     deadline = time.monotonic() + max_wait_seconds
-    tasks = _build_status_entries(
+    tasks, labels = _build_status_entries(
         manager=manager,
         task_ids=task_ids,
         detail_level=detail_level,
@@ -219,7 +227,7 @@ def _wait_for_sub_task_completion(
             if time.monotonic() >= deadline:
                 break
 
-        tasks = _build_status_entries(
+        tasks, labels = _build_status_entries(
             manager=manager,
             task_ids=task_ids,
             detail_level=detail_level,
@@ -238,7 +246,7 @@ def _wait_for_sub_task_completion(
             continue
         running_task_ids = next_running_task_ids
 
-    return tasks, running_task_ids, wait_exceeded
+    return tasks, labels, running_task_ids, wait_exceeded
 
 
 def _add_wait_metadata(
@@ -347,7 +355,7 @@ def parse_sub_task_status(context: ToolContext, arguments: dict[str, Any]) -> Su
 
 
 def snapshot_sub_task_status(request: SubTaskStatusRequest, *, wait_exceeded: bool = False) -> ToolExecutionResult:
-    tasks = _build_status_entries(
+    tasks, labels = _build_status_entries(
         manager=request.manager,
         task_ids=request.task_ids,
         detail_level=request.detail_level,
@@ -366,7 +374,7 @@ def snapshot_sub_task_status(request: SubTaskStatusRequest, *, wait_exceeded: bo
         running_task_ids=running_task_ids,
         wait_exceeded=wait_exceeded,
     )
-    return _success(payload)
+    return _success(payload, labels)
 
 
 def sub_task_status(context: ToolContext, arguments: dict[str, Any]) -> ToolExecutionResult:
@@ -380,7 +388,7 @@ def sub_task_status(context: ToolContext, arguments: dict[str, Any]) -> ToolExec
         return status_with_store(context, arguments)
 
     if request.wait_for_completion:
-        tasks, running_task_ids, wait_exceeded = _wait_for_sub_task_completion(
+        tasks, labels, running_task_ids, wait_exceeded = _wait_for_sub_task_completion(
             manager=request.manager,
             task_ids=request.task_ids,
             detail_level=request.detail_level,
@@ -388,7 +396,7 @@ def sub_task_status(context: ToolContext, arguments: dict[str, Any]) -> ToolExec
             max_wait_seconds=request.max_wait_seconds,
         )
     else:
-        tasks = _build_status_entries(
+        tasks, labels = _build_status_entries(
             manager=request.manager,
             task_ids=request.task_ids,
             detail_level=request.detail_level,
@@ -409,4 +417,4 @@ def sub_task_status(context: ToolContext, arguments: dict[str, Any]) -> ToolExec
         running_task_ids=running_task_ids,
         wait_exceeded=wait_exceeded,
     )
-    return _success(payload)
+    return _success(payload, labels)
