@@ -1,0 +1,234 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import Mapping
+from dataclasses import replace
+from typing import Any, cast
+from uuid import uuid4
+
+import pytest
+
+from vv_agent.gateway.asgi import GatewayApp
+from vv_agent.gateway.host import GatewayHostFactory
+from vv_agent.gateway.limits import GatewayLimits
+from vv_agent.gateway.replay import ReplaySubscription
+from vv_agent.gateway.routing import ConnectionIdentity, InProcessConnectionRouter, PostgresConnectionRouter
+
+VERSION = "vv-agent.gateway.v1"
+SSE = "/gateway/v1/events"
+WS = "/gateway/v1/ws"
+
+
+def _wire(kind, **fields):
+    return {"schemaVersion": VERSION, "kind": kind, **fields}
+
+
+def _headers(tenant="team", user="person"):
+    return [(b"x-test-tenant", tenant.encode()), (b"x-test-user", user.encode())]
+
+
+class _Host:
+    def __init__(self, principal, transport):
+        self.tenant_id = principal["tenant_id"]
+        self._transport = transport
+
+    def dispatch(self, payload):
+        self._transport.write_outbound({"jsonrpc": "2.0", "id": payload["id"], "result": {"tenant": self.tenant_id}})
+
+    def authorize_thread(self, thread_id):
+        assert thread_id == "thread"
+
+    def allows_output(self, thread_id, kind, payload):
+        return True
+
+    def close(self):
+        pass
+
+
+class _HostFactory:
+    def authenticate(self, headers):
+        if "x-test-user" not in headers:
+            return None
+        return {
+            "tenant_id": headers["x-test-tenant"],
+            "subject_kind": "user",
+            "subject_id": headers["x-test-user"],
+            "attributes": {},
+        }
+
+    def open(self, principal, transport):
+        return _Host(principal, transport)
+
+
+def _app(router=None, limits=None):
+    return GatewayApp(cast(GatewayHostFactory, _HostFactory()), router=router, limits=limits)
+
+
+class _Exchange:
+    def __init__(self, app, path, headers, *, method="GET", websocket=False):
+        self._incoming: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        self._outgoing: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        self._websocket = websocket
+        self._task = asyncio.create_task(
+            app(
+                {"type": "websocket" if websocket else "http", "path": path, "headers": headers, "method": method},
+                self._incoming.get,
+                self._outgoing.put,
+            )
+        )
+
+    def send(self, **event):
+        self._incoming.put_nowait(event)
+
+    async def read(self):
+        return await asyncio.wait_for(self._outgoing.get(), 4)
+
+    async def frame(self):
+        event = await self.read()
+        if self._websocket:
+            assert event["type"] == "websocket.send"
+            return json.loads(event["text"])
+        body = event["body"]
+        assert body.startswith(b"data: ") and body.endswith(b"\n\n")
+        return json.loads(body[6:-2])
+
+    async def close(self):
+        self.send(type="websocket.disconnect" if self._websocket else "http.disconnect")
+        await asyncio.wait_for(self._task, 4)
+
+
+async def _post(app, connection_id, headers, frame):
+    exchange = _Exchange(app, f"/gateway/v1/connections/{connection_id}/messages", headers, method="POST")
+    exchange.send(type="http.request", body=json.dumps(frame).encode())
+    response = await exchange.read()
+    await exchange.close()
+    return response["status"]
+
+
+def test_sse_post_reauthenticates_and_routes_to_owner_without_affinity():
+    async def run():
+        router = InProcessConnectionRouter()
+        owner, ingress = _app(router), _app(router)
+        stream = _Exchange(owner, SSE, _headers())
+        assert (await stream.read())["status"] == 200
+        ready = await stream.frame()
+        connection_id = ready["connectionId"]
+        assert ready == _wire("ready", connectionId=connection_id)
+        rpc = _wire("rpc", message={"jsonrpc": "2.0", "id": "call", "method": "model/list"})
+        try:
+            assert await _post(ingress, connection_id, [], rpc) == 401
+            assert await _post(ingress, connection_id, _headers("other"), rpc) == 404
+            assert await _post(ingress, connection_id, _headers(user="other"), rpc) == 404
+            assert await _post(ingress, connection_id, _headers(), rpc | {"tenantId": "other"}) == 400
+            assert await _post(ingress, connection_id, _headers(), rpc) == 202
+            assert await stream.frame() == _wire("rpc", message={"jsonrpc": "2.0", "id": "call", "result": {"tenant": "team"}})
+        finally:
+            await stream.close()
+        assert await _post(ingress, connection_id, _headers(), rpc) == 404
+
+    asyncio.run(run())
+
+
+def test_websocket_rejects_binary_and_honors_tenant_connection_quota():
+    async def run():
+        app = _app(limits=GatewayLimits(connections=1))
+        socket = _Exchange(app, WS, _headers(), websocket=True)
+        socket.send(type="websocket.connect")
+        assert (await socket.read())["type"] == "websocket.accept"
+        assert (await socket.frame())["kind"] == "ready"
+        duplicate = _Exchange(app, SSE, _headers())
+        assert (await duplicate.read())["status"] == 429
+        await duplicate.close()
+        other = _Exchange(app, SSE, _headers("other"))
+        try:
+            assert (await other.read())["status"] == 200
+            assert (await other.frame())["kind"] == "ready"
+            socket.send(
+                type="websocket.receive",
+                text=json.dumps(
+                    _wire(
+                        "rpc",
+                        message={
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "model/list",
+                        },
+                    )
+                ),
+            )
+            assert (await socket.frame())["message"]["result"] == {"tenant": "team"}
+            socket.send(type="websocket.receive", text=json.dumps(_wire("subscribe", requestId="bad", threadId="t", forged=True)))
+            assert await socket.frame() == _wire("error", requestId="bad", code="invalid_frame")
+            socket.send(type="websocket.receive", bytes=b"{}")
+            assert (await socket.read())["type"] == "websocket.close"
+        finally:
+            await asyncio.gather(other.close(), socket.close())
+
+    asyncio.run(run())
+
+
+def test_replay_page_can_send_event_and_checkpoint_with_one_delivery_slot(monkeypatch):
+    event = _wire("event", cursor={"seq": 1}, event={"event_id": "first"})
+    checkpoint = _wire("checkpoint", cursor={"seq": 2})
+
+    class Replay:
+        through_cursor = checkpoint["cursor"]
+
+        def __init__(self):
+            self._pages = iter([[event, checkpoint]])
+
+        def page(self):
+            return next(self._pages, [])
+
+    monkeypatch.setattr(ReplaySubscription, "start", lambda *args, **kwargs: Replay())
+
+    async def run():
+        app = _app(limits=GatewayLimits(pending_frames=1, output_frames=1))
+        stream = _Exchange(app, SSE, _headers())
+        try:
+            assert (await stream.read())["status"] == 200
+            connection_id = (await stream.frame())["connectionId"]
+            assert await _post(app, connection_id, _headers(), _wire("subscribe", requestId="sub", threadId="thread")) == 202
+            assert (await stream.frame())["kind"] == "subscribed"
+            assert await stream.frame() == event
+            assert await stream.frame() == checkpoint
+        finally:
+            await stream.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.postgres
+def test_postgres_mailbox_enforces_atomic_binding_quota_and_owner(postgres_admin_dsn):
+    from psycopg import connect, sql
+    from psycopg.conninfo import make_conninfo
+
+    name = f"vv_gateway_{uuid4().hex}"
+    with connect(postgres_admin_dsn, autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+        try:
+            dsn = make_conninfo(postgres_admin_dsn, dbname=name)
+            first, second = PostgresConnectionRouter(dsn), PostgresConnectionRouter(dsn)
+            first.install_schema()
+            principal: Mapping[str, Any] = {"tenant_id": "team", "subject_kind": "user", "subject_id": "person", "attributes": {}}
+            identity = ConnectionIdentity.from_principal(principal)
+            limits = GatewayLimits(connections=1, pending_frames=1)
+            assert first.register("id", "owner", identity, sse=True, limits=limits)
+            assert not second.register("other", "peer", identity, sse=True, limits=limits)
+            assert second.admit("id", replace(identity, fingerprint="forged"), b"body", limits) == 404
+            assert second.admit("id", identity, b"body", limits) == 202
+            assert second.admit("id", identity, b"extra", limits) == 429
+            assert second.poll("peer", {"id": 1}) == (set(), [])
+            live, frames = first.poll("owner", {"id": 1})
+            assert live == {"id"}
+            assert [(item.connection_id, item.fingerprint, item.body) for item in frames] == [
+                ("id", identity.fingerprint, b"body")
+            ]
+            assert first.poll("owner", {"id": 1}) == ({"id"}, [])
+            second.remove("id", "peer")
+            assert second.admit("id", identity, b"next", limits) == 202
+            first.remove("id", "owner")
+            assert second.admit("id", identity, b"lost", limits) == 404
+        finally:
+            admin.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(name)))
