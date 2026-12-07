@@ -661,12 +661,12 @@ def test_full_compaction_rechecks_model_admission(tmp_path: Path, dimension: str
 
     create = SessionDriver.create
 
-    def create_imported_history(self, sid, workspace, attributes=None):
+    def create_imported_history(self, sid, workspace, attributes=None, **kwargs):
         # This budget scenario summarizes imported history, matching the
         # canonical compaction fixtures' explicit legacy protection choice.
         attributes = dict(attributes or {})
         attributes["seed"] = dict(attributes.get("seed", {}), unseen_input_protection=False)
-        return create(self, sid, workspace, attributes)
+        return create(self, sid, workspace, attributes, **kwargs)
 
     monkeypatch.setattr(SessionDriver, "create", create_imported_history)
     meter = _Meter([HostCost(unit="credits", amount_microunits=0)])

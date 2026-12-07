@@ -57,10 +57,10 @@ def old_run(agent, config, steps):
 
     create = SessionDriver.create
 
-    def imported_history(self, sid, workspace, attributes=None):
+    def imported_history(self, sid, workspace, attributes=None, **kwargs):
         attributes = deepcopy(attributes or {})
         attributes.setdefault("seed", {})["unseen_input_protection"] = False
-        return create(self, sid, workspace, attributes)
+        return create(self, sid, workspace, attributes, **kwargs)
 
     # These paired fixtures compare the previously frozen imported-history policy.
     with patch.object(SessionDriver, "create", imported_history) if config.initial_messages else nullcontext():
