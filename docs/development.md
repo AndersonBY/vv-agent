@@ -78,6 +78,11 @@ CLI and signer factory without the Alibaba SDK. The `aliyun-kms` and
 emulator. Set `VV_AGENT_TEST_POSTGRES_DSN` to a disposable local PostgreSQL
 instance to include the PostgreSQL turn.
 
+The `gateway` extra installs the ASGI server and WebSocket support.
+`gateway-redis` installs the Redis client for the optional bus adapter.
+The install matrix checks each extra in isolation and installs them together
+with `postgres` for the PostgreSQL gateway configuration.
+
 ```bash
 uv run --no-project python scripts/install_matrix.py
 ```

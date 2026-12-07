@@ -11,7 +11,17 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-EXTRAS = ("", "postgres", "s3", "postgres,s3", "aliyun-kms", "postgres,s3,aliyun-kms")
+EXTRAS = (
+    "",
+    "postgres",
+    "s3",
+    "postgres,s3",
+    "aliyun-kms",
+    "postgres,s3,aliyun-kms",
+    "gateway",
+    "gateway-redis",
+    "gateway,postgres,gateway-redis",
+)
 PROBE = r"""
 import base64
 import importlib
@@ -72,8 +82,18 @@ installed = packages()
 for extra, package in (('postgres', 'psycopg'), ('s3', 'boto3'), ('aliyun-kms', 'alibabacloud-kms20160120')):
     assert (package in installed) == (extra in extras), installed
 assert callable(cli_main) and 'alibabacloud_kms20160120' not in sys.modules
-for package in ('redis', 'celery'):
-    assert package not in installed and package not in sys.modules
+assert ('redis' in installed) == ('gateway-redis' in extras)
+assert ('uvicorn' in installed) == ('gateway' in extras)
+assert 'celery' not in installed and 'celery' not in sys.modules
+if 'gateway' in extras:
+    from uvicorn.importer import import_from_string
+    from websockets.asyncio.client import connect
+    from vv_agent.gateway.asgi import GatewayApp
+    assert import_from_string('vv_agent.gateway.asgi:GatewayApp') is GatewayApp and callable(connect)
+if 'gateway-redis' in extras:
+    from redis import Redis
+    from vv_agent.gateway.bus import RedisStreamBus, RedisWakeBus
+    assert callable(Redis.from_url) and callable(RedisStreamBus) and callable(RedisWakeBus)
 if not extras:
     assert not any(p in installed for p in ('psycopg', 'psycopg-binary', 'boto3', 'redis', 'celery'))
     assert not any(p in sys.modules for p in ('psycopg', 'boto3', 'redis', 'celery'))
