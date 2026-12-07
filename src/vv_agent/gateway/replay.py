@@ -4,10 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from vv_agent.gateway.host import GatewayConnection, GatewayError
-from vv_agent.kernel._sql import SessionNotLive
+from vv_agent.gateway.host import GatewayConnection, GatewayError, _thread_read_errors
 from vv_agent.session.replay import InvalidCursor, list_events
-from vv_agent.session.store import Conflict
 
 
 class ReplaySubscription:
@@ -43,17 +41,16 @@ class ReplaySubscription:
         self.connection.authorize_thread(self.thread_id)
         through = self._through if self._cursor != self._through else None
         try:
-            return list_events(
-                self.connection.server.kernel.store, self.thread_id, limit=self._page_limit, after=self._cursor, through=through
-            )
+            with _thread_read_errors():
+                return list_events(
+                    self.connection.server.kernel.store,
+                    self.thread_id,
+                    limit=self._page_limit,
+                    after=self._cursor,
+                    through=through,
+                )
         except InvalidCursor as exc:
             raise GatewayError("invalid_cursor") from exc
-        except (KeyError, SessionNotLive) as exc:
-            raise GatewayError("thread_not_found") from exc
-        except Conflict as exc:
-            if str(exc) != "session or cursor not found":
-                raise
-            raise GatewayError("thread_not_found") from exc
 
     def page(self) -> list[dict[str, Any]]:
         page = self._pending if self._pending is not None else self._read_page()

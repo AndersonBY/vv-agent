@@ -1,13 +1,14 @@
 """Exercise W5 hints and deltas through the SQL-backed session driver."""
 
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from support.interactions import text_action
 
 from tests.session.test_content_trust_acceptance import _config
-from tests.test_app_server_distributed import eventually, request
-from vv_agent import Agent, RunConfig, ScriptedModelProvider
+from tests.test_app_server_distributed import eventually, node, request, submission
+from vv_agent import Agent, RunConfig, ScriptedModelProvider, function_tool
 from vv_agent.app_server import AppServer, ChannelTransport, DefaultAppServerHost
 from vv_agent.gateway.bus import InProcessStreamBus, InProcessWakeBus
 from vv_agent.kernel._content import ContentLabels
@@ -17,7 +18,7 @@ from vv_agent.session.ledger import Ed25519LedgerSigner
 from vv_agent.session.records import InboxItem
 from vv_agent.session.sqlite import SQLiteStore
 from vv_agent.session.surfaces import SessionDriver
-from vv_agent.types import LLMResponse
+from vv_agent.types import LLMResponse, ToolCall
 
 
 def test_wake_hint_follows_committed_input_and_omits_replays():
@@ -76,6 +77,138 @@ def test_app_server_worker_recovers_an_unbound_input(tmp_path, drop_wake):
             eventually(ended)
             assert not ingress.kernel._has_armed_client_runtime(thread)
             assert sum(r.record.kind == "op_started" for r in target.read(thread).records) == 1
+
+
+@pytest.mark.parametrize("background", [False, True], ids=["foreground-approval", "background-reply"])
+def test_gateway_worker_cold_recovers_a_committed_child_input(tmp_path, monkeypatch, background):
+    effects = []
+
+    @function_tool(needs_approval=True)
+    def protected() -> str:
+        effects.append("one effect")
+        return "ok"
+
+    child = Agent("child", "Complete the request.", tools=[] if background else [protected])
+    delegate = child.as_background_task(name="delegate") if background else child.as_tool(name="delegate")
+    parent = Agent("parent", "Delegate.", tools=[delegate])
+    delegation = LLMResponse("", [ToolCall("delegate-call", "delegate", {"task_description": "go"})])
+    child_pause = (
+        LLMResponse("", [ToolCall("ask", "ask_user", {"question": "Continue later?"})])
+        if background
+        else LLMResponse("", [ToolCall("protected-call", "protected", {})])
+    )
+    replies = [delegation, LLMResponse("parent done"), child_pause] if background else [delegation, child_pause]
+    provider = ScriptedModelProvider.new("test", "m", replies)
+    path = tmp_path / "store"
+    with ExitStack() as stack:
+        first = node(stack, path, "first", provider, agent=parent)
+        store = first.kernel.store
+        assert "result" in request(first, 1, "thread/start", {"inputId": "thread"})
+        root_turn_id = request(first, 2, "turn/start", submission())["result"]["turnId"]
+
+        def parked():
+            root = store.read_state("thread")[0]
+            return bool(first.kernel.waits("thread")) and (not background or root.turns[root_turn_id].ended)
+
+        eventually(parked, timeout=20)
+        ((child_id, _, wait),) = first.kernel.waits("thread")
+        child_turn_id = wait["turn_id"]
+        assert child_id != "thread"
+        first.kernel._worker.stop()
+        assert first.kernel._worker.join(10)
+
+        follow_up = [LLMResponse("child done")] if background else [LLMResponse("child done"), LLMResponse("parent done")]
+        resumed_provider = ScriptedModelProvider.new("test", "m", follow_up)
+        ingress = node(stack, path, "ingress", resumed_provider, agent=parent)
+        monkeypatch.setattr(ingress.run_adapter, "_recover_written_target", lambda *_args, **_kwargs: None)
+        if background:
+            reply_id = "reply"
+            response = request(
+                ingress,
+                3,
+                "turn/action",
+                {
+                    "threadId": "thread",
+                    "turnId": root_turn_id,
+                    "actionId": reply_id,
+                    "action": text_action(wait["interaction"], "Yes"),
+                },
+            )
+            assert response.get("result", {}).get("accepted")
+        else:
+            response = request(
+                ingress,
+                3,
+                "approval/resolve",
+                {"threadId": child_id, "turnId": child_turn_id, "requestId": wait["request_id"], "decision": "allow"},
+            )
+            assert response.get("result") == {}
+        (pending,) = store.peek_inbox(child_id)
+        assert pending.consumed_seq is None
+        due = [item.session_id for item in store.list_runnable(work_kinds=("drive",))]
+        assert child_id in due and "thread" not in due
+        parent_terminals = [row for row in store.read("thread").records if row.record.kind == "turn_ended"]
+        old_epoch = store.lease_status(child_id)[1]
+        assert not effects and not ingress.kernel._armed_runtime_roots()
+
+        bus = stack.enter_context(InProcessWakeBus())
+        bus.close()
+        target = stack.enter_context(SQLiteStore.standalone(str(path)))
+        target.configure_input_admission(allow_unsigned=True)
+        worker = AppServer(
+            store=target,
+            host=ingress.host,
+            content_key_provider=ingress.kernel.content_key_provider,
+            wake_bus=bus,
+        )
+        stack.callback(worker.kernel.close)
+        eventually(lambda: store.read_state(child_id)[0].turns[child_turn_id].ended, timeout=20)
+        eventually(lambda: store.read_state("thread")[0].turns[root_turn_id].ended, timeout=20)
+        receipt = store.read_input(child_id, pending.item.input_id)
+        assert receipt is not None and receipt.input_seq == pending.input_seq and receipt.consumed_seq is not None
+        assert store.lease_status(child_id)[1] > old_epoch
+        assert [
+            row.seq
+            for row in store.read(child_id).records
+            if row.record.kind == "input_applied" and row.record._payload["input"]["input_id"] == pending.item.input_id
+        ] == [receipt.consumed_seq]
+        assert effects == ([] if background else ["one effect"])
+        (child_terminal,) = (row for row in store.read(child_id).records if row.record.kind == "turn_ended")
+        assert child_terminal.record._payload["status"] == "completed"
+        (root_terminal,) = (row for row in store.read("thread").records if row.record.kind == "turn_ended")
+        assert root_terminal.record._payload["status"] == "completed"
+        if background:
+            assert [root_terminal] == parent_terminals
+
+
+def test_gateway_worker_claims_an_idle_model_selection(tmp_path):
+    provider = ScriptedModelProvider.new("test", "m", [])
+    path = tmp_path / "store"
+    selection = {"model": "n", "route": {}}
+    with ExitStack() as stack:
+        ingress = node(stack, path, "ingress", provider)
+        assert "result" in request(ingress, 1, "thread/start", {"inputId": "thread"})
+        assert request(ingress, 2, "thread/model/select", {"threadId": "thread", "inputId": "choose", "selection": selection})[
+            "result"
+        ]["accepted"]
+        store = ingress.kernel.store
+        pending = store.read_input("thread", "choose")
+        assert pending is not None and pending.consumed_seq is None
+        assert store.read_state("thread")[0].active_turn_id is None
+        bus = stack.enter_context(InProcessWakeBus())
+        bus.close()
+        target = stack.enter_context(SQLiteStore.standalone(str(path)))
+        target.configure_input_admission(allow_unsigned=True)
+        worker = AppServer(
+            store=target, host=ingress.host, content_key_provider=ingress.kernel.content_key_provider, wake_bus=bus
+        )
+        stack.callback(worker.kernel.close)
+        eventually(lambda: store.read_state("thread")[0].model_selection is not None)
+        state, _, _ = store.read_state("thread")
+        assert state.model_selection._payload["input"]["input_id"] == "choose"
+        assert not state.turns
+        applied = store.read_input("thread", "choose")
+        assert applied is not None and applied.input_seq == pending.input_seq and applied.consumed_seq is not None
 
 
 def test_worker_stream_uses_committed_identity_and_utf8_offsets(tmp_path, monkeypatch):

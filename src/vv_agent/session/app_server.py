@@ -1054,7 +1054,7 @@ class _KernelRunAdapter(RunAdapter):
             due = store.list_runnable(limit=limit, after=self._gateway_work_cursor, work_kinds=("drive",))
             self._gateway_work_cursor = due[-1].cursor if len(due) == limit else None
             for item in due:
-                self._recover_scheduled_host_wake(store, item.session_id, root_only=True)
+                self._recover_scheduled_host_wake(store, item.session_id, gateway_scan=True)
         for sid in self._scheduled_host_wakes.copy():
             self._recover_scheduled_host_wake(store, sid)
         for parent_id in tuple(self._notification_positions):
@@ -1071,18 +1071,36 @@ class _KernelRunAdapter(RunAdapter):
         for sid in active_threads:
             self._reconcile_local_turn(sid, store)
 
-    def _recover_scheduled_host_wake(self, store, sid: str, *, root_only: bool = False) -> None:
+    def _recover_scheduled_host_wake(
+        self, store: SessionStore, sid: str, *, gateway_scan: bool = False, owning_turn: str | None = None
+    ) -> None:
         if not self.kernel._can_drive_client_sessions:
             self._scheduled_host_wakes.discard(sid)
             return
         try:
-            state, records, _ = store.read_state(sid)
-            if root_only and (not records or records[0].record._payload.get("parent_session_id") is not None):
-                return
+            snapshot = store.read_state(sid)
+            state, records, _ = snapshot
             if state.closed or state.archived:
                 self._scheduled_host_wakes.discard(sid)
                 return
+            if owning_turn is not None and state.active_turn_id != owning_turn:
+                return
+            if gateway_scan and records and records[0].record._payload["parent_session_id"] is not None:
+                recovery = self._child_turn_recovery_root(sid, store=store)
+                if recovery is None:
+                    return
+                root, turn, chain = recovery
+                if chain is None:
+                    self._recover_scheduled_host_wake(store, root, owning_turn=turn)
+                else:
+                    parent_state, parent_records, _ = store.read_state(root)
+                    self._bind_background_recovery(
+                        root, turn, chain, parent_state, parent_records, child_snapshot=snapshot, store=store
+                    )
+                return
             kinds = {"user", "follow_up"}
+            if gateway_scan:
+                kinds.add("model_selection")
             if not self._has_recovery_work(state, store, sid, kinds):
                 if not self._has_recovery_input(store, sid, kinds, ready_only=False):
                     self._scheduled_host_wakes.discard(sid)
@@ -2401,11 +2419,19 @@ class _KernelRunAdapter(RunAdapter):
             pending.extend((owning_turn, child_handle) for _, child_handle in self._child_admissions(child))
 
     def _bind_background_recovery(
-        self, thread_id: str, turn_id: str, child_chain: list[str], state, records, *, child_snapshot=None
+        self,
+        thread_id: str,
+        turn_id: str,
+        child_chain: list[str],
+        state,
+        records,
+        *,
+        child_snapshot=None,
+        store: SessionStore | None = None,
     ) -> bool:
         if self.kernel._is_closed or not self.kernel._can_drive_client_sessions:
             return False
-        store = self.kernel.store
+        store = self.kernel.store if store is None else store
         child_id = child_chain[-1]
         child, child_records, _ = child_snapshot if child_snapshot is not None else store.read_state(child_id)
         if child.closed or child.archived:
@@ -2420,10 +2446,10 @@ class _KernelRunAdapter(RunAdapter):
         armed = self.kernel._has_armed_client_runtime(thread_id)
         if supported and armed:
             return True
-        _, agent, config = self._binding(thread_id, turn_id=turn_id, snapshot=(state, records))
+        _, agent, config = self._binding(thread_id, turn_id=turn_id, snapshot=(state, records), store=store)
         config = self._with_app_server_controls(config, thread_id=thread_id, turn_id=turn_id)
         config = self._turn_runtime_config(config, thread_id=thread_id, turn_id=turn_id)
-        runtime = self.kernel.runtime(agent, config, session_id=thread_id)
+        runtime = self.kernel.runtime(agent, config, session_id=thread_id, store=store)
         if not supported:
             with self.kernel._open_drive_store() as drive_store:
                 children = [(sid, self.kernel._created_payload(drive_store, sid)) for sid in child_chain]
@@ -2844,10 +2870,12 @@ class _KernelRunAdapter(RunAdapter):
         wake_pending(target_id)
         return response
 
-    def _child_turn_recovery_root(self, child_id: str) -> tuple[str, str, list[str] | None] | None:
+    def _child_turn_recovery_root(
+        self, child_id: str, *, store: SessionStore | None = None
+    ) -> tuple[str, str, list[str] | None] | None:
         from .tool_result_read import validate_child_graph
 
-        store = self.kernel.store
+        store = self.kernel.store if store is None else store
         seen: set[str] = set()
         root_id = child_id
         while root_id not in seen:

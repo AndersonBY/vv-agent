@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
-from contextlib import AbstractContextManager, ExitStack
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from threading import Lock, Thread, current_thread
 from typing import Any, Protocol
 
@@ -25,8 +25,10 @@ from vv_agent.app_server.protocol import (
 from vv_agent.app_server.server import AppServer
 from vv_agent.app_server.transport import OutboundAppServerTransport
 from vv_agent.kernel._canonical_json import canonical_json_bytes
+from vv_agent.kernel._content import ContentIntegrityError, ContentUnavailable, KeyUnavailable
+from vv_agent.kernel._hydration import HydrationError
 from vv_agent.kernel._records import copy_json
-from vv_agent.kernel._sql import SessionNotLive
+from vv_agent.kernel._sql import LedgerIntegrityError, SessionNotLive, UnsupportedFeatureLevel
 from vv_agent.session.store import Conflict
 from vv_agent.session.surfaces import _ingress_principal
 
@@ -35,6 +37,31 @@ class GatewayError(Exception):
     def __init__(self, code: str) -> None:
         super().__init__(code)
         self.code = code
+
+
+def _valid_thread_id(thread_id: Any) -> bool:
+    return isinstance(thread_id, str) and bool(thread_id) and "\x00" not in thread_id
+
+
+@contextmanager
+def _thread_read_errors() -> Iterator[None]:
+    try:
+        yield
+    except (KeyError, SessionNotLive) as exc:
+        raise GatewayError("thread_not_found") from exc
+    except (
+        ContentIntegrityError,
+        ContentUnavailable,
+        HydrationError,
+        KeyUnavailable,
+        LedgerIntegrityError,
+        UnsupportedFeatureLevel,
+    ) as exc:
+        raise GatewayError("connection_unavailable") from exc
+    except Conflict as exc:
+        if str(exc) not in {"session or cursor not found", "session not found in tenant"}:
+            raise
+        raise GatewayError("thread_not_found") from exc
 
 
 class Authenticator(Protocol):
@@ -218,18 +245,14 @@ class GatewayConnection:
         self, thread_id: str, method: str = "thread/events/list", *, params: dict[str, Any] | None = None
     ) -> None:
         self._check_open()
+        if not _valid_thread_id(thread_id):
+            raise GatewayError("invalid_frame")
         params = {"threadId": thread_id} if params is None else params
         permitted = self._host.authorize(self.connection_id, method, params)
         if not permitted and not self._host.authorize(self.connection_id, "thread/read", {"threadId": thread_id}):
             raise GatewayError("thread_not_found")
-        try:
+        with _thread_read_errors():
             first = self.server.kernel.store.read(thread_id, limit=1)
-        except (KeyError, SessionNotLive) as exc:
-            raise GatewayError("thread_not_found") from exc
-        except Conflict as exc:
-            if str(exc) != "session or cursor not found":
-                raise
-            raise GatewayError("thread_not_found") from exc
         if not first.records:
             raise GatewayError("thread_not_found")
         if not permitted:
@@ -268,16 +291,21 @@ class GatewayConnection:
             thread_id = params.get("inputId" if method == "thread/start" else "threadId")
             thread_id = thread_id if type(thread_id) is str and thread_id else None
             try:
+                if thread_id is not None and not _valid_thread_id(thread_id):
+                    raise GatewayError("invalid_frame")
                 if thread_id is not None and method.startswith(("thread/", "turn/", "approval/")) and method != "thread/start":
                     self.authorize_thread(thread_id, method, params=params)
                 elif not self._host.authorize(self.connection_id, method, params):
                     raise GatewayError("permission_denied")
             except GatewayError as exc:
-                error = (
-                    AppServerError.thread_not_found()
-                    if exc.code == "thread_not_found"
-                    else AppServerError(AppServerErrorCode.PERMISSION_DENIED, "permission_denied")
-                )
+                if exc.code == "thread_not_found":
+                    error = AppServerError.thread_not_found()
+                elif exc.code == "invalid_frame":
+                    error = AppServerError.invalid_params("Session identity must be nonempty text without NUL")
+                elif exc.code == "connection_unavailable":
+                    error = AppServerError.internal_error()
+                else:
+                    error = AppServerError(AppServerErrorCode.PERMISSION_DENIED, "permission_denied")
                 self.write_outbound(JsonRpcError(message.id, error).to_dict())
                 return
 

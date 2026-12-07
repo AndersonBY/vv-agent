@@ -15,11 +15,10 @@ from uuid import uuid4
 
 from vv_agent.app_server.protocol import JsonRpcMessage
 from vv_agent.kernel._canonical_json import canonical_json_bytes
-from vv_agent.session.store import Conflict
 from vv_agent.session.surfaces import _read_snapshot
 
 from .bus import StreamBus, StreamKey, Subscription
-from .host import GatewayConnection, GatewayError, GatewayHostFactory
+from .host import GatewayConnection, GatewayError, GatewayHostFactory, _thread_read_errors, _valid_thread_id
 from .limits import DeliveryQuota, GatewayLimits
 from .replay import ReplaySubscription
 from .routing import ConnectionIdentity, ConnectionRouter, InProcessConnectionRouter
@@ -67,7 +66,7 @@ def _parse(body: bytes | bytearray) -> tuple[Wire | None, str | None]:
             return None, request_id
         if kind == "rpc":
             JsonRpcMessage.from_dict(frame["message"])
-        elif request_id is None or not isinstance(frame["threadId"], str) or not frame["threadId"]:
+        elif request_id is None or not _valid_thread_id(frame["threadId"]):
             return None, request_id
         return frame, request_id
     except (KeyError, TypeError, ValueError, RecursionError):
@@ -91,6 +90,7 @@ class _Outbound:
     thread_id: str | None = None
     delta_key: StreamKey | None = None
     authorization: Callable[[], bool] | None = None
+    subscription: _Subscription | None = None
 
 
 class _Transport:
@@ -122,6 +122,7 @@ class _Transport:
         thread_id: str | None = None,
         delta_key: StreamKey | None = None,
         authorization: Callable[[], bool] | None = None,
+        subscription: _Subscription | None = None,
     ) -> None:
         with self._lock:
             if self._closed:
@@ -130,7 +131,7 @@ class _Transport:
             if len(self._output) >= self._quota.limits.pending_frames or not self._quota.enqueue(self.tenant_id, len(encoded)):
                 self._close_locked()
                 return
-            self._output.append(_Outbound(wire, encoded, thread_id, delta_key, authorization))
+            self._output.append(_Outbound(wire, encoded, thread_id, delta_key, authorization, subscription))
             self._loop.call_soon_threadsafe(self.changed.set)
 
     def take(self) -> _Outbound | None:
@@ -149,6 +150,10 @@ class _Transport:
     def close(self) -> None:
         with self._lock:
             self._close_locked()
+
+    def is_open(self) -> bool:
+        with self._lock:
+            return not self._closed
 
     def _close_locked(self) -> None:
         if not self._closed:
@@ -189,6 +194,7 @@ class _Connection:
         self.transport = transport
         self.quota = quota
         self.stream = stream
+        self.serial = asyncio.Lock()
         self._batch_limit = min(8, quota.limits.pending_frames, quota.limits.output_frames)
         self.subscriptions: dict[str, _Subscription] = {}
 
@@ -242,10 +248,12 @@ class _Connection:
             except Exception:
                 self.quota.unsubscribe(self.host.tenant_id)
                 raise
-            self.subscriptions[thread_id] = _Subscription(request_id, replay, live, {})
+            subscription = _Subscription(request_id, replay, live, {})
+            self.subscriptions[thread_id] = subscription
             self.transport.emit(
                 _frame("subscribed", requestId=request_id, threadId=thread_id, throughCursor=replay.through_cursor),
                 thread_id=thread_id,
+                subscription=subscription,
             )
         except GatewayError as error:
             self.error(request_id, error.code)
@@ -263,7 +271,7 @@ class _Connection:
                 if not subscription.pending:
                     subscription.pending.extend(subscription.replay.page())
                 for _ in range(min(self._batch_limit, len(subscription.pending))):
-                    self.transport.emit(subscription.pending.popleft(), thread_id=thread_id)
+                    self.transport.emit(subscription.pending.popleft(), thread_id=thread_id, subscription=subscription)
                 if not subscription.pending and subscription.live is not None and self.transport.is_drained():
                     self._poll_deltas(thread_id, subscription)
             except GatewayError as error:
@@ -307,13 +315,15 @@ class _Connection:
             if len(subscription.offsets) >= self.quota.limits.pending_frames and key not in subscription.offsets:
                 subscription.offsets.pop(next(iter(subscription.offsets)))
             subscription.offsets[key] = frame["nextOffset"]
-            self.transport.emit(frame, thread_id=thread_id, delta_key=key)
+            self.transport.emit(frame, thread_id=thread_id, delta_key=key, subscription=subscription)
 
     def permit(self, entry: _Outbound) -> bool:
         if entry.authorization is not None and not entry.authorization():
             raise PermissionError
         if entry.thread_id is None:
             return True
+        if entry.subscription is not None and self.subscriptions.get(entry.thread_id) is not entry.subscription:
+            return False
         self.host.authorize_thread(entry.thread_id)
         if entry.delta_key is not None and not _is_live_delta(self.host, entry.delta_key):
             return False
@@ -323,6 +333,14 @@ class _Connection:
         if kind == "delta" and not self.host.allows_output(entry.thread_id, kind, entry.wire):
             raise PermissionError
         return True
+
+    def fail_delivery(self, entry: _Outbound, code: str) -> None:
+        thread_id, subscription = entry.thread_id, entry.subscription
+        if thread_id is None or subscription is None:
+            self.transport.close()
+        elif self.subscriptions.get(thread_id) is subscription:
+            self.unsubscribe(thread_id)
+            self.error(subscription.request_id, code)
 
 
 def _is_live_delta(connection: GatewayConnection, key: StreamKey) -> bool:
@@ -334,13 +352,15 @@ def _is_live_delta(connection: GatewayConnection, key: StreamKey) -> bool:
         return False
     store = connection.server.kernel.store
     try:
-        with _read_snapshot(store):
+        with _thread_read_errors(), _read_snapshot(store):
             _, epoch, remaining = store.lease_status(key.session_id)
             if remaining <= 0 or epoch != key.writer_epoch:
                 return False
             state, _, _ = store.read_state(key.session_id)
-    except (KeyError, Conflict):
-        return False
+    except GatewayError as exc:
+        if exc.code == "thread_not_found":
+            return False
+        raise
     operation = state.operations.get(operation_id)
     if state.active_turn_id != key.turn_id or operation is None or operation.turn_id != key.turn_id or operation.kind != "model":
         return False
@@ -599,10 +619,12 @@ class GatewayApp:
             except TimeoutError:
                 pass
             else:
-                if not conn.transport.closed.is_set():
-                    await asyncio.to_thread(conn.dispatch, body)
-            if not conn.transport.closed.is_set():
-                await asyncio.to_thread(conn.poll)
+                async with conn.serial:
+                    if conn.transport.is_open():
+                        await asyncio.to_thread(conn.dispatch, body)
+            async with conn.serial:
+                if conn.transport.is_open():
+                    await asyncio.to_thread(conn.poll)
 
     async def _deliver(self, send: Send, ws: bool, conn: _Connection) -> None:
         while not conn.transport.closed.is_set():
@@ -614,14 +636,22 @@ class GatewayApp:
                     if not ws:
                         await self._send(send, {"type": "http.response.body", "body": b": keep-alive\n\n", "more_body": True})
                 continue
+            release = True
             try:
-                if await asyncio.to_thread(conn.permit, entry):
+                async with conn.serial:
+                    try:
+                        permitted = conn.transport.is_open() and await asyncio.to_thread(conn.permit, entry)
+                    except (GatewayError, PermissionError) as exc:
+                        release = False
+                        conn.transport.delivered(entry)
+                        code = exc.code if isinstance(exc, GatewayError) else "permission_denied"
+                        conn.fail_delivery(entry, code)
+                        continue
+                if permitted:
                     await self._write(send, ws, entry.encoded)
-            except (GatewayError, PermissionError):
-                conn.transport.close()
-                return
             finally:
-                conn.transport.delivered(entry)
+                if release:
+                    conn.transport.delivered(entry)
 
     async def _send(self, send: Send, event: Wire) -> None:
         await asyncio.wait_for(send(event), timeout=self.limits.send_timeout)

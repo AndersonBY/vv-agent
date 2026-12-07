@@ -14,12 +14,13 @@ from test_app_server_distributed import eventually, node, request, submission
 from test_host import make_factory
 
 from vv_agent import ScriptedModelProvider
+from vv_agent.gateway import replay as gateway_replay
 from vv_agent.gateway.asgi import GatewayApp
 from vv_agent.gateway.host import GatewayHostFactory
 from vv_agent.gateway.limits import GatewayLimits
 from vv_agent.gateway.replay import ReplaySubscription
 from vv_agent.gateway.routing import ConnectionIdentity, InProcessConnectionRouter, PostgresConnectionRouter
-from vv_agent.session.content_store import LocalKeyProvider
+from vv_agent.session.content_store import KeyUnavailable, LocalKeyProvider
 from vv_agent.session.replay import list_events
 from vv_agent.types import LLMResponse
 
@@ -271,6 +272,86 @@ def test_replay_page_can_send_event_and_checkpoint_with_one_delivery_slot(monkey
             await stream.close()
 
     asyncio.run(run())
+
+
+def test_subscription_faults_preserve_other_replay_on_the_same_connection(tmp_path, monkeypatch):
+    def read_events(store, sid, **kwargs):
+        if sid == "unreadable":
+            raise KeyUnavailable("private content key detail")
+        return list_events(store, sid, **kwargs)
+
+    monkeypatch.setattr(gateway_replay, "list_events", read_events)
+    revoked = Event()
+
+    def authorize(actor, method, params):
+        return params.get("threadId") != "revoked" or not revoked.is_set()
+
+    def authorize_output(actor, thread_id, kind, payload):
+        if thread_id == "revoked" and kind == "event":
+            revoked.set()
+        return True
+
+    async def run(app, producer, head):
+        async with AsyncExitStack() as stack:
+            socket = _Exchange(app, WS, [(b"authorization", b"a")], websocket=True)
+            stack.push_async_callback(socket.close)
+            socket.send(type="websocket.connect")
+            assert (await socket.read())["type"] == "websocket.accept"
+            assert (await socket.frame())["kind"] == "ready"
+
+            def send(kind, **fields):
+                socket.send(type="websocket.receive", text=json.dumps(_wire(kind, **fields)))
+
+            send(
+                "rpc",
+                message={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": "gateway"}}},
+            )
+            assert (await socket.frame())["message"]["result"]["protocolVersion"] == "v5"
+            send("rpc", message={"jsonrpc": "2.0", "method": "initialized"})
+            send("subscribe", requestId="good", threadId="healthy", afterCursor=head)
+            assert await socket.frame() == _wire("subscribed", requestId="good", threadId="healthy", throughCursor=head)
+
+            send("subscribe", requestId="malformed", threadId="bad\0id")
+            assert await socket.frame() == _wire("error", requestId="malformed", code="invalid_frame")
+            send("rpc", message={"jsonrpc": "2.0", "id": 2, "method": "thread/read", "params": {"threadId": "bad\0id"}})
+            error = (await socket.frame())["message"]
+            assert error["id"] == 2 and error["error"]["code"] == -32602
+            send("subscribe", requestId="missing", threadId="missing", afterCursor="invalid")
+            assert await socket.frame() == _wire("error", requestId="missing", code="thread_not_found")
+            send("subscribe", requestId="unreadable", threadId="unreadable")
+            assert await socket.frame() == _wire("error", requestId="unreadable", code="connection_unavailable")
+
+            send("subscribe", requestId="revoked", threadId="revoked")
+            assert (await socket.frame())["kind"] == "subscribed"
+            while (frame := await socket.frame())["kind"] == "checkpoint":
+                pass
+            assert revoked.is_set()
+            assert frame == _wire("error", requestId="revoked", code="thread_not_found")
+
+            accepted = await asyncio.to_thread(request, producer, 6, "turn/start", submission("healthy"))
+            assert accepted["result"]["accepted"]
+            while (frame := await socket.frame())["kind"] == "checkpoint":
+                pass
+            assert frame["kind"] == "event" and frame["cursor"]["threadId"] == "healthy"
+
+    path = tmp_path / "store"
+    with ExitStack() as stack:
+        keys = LocalKeyProvider(b"f" * 32)
+        stack.callback(keys.close)
+        producer = node(
+            stack,
+            path,
+            "worker",
+            ScriptedModelProvider.new("test", "m", [LLMResponse("first"), LLMResponse("second")]),
+            content_key_provider=keys,
+        )
+        for index, sid in enumerate(("healthy", "unreadable", "revoked"), start=2):
+            assert request(producer, index, "thread/start", {"inputId": sid})["result"]["accepted"]
+        turn_id = request(producer, 5, "turn/start", submission("revoked"))["result"]["turnId"]
+        store = producer.kernel.store
+        eventually(lambda: (turn := store.read_state("revoked")[0].turns.get(turn_id)) is not None and turn.ended)
+        healthy_head = list_events(store, "healthy", limit=256)["throughCursor"]
+        asyncio.run(run(GatewayApp(make_factory(stack, path, keys, authorize, authorize_output)), producer, healthy_head))
 
 
 def test_cancelled_handshake_releases_route_and_late_host():
