@@ -4,6 +4,7 @@ import asyncio
 import json
 from collections.abc import Mapping
 from dataclasses import replace
+from threading import Event
 from typing import Any, cast
 from uuid import uuid4
 
@@ -233,6 +234,44 @@ def test_replay_page_can_send_event_and_checkpoint_with_one_delivery_slot(monkey
             assert await stream.frame() == checkpoint
         finally:
             await stream.close()
+
+    asyncio.run(run())
+
+
+def test_cancelled_handshake_releases_route_and_late_host():
+    async def run():
+        loop = asyncio.get_running_loop()
+        opening = asyncio.Event()
+        release = Event()
+        closed = Event()
+
+        class Host(_Host):
+            def close(self):
+                closed.set()
+
+        class Factory(_HostFactory):
+            connection_id: str
+
+            def open(self, principal, transport):
+                self.connection_id = transport.connection_id
+                loop.call_soon_threadsafe(opening.set)
+                assert release.wait(4)
+                return Host(principal, transport)
+
+        factory = Factory()
+        router = InProcessConnectionRouter()
+        app = GatewayApp(cast(GatewayHostFactory, factory), router=router)
+        stream = _Exchange(app, SSE, _headers())
+        try:
+            await asyncio.wait_for(opening.wait(), 4)
+            stream._task.cancel()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(stream._task, 4)
+        assert closed.is_set()
+        identity = ConnectionIdentity.from_principal(factory.authenticate({"x-test-tenant": "team", "x-test-user": "person"}))
+        assert router.admit(factory.connection_id, identity, b"body", app.limits) == 404
 
     asyncio.run(run())
 

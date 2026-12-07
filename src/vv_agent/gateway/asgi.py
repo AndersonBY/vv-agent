@@ -478,19 +478,21 @@ class GatewayApp:
     ) -> None:
         connection_id = uuid4().hex
         transport = _Transport(connection_id, identity.tenant_id, self._quota)
-        registered = False
+        opening = asyncio.create_task(self._open(transport, ws, principal, identity))
         try:
-            registered = await asyncio.to_thread(
-                self.router.register, connection_id, self._owner, identity, sse=not ws, limits=self.limits
-            )
-            if not registered:
-                await self._reject(send, ws, 429)
-                return
-            host = await asyncio.to_thread(self.host_factory.open, principal, transport)
+            host = await asyncio.shield(opening)
+        except asyncio.CancelledError:
+            transport.close()
+            # Executor calls can finish opening after the ASGI task is cancelled.
+            cleanup = asyncio.create_task(self._abandon_open(connection_id, opening))
+            await asyncio.shield(cleanup)
+            raise
         except Exception:
-            if registered:
-                await self._remove(connection_id)
+            transport.close()
             await self._reject(send, ws, 503)
+            return
+        if host is None:
+            await self._reject(send, ws, 429)
             return
         state = _Connection(host, transport, self._quota, self.stream)
         self._owned[connection_id] = (identity, transport)
@@ -537,6 +539,27 @@ class GatewayApp:
             if self._owned.pop(connection_id, None) is not None:
                 await self._remove(connection_id)
             await asyncio.to_thread(state.close)
+
+    async def _open(
+        self, transport: _Transport, ws: bool, principal: Mapping[str, Any], identity: ConnectionIdentity
+    ) -> GatewayConnection | None:
+        connection_id = transport.connection_id
+        try:
+            if not await asyncio.to_thread(
+                self.router.register, connection_id, self._owner, identity, sse=not ws, limits=self.limits
+            ):
+                return None
+            return await asyncio.to_thread(self.host_factory.open, principal, transport)
+        except Exception:
+            await self._remove(connection_id)
+            raise
+
+    async def _abandon_open(self, connection_id: str, opening: asyncio.Task[GatewayConnection | None]) -> None:
+        with suppress(Exception):
+            host = await opening
+            if host is not None:
+                await self._remove(connection_id)
+                await asyncio.to_thread(host.close)
 
     async def _remove(self, connection_id: str) -> None:
         with suppress(Exception):
