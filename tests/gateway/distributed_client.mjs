@@ -191,6 +191,9 @@ try {
   if (kind === "sse") {
     assert.deepEqual([...sseRequestSignals.keys()], origins);
     assert.ok([...sseRequestSignals.values()].every((signal) => signal.aborted));
+    setTimeout(() => {
+      console.error("SSE resources still active after close:", process.getActiveResourcesInfo().sort());
+    }, 3000).unref();
   }
   send("finished", applied);
 } finally {
