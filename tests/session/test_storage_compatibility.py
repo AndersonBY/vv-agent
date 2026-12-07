@@ -1,13 +1,13 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
-from types import SimpleNamespace
 
 import pytest
 
 from vv_agent.kernel._postgres import PostgresStore as CorePostgresStore
 from vv_agent.kernel._postgres import RuntimeBinding
 from vv_agent.kernel._requirements import SessionRequirements
+from vv_agent.kernel._sql import _RoutingCache
 from vv_agent.kernel._store import WorkerSupports
 from vv_agent.session.postgres import PostgresStore
 from vv_agent.session.records import SessionSpec
@@ -258,33 +258,51 @@ def test_runnable_candidates_are_unlocked_and_shared_claim_requires_worker(bindi
         assert len(queries) == 1
 
 
-def test_claim_drive_locks_only_the_selected_session() -> None:
+@pytest.mark.parametrize(
+    ("floor", "route_level", "accepted"),
+    [(1, 1, True), (5, 4, False)],
+    ids=["legacy-lease", "strict-rejects-counting"],
+)
+def test_claim_drive_locks_only_the_selected_session(floor: int, route_level: int, accepted: bool) -> None:
     store = object.__new__(CorePostgresStore)
     store._runtime_binding = RuntimeBinding("worker")
     store._root_store = None
     store._all_tenants = False
-    store._worker_supports = WorkerSupports()
-    store._reader_level = 2
+    store._worker_supports = WorkerSupports(max_level=floor)
+    store._reader_level = max(2, floor)
     store._tenant_id = "default"
-    queries: list[str] = []
+    queries: list[tuple[str, tuple[object, ...]]] = []
 
     def rows(query: str, params=()):
-        queries.append(query)
+        queries.append((query, params))
         return (
-            [(0, 0, 0, None, None, 0, 1, "live", "1", b"[]", None, 1_000)]
+            [(0, 0, 0, None, None, 0, floor, "live", "1", b"[]", None, 1_000)]
             if query.lstrip().startswith("WITH")
             else [("selected",)]
         )
 
     store._rows = rows  # type: ignore[method-assign]
-    store._require_routing_cache = lambda *_args, **_kwargs: SimpleNamespace(  # type: ignore[method-assign]
-        requirements=SessionRequirements(1, "1", ())
-    )
+    store._write_ceiling = lambda: 5  # type: ignore[method-assign]
+    route = _RoutingCache(SessionRequirements(floor, "1", ()), active_turn_id=None, route_level=route_level)
+    store._require_routing_cache = lambda *_args, **_kwargs: route  # type: ignore[method-assign]
     lease = store._claim_drive("selected", owner="worker", ttl_ms=10_000)
 
-    assert lease is not None and lease.epoch == 1
-    assert queries[0].count(" FOR NO KEY UPDATE OF s SKIP LOCKED") == 1
-    assert "session_id=%s" in queries[0]
+    locking_query, locking_params = queries[0]
+    assert locking_query.count(" FOR NO KEY UPDATE OF s SKIP LOCKED") == 1
+    assert "session_id=%s" in locking_query
+    assert locking_params[:2] == ("default", "selected")
+    if accepted:
+        assert lease is not None and (lease.session_id, lease.owner, lease.epoch, lease.expires_at_ms) == (
+            "selected",
+            "worker",
+            1,
+            11_000,
+        )
+        assert len(queries) == 2
+        assert queries[1][0].startswith("UPDATE sk_session")
+        assert queries[1][1] == (1, "worker", 11_000, "default", "selected", 0)
+    else:
+        assert lease is None and len(queries) == 1
 
 
 @pytest.mark.postgres
