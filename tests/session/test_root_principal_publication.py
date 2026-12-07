@@ -31,12 +31,12 @@ def test_fresh_default_root_principal_is_published_once_without_readback(monkeyp
         assert principal_puts == [INTERNAL_LABELS]
         assert reads == []
         assert ref.labels == INTERNAL_LABELS
-        assert driver.read_record_content("root", 1, ref, slot=SESSION_PRINCIPAL_ATTRIBUTES) == {"role": "local"}
 
         driver.create("root", "/workspace")
 
         assert reads == [ref]
         assert driver.store.read("root").records == (created,)
+        assert driver.read_record_content("root", 1, ref, slot=SESSION_PRINCIPAL_ATTRIBUTES) == {"role": "local"}
 
 
 def test_other_producer_principal_references_keep_nested_readback(monkeypatch):
