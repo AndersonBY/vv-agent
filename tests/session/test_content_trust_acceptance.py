@@ -128,14 +128,23 @@ def _config(workspace: str | Path, model_url: str, *, with_backup: bool = False,
 
 @contextmanager
 def _driver(
-    database: Database, tmp_path: Path, agent: Agent, config: RunConfig, *, environment: TrustedEnvironmentBinding | None = None
+    database: Database,
+    tmp_path: Path,
+    agent: Agent,
+    config: RunConfig,
+    *,
+    environment: TrustedEnvironmentBinding | None = None,
+    child_attachments: list[str] | None = None,
 ) -> Iterator[SessionDriver]:
     signer = Ed25519LedgerSigner("p4-fixture", Ed25519PrivateKey.generate())
     extra = HOST_CAPABILITIES if environment is not None else ()
 
     class TestEnvironment:
         def attach(self, descriptor: dict[str, Any], *, principal: Principal, session_id: str) -> _Attachment:
-            assert environment is not None and descriptor == environment.descriptor and session_id == _SESSION
+            assert environment is not None and descriptor == environment.descriptor
+            if session_id != _SESSION:
+                assert child_attachments is not None and session_id.startswith(f"{_SESSION}/child/")
+                child_attachments.append(session_id)
             assert (principal.tenant_id, principal.subject_kind, principal.subject_id) == (driver.tenant_id, "service", "local")
             return _Attachment(
                 environment.capabilities, descriptor, environment.operational_policy, principal, LocalWorkspaceBackend(tmp_path)

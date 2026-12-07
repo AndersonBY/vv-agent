@@ -1,6 +1,8 @@
 from dataclasses import replace
 from pathlib import Path
 
+import pytest
+
 from vv_agent import Agent
 from vv_agent.kernel._baseline_policy import BASELINE_DIGEST
 from vv_agent.kernel._content import Classification, ContentRef, SourceKind
@@ -9,10 +11,12 @@ from vv_agent.tools.metadata import ToolMetadata, ToolSideEffect
 from vv_agent.types import AgentStatus
 
 from .conftest import Database
-from .test_content_trust_acceptance import _call, _config, _driver, _local_model
+from .test_content_trust_acceptance import _SESSION, _call, _config, _create_command_session, _driver, _local_model
+from .test_w3_command_producer import _binding
 
 
-def test_strict_child_admission_and_delivery_keep_their_own_floor_and_result_labels(database: Database, tmp_path: Path):
+@pytest.mark.parametrize("w3", [False, True], ids=["inline", "w3"])
+def test_strict_child_admission_and_delivery_keep_their_own_floor_and_result_labels(database: Database, tmp_path: Path, w3: bool):
     @function_tool(
         tool_metadata=ToolMetadata(
             side_effect=ToolSideEffect.READ,
@@ -36,14 +40,25 @@ def test_strict_child_admission_and_delivery_keep_their_own_floor_and_result_lab
         {"content": "Parent done."},
     ) as (model_url, requests):
         config = _config(tmp_path, model_url)
-        with _driver(database, tmp_path, parent, config) as driver:
-            driver.create("strict-parent", str(tmp_path), strict_policy=True)
-            handle = driver.start("strict-parent", parent, config, "Summarize the source.")
+        child_attachments: list[str] = []
+        with _driver(
+            database,
+            tmp_path,
+            parent,
+            config,
+            environment=_binding() if w3 else None,
+            child_attachments=child_attachments,
+        ) as driver:
+            if w3:
+                _create_command_session(driver, parent, config)
+            else:
+                driver.create(_SESSION, str(tmp_path), strict_policy=True)
+            handle = driver.start(_SESSION, parent, config, "Summarize the source.")
             result = handle.result(timeout=30)
             assert result.status == AgentStatus.COMPLETED
             assert result.final_output == "Parent done."
 
-            _, parent_records, _ = driver.store.read_state("strict-parent")
+            _, parent_records, _ = driver.store.read_state(_SESSION)
             (delivery,) = [
                 row.record.payload["input"]
                 for row in parent_records
@@ -54,10 +69,17 @@ def test_strict_child_admission_and_delivery_keep_their_own_floor_and_result_lab
             child_id = delivery["payload"]["session_id"]
             child_state, child_records, _ = driver.store.read_state(child_id)
             assert child_state.strict_policy and child_records[0].record.feature_level == 5
-            assert child_records[0].record.payload["bootstrap"]["level"] == 2
+            assert child_records[0].record.payload["bootstrap"]["level"] == (3 if w3 else 2)
             (started,) = [row.record for row in child_records if row.record.kind == "turn_started"]
-            assert started.feature_level == 1 and started.payload["requirements"]["level"] == 2
+            assert started.feature_level == (3 if w3 else 1)
+            assert started.payload["requirements"]["level"] == (3 if w3 else 2)
             assert started.payload["policy_digest"] == BASELINE_DIGEST
+            if w3:
+                assert child_attachments and set(child_attachments) == {child_id}
+                (parent_started,) = [row.record for row in parent_records if row.record.kind == "turn_started"]
+                assert started.payload["environment"]["environment_id"] == parent_started.payload["environment"]["environment_id"]
+            else:
+                assert not child_attachments
 
             terminal = next(row.record for row in child_records if row.record.kind == "turn_ended")
             retained = ContentRef.from_dict(terminal.payload["result"])
