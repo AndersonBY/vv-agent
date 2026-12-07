@@ -125,6 +125,7 @@ def test_gateway_worker_cold_recovers_a_committed_child_input(tmp_path, monkeypa
         monkeypatch.setattr(ingress.run_adapter, "_recover_written_target", lambda *_args, **_kwargs: None)
         if background:
             reply_id = "reply"
+            reply_action = text_action(wait["interaction"], "Yes")
             response = request(
                 ingress,
                 3,
@@ -133,13 +134,22 @@ def test_gateway_worker_cold_recovers_a_committed_child_input(tmp_path, monkeypa
                     "threadId": "thread",
                     "turnId": root_turn_id,
                     "actionId": reply_id,
-                    "action": text_action(wait["interaction"], "Yes"),
+                    "action": reply_action,
                 },
             )
             assert response["error"]["message"] == "stale_interaction"
             target = target_of(wait["interaction"])
             input_id = "controller/" + derive_controller_command_id("thread", root_turn_id, reply_id)
             assert store.read_input(child_id, input_id) is None
+            direct = request(
+                ingress,
+                "child-reply",
+                "turn/action",
+                {"threadId": child_id, "turnId": child_turn_id, "actionId": reply_id, "action": reply_action},
+            )
+            assert direct["error"]["code"] == -32020
+            direct_input_id = "controller/" + derive_controller_command_id(child_id, child_turn_id, reply_id)
+            assert store.read_input(child_id, direct_input_id) is None
             # Seed the already-authorized child reply at the trusted host's durable ingress.
             ingress.kernel.push(
                 child_id,
