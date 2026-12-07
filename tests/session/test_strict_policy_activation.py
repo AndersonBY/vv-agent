@@ -6,13 +6,15 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from jsonschema import Draft202012Validator
 from support.contract import fixture_root
+from test_app_server_distributed import request
 
-from vv_agent import Agent, RunConfig
+from vv_agent import Agent, RunConfig, ScriptedModelProvider
+from vv_agent.app_server import AppServer, ChannelTransport, DefaultAppServerHost
 from vv_agent.kernel._requirements import SessionRequirements
 from vv_agent.kernel._sql import UnsupportedFeatureLevel
 from vv_agent.session.content_store import LocalKeyProvider
 from vv_agent.session.ledger import Ed25519LedgerSigner
-from vv_agent.session.records import InboxItem, Record, RecordError
+from vv_agent.session.records import InboxItem, Record, RecordError, SessionSpec
 from vv_agent.session.store import Conflict
 from vv_agent.session.surfaces import SessionDriver
 
@@ -80,6 +82,18 @@ def test_worker_claims_legacy_work_but_never_reads_or_claims_a_strict_floor(stor
     driver.create("legacy", "/workspace")
     driver.push("strict", InboxItem("next", "user", {"content": "strict"}, feature_level=2, requirements=bootstrap))
     driver.push("legacy", InboxItem("next", "user", {"content": "legacy"}))
+    pending = store.read_input("strict", "next")
+    assert pending is not None
+    replay = replace(pending.item, admission_proof=None)
+    creation = store.read("strict", limit=1).records[0].record.payload
+    spec = SessionSpec(
+        "strict",
+        creation["principal"],
+        creation["workspace"],
+        attributes=creation["attributes"],
+        feature_level=5,
+        bootstrap=bootstrap,
+    )
 
     def unexpected_decode(*args, **kwargs):
         pytest.fail("an incompatible reader reached the retained record bodies")
@@ -96,6 +110,21 @@ def test_worker_claims_legacy_work_but_never_reads_or_claims_a_strict_floor(stor
         assert legacy.acquire("strict", owner="legacy", ttl_ms=10_000) is None
         assert legacy.claim_runnable(owner="legacy", ttl_ms=10_000, work_kinds=("drive",)) == ()
         assert legacy.release(claim.lease)
+        rows = legacy._rows
+
+        def do_not_read_retained_body(query, params=()):
+            if "SELECT body" in query:
+                pytest.fail("a level-four replay reached a retained record or inbox body")
+            return rows(query, params)
+
+        monkeypatch.setattr(legacy, "_rows", do_not_read_retained_body)
+        for action in (
+            lambda tx: tx.create(spec, consumers=("events", "app_server", "traces")),
+            lambda tx: tx.push("strict", replay),
+            lambda tx: tx.push_many("strict", (replay,)),
+        ):
+            with pytest.raises(UnsupportedFeatureLevel, match="exceeds reader feature level 4"), legacy.atomic() as tx:
+                action(tx)
 
     with open_store(database, allow_unsigned=False) as resumed:
         resumed.configure_input_admission(signer)
@@ -109,8 +138,42 @@ def test_worker_claims_legacy_work_but_never_reads_or_claims_a_strict_floor(stor
         routing = resumed._require_routing_cache("strict", row)
         assert routing.requirements.level == 5 and routing.route_level == 3
         resumed._rows("UPDATE sk_settings SET write_level=4 WHERE singleton=1")
+        assert not resumed.is_runnable("strict")
+        assert "strict" not in {work.session_id for work in resumed.list_runnable(work_kinds=("drive",))}
+        assert "strict" in {row[0] for row in resumed._unmatched_runnable((resumed.worker_supports,))}
         assert resumed.acquire("strict", owner="resumed", ttl_ms=10_000) is None
         resumed.enable_strict_policy_writes()
         lease = resumed.acquire("strict", owner="resumed", ttl_ms=10_000)
         assert lease is not None and lease.session_id == "strict"
         assert resumed.release(lease)
+
+
+@pytest.mark.sqlite_file
+def test_app_server_can_resume_a_strict_thread_from_a_fresh_store_connection(database, tmp_path):
+    signer = Ed25519LedgerSigner("strict-app", Ed25519PrivateKey.generate())
+    host = DefaultAppServerHost(
+        agent=Agent("test", "Answer."),
+        run_config=RunConfig(strict_policy=True, model_provider=ScriptedModelProvider.new("test", "m", [])),
+    )
+    with closing(LocalKeyProvider(b"v" * 32, state_path=tmp_path / "strict-app-keys.sqlite")) as keys:
+        for connection in ("initial", "cold"):
+            with open_store(database, allow_unsigned=False) as store:
+                store.configure_input_admission(signer)
+                if connection == "initial":
+                    store.install_schema()
+                    store.enable_strict_policy_writes()
+                server = AppServer(
+                    transport=ChannelTransport(connection_id=connection),
+                    host=host,
+                    store=store,
+                    content_key_provider=keys,
+                    worker_level=5,
+                )
+                with closing(server.kernel):
+                    assert "result" in request(server, 0, "initialize", {"clientInfo": {"name": connection}})
+                    if connection == "initial":
+                        output = request(server, 1, "thread/start", {"inputId": "strict-app"})
+                    else:
+                        output = request(server, 1, "thread/resume", {"threadId": "strict-app"})
+                    assert "result" in output, output
+                    assert store.read_state("strict-app")[0].strict_policy

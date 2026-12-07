@@ -83,6 +83,7 @@ _DRIVE_RUNNABLE_SQL = f"""
     AND s.drive_retry_at_ms<=t.ms
     AND {_DRIVE_DUE_SQL}
 """
+_STRICT_WRITES_ENABLED_SQL = "EXISTS (SELECT 1 FROM sk_settings WHERE singleton=1 AND storage_major='S1' AND write_level>=5)"
 
 _INPUT_ADMISSION_DOMAIN = "vv-agent/S1/input"
 _CHAIN_DOMAIN = b"vv-agent/S1"
@@ -868,6 +869,10 @@ class SQLStore:
     def _require_reader_row(self, row: tuple[Any, ...]) -> None:
         self._require_reader_level(row[6] if len(row) >= 10 else row[3])
 
+    def _require_strict_reader_floor(self, level: int) -> None:
+        if level == 5:
+            self._require_reader_level(level)
+
     @staticmethod
     def _worker_filter_params(supports: WorkerSupports) -> tuple[str, str]:
         handlers = canonical_json_bytes(list(supports.handler_versions), "worker handler_versions")
@@ -922,7 +927,7 @@ class SQLStore:
         elif supports.max_level == 4:
             sql = f"({sql}) AND {session_alias}.level<>3"
         elif supports.max_level == 5:
-            sql = f"({sql}) AND {session_alias}.level<>4"
+            sql = f"({sql}) AND {session_alias}.level<>4 AND ({session_alias}.level<>5 OR {_STRICT_WRITES_ENABLED_SQL})"
         return sql, params
 
     def _worker_accepts_ready_inbox(self, session_id: str) -> bool:
@@ -2194,8 +2199,7 @@ class SQLStore:
     def _prefix(self, session_id: str, row: tuple[Any, ...], *, require_worker: bool = True) -> _Prefix:
         head, epoch = row[0], row[2]
         cached_level = row[6] if len(row) >= 10 else row[3]
-        if cached_level == 5:
-            self._require_reader_level(cached_level)
+        self._require_strict_reader_floor(cached_level)
         if require_worker:
             self._require_worker_accepts_row(row)
         if head == 0:
@@ -2748,6 +2752,8 @@ class SQLStore:
             if lease is not None:
                 self._check_lease(session_id, lease, row, now)
                 self._require_worker_accepts_row(row)
+            if row[6] == 5 and not self._one(f"SELECT {_STRICT_WRITES_ENABLED_SQL}")[0]:
+                return None
             next_drive_ms, drive_retry_at_ms = self._one(
                 "SELECT next_drive_ms,drive_retry_at_ms FROM sk_session WHERE tenant_id=%s AND session_id=%s",
                 (self.tenant_id, session_id),
@@ -2968,18 +2974,15 @@ class SQLStore:
         )
         drive_schedule = _DRIVE_RUNNABLE_SQL
         if unsupported_by is not None:
-            handlers, capabilities = self._worker_filter_params(unsupported_by)
-            worker_predicate = (
-                f"AND NOT (s.level<=%s AND {self._worker_handler_filter_sql} AND {self._worker_capability_filter_sql})"
-            )
-            worker_params = (unsupported_by.max_level, handlers, capabilities)
+            candidate_predicate, worker_params = self._worker_candidate_predicate(unsupported_by)
+            worker_predicate = f"AND NOT ({candidate_predicate})"
             # Support can be restored while another worker still holds the lease.
             drive_schedule = _DRIVE_DUE_SQL
         elif apply_worker_filter:
             candidate_predicate, worker_params = self._worker_candidate_predicate()
             worker_predicate = f"AND {candidate_predicate}"
         else:
-            worker_predicate = ""
+            worker_predicate = f"AND (s.level<>5 OR {_STRICT_WRITES_ENABLED_SQL})"
             worker_params = ()
         reader_predicate = "AND s.level<=%s"
         reader_params = (self.reader_level,)
@@ -3948,6 +3951,7 @@ class SQLSessionTx:
                 (tenant_id, spec.session_id),
             ):
                 raise SessionNotLive("a deleted session identity cannot be reused")
+            s._require_strict_reader_floor(row[6])
             existing = (
                 s._one(
                     "SELECT body FROM sk_record WHERE tenant_id=%s AND session_id=%s AND seq=1",
@@ -4043,6 +4047,7 @@ class SQLSessionTx:
             ceiling = s._write_ceiling()
             row = s._lock(session_id)
             s._require_live_row(row)
+            s._require_strict_reader_floor(row[6])
             old = s._rows(
                 "SELECT body,input_seq,received_ms,consumed_seq,digest,admission_key_id,admission_signature,admission_signed_ms "
                 "FROM sk_inbox "
@@ -4163,6 +4168,7 @@ class SQLSessionTx:
             ceiling = s._write_ceiling()
             row = s._lock(session_id)
             s._require_live_row(row)
+            s._require_strict_reader_floor(row[6])
             existing_rows = s._rows(
                 "SELECT body,input_id,input_seq,received_ms,consumed_seq,digest,admission_key_id,"
                 "admission_signature,admission_signed_ms FROM sk_inbox "
@@ -4303,6 +4309,7 @@ class SQLSessionTx:
             raise Conflict("duplicate record_id in batch")
         s = self.store
         preparation_row = s._require_live(session_id)
+        s._require_strict_reader_floor(preparation_row[6])
         captured = s._head(session_id) if expected_head is not None else None
         turn_starts = tuple(record for record in records if record.kind == "turn_started")
         latest_turn = turn_starts[-1] if turn_starts else None

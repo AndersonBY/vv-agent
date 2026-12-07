@@ -199,9 +199,12 @@ def test_logical_schema_has_closed_s1_shapes():
         _record_schema.RECORD_SCHEMA_LEVEL_2,
         _record_schema.RECORD_SCHEMA_LEVEL_3,
         _record_schema.RECORD_SCHEMA_LEVEL_4,
+        _record_schema.RECORD_SCHEMA_LEVEL_5,
     ]
     assert _record_schema.RECORD_SCHEMA_LEVEL_4["properties"]["kind"] == {"type": "string", "enum": ["context_compacted"]}
     assert _record_schema.RECORD_SCHEMA_LEVEL_2["properties"]["kind"] == {"type": "string", "enum": ["session_created"]}
+    assert _record_schema.RECORD_SCHEMA_LEVEL_5["properties"]["kind"] == {"type": "string", "enum": ["session_created"]}
+    assert _record_schema.SESSION_CREATED_LEVEL_5["properties"]["bootstrap"]["properties"]["level"]["maximum"] == 3
     assert _record_schema.RECORD_SCHEMA_LEVEL_3["properties"]["kind"] == {
         "type": "string",
         "enum": ["turn_started", "op_planned", "op_prepared"],

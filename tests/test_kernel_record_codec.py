@@ -150,7 +150,7 @@ def test_record_parser_checks_the_selected_closed_envelope_once(envelope, monkey
     wrong_kind = "unknown_kind" if level == 1 else "usage_observed"
     invalid = [
         *({key: value for key, value in wire.items() if key != field} for field in wire),
-        *(wire | {"feature_level": value} for value in (None, True, False, float(level), str(level), [], {}, 0, 5)),
+        *(wire | {"feature_level": value} for value in (None, True, False, float(level), str(level), [], {}, 0, 6)),
         wire | {"schema_version": "S0"},
         wire | {"kind": wrong_kind},
         wire | {"unexpected": None},

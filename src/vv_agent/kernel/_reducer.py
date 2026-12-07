@@ -1186,8 +1186,6 @@ class Fold:
                 )
                 assert tid is not None
                 if state.strict_policy:
-                    from ._baseline_policy import BASELINE_DIGEST
-
                     require(p["policy_digest"] == BASELINE_DIGEST, "strict turn requires the retained baseline policy")
                     require(p["requirements"]["level"] in {1, 2, 3}, "strict turn has an unsupported execution requirement")
                 require(len(p["input_ids"]) == len(set(p["input_ids"])), "duplicate turn input")

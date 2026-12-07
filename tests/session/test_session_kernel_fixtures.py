@@ -88,7 +88,7 @@ def session_schemas():
     return CHECKS["session_schema_validators"](REPLACEMENTS["load"])
 
 
-@pytest.mark.parametrize(("family", "missing_variant"), [("record", 2), ("inbox", 3)])
+@pytest.mark.parametrize(("family", "missing_variant"), [("record", 2), ("record", 5), ("inbox", 3)])
 def test_session_schema_inventory_rejects_missing_variant(family, missing_variant):
     def load(name):
         schema = REPLACEMENTS["load"](name)

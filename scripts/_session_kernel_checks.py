@@ -18,7 +18,7 @@ from vv_agent import events, types
 from vv_agent.app_server.schema import export_schema_bundles
 from vv_agent.interaction import CONTROLLER_COMMAND_ID_SCHEMA, HOST_OUTCOME_SCHEMA, HOST_REQUEST_SCHEMA
 from vv_agent.kernel._event_validation import _EVENT_FIELDS, _EVENT_REQUIRED_FIELDS
-from vv_agent.kernel._record_schema import INPUT_SCHEMA_LEVEL_3, RECORD_ITEM_SCHEMA
+from vv_agent.kernel._record_schema import INPUT_SCHEMA_LEVEL_3, RECORD_ITEM_SCHEMA, SESSION_CREATED_LEVEL_5
 from vv_agent.prompt import PromptSection
 from vv_agent.runtime.lifecycle import AFTER_CYCLE_CONTROL_SCHEMA
 from vv_agent.session.records import INPUT_SCHEMA, RECORD_SCHEMA
@@ -106,6 +106,13 @@ def session_schema_validators(load):
             level = envelope["properties"]["feature_level"]["const"]
             kind = discriminator["properties"]["kind"]["const"]
             actual[level, kind] += 1
+            if family == "record" and (level, kind) == (5, "session_created"):
+                payload = resolve_pointer(schema, discriminator["properties"]["payload"]["$ref"][1:])
+                bootstrap = resolve_pointer(schema, payload["properties"]["bootstrap"]["$ref"][1:])
+                python_bootstrap = SESSION_CREATED_LEVEL_5["properties"]["bootstrap"]
+                assert set(payload["required"]) == set(SESSION_CREATED_LEVEL_5["required"])
+                assert set(bootstrap["required"]) == set(python_bootstrap["required"])
+                assert bootstrap["properties"]["level"] == python_bootstrap["properties"]["level"]
         assert actual == Counter(expected), f"{name}: expected one branch per S1 variant, found {actual}"
         validators[family] = Draft202012Validator(schema)
     return validators

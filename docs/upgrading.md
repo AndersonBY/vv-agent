@@ -53,6 +53,8 @@ starting or recovering it. The durable level-5 creation keeps the session's
 format floor at 5. W3 execution still uses its own trusted level-3 requirements
 and capabilities. Level-4 retained counting requires its own worker profile,
 and a strict worker rejects that combination before starting work.
+Configure each App Server that reads or resumes an existing strict thread
+with `AppServer(..., worker_level=5)` and a host that retains the strict opt-in.
 
 Strict parent sessions admit strict children through the existing child
 admission and result paths. The current `thread/fork` entry accepts only levels
