@@ -5,6 +5,7 @@ const [entry, kind, originA, originB, threadId] = process.argv.slice(2);
 const {GatewayClient} = await import(pathToFileURL(entry));
 const headers = {authorization: "Bearer member"};
 const origins = [originA, originB];
+const sseRequestSignals = new Map();
 const send = (step, payload) => console.log(JSON.stringify({step, payload}));
 const deadline = setTimeout(() => {
   console.error("Timed out waiting for distributed gateway completion");
@@ -18,24 +19,40 @@ function isCutPoint(frame) {
 function sseFault() {
   return {
     kind,
-    headers: () => headers,
+    headers: () => ({...headers, connection: "close"}),
     async fetch(url, init) {
-      const response = await fetch(url, init);
-      if (url.origin !== originA || init.method !== "GET" || !response.ok) return response;
+      if (init.method !== "GET") return fetch(url, init);
+      const abort = new AbortController();
+      const signal = AbortSignal.any([init.signal, abort.signal]);
+      sseRequestSignals.set(url.origin, signal);
+      const response = await fetch(url, {...init, signal});
+      if (url.origin !== originA || !response.ok) return response;
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       const encoder = new TextEncoder();
       let pending = "";
-      let cut = false;
+      let released = false;
+      const releaseReader = () => {
+        if (released) return;
+        released = true;
+        reader.releaseLock();
+      };
       const body = new ReadableStream({
         async pull(controller) {
-          if (cut) {
+          if (released) {
             controller.close();
             return;
           }
           while (!pending.includes("\n\n")) {
-            const chunk = await reader.read();
+            let chunk;
+            try {
+              chunk = await reader.read();
+            } catch (error) {
+              releaseReader();
+              throw error;
+            }
             if (chunk.done) {
+              releaseReader();
               controller.close();
               return;
             }
@@ -44,13 +61,20 @@ function sseFault() {
           const end = pending.indexOf("\n\n") + 2;
           const packet = pending.slice(0, end);
           pending = pending.slice(end);
-          if (packet.startsWith("data: ") && isCutPoint(JSON.parse(packet.slice(6)))) {
-            cut = true;
-            void reader.cancel();
-          }
           controller.enqueue(encoder.encode(packet));
+          if (packet.startsWith("data: ") && isCutPoint(JSON.parse(packet.slice(6)))) {
+            abort.abort();
+            releaseReader();
+          }
         },
-        cancel() { return reader.cancel(); },
+        async cancel() {
+          if (released) return;
+          try {
+            await reader.cancel();
+          } finally {
+            releaseReader();
+          }
+        },
       }, {highWaterMark: 0});
       return new Response(body, {status: response.status, headers: response.headers});
     },
@@ -163,6 +187,11 @@ try {
   await finished;
   assert.equal(resumed, true);
   assert.deepEqual([...previews.keys()], origins);
+  client.close();
+  if (kind === "sse") {
+    assert.deepEqual([...sseRequestSignals.keys()], origins);
+    assert.ok([...sseRequestSignals.values()].every((signal) => signal.aborted));
+  }
   send("finished", applied);
 } finally {
   client.close();

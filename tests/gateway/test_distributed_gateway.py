@@ -439,6 +439,7 @@ def _current_lease(config):
 def _assert_durable(config, applied, turn_id, before_epoch, after_epoch):
     with PostgresStore.tenant_standalone(config.tenants[TENANT_A], tenant_id=TENANT_A) as root, closing(_keys(config)) as keys:
         root.configure_input_admission(_signer())
+        root.configure_reader(level=5)
         bind_content_key_provider(root, keys)
         store = wrap_session_content_store(root, keys)
         input_row = store.read_input(_THREAD, "prompt")
