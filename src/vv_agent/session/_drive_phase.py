@@ -23,6 +23,7 @@ from vv_agent.kernel._drive import (
     drive_core,
 )
 from vv_agent.kernel._sql import UnsupportedFeatureLevel
+from vv_agent.kernel._store import _supports_required_level
 
 from ._driver_scope import _LeaseHeartbeat, _Scope
 from .runtime import Runtime, RuntimeNotReady
@@ -78,7 +79,7 @@ def drive_with_runtime(
 
     def require_supported_runtime(selected: Runtime) -> Runtime:
         has_environment = selected.trusted_environment_binding is not None or selected.measure_turn_environment is not None
-        if has_environment and getattr(store, "worker_level", None) != 3:
+        if has_environment and not _supports_required_level(getattr(store, "worker_level", 1), 3):
             raise UnsupportedFeatureLevel("trusted execution environment bindings require worker feature level 3")
         return selected
 

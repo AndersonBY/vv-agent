@@ -29,6 +29,7 @@ from vv_agent.kernel._drive import _ReleaseDrive
 from vv_agent.kernel._driver_requests import CommitRecords
 from vv_agent.kernel._microcompaction_apply import ArchiveToolMessage, ToolMarkerInput
 from vv_agent.kernel._sql import UnsupportedFeatureLevel
+from vv_agent.kernel._store import _supports_required_level
 from vv_agent.kernel._token_count import TokenCount, _StopIterationTransport
 from vv_agent.kernel._usage import project_model_usage
 from vv_agent.runtime.lifecycle import AfterCycleHookManager
@@ -164,7 +165,7 @@ class _Host:
             provider, handle = self.provider, request.handle
             assert provider is not None
             if request.method == "lookup":
-                if getattr(driver.store, "worker_level", None) != 3:
+                if not _supports_required_level(getattr(driver.store, "worker_level", 1), 3):
                     raise UnsupportedFeatureLevel("execution-environment lookup requires worker feature level 3")
                 if not isinstance(handle, LookupBinding):
                     raise InvalidProviderLookupResult("lookup requires the committed execution binding")
