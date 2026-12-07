@@ -136,7 +136,7 @@ from .runtime import (
     static_worker_supports,
 )
 from .sqlite import SQLiteStore
-from .store import Conflict, CreateReceipt, InputReceipt, Lease, LeaseLost, SessionStore, StoredInput, StoredRecord
+from .store import Conflict, CreateReceipt, InputReceipt, Lease, LeaseLost, SessionStore, StoredInput, StoredRecord, WorkCursor
 from .timing import Clock, SystemClock
 from .tracing import deliver_spans
 from .worker import LocalWorker, ObservationCallback, WorkerSupport
@@ -1713,6 +1713,10 @@ class SessionDriver:
     def _can_drive_client_sessions(self) -> bool:
         return self._worker.support.drive is not None
 
+    def _start_gateway_worker(self) -> None:
+        if self._wake_bus is not None and self._can_drive_client_sessions:
+            self._worker.start()
+
     def _client_worker_declaration(self) -> tuple[int, tuple[str, ...]]:
         support = self._worker.support
         return support.level, support.capabilities
@@ -1749,18 +1753,27 @@ class SessionDriver:
         observe: ObservationCallback,
         *,
         on_local_turn_bound: Callable[[Lease, str, bool, _ChildWaitTarget | None], _LocalTurnBinding | None] | None = None,
+        recover_due_session: Callable[[SessionStore, str], None] | None = None,
     ) -> tuple[ObservationCallback, Callable[[], None]]:
         support = self._worker.support
         previous_bindings = self._local_turn_bindings
         attached = True
+        work_cursor: WorkCursor | None = None
 
         def with_driver(store: SessionStore) -> None:
+            nonlocal work_cursor
             # The registered object transport shares its slot with the drive.
             if _uses_postgres_objects(store) and self._can_drive_client_sessions and not self._worker.drive_available:
                 return
             if support.observe is not None:
                 support.observe(store)
             if attached:
+                if recover_due_session is not None and self._worker.drive_available:
+                    limit = self._worker.support.page_size
+                    due = store.list_runnable(limit=limit, after=work_cursor, work_kinds=("drive",))
+                    work_cursor = due[-1].cursor if len(due) == limit else None
+                    for item in due:
+                        recover_due_session(store, item.session_id)
                 observe(store)
 
         def local_turn_bindings(

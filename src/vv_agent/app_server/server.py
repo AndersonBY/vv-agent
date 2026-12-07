@@ -51,14 +51,13 @@ class AppServer:
             store=self.store,
             state_manager=self.state_manager,
             router=self.router,
-            recover_gateway_work=wake_bus is not None and self.kernel._can_drive_client_sessions,
+            recover_gateway_work=wake_bus is not None,
         )
         self.processor = processor or MessageProcessor(
             router=self.router, host=self.host, store=self.store, state_manager=self.state_manager, run_adapter=self.run_adapter
         )
         self.router.register_transport(self.transport)
-        if wake_bus is not None and self.kernel._can_drive_client_sessions:
-            self.kernel._worker.start()
+        self.kernel._start_gateway_worker()
 
     def wake(self, thread_id: str) -> None:
         """Try pending work after an inbox commit; trusted host/scheduler entry point."""
