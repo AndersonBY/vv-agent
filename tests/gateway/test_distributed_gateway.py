@@ -318,9 +318,9 @@ def _start_process(context, stack, name, target, *args, active_args=()):
     receiver, sender = context.Pipe(duplex=False)
     stop = context.Event()
     process = context.Process(target=target, name=name, args=(*args, stop, sender, *active_args))
-    process.start()
-    sender.close()
     stack.callback(receiver.close)
+    with sender:
+        process.start()
     stack.callback(_join, process, stop)
     assert receiver.poll(_CHILD_TIMEOUT) and receiver.recv() == "ready", (name, process.exitcode)
     return process, receiver
