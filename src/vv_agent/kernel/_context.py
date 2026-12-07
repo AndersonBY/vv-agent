@@ -10,11 +10,12 @@ from difflib import SequenceMatcher
 from heapq import heapify, heappop, heappush
 from typing import TYPE_CHECKING
 
-from vv_agent.kernel._content_trust import SYSTEM_LABELS, UNKNOWN_LABELS, applied_labels, retained_labels
+from vv_agent.kernel._content import ContentLabels, join_content_labels
+from vv_agent.kernel._content_trust import SYSTEM_LABELS, UNKNOWN_LABELS, applied_labels, host_prompt_text, retained_labels
 from vv_agent.kernel._context_messages import atomic_start, filter_empty_assistant_messages, retained_start
 from vv_agent.kernel._execution_values import AgentTask
 from vv_agent.kernel._message_values import Message
-from vv_agent.kernel._records import _MessageCache, copy_json, digest
+from vv_agent.kernel._records import Record, _MessageCache, copy_json, digest
 from vv_agent.kernel._store import StoredRecord
 from vv_agent.kernel._tool_behavior import build_image_notification
 from vv_agent.kernel._tool_values import ToolExecutionResult
@@ -39,6 +40,23 @@ def _record_task(record) -> AgentTask:
     return AgentTask.from_dict(copy_json(payload["definition"]["task"]))
 
 
+def _mark_message(message: Message, labels: ContentLabels | None) -> Message:
+    marked = deepcopy(message)
+    if message.role == "system" and labels != SYSTEM_LABELS:
+        labels = join_content_labels(labels, UNKNOWN_LABELS) if labels is not None else UNKNOWN_LABELS
+    marked._content_labels = labels
+    return marked
+
+
+def label_context_replacement(record: Record, messages: list[Message], *, strict_policy: bool) -> list[Message]:
+    """Restore each label from its authenticated replacement slot during projection."""
+    if not strict_policy:
+        return messages
+    payload = json.loads(record.encode())["payload"]
+    refs = payload["replacement"] if record.kind == "context_compacted" else payload["data"]["messages"]
+    return [_mark_message(message, retained_labels(ref)) for message, ref in zip(messages, refs, strict=True)]
+
+
 def project_context(
     records: Sequence[StoredRecord],
     state: ExecutionState,
@@ -59,10 +77,7 @@ def project_context(
         return _message_cache.parse(value) if _message_cache is not None else Message.from_dict(copy_json(value))
 
     def mark(message, labels):
-        if state.strict_policy:
-            message = deepcopy(message)
-            message._content_labels = labels
-        return message
+        return _mark_message(message, labels) if state.strict_policy else message
 
     def source(record):
         return json.loads(record.encode())["payload"]
@@ -70,11 +85,9 @@ def project_context(
     def produced(message, record, slot):
         return mark(message, retained_labels(source(record)[slot])) if state.strict_policy else message
 
-    def replacements(values, refs):
+    def replacements(record, values):
         return filter_empty_assistant_messages(
-            [mark(decode(value), retained_labels(ref)) for value, ref in zip(values, refs, strict=True)]
-            if state.strict_policy
-            else [decode(value) for value in values]
+            label_context_replacement(record, [decode(value) for value in values], strict_policy=state.strict_policy)
         )
 
     start = 0
@@ -107,15 +120,13 @@ def project_context(
         p = _business_payload(r)
         if r.kind == "boundary_recorded":
             if p["stage"] == "before_memory" and compacted:
-                refs = source(r)["data"]["messages"] if state.strict_policy else ()
-                messages = replacements(p["data"]["messages"], refs)
+                messages = replacements(r, p["data"]["messages"])
             elif p["stage"] == "after_cycle" and not p["data"]["error"]:
                 for position, text in enumerate(p["data"]["steering_messages"]):
                     labels = retained_labels(source(r)["data"]["steering_messages"][position]) if state.strict_policy else None
                     messages.append(mark(Message("user", text), labels))
         elif r.kind == "context_compacted" and compacted:
-            refs = source(r)["replacement"] if state.strict_policy else ()
-            messages = replacements(p["replacement"], refs)
+            messages = replacements(r, p["replacement"])
         elif r.kind == "turn_started":
             task = _record_task(r)
             if task.metadata.get("_vv_agent_app_server_compaction_only") and seen_turn:
@@ -126,8 +137,12 @@ def project_context(
                 if task.initial_messages
                 else messages
             )
+            system_text = host_prompt_text(task.prompt_bundle) if state.strict_policy else task.prompt_bundle.flatten()
+            system_metadata = copy_json(task.metadata)
+            if state.strict_policy and isinstance(session_metadata := system_metadata.get("vv_session"), dict):
+                session_metadata.pop("memory_initial_state", None)
             messages = [
-                mark(Message("system", task.prompt_bundle.flatten(), metadata=copy_json(task.metadata)), SYSTEM_LABELS),
+                mark(Message("system", system_text, metadata=system_metadata), SYSTEM_LABELS),
                 *[m for m in history if m.role != "system"],
             ]
             initial_input = task.metadata.get("vv_session", {}).get("input_messages")
@@ -311,9 +326,10 @@ class InputProtection:
         self.prefix_seq = seq
         p, kind = _business_payload(r), r.kind
         if kind == "session_created":
-            self.messages = filter_empty_assistant_messages(
-                [cache.parse(m) for m in p["attributes"].get("seed", {}).get("messages", [])]
-            )
+            messages = [cache.parse(m) for m in p["attributes"].get("seed", {}).get("messages", [])]
+            if state.strict_policy:
+                messages = [_mark_message(message, UNKNOWN_LABELS) for message in messages]
+            self.messages = filter_empty_assistant_messages(messages)
             first = next((i for i, m in enumerate(self.messages) if m.role != "system"), None)
             if first is not None:
                 self.protect(seq, first)

@@ -2,17 +2,29 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from vv_agent.events import MemoryCompactCompleted, MemoryCompactMode, MemoryCompactStarted, MemoryCompactTrigger
 from vv_agent.kernel._boundary_hydration import hydrate_boundary_data
+from vv_agent.kernel._content import ContentLabels, join_content_labels
+from vv_agent.kernel._content_trust import (
+    UNKNOWN_LABELS,
+    effective_context_labels,
+    retained_labels,
+    session_memory_prompt_section,
+)
+from vv_agent.kernel._message_values import Message
+from vv_agent.llm.base import LlmRequest
 from vv_agent.memory.provider import call_after_memory_providers, call_before_memory_providers
 from vv_agent.memory.session_memory import SessionMemory, SessionMemoryConfig, SessionMemoryState
 from vv_agent.prompt.builder import inject_session_memory_section
 
+from ._dispatch_model import render_model_context
 from .records import copy_json
 
 if TYPE_CHECKING:
+    from vv_agent.kernel._records import Record
     from vv_agent.types import AgentTask
 
     from .kernel import _Driver
@@ -42,25 +54,90 @@ def session_memory(task, workspace=None, *, local_token_counting: bool = False) 
     return memory
 
 
-def _retained_memory(driver: _Driver, task: AgentTask) -> SessionMemory | None:
-    for (_, stage, _), record in reversed(driver.state.boundaries.items()):
-        if stage == "session_memory_saved":
-            memory = session_memory(task, local_token_counting=driver.state.strict_policy)
-            memory.state = SessionMemoryState.from_dict(copy_json(hydrate_boundary_data(driver, record)["state"]))
-            return memory
-    return None
+def _latest_memory_boundary(driver: _Driver, *, excluding_turn: str | None = None) -> Record | None:
+    return next(
+        (
+            record
+            for (turn_id, stage, _), record in reversed(driver.state.boundaries.items())
+            if stage == "session_memory_saved" and turn_id != excluding_turn
+        ),
+        None,
+    )
+
+
+def _memory_from_boundary(driver: _Driver, task: AgentTask, record: Record) -> SessionMemory:
+    memory = session_memory(task, local_token_counting=driver.state.strict_policy)
+    memory.state = SessionMemoryState.from_dict(copy_json(hydrate_boundary_data(driver, record)["state"]))
+    return memory
 
 
 def freeze_retained_memory(driver: _Driver, task: AgentTask) -> None:
-    if task.metadata.get("session_memory_enabled"):
-        retained = _retained_memory(driver, task)
-        if retained is not None:
-            task.prompt_bundle = inject_session_memory_section(task.prompt_bundle, retained.render_as_system_context())
+    if not task.metadata.get("session_memory_enabled"):
+        return
+    if (record := _latest_memory_boundary(driver)) is not None:
+        retained = _memory_from_boundary(driver, task, record)
+        task.prompt_bundle = inject_session_memory_section(task.prompt_bundle, retained.render_as_system_context())
+    elif driver.state.strict_policy:
+        memory = session_memory(task, local_token_counting=True)
+        for turn in reversed(driver.state.turns.values()):
+            previous = driver.hydrated_definition(turn.start).task
+            initial = previous.metadata.get("vv_session", {}).get("memory_initial_state")
+            if initial is not None and not previous.metadata.get("_vv_agent_app_server_compaction_only"):
+                memory.state = SessionMemoryState.from_dict(initial)
+                break
+        else:
+            if (workspace := driver.runtime.config.workspace) is not None and task.use_workspace:
+                memory.workspace = Path(workspace)
+                memory.storage_scope = str(task.metadata.get("session_id") or driver.sid)
+                memory.load()
+                memory._prune_to_budget()
+        # Workspace data supplies entries only, never extraction cursors or labels.
+        disk_state = SessionMemoryState(entries=memory.state.entries)
+        task.metadata.setdefault("vv_session", {})["memory_initial_state"] = disk_state.to_dict()
+        task.prompt_bundle = inject_session_memory_section(task.prompt_bundle, memory.render_as_system_context())
+
+
+def session_memory_labels(driver: _Driver, task: AgentTask) -> ContentLabels | None:
+    section = next((section for section in task.prompt_bundle.sections if session_memory_prompt_section(section)), None)
+    if section is None:
+        return None
+    record = _latest_memory_boundary(driver, excluding_turn=driver.state.active_turn_id)
+    if record is not None:
+        memory = _memory_from_boundary(driver, task, record)
+        if section.text == memory.render_as_system_context():
+            retained = driver.stored_record(record).record._payload["data"]["state"]["entries"]
+            return join_content_labels(*(retained_labels(entry["content"]) for entry in retained))
+    return UNKNOWN_LABELS
+
+
+def model_counting_context(
+    driver: _Driver, messages: list[Message], model: str, *, include_session_memory: bool = True
+) -> list[Message]:
+    """Project strict compaction counts through the dispatcher's message renderer."""
+    if not driver.state.strict_policy:
+        return messages
+    if not include_session_memory:
+        request = LlmRequest(model, messages)
+        return render_model_context(request, (effective_context_labels(driver),) * len(messages)).messages
+    task = driver._task()
+    memory_labels = session_memory_labels(driver, task)
+    if memory_labels is None:
+        return messages
+    inherited = (
+        effective_context_labels(driver)
+        if any(message._content_labels is None and message.role != "system" for message in messages)
+        else UNKNOWN_LABELS
+    )
+    labels = [message._content_labels or (UNKNOWN_LABELS if message.role == "system" else inherited) for message in messages]
+    request = LlmRequest(model, messages, prompt_bundle=task.prompt_bundle)
+    return render_model_context(request, labels, memory_labels=memory_labels).messages
 
 
 def restore_memory(driver: _Driver) -> SessionMemory:
     task = driver.task()
-    return _retained_memory(driver, task) or session_memory(task, local_token_counting=driver.state.strict_policy)
+    if (record := _latest_memory_boundary(driver)) is not None:
+        return _memory_from_boundary(driver, task, record)
+    return session_memory(task, local_token_counting=driver.state.strict_policy)
 
 
 def save_projection(driver: _Driver) -> None:
@@ -79,7 +156,9 @@ def before_compaction_event(driver, manager, source, *, key, cycle, trigger, pru
         event_id=f"sk/memory/{key}/started",
         created_at=driver.records[-1].created_ms / 1000,
         message_count=len(source),
-        estimated_tokens=manager.effective_tokens(source, total_tokens=None, recent_tool_call_ids=None),
+        estimated_tokens=manager.effective_tokens(
+            model_counting_context(driver, source, manager.model), total_tokens=None, recent_tool_call_ids=None
+        ),
         trigger=cast(MemoryCompactTrigger, trigger),
         configured_threshold=manager.compact_threshold,
         effective_threshold=manager.autocompact_threshold,
@@ -115,7 +194,9 @@ def after_compaction_event(
         created_at=driver.records[-1].created_ms / 1000,
         before_count=start["message_count"],
         after_count=len(source),
-        summary_tokens=manager.effective_tokens(source, total_tokens=None, recent_tool_call_ids=None),
+        summary_tokens=manager.effective_tokens(
+            model_counting_context(driver, source, manager.model), total_tokens=None, recent_tool_call_ids=None
+        ),
         mode=cast(MemoryCompactMode, mode) if changed else "none",
         changed=changed,
         archived_count=archived_count,

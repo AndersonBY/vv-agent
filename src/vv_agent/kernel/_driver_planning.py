@@ -73,6 +73,7 @@ class PlanningRead(Enum):
     INTERRUPTION_MESSAGES = auto()
     PREPARE_BEFORE_LLM = auto()
     DEFAULT_MODEL_BINDING = auto()
+    SESSION_MEMORY_LABELS = auto()
 
 
 @dataclass(frozen=True, slots=True)
@@ -565,13 +566,15 @@ def effective_model(view: PlanningView) -> Generator[PlanningRequest, Any, dict[
 def model_plan(view: PlanningView, messages: list[Message]) -> Generator[PlanningRequest, Any, Record | None]:
     try:
         from ._content import join_content_labels
-        from ._content_trust import effective_context_labels
-
-        source_labels = (
-            {id(message): (message, copy_json(message.to_dict()), message._content_labels) for message in messages}
-            if view.state.strict_policy
-            else {}
+        from ._content_trust import (
+            UNKNOWN_LABELS,
+            capture_context_message_sources,
+            effective_context_labels,
+            preserved_message_labels,
+            session_memory_prompt_section,
         )
+
+        source_labels = capture_context_message_sources(messages) if view.state.strict_policy else {}
         protection = protected_start(view.records, view.state)
         protected_source = [Message.from_dict(copy_json(m.to_dict())) for m in messages] if protection is not None else []
         tid = view.state.active_turn_id
@@ -637,7 +640,7 @@ def model_plan(view: PlanningView, messages: list[Message]) -> Generator[Plannin
                     "model_binding": effective["binding"],
                 }
             },
-            "prompt_bundle": task.prompt_bundle.to_dict(),
+            "prompt_bundle": (definition.task.prompt_bundle if view.state.strict_policy else task.prompt_bundle).to_dict(),
             "model_settings": replace(
                 ModelSettings.from_dict(effective.get("model_settings", {})),
                 retry=RetrySettings(max_attempts=1, backoff_seconds=0),
@@ -653,13 +656,16 @@ def model_plan(view: PlanningView, messages: list[Message]) -> Generator[Plannin
         message_labels = {}
         context_labels = None
         if view.state.strict_policy:
-            inherited = join_content_labels(
-                effective_context_labels(view), *(labels for _, _, labels in source_labels.values() if labels is not None)
-            )
-            for index, (message, value) in enumerate(zip(messages, request["messages"], strict=True)):
-                original = source_labels.get(id(message))
-                labels = original[2] if original is not None and original[1] == value else None
-                message_labels[f"request.messages[{index}]"] = labels or inherited
+            inherited = join_content_labels(effective_context_labels(view), *(labels for _, _, labels in source_labels.values()))
+            if any(session_memory_prompt_section(section) for section in definition.task.prompt_bundle.sections):
+                memory_labels: ContentLabels | None = yield PlanningRead.SESSION_MEMORY_LABELS
+                inherited = join_content_labels(inherited, memory_labels or UNKNOWN_LABELS)
+            message_labels = {
+                f"request.messages[{index}]": join_content_labels(inherited, UNKNOWN_LABELS)
+                if message.role == "system"
+                else inherited
+                for index, message in enumerate(messages)
+            } | preserved_message_labels(source_labels, messages, slot="request.messages")
             context_labels = join_content_labels(inherited, *message_labels.values())
         planned = yield from plan(view, f"{tid}/model/primary/{number}", request, "model", context_labels=context_labels)
         if context_labels is not None:

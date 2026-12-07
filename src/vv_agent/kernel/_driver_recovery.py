@@ -17,6 +17,7 @@ from . import _output_phase as output
 from ._baseline_policy import approval_fields, requires_approval
 from ._boundary_hydration import hydrate_input, hydrate_record
 from ._content_publication import make_retained_record_before_publication
+from ._content_trust import bind_context_replacement_labels, capture_context_message_sources
 from ._context import protected_start
 from ._driver import CoreDriver
 from ._driver_requests import CommitRecords, CreateBoundary, PlanModel
@@ -997,20 +998,20 @@ def step(self: CoreDriver, *, one_turn: bool) -> Generator[object, Any, bool]:
             protection = protected_start(self.records, self.state)
             source_digest = digest([m.to_dict() for m in source])
             protected_source = [Message.from_dict(copy_json(m.to_dict())) for m in source] if protection is not None else []
+            label_sources = capture_context_message_sources(source) if self.state.strict_policy else None
             replacement = yield BeforeMemory(
                 task=_task(self, copy=True), cycle_index=cycles + 1, messages=source, shared_state=shared
             )
             retained_start(protected_source, replacement, protection)
-            yield CommitRecords(
-                [
-                    self.boundary_record(
-                        "before_memory",
-                        hook_id,
-                        {"messages": [m.to_dict() for m in replacement], "shared_state": (yield planning.DurableState(shared))},
-                        source_digest=source_digest,
-                    )
-                ]
+            record = self.boundary_record(
+                "before_memory",
+                hook_id,
+                {"messages": [m.to_dict() for m in replacement], "shared_state": (yield planning.DurableState(shared))},
+                source_digest=source_digest,
             )
+            if label_sources is not None:
+                bind_context_replacement_labels(record, label_sources, replacement, slot="message")
+            yield CommitRecords([record])
             return True
         if (yield from _compact(self, requested_by=pending_compaction_requests(self))):
             return True

@@ -2,20 +2,68 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
+from ._canonical_json import canonical_json_bytes
 from ._content import ContentLabels, ContentRef, effective_content_labels, join_content_labels
 from ._content_publication import declared_content_ref
 from ._label_values import Classification, SourceKind
 
 if TYPE_CHECKING:
     from ._driver_planning import PlanningView
+    from ._message_values import Message
+    from ._prompt_values import PromptBundle, PromptSection
     from ._records import InboxItem, Record
 
 SYSTEM_LABELS = ContentLabels((SourceKind.SYSTEM,), Classification.INTERNAL)
 USER_LABELS = ContentLabels((SourceKind.USER,), Classification.INTERNAL)
 EXTERNAL_INPUT_LABELS = ContentLabels((SourceKind.USER, SourceKind.UNTRUSTED), Classification.INTERNAL)
 UNKNOWN_LABELS = ContentLabels((SourceKind.UNTRUSTED,), Classification.INTERNAL)
+
+type ContextMessageSources = dict[int, tuple[Message, bytes, ContentLabels]]
+
+
+def session_memory_prompt_section(section: PromptSection) -> bool:
+    return section.id == "session_memory" and section.source == "session.memory"
+
+
+def host_prompt_text(bundle: PromptBundle) -> str:
+    return "\n\n".join(section.text for section in bundle.sections if not session_memory_prompt_section(section))
+
+
+def capture_context_message_sources(messages: Sequence[Message]) -> ContextMessageSources:
+    """Keep source identity and bytes before a callback can replace or edit a message."""
+    return {
+        id(message): (message, canonical_json_bytes(message.to_dict()), message._content_labels)
+        for message in messages
+        if message._content_labels is not None
+    }
+
+
+def preserved_message_labels(
+    sources: ContextMessageSources, messages: Sequence[Message], *, slot: str
+) -> dict[str, ContentLabels]:
+    remaining = sources.copy()
+    labels = {}
+    for index, message in enumerate(messages):
+        source = remaining.pop(id(message), None)
+        if source is not None and source[0] is message and source[1] == canonical_json_bytes(message.to_dict()):
+            labels[f"{slot}[{index}]"] = source[2]
+    return labels
+
+
+def bind_context_replacement_labels(
+    record: Record, sources: ContextMessageSources, messages: Sequence[Message], *, slot: str
+) -> None:
+    preserved = preserved_message_labels(sources, messages, slot=slot)
+    aggregate = join_content_labels(*(labels for _, _, labels in sources.values()))
+    object.__setattr__(record, "_w7_context_replacement", (preserved, aggregate))
+
+
+def _replacement_labels(record: Record, inherited: ContentLabels) -> tuple[dict[str, ContentLabels], ContentLabels]:
+    preserved, aggregate = getattr(record, "_w7_context_replacement", ({}, inherited))
+    return preserved, join_content_labels(inherited, aggregate)
 
 
 def input_content_labels(item: InboxItem) -> ContentLabels | None:
@@ -53,10 +101,10 @@ def applied_labels(payload: dict[str, Any]) -> ContentLabels | None:
 def effective_context_labels(view: PlanningView) -> ContentLabels:
     """Use the retained prefix so compaction and worker takeover cannot lower trust."""
     labels = [SYSTEM_LABELS]
-    if (turn_id := view.state.active_turn_id) is not None and view.hydrated_definition(
-        view.state.turns[turn_id].start
-    ).task.initial_messages:
-        labels.append(UNKNOWN_LABELS)
+    if (turn_id := view.state.active_turn_id) is not None:
+        task = view.hydrated_definition(view.state.turns[turn_id].start).task
+        if task.initial_messages or task.metadata.get("vv_session", {}).get("memory_initial_state", {}).get("entries"):
+            labels.append(UNKNOWN_LABELS)
     admitted = {
         input_id for row in view.records if row.record.kind == "turn_started" for input_id in row.record._payload["input_ids"]
     }
@@ -72,6 +120,8 @@ def effective_context_labels(view: PlanningView) -> ContentLabels:
             labels.append(retained_labels(payload["result"]))
         elif record.kind == "op_parked" and payload.get("interaction_result") is not None:
             labels.append(retained_labels(payload["interaction_result"]))
+        elif record.kind == "boundary_recorded" and payload["stage"] == "session_memory_saved":
+            labels.extend(retained_labels(entry["content"]) for entry in payload["data"]["state"]["entries"])
         elif record.kind == "context_compacted":
             labels.extend(retained_labels(value) for value in payload["replacement"])
         elif record.kind == "boundary_recorded" and payload["stage"] in {"before_memory", "after_cycle"}:
@@ -112,12 +162,9 @@ def record_content_labels(
                 return {}
             request = payload["request"]
             labels = effective_context_labels(view)
-            messages = {
-                f"request.messages[{index}]": SYSTEM_LABELS if message["role"] == "system" else labels
-                for index, message in enumerate(request["messages"])
-            }
+            messages = {f"request.messages[{index}]": labels for index, _ in enumerate(request["messages"])}
             messages.update(getattr(record, "_w7_message_labels", {}))
-            return {"request": join_content_labels(labels, *messages.values())} | messages
+            return messages | {"request": join_content_labels(labels, *messages.values())}
         for dependency in payload["dependencies"]:
             for source in reversed(earlier):
                 if source.kind == "op_completed" and source.operation_id == dependency:
@@ -160,13 +207,23 @@ def record_content_labels(
             ):
                 inherited.append(label)
         return {slot: join_content_labels(*inherited)}
+    if kind == "boundary_recorded" and payload["stage"] == "session_memory_saved":
+        labels = _batch_context_labels(view, earlier, batch)
+        return {f"session_memory_content[{index}]": labels for index, _ in enumerate(payload["data"]["state"]["entries"])}
     if kind == "context_compacted":
+        retained, labels = _replacement_labels(record, _batch_context_labels(view, earlier, batch))
+        return {
+            f"replacement[{index}]": join_content_labels(labels, UNKNOWN_LABELS) if value["role"] == "system" else labels
+            for index, value in enumerate(payload["replacement"])
+        } | retained
+    if kind == "boundary_recorded" and payload["stage"] == "before_memory":
+        retained, inherited = _replacement_labels(record, _batch_context_labels(view, earlier, batch))
+        labels = join_content_labels(inherited, UNKNOWN_LABELS)
+        defaults = {f"message[{index}]": labels for index, _ in enumerate(payload["data"]["messages"])}
+        return defaults | retained
+    if kind == "boundary_recorded" and payload["stage"] == "after_cycle":
         labels = _batch_context_labels(view, earlier, batch)
-        return {f"replacement[{index}]": labels for index, _ in enumerate(payload["replacement"])}
-    if kind == "boundary_recorded" and payload["stage"] in {"before_memory", "after_cycle"}:
-        labels = _batch_context_labels(view, earlier, batch)
-        key = "messages" if payload["stage"] == "before_memory" else "steering_messages"
-        return {f"message[{index}]": labels for index, _ in enumerate(payload["data"][key])}
+        return {f"message[{index}]": labels for index, _ in enumerate(payload["data"]["steering_messages"])}
     if kind == "turn_ended":
         return {"turn_ended_result": _batch_context_labels(view, earlier, batch)}
     return {}

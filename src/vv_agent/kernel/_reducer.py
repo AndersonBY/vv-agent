@@ -20,7 +20,7 @@ from vv_agent.kernel._baseline_policy import (
 )
 from vv_agent.kernel._compaction_text import build_compacted_tool_content
 from vv_agent.kernel._content_publication import declared_content_ref
-from vv_agent.kernel._context import InputProtection, message_ids, project_context, protected_start
+from vv_agent.kernel._context import InputProtection, label_context_replacement, message_ids, project_context, protected_start
 from vv_agent.kernel._context_messages import filter_empty_assistant_messages, retained_start
 from vv_agent.kernel._message_values import Message
 from vv_agent.kernel._microcompaction import (
@@ -1405,6 +1405,7 @@ class Fold:
                         pass
                     elif state._protection is not None:
                         replacement = [self._messages.parse(m) for m in p["data"]["messages"]]
+                        replacement = label_context_replacement(record, replacement, strict_policy=state.strict_policy)
                         state._protection.replace(filter_empty_assistant_messages(replacement))
                     else:
                         for message in p["data"]["messages"]:
@@ -1514,6 +1515,7 @@ class Fold:
                         normalize_memory_settings=self._normalize_memory_settings,
                     )
                 if replacement is not None and state._protection is not None:
+                    replacement = label_context_replacement(record, replacement, strict_policy=state.strict_policy)
                     state._protection.replace(filter_empty_assistant_messages(replacement))
                 state.compactions.append(record)
             history.append(StoredRecord(record, seq, "", 0, 0))

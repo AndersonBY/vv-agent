@@ -10,6 +10,7 @@ from typing import Any, Protocol, cast
 from vv_agent.kernel import _summary_compaction
 from vv_agent.kernel._boundary_hydration import active_task, hydrate_record
 from vv_agent.kernel._compaction_threshold import compute_compaction_threshold
+from vv_agent.kernel._content_trust import bind_context_replacement_labels, capture_context_message_sources
 from vv_agent.kernel._context import message_ids
 from vv_agent.kernel._context_messages import UnseenInputCapacityError, retained_start
 from vv_agent.kernel._driver import CoreDriver
@@ -62,6 +63,7 @@ class CompactionRequest(Enum):
 class CountContext:
     messages: list[Message]
     model: str
+    include_session_memory: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,22 +175,21 @@ def replacement_record(
     else:
         prefix = {id(m) for m in [*plan.previous, *plan.prefix]}
         removed = {i for i, m in enumerate(source) if id(m) in prefix}
-    return (
-        yield CreateRecord(
-            "context_compacted",
-            {
-                "source_digest": digest([m.to_dict() for m in source]),
-                "prefix_ids": [value for i, value in enumerate(ids) if i in removed],
-                "tail_ids": [value for i, value in enumerate(ids) if i not in removed],
-                "mode": mode,
-                "summary_operation_id": summary.operation_id if summary else None,
-                "replacement": [m.to_dict() for m in replacement],
-                "evidence_manifest": _summary_compaction.compaction_evidence(
-                    replacement, protected_start=manager.protected_start
-                ),
-            },
-        )
+    record = yield CreateRecord(
+        "context_compacted",
+        {
+            "source_digest": digest([m.to_dict() for m in source]),
+            "prefix_ids": [value for i, value in enumerate(ids) if i in removed],
+            "tail_ids": [value for i, value in enumerate(ids) if i not in removed],
+            "mode": mode,
+            "summary_operation_id": summary.operation_id if summary else None,
+            "replacement": [m.to_dict() for m in replacement],
+            "evidence_manifest": _summary_compaction.compaction_evidence(replacement, protected_start=manager.protected_start),
+        },
     )
+    if driver.state.strict_policy:
+        bind_context_replacement_labels(record, capture_context_message_sources(source), replacement, slot="replacement")
+    return record
 
 
 def finish_summary(driver: CompactionView) -> Generator[object, Any, bool]:
@@ -261,7 +262,8 @@ def compact_context(
     source = yield CompactionRequest.TRANSCRIPT
     if manager.protected_start is not None:
         required = [m for m in source[: manager.protected_start] if m.role == "system"] + source[manager.protected_start :]
-        if (yield CountContext(required, manager.settings["model"])) > manager.effective_context_window:
+        required_tokens = yield CountContext(required, manager.settings["model"], include_session_memory=True)
+        if required_tokens > manager.effective_context_window:
             yield CloseCompaction(UnseenInputCapacityError.code)
             return True
     primary = [
@@ -339,7 +341,7 @@ def compact_context(
     except (TypeError, ValueError):
         return False
     if not failures:
-        current_tokens = yield CountContext(source, manager.settings["model"])
+        current_tokens = yield CountContext(source, manager.settings["model"], include_session_memory=True)
         if not requested_by and (yield from extract_memory(driver, source, current_tokens, cycle)):
             return True
         prune = yield from plan_memory_microcompact(
@@ -373,6 +375,7 @@ def compact_context(
             )
             if result.archived_count:
                 record = yield from replacement_record(driver, manager, source, result.messages, mode="micro")
+                label_sources = getattr(record, "_w7_context_replacement", None)
                 record = replace(
                     record,
                     payload=record._payload
@@ -384,6 +387,8 @@ def compact_context(
                         }
                     },
                 )
+                if label_sources is not None:
+                    object.__setattr__(record, "_w7_context_replacement", label_sources)
                 yield MicroArtifacts(record)
                 yield CommitRecords([record])
                 return True

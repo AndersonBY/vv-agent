@@ -19,7 +19,12 @@ from vv_agent.kernel import _tool_admission as admission
 from vv_agent.kernel._baseline_policy import BASELINE_DIGEST
 from vv_agent.kernel._canonical_json import canonical_json_bytes
 from vv_agent.kernel._content import join_content_labels
-from vv_agent.kernel._content_trust import effective_context_labels, retained_request_labels
+from vv_agent.kernel._content_trust import (
+    UNKNOWN_LABELS,
+    effective_context_labels,
+    retained_request_labels,
+    session_memory_prompt_section,
+)
 from vv_agent.kernel._drive import _ReleaseDrive
 from vv_agent.kernel._records import copy_json
 from vv_agent.kernel._token_count import TokenCount
@@ -195,6 +200,7 @@ class _DispatchHost:
         self.background: OriginalBackgroundCommand | None = None
         self.prepared_client = None
         self.model_message_labels = None
+        self.model_memory_labels = None
         self.preflight = None
         self.manager: MemoryManager | None = None
         self.child_compiler: ChildCompilationHost | None = None
@@ -315,7 +321,8 @@ class _DispatchHost:
             labels = regions = None
             if driver.state.strict_policy:
                 start = driver.state.turns[plan.turn_id or ""].start
-                authority = driver.hydrated_definition(start).policy_authority
+                definition = driver.hydrated_definition(start)
+                authority = definition.policy_authority
                 if start._payload.get("policy_digest") != BASELINE_DIGEST or authority is None:
                     return core.MODEL_ENDPOINT_DENIED
                 stored = driver.stored_record(plan).record
@@ -323,6 +330,13 @@ class _DispatchHost:
                 labels = join_content_labels(
                     retained_request_labels(stored), effective_context_labels(driver), *self.model_message_labels
                 )
+                if plan._payload["purpose"] == "primary" and any(
+                    session_memory_prompt_section(section) for section in definition.task.prompt_bundle.sections
+                ):
+                    from .memory import session_memory_labels
+
+                    self.model_memory_labels = session_memory_labels(driver, definition.task) or UNKNOWN_LABELS
+                    labels = join_content_labels(labels, self.model_memory_labels)
                 regions = authority["model_endpoints"]["allowed_regions"]
             try:
                 self.prepared_client = driver.runtime.prepare_model(
@@ -527,6 +541,7 @@ class _DispatchHost:
                         request.started,
                         self.prepared_client,
                         message_labels=self.model_message_labels,
+                        memory_labels=self.model_memory_labels,
                     )
                 ),
                 driver.runtime.model_timeout if request.plan._payload["op_kind"] == "model" else driver.runtime.tool_timeout,

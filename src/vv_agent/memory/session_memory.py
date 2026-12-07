@@ -230,11 +230,10 @@ class SessionMemory:
             return
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            logger.warning(f"Failed to load session memory from {path}", exc_info=True)
-            return
-        if isinstance(data, dict):
-            self.state = SessionMemoryState.from_dict(data)
+            if isinstance(data, dict):
+                self.state = SessionMemoryState.from_dict(data)
+        except (OSError, TypeError, ValueError, OverflowError) as error:
+            logger.warning("Failed to load session memory from %s (%s)", path, type(error).__name__)
 
     def storage_path(self) -> Path | None:
         if self.workspace is None:

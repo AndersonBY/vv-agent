@@ -377,6 +377,8 @@ class _Host:
             )
         if request is planning.PlanningRead.DEFAULT_MODEL_BINDING:
             return driver.runtime.model_binding(driver.runtime.llm, driver.runtime.resolved)
+        if request is planning.PlanningRead.SESSION_MEMORY_LABELS:
+            return memory.session_memory_labels(driver, driver._task())
         if isinstance(request, planning.DurableState):
             return driver.runtime.durable_state(request.shared)
         if isinstance(request, cycle.ReadTranscript) or request is compaction_core.CompactionRequest.TRANSCRIPT:
@@ -433,13 +435,18 @@ class _Host:
             )
         if isinstance(request, compaction_core.CountContext):
             assert self.manager is not None
-            return compaction.tokens(self.manager, request.messages)
+            messages = memory.model_counting_context(
+                driver, request.messages, request.model, include_session_memory=request.include_session_memory
+            )
+            return compaction.tokens(self.manager, messages)
         if isinstance(request, TokenCount) and (self.dispatch_host is None or self.dispatch_host.manager is None):
             assert self.manager is not None
             return (
                 self.manager._estimate_message_tokens(request.messages)
                 if isinstance(request.messages, Message)
-                else self.manager._calculate_message_length(request.messages)
+                else self.manager._calculate_message_length(
+                    memory.model_counting_context(driver, request.messages, request.model)
+                )
             )
         if isinstance(request, ArchiveToolMessage):
             assert self.manager is not None

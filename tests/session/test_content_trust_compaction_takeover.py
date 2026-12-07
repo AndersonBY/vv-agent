@@ -10,6 +10,7 @@ from tests.support.content_trust_evidence import labelled_slot, record_evidence
 from vv_agent import Agent, RunConfig, ScriptedModelProvider
 from vv_agent.kernel._canonical_json import canonical_json_sha256
 from vv_agent.kernel._content import Classification, ContentRef, SourceKind
+from vv_agent.kernel._content_trust import SYSTEM_LABELS
 from vv_agent.llm.vv_llm_client import EndpointTarget, VvLlmClient
 from vv_agent.session.kernel import drive
 from vv_agent.session.records import InboxItem, Record
@@ -127,6 +128,9 @@ def test_compaction_preserves_restricted_context_across_cold_worker_takeover(
                     for index, ref in enumerate(compacted.record.payload["replacement"])
                 ]
                 (summary_ref,) = [ref for ref, message in replacements if message.get("name") == "memory_summary"]
+                ((system_ref, system_message),) = [(ref, message) for ref, message in replacements if message["role"] == "system"]
+                assert ContentRef.from_dict(system_ref).labels == SYSTEM_LABELS
+                assert system_message["content"] == approved_requests[0][1]["messages"][0]["content"]
                 assert all(_ORIGINAL not in message["content"] for _, message in replacements)
                 summary_labels = ContentRef.from_dict(summary_ref).labels
                 assert set(original_labels.source) <= set(summary_labels.source)
@@ -141,6 +145,8 @@ def test_compaction_preserves_restricted_context_across_cold_worker_takeover(
                 assert compacted.writer_epoch < blocked.writer_epoch == completion.writer_epoch
                 assert blocked.record.payload["purpose"] == "primary"
                 assert ContentRef.from_dict(blocked.record.payload["request"]).labels == summary_labels
+                request = cold.read_record_content(_SESSION, blocked.seq, blocked.record.payload["request"], slot="request")
+                assert ContentRef.from_dict(request["messages"][0]).labels == SYSTEM_LABELS
                 verdict = {"policy_digest": _POLICY_DIGEST, "rule_id": "W6A-06", "effect": "deny"}
                 assert blocked.record.payload["policy_decision"] == completion.record.payload["policy_decision"] == verdict
                 assert not any(row.record.kind in {"op_started", "context_compacted"} for row in tail)

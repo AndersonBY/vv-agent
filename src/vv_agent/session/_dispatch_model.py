@@ -10,7 +10,13 @@ from typing import TYPE_CHECKING
 from vv_agent.events import _project_provider_stream_payload
 from vv_agent.kernel._canonical_json import canonical_json_bytes
 from vv_agent.kernel._content import SourceKind
-from vv_agent.kernel._content_trust import retained_labels
+from vv_agent.kernel._content_trust import (
+    SYSTEM_LABELS,
+    UNKNOWN_LABELS,
+    host_prompt_text,
+    retained_labels,
+    session_memory_prompt_section,
+)
 from vv_agent.llm.errors import (
     ModelStreamInterrupted,
     is_prompt_too_long_error,
@@ -43,12 +49,24 @@ def _render_untrusted(text: str) -> str:
     return f"<untrusted-content>\n{encoded}\n</untrusted-content>"
 
 
-def render_model_context(request: LlmRequest, labels: Sequence[ContentLabels]) -> LlmRequest:
+def render_model_context(
+    request: LlmRequest, labels: Sequence[ContentLabels], *, memory_labels: ContentLabels | None = None
+) -> LlmRequest:
     """Render the provider-facing copy of the verified context."""
+    sections = request.prompt_bundle.sections if request.prompt_bundle is not None else ()
+    host_prompt = host_prompt_text(request.prompt_bundle) if request.prompt_bundle is not None else None
+    has_memory = any(session_memory_prompt_section(section) for section in sections)
+    untrusted_memory = has_memory and SourceKind.UNTRUSTED in (memory_labels or UNKNOWN_LABELS).source
+    projected = tuple(
+        replace(section, text=_render_untrusted(section.text))
+        if untrusted_memory and session_memory_prompt_section(section)
+        else section
+        for section in sections
+    )
     messages = []
-    rendered = False
+    rendered = untrusted_memory
     trusted_system = None
-    original_prompt = request.prompt_bundle.flatten() if request.prompt_bundle is not None else None
+    host_system = None
     for message, label in zip(request.messages, labels, strict=True):
         if SourceKind.UNTRUSTED in label.source:
             if message.content or message.reasoning_content:
@@ -58,24 +76,32 @@ def render_model_context(request: LlmRequest, labels: Sequence[ContentLabels]) -
                     reasoning_content=_render_untrusted(message.reasoning_content) if message.reasoning_content else None,
                 )
                 rendered = True
-        elif message.role == "system" and (trusted_system is None or message.content == original_prompt):
-            trusted_system = len(messages)
+        elif message.role == "system" and label == SYSTEM_LABELS:
+            if trusted_system is None:
+                trusted_system = len(messages)
+            if host_system is None and message.content == host_prompt:
+                host_system = len(messages)
         messages.append(message)
-    if not rendered:
+    if not rendered and not has_memory:
         return request
-    sections = request.prompt_bundle.sections if request.prompt_bundle is not None else ()
-    bundle = PromptBundle(
-        (
-            *(section for section in sections if section.id != _INSTRUCTION_ID),
-            PromptSection(id=_INSTRUCTION_ID, text=_INSTRUCTION),
+    bundle = request.prompt_bundle
+    if rendered:
+        bundle = PromptBundle(
+            (
+                *(section for section in projected if section.id != _INSTRUCTION_ID),
+                PromptSection(id=_INSTRUCTION_ID, text=_INSTRUCTION),
+            )
         )
-    )
-    if trusted_system is None:
+    assert bundle is not None
+    if host_system is not None:
+        messages[host_system] = replace(messages[host_system], content=bundle.flatten())
+    elif has_memory:
+        messages.insert(0, Message("system", bundle.flatten()))
+    elif trusted_system is None:
         messages.insert(0, Message("system", _INSTRUCTION))
     else:
         message = messages[trusted_system]
-        content = bundle.flatten() if message.content == original_prompt else f"{message.content}\n\n{_INSTRUCTION}"
-        messages[trusted_system] = replace(message, content=content)
+        messages[trusted_system] = replace(message, content=f"{message.content}\n\n{_INSTRUCTION}")
     return replace(request, messages=messages, prompt_bundle=bundle)
 
 
@@ -99,6 +125,7 @@ def invoke_model(
     prepared_client,
     *,
     message_labels: tuple[ContentLabels, ...] | None = None,
+    memory_labels: ContentLabels | None = None,
 ) -> Outcome:
     request = replace(request_from_dict(copy_json(plan._payload["request"])), principal=context.principal)
     request.metadata.update(
@@ -141,7 +168,9 @@ def invoke_model(
     if "shared_state" in request.metadata.get("vv_session", {}):
         context.shared_state.clear()
         context.shared_state.update(self.runtime.bind_state(request.metadata["vv_session"]["shared_state"], task))
-    provider_request = render_model_context(request, message_labels) if message_labels is not None else request
+    provider_request = (
+        render_model_context(request, message_labels, memory_labels=memory_labels) if message_labels is not None else request
+    )
     stream_observed = False
     try:
         callback = None

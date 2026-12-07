@@ -95,12 +95,13 @@ class AgentCompiler:
             provider_fragments=provider_fragments,
             max_prompt_chars=run_config.max_context_chars,
         )
-        prompt_bundle = self._inject_loaded_session_memory(
-            prompt_bundle=prompt_bundle,
-            metadata=metadata,
-            task_id=task_id,
-            workspace=run_config.workspace,
-        )
+        if not run_config.strict_policy:
+            prompt_bundle = self._inject_loaded_session_memory(
+                prompt_bundle=prompt_bundle,
+                metadata=metadata,
+                task_id=task_id,
+                workspace=run_config.workspace,
+            )
         if omitted_section_ids:
             metadata["omitted_prompt_section_ids"] = omitted_section_ids
 

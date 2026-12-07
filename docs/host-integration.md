@@ -819,6 +819,13 @@ public catalogue read can declare `side_effect="read"`,
 tool result can add `ToolExecutionResult.output_labels` for a single result.
 The kernel joins that value with the tool declaration and invocation labels.
 
+When session memory is enabled for the first time, a strict session treats
+entries imported from the workspace as untrusted. Later turns recover saved
+entries and their labels from the session store. The model request keeps the
+memory in its own prompt section and checks its classification before dispatch.
+A callback that creates or rewrites a system message cannot give it the
+authority of the original host instructions.
+
 `RunConfig.strict_policy_allowed_tools` lists exact tools the host authorizes
 under the default approval rule. After untrusted input, external and network
 tools require approval even when explicitly allowed. The same safeguard
