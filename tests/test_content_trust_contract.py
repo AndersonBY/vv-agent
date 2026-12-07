@@ -23,13 +23,14 @@ from vv_agent.kernel._content import (
     effective_content_labels,
     join_content_labels,
 )
-from vv_agent.kernel._content_trust import SYSTEM_LABELS, input_content_labels, record_content_labels, render_model_context
+from vv_agent.kernel._content_trust import SYSTEM_LABELS, input_content_labels, record_content_labels
 from vv_agent.kernel._records import InboxItem, Record
 from vv_agent.kernel._reducer import Fold, TransitionError, _input, logical_inputs
 from vv_agent.kernel._state import Attempt, ExecutionState, Operation, Turn
 from vv_agent.llm.base import LlmRequest
 from vv_agent.llm.vv_llm_client import EndpointTarget, VvLlmClient
 from vv_agent.prompt import build_raw_system_prompt_bundle
+from vv_agent.session._dispatch_model import render_model_context
 from vv_agent.session.content_store import InMemoryEncryptedContentStore, LocalKeyProvider
 from vv_agent.session.environments import EnvironmentCapabilities
 from vv_agent.session.runtime import Runtime
