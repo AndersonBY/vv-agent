@@ -22,6 +22,22 @@ from vv_agent.kernel._sql import _extend_chain_digest, _initial_chain_digest
 from .store import ConsumerBatch, SessionStore, StoredRecord
 
 AUDIT_SCHEMA_VERSION = "audit.v1"
+_AUDIT_FIELDS = frozenset(
+    {
+        "schema_version",
+        "tenant_id",
+        "session_id",
+        "seq",
+        "record_digest",
+        "chain_digest",
+        "record_kind",
+        "turn_id",
+        "operation_id",
+        "attempt",
+        "policy",
+        "identity",
+    }
+)
 
 
 class AuditSink(Protocol):
@@ -93,7 +109,10 @@ def encode_audit_envelope(envelope: Mapping[str, Any]) -> bytes:
 
     if not isinstance(envelope, Mapping):
         raise TypeError("audit envelope must be a mapping")
-    return canonical_json_bytes(dict(envelope), "audit envelope")
+    value = dict(envelope)
+    if set(value) != _AUDIT_FIELDS:
+        raise ValueError("audit envelope fields do not match audit.v1")
+    return canonical_json_bytes(value, "audit envelope")
 
 
 def _chain_before(store: SessionStore, session_id: str, seq: int) -> str:
@@ -155,6 +174,8 @@ def verify_audit_chain(
         previous = previous_chain_digest
     expected_seq = first_seq
     for envelope in rows:
+        if set(envelope) != _AUDIT_FIELDS:
+            raise ValueError("audit envelope fields do not match audit.v1")
         if envelope.get("schema_version") != AUDIT_SCHEMA_VERSION:
             raise ValueError("unsupported audit envelope schema")
         if envelope.get("tenant_id") != tenant_id or envelope.get("session_id") != session_id:
