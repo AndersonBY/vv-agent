@@ -225,7 +225,8 @@ PROVIDER_LOOKUP_RESULT = closed(
     outcome=PROVIDER_LOOKUP_OUTCOME,
     evidence=STRINGS,
 )
-APPROVAL_HANDLE = closed(kind={"const": "approval"}, request_id=TEXT, request_digest=HASH, scope=CONTENT_REF)
+APPROVAL_HANDLE = closed(kind={"const": "approval"}, request_id=TEXT, request_digest=HASH, scope=CONTENT_REF, quorum=POS)
+APPROVAL_HANDLE["required"].remove("quorum")
 USER_HANDLE = closed(kind={"const": "user"}, interaction_id=TEXT, question=CONTENT_REF)
 CHILD_HANDLE = closed(
     kind={"const": "child"},
@@ -470,7 +471,31 @@ INPUT_SCHEMA_LEVEL_3 = closed(
     available_ms=NAT,
     payload=ANY_OBJECT,
 )
-INBOX_ITEM_SCHEMA = {"oneOf": [INPUT_SCHEMA, INPUT_SCHEMA_LEVEL_2, INPUT_SCHEMA_LEVEL_3]}
+APPROVAL_VOTE_PAYLOAD = closed(
+    operation_id=TEXT,
+    attempt=POS,
+    request_id=TEXT,
+    request_digest=HASH,
+    decision=enum("allow_session", "deny", "timeout"),
+    scope=CONTENT_REF,
+    policy_digest=NULLABLE_HASH,
+    rule_id=NULLABLE_TEXT,
+    expires_ms=NULLABLE_NAT,
+    quorum=POS,
+)
+INPUT_SCHEMA_LEVEL_6 = closed(
+    schema_version={"const": "S1"},
+    feature_level={"const": 6, "type": "integer"},
+    actor=PRINCIPAL,
+    admission_proof=ADMISSION_PROOF,
+    input_id=TEXT,
+    kind={"const": "approval_vote"},
+    target_turn_id=NULLABLE_TEXT,
+    generation=nullable(NAT),
+    available_ms=NAT,
+    payload=APPROVAL_VOTE_PAYLOAD,
+)
+INBOX_ITEM_SCHEMA = {"oneOf": [INPUT_SCHEMA, INPUT_SCHEMA_LEVEL_2, INPUT_SCHEMA_LEVEL_3, INPUT_SCHEMA_LEVEL_6]}
 
 PAYLOADS = {
     "session_created": closed(
@@ -742,6 +767,7 @@ SCHEMAS = (
     INPUT_SCHEMA,
     INPUT_SCHEMA_LEVEL_2,
     INPUT_SCHEMA_LEVEL_3,
+    INPUT_SCHEMA_LEVEL_6,
     INBOX_ITEM_SCHEMA,
     CONTENT_LABELS,
     CONTENT_REF,
@@ -782,6 +808,7 @@ SCHEMAS = (
     HANDLE,
     *PAYLOADS.values(),
     *INPUT_PAYLOADS.values(),
+    APPROVAL_VOTE_PAYLOAD,
     *BOUNDARY_DATA.values(),
 )
 

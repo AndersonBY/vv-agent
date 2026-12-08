@@ -94,3 +94,13 @@ def valid_approval_binding(
         and decision != "allow_session"
         and all(answer.get(key) == expected for key, expected in approval_fields(policy_decision, deadline_ms).items())
     )
+
+
+def valid_session_approval_binding(
+    policy_decision: dict[str, str], deadline_ms: int | None, answer: Mapping[str, Any]
+) -> bool:
+    """Validate the Contract 45 policy fields retained on a quorum vote."""
+
+    return deadline_ms is not None and all(
+        answer.get(key) == expected for key, expected in approval_fields(policy_decision, deadline_ms).items()
+    )

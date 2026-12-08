@@ -27,6 +27,8 @@ class Attempt:
     superseded: bool = False
     prepared: Record | None = None
     approval_answer: Record | None = None
+    approval_votes: dict[str, Record] = field(default_factory=dict)
+    approval_grant: Record | None = None
     proved_not_started: bool = False
 
     @property
@@ -92,6 +94,8 @@ class ExecutionState:
     session_id: str | None = None
     strict_policy: bool = False
     policy_feature_level: int = 0
+    principal_tenant_id: str | None = None
+    principal_subject_id: str | None = None
     operations: dict[str, Operation] = field(default_factory=dict)
     turns: dict[str, Turn] = field(default_factory=dict)
     active_turn_id: str | None = None

@@ -171,6 +171,7 @@ _INPUT_SLOTS: Mapping[str, tuple[ContentSlot, ...]] = {
         ContentSlot(("reason",), APPROVAL_REASON),
         ContentSlot(("metadata",), APPROVAL_METADATA),
     ),
+    "approval_vote": (),
     "child_result": (ContentSlot(("result",), CHILD_RESULT),),
     "control": (),
     "provider_evidence": (

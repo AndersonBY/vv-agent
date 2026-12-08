@@ -4,6 +4,7 @@ from hashlib import sha256
 
 from vv_agent.kernel._records import SessionSpec
 from vv_agent.policy import PolicyAdmission, PolicyDocument
+from vv_agent.session.records import InboxItem
 
 
 def _ref(name: str) -> dict[str, object]:
@@ -92,3 +93,27 @@ def test_level_six_session_creation_is_a_distinct_wire_level() -> None:
         bootstrap={"level": 1, "handler_version": "1", "capabilities": []},
     ).record()
     assert level_five.encode() != record.encode()
+
+
+def test_level_six_approval_vote_has_a_closed_forward_wire_shape() -> None:
+    scope = _ref("scope")
+    item = InboxItem(
+        "vote-1",
+        "approval_vote",
+        {
+            "operation_id": "op-1",
+            "attempt": 1,
+            "request_id": "request-1",
+            "request_digest": "a" * 64,
+            "decision": "allow_session",
+            "scope": scope,
+            "policy_digest": "b" * 64,
+            "rule_id": "r2",
+            "expires_ms": 100,
+            "quorum": 2,
+        },
+        target_turn_id="turn-1",
+        actor=_principal(),
+        feature_level=6,
+    )
+    assert InboxItem.parse(item.encode()).to_dict() == item.to_dict()

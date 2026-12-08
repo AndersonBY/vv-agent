@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any
 
-from ._baseline_policy import requires_approval, valid_approval_binding
+from ._baseline_policy import requires_approval, valid_approval_binding, valid_session_approval_binding
 from ._boundary_hydration import hydrate_input, hydrate_record
 from ._budget_values import RunBudgetLimits
 from ._canonical_json import canonical_json_bytes
@@ -1048,6 +1048,38 @@ def apply_input(self: CoreDriver, *, one_turn: bool) -> Generator[object, Any, b
                 assert previous_item is not None
                 equal = previous_item.payload == logical_item.payload
                 disposition, reason = ("noop", "approval already resolved") if equal else ("rejected", "approval reply conflict")
+        elif item.kind == "approval_vote":
+            vote = logical_item.payload
+            target = vote["operation_id"]
+            op = self.state.operations.get(target)
+            attempt = op.attempts.get(vote["attempt"]) if op else None
+            handle = attempt.wait["handle"] if attempt and attempt.wait else {}
+            actor = logical_item.actor or {}
+            policy = attempt.execution_plan._payload.get("policy_decision") if attempt else None
+            if (
+                target_tid != (op.turn_id if op else None)
+                or not handle
+                or handle.get("kind") != "approval"
+                or any(handle[key] != vote[key] for key in ("request_id", "request_digest", "scope"))
+            ):
+                disposition, reason = "rejected", "approval vote identity or scope mismatch"
+            elif actor.get("tenant_id") != self.state.principal_tenant_id or actor.get("subject_kind") != "user":
+                disposition, reason = "rejected", "approval vote requires a same-tenant user Principal"
+            elif actor.get("subject_id") == self.state.principal_subject_id:
+                disposition, reason = "rejected", "approval vote cannot self-approve"
+            elif policy is None or not requires_approval(policy) or not valid_session_approval_binding(
+                policy, attempt.wait["deadline_ms"], vote
+            ):
+                disposition, reason = "rejected", "approval vote policy or expiry mismatch"
+            elif attempt.approval:
+                disposition, reason = "rejected", "approval already resolved"
+            elif actor.get("subject_id") in attempt.approval_votes:
+                disposition, reason = "rejected", "duplicate approval vote"
+            elif attempt.wait["deadline_ms"] is not None and (
+                stored.received_ms >= attempt.wait["deadline_ms"]
+                or (yield OutcomeRead.APPROVAL_DB_NOW) >= attempt.wait["deadline_ms"]
+            ):
+                disposition, reason = "rejected", "approval deadline expired"
         elif item.kind in {"user", "follow_up"}:
             content = logical_item.payload["content"]
             previous = next(

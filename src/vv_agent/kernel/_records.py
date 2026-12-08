@@ -16,6 +16,7 @@ from vv_agent.kernel._message_values import Message
 from vv_agent.kernel._model_settings import ResponseFormat
 from vv_agent.kernel._record_codec import RecordError, _load, validate
 from vv_agent.kernel._record_schema import (
+    APPROVAL_VOTE_PAYLOAD,
     BOUNDARY_DATA,
     CONTENT_REF,
     CONTEXT_COMPACTED_LEVEL_4,
@@ -24,6 +25,7 @@ from vv_agent.kernel._record_schema import (
     INPUT_SCHEMA,
     INPUT_SCHEMA_LEVEL_2,
     INPUT_SCHEMA_LEVEL_3,
+    INPUT_SCHEMA_LEVEL_6,
     OP_PLANNED_LEVEL_3,
     OP_PREPARED_LEVEL_3,
     PAYLOADS,
@@ -465,20 +467,26 @@ class InboxItem:
     def _validate(self, value: dict[str, Any]) -> None:
         if self.actor is None:
             raise RecordError("S1 actor requires a closed Principal")
-        schemas = {1: INPUT_SCHEMA, 2: INPUT_SCHEMA_LEVEL_2, 3: INPUT_SCHEMA_LEVEL_3}
+        schemas = {1: INPUT_SCHEMA, 2: INPUT_SCHEMA_LEVEL_2, 3: INPUT_SCHEMA_LEVEL_3, 6: INPUT_SCHEMA_LEVEL_6}
         try:
             schema = schemas[self.feature_level]
         except KeyError as exc:
             raise RecordError("unsupported inbox feature level") from exc
         validate(value, schema, canonical=False)
-        payload_schema = PROVIDER_EVIDENCE_LEVEL_3 if self.feature_level == 3 else INPUT_PAYLOADS[self.kind]
+        payload_schema = (
+            PROVIDER_EVIDENCE_LEVEL_3
+            if self.feature_level == 3
+            else APPROVAL_VOTE_PAYLOAD
+            if self.feature_level == 6
+            else INPUT_PAYLOADS[self.kind]
+        )
         validate(self.payload, payload_schema, canonical=False)
         validate(self.actor, PRINCIPAL, canonical=False)
         _validate_content_refs(value)
         _validate_admission_proof(self.admission_proof)
         if self.kind == "model_selection" and (self.target_turn_id is not None or self.generation is not None):
             raise RecordError("model_selection requires session scope")
-        if self.feature_level == 1:
+        if self.feature_level in {1, 6}:
             if self.requirements is not None:
                 raise RecordError("level-1 inbox items cannot contain requirements")
         elif self.feature_level == 2:

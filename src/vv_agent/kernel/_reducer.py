@@ -16,6 +16,7 @@ from vv_agent.kernel._baseline_policy import (
     decision,
     requires_approval,
     valid_approval_binding,
+    valid_session_approval_binding,
     valid_tool_decision,
 )
 from vv_agent.kernel._compaction_text import build_compacted_tool_content
@@ -328,6 +329,47 @@ def _input(state: ExecutionState, record: Record, consumed: dict[str, InboxItem]
             )
         attempt.approval = decision
         attempt.approval_answer = record
+    elif item.kind == "approval_vote":
+        vote = item.payload
+        op = state.operations.get(vote["operation_id"])
+        require(op is not None and op.turn_id == tid and vote["attempt"] in op.attempts, "approval vote operation mismatch")
+        assert op is not None
+        attempt = op.attempts[vote["attempt"]]
+        require(attempt.state == "parked" and attempt.wait is not None, "approval vote has no wait")
+        handle = attempt.wait["handle"]
+        require(
+            handle["kind"] == "approval"
+            and handle["request_id"] == vote["request_id"]
+            and handle["request_digest"] == vote["request_digest"]
+            and handle["scope"] == vote["scope"],
+            "approval vote identity or scope mismatch",
+        )
+        require(
+            p["target_operation_id"] == vote["operation_id"] and p["target_wait_id"] == vote["request_id"],
+            "approval vote application target mismatch",
+        )
+        actor = item.actor or {}
+        require(actor.get("tenant_id") == state.principal_tenant_id, "approval vote tenant mismatch")
+        require(actor.get("subject_kind") == "user", "approval vote requires an authenticated user")
+        require(actor.get("subject_id") != state.principal_subject_id, "approval vote cannot self-approve")
+        require(actor.get("subject_id") not in attempt.approval_votes, "duplicate approval vote")
+        policy = attempt.execution_plan._payload.get("policy_decision")
+        require(policy is not None and requires_approval(policy), "approval vote requires a governed operation")
+        require(
+            valid_session_approval_binding(policy, attempt.wait["deadline_ms"], vote),
+            "approval vote policy or expiry mismatch",
+        )
+        quorum = handle.get("quorum", 1)
+        require(type(quorum) is int and quorum >= 1 and vote["quorum"] == quorum, "approval vote quorum mismatch")
+        attempt.approval_votes[actor["subject_id"]] = record
+        if vote["decision"] != "allow_session":
+            attempt.approval = "deny" if vote["decision"] == "deny" else "timeout"
+            attempt.approval_answer = record
+        elif len(attempt.approval_votes) >= quorum:
+            require(attempt.approval is None, "approval already resolved")
+            attempt.approval = "allow_session"
+            attempt.approval_answer = record
+            attempt.approval_grant = record
 
 
 def _proved_w3_no_start(turn: Turn, previous: Attempt, retry: Record, history: Sequence[StoredRecord]) -> bool:
@@ -628,7 +670,8 @@ def _operation(state: ExecutionState, record: Record) -> None:
             )
             if requires_approval(policy):
                 require(
-                    attempt.approval == "approve" and attempt.approval_answer is not None,
+                    attempt.approval in ({"approve", "allow_session"} if state.policy_feature_level == 6 else {"approve"})
+                    and attempt.approval_answer is not None,
                     "strict tool start lacks its operation-specific approval",
                 )
         if strict_model:
@@ -1241,6 +1284,8 @@ class Fold:
             if kind == "session_created":
                 require(seq == 1, "session already created")
                 state.session_id = record.session_id
+                state.principal_tenant_id = p["principal"]["tenant_id"]
+                state.principal_subject_id = p["principal"]["subject_id"]
                 state.strict_policy = record.feature_level in {5, 6}
                 state.policy_feature_level = record.feature_level if record.feature_level in {5, 6} else 0
                 state._draft_counting_possible = record.feature_level == 2 and p["bootstrap"]["level"] >= 4

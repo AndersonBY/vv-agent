@@ -193,6 +193,7 @@ def test_logical_schema_has_closed_s1_shapes():
         _record_schema.INPUT_SCHEMA,
         _record_schema.INPUT_SCHEMA_LEVEL_2,
         _record_schema.INPUT_SCHEMA_LEVEL_3,
+        _record_schema.INPUT_SCHEMA_LEVEL_6,
     ]
     assert _record_schema.RECORD_ITEM_SCHEMA["oneOf"] == [
         _record_schema.RECORD_SCHEMA,
@@ -200,6 +201,7 @@ def test_logical_schema_has_closed_s1_shapes():
         _record_schema.RECORD_SCHEMA_LEVEL_3,
         _record_schema.RECORD_SCHEMA_LEVEL_4,
         _record_schema.RECORD_SCHEMA_LEVEL_5,
+            _record_schema.RECORD_SCHEMA_LEVEL_6,
     ]
     assert _record_schema.RECORD_SCHEMA_LEVEL_4["properties"]["kind"] == {"type": "string", "enum": ["context_compacted"]}
     assert _record_schema.RECORD_SCHEMA_LEVEL_2["properties"]["kind"] == {"type": "string", "enum": ["session_created"]}
