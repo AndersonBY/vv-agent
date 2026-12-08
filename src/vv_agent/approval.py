@@ -144,7 +144,7 @@ class ScopedApprovalSession:
         self,
         binding: ApprovalBinding,
         *,
-        requester_actor: str | None = None,
+        requester_actor: str | PrincipalInput | None = None,
         approvers: Collection[str] | None = None,
         quorum: int = 1,
         reject_self_approval: bool = True,
@@ -157,8 +157,13 @@ class ScopedApprovalSession:
             raise ValueError("approvers must contain non-empty actor names")
         if allowed and quorum > len(allowed):
             raise ValueError("quorum cannot exceed the number of approvers")
+        if requester_actor is not None and not isinstance(requester_actor, str):
+            requester_tenant, requester_id, _ = _principal_identity(requester_actor)
+            if binding.tenant_id is not None and requester_tenant != binding.tenant_id:
+                raise ValueError("requester actor tenant does not match the request tenant")
+            requester_actor = requester_id
         if requester_actor is not None and (type(requester_actor) is not str or not requester_actor):
-            raise ValueError("requester_actor must be a non-empty string or None")
+            raise ValueError("requester_actor must be a non-empty string or Principal")
         self.binding = binding
         self.requester_actor = requester_actor
         self.approvers = allowed
