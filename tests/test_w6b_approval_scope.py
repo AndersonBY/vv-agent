@@ -65,3 +65,40 @@ def test_deny_prevents_a_session_grant() -> None:
     session.deny("bob")
     assert session.denied is True
     assert session.grant(granted_ms=1) is None
+
+
+def test_durable_scope_requires_a_complete_same_tenant_principal() -> None:
+    binding = ApprovalBinding("request-1", "policy-1", "rule-1", 100, "tenant-a", "session-a", "scope-1")
+    session = ScopedApprovalSession(binding, approvers={"alice"}, require_principal=True)
+    with pytest.raises(ApprovalError, match="complete Principal"):
+        session.approve("alice")
+
+    with pytest.raises(ValueError, match="tenant"):
+        session.submit(
+            ApprovalVote(
+                "alice",
+                binding,
+                principal={
+                    "tenant_id": "tenant-b",
+                    "subject_id": "alice",
+                    "subject_kind": "user",
+                    "attributes": {},
+                },
+            )
+        )
+
+    session.submit(
+        ApprovalVote(
+            "alice",
+            binding,
+            principal={
+                "tenant_id": "tenant-a",
+                "subject_id": "alice",
+                "subject_kind": "user",
+                "attributes": {"role": "approver"},
+            },
+        )
+    )
+    grant = session.grant(granted_ms=10)
+    assert grant is not None and grant.binding.scope_digest == "scope-1"
+    assert grant.principals[0]["tenant_id"] == "tenant-a"

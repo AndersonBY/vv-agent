@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import threading
 import uuid
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -16,6 +16,25 @@ class ApprovalError(RuntimeError):
 
 
 ApprovalAction = Literal["allow_session", "deny", "timeout"]
+PrincipalInput = Mapping[str, Any]
+
+
+def _principal_identity(value: PrincipalInput) -> tuple[str, str, str]:
+    to_dict = getattr(value, "to_dict", None)
+    payload = to_dict() if callable(to_dict) else value
+    if not isinstance(payload, Mapping):
+        raise ValueError("approval actor must be a complete Principal")
+    required = {"tenant_id", "subject_id", "subject_kind", "attributes"}
+    if set(payload) != required:
+        raise ValueError("approval actor must be a complete Principal")
+    tenant_id, subject_id, subject_kind = (payload.get(key) for key in ("tenant_id", "subject_id", "subject_kind"))
+    if any(type(item) is not str or not item for item in (tenant_id, subject_id, subject_kind)):
+        raise ValueError("approval Principal identity fields must be non-empty strings")
+    if subject_kind not in {"user", "service", "agent"}:
+        raise ValueError("approval Principal subject_kind is invalid")
+    if not isinstance(payload["attributes"], Mapping) and not hasattr(payload["attributes"], "to_dict"):
+        raise ValueError("approval Principal must include attributes")
+    return tenant_id, subject_id, subject_kind
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,6 +49,9 @@ class ApprovalBinding:
     policy_digest: str | None = None
     rule_id: str | None = None
     expires_ms: int | None = None
+    tenant_id: str | None = None
+    session_id: str | None = None
+    scope_digest: str | None = None
 
     def __post_init__(self) -> None:
         if type(self.request_digest) is not str or not self.request_digest:
@@ -40,6 +62,10 @@ class ApprovalBinding:
             raise ValueError("rule_id must be a non-empty string or None")
         if self.expires_ms is not None and (type(self.expires_ms) is not int or self.expires_ms < 0):
             raise ValueError("expires_ms must be a non-negative integer or None")
+        for field_name in ("tenant_id", "session_id", "scope_digest"):
+            value = getattr(self, field_name)
+            if value is not None and (type(value) is not str or not value):
+                raise ValueError(f"{field_name} must be a non-empty string or None")
 
     def matches(self, other: ApprovalBinding) -> bool:
         return self == other
@@ -53,6 +79,7 @@ class ApprovalVote:
     binding: ApprovalBinding
     decision: ApprovalAction = "allow_session"
     received_ms: int | None = None
+    principal: PrincipalInput | None = None
 
     def __post_init__(self) -> None:
         if type(self.actor) is not str or not self.actor:
@@ -61,6 +88,12 @@ class ApprovalVote:
             raise ValueError(f"unsupported session approval decision: {self.decision}")
         if self.received_ms is not None and (type(self.received_ms) is not int or self.received_ms < 0):
             raise ValueError("received_ms must be a non-negative integer or None")
+        if self.principal is not None:
+            tenant_id, subject_id, _ = _principal_identity(self.principal)
+            if self.binding.tenant_id is not None and tenant_id != self.binding.tenant_id:
+                raise ValueError("approval actor tenant does not match the request tenant")
+            if subject_id != self.actor:
+                raise ValueError("approval actor does not match the Principal subject_id")
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +103,7 @@ class ApprovalGrant:
     binding: ApprovalBinding
     approvers: tuple[str, ...]
     granted_ms: int | None = None
+    principals: tuple[PrincipalInput, ...] = ()
 
     @property
     def actor(self) -> str:
@@ -107,6 +141,7 @@ class ScopedApprovalSession:
         approvers: Collection[str] | None = None,
         quorum: int = 1,
         reject_self_approval: bool = True,
+        require_principal: bool = False,
     ) -> None:
         if type(quorum) is not int or quorum < 1:
             raise ValueError("quorum must be a positive integer")
@@ -122,6 +157,7 @@ class ScopedApprovalSession:
         self.approvers = allowed
         self.quorum = quorum
         self.reject_self_approval = reject_self_approval
+        self.require_principal = require_principal
         self._votes: dict[str, ApprovalVote] = {}
 
     @property
@@ -151,6 +187,8 @@ class ScopedApprovalSession:
             raise ApprovalError("requester cannot approve its own request")
         if self.approvers and vote.actor not in self.approvers:
             raise ApprovalError("actor is not an eligible approver")
+        if self.require_principal and vote.principal is None:
+            raise ApprovalError("a complete Principal is required for durable approval")
         if self.granted or self.denied:
             raise ApprovalError("approval session is already resolved")
         self._votes[vote.actor] = vote
@@ -168,7 +206,9 @@ class ScopedApprovalSession:
             return None
         if not self.granted:
             return None
-        return ApprovalGrant(self.binding, tuple(sorted(self.approved_actors)), granted_ms)
+        actors = tuple(sorted(self.approved_actors))
+        principals = tuple(self._votes[actor].principal for actor in actors if self._votes[actor].principal is not None)
+        return ApprovalGrant(self.binding, actors, granted_ms, principals)
 
 
 class SessionApprovalRegistry:
@@ -255,6 +295,9 @@ class ApprovalRequest:
     policy_digest: str | None = None
     rule_id: str | None = None
     expires_ms: int | None = None
+    tenant_id: str | None = None
+    session_id: str | None = None
+    scope_digest: str | None = None
 
     @classmethod
     def create(
@@ -272,6 +315,9 @@ class ApprovalRequest:
         policy_digest: str | None = None,
         rule_id: str | None = None,
         expires_ms: int | None = None,
+        tenant_id: str | None = None,
+        session_id: str | None = None,
+        scope_digest: str | None = None,
     ) -> ApprovalRequest:
         return cls(
             request_id=f"approval_{uuid.uuid4().hex}",
@@ -287,13 +333,24 @@ class ApprovalRequest:
             policy_digest=policy_digest,
             rule_id=rule_id,
             expires_ms=expires_ms,
+            tenant_id=tenant_id,
+            session_id=session_id,
+            scope_digest=scope_digest,
         )
 
     @property
     def binding(self) -> ApprovalBinding:
         if self.request_digest is None:
             raise ApprovalError("approval request has no request_digest binding")
-        return ApprovalBinding(self.request_digest, self.policy_digest, self.rule_id, self.expires_ms)
+        return ApprovalBinding(
+            self.request_digest,
+            self.policy_digest,
+            self.rule_id,
+            self.expires_ms,
+            self.tenant_id,
+            self.session_id,
+            self.scope_digest,
+        )
 
 
 class ApprovalProvider(Protocol):
