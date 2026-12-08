@@ -61,6 +61,17 @@ def test_contract45_vote_rejects_tenant_and_duplicate_actor() -> None:
     with pytest.raises(ApprovalError, match="already voted"):
         ledger.apply(_vote(binding, "alice"))
 
+    mismatched = DurableApprovalVote(
+        "other-op",
+        1,
+        "request-1",
+        binding.request_digest,
+        ApprovalVote("bob", binding, principal=_principal("tenant-a", "bob"), received_ms=11),
+        2,
+    )
+    with pytest.raises(ApprovalError, match="operation or request"):
+        ledger.apply(mismatched)
+
 
 def test_contract45_payload_shape_is_closed_and_binding_fields_are_retained() -> None:
     binding = ApprovalBinding("request-digest", "policy-1", "rule-1", 100, "tenant-a", "session-a", "scope-1")

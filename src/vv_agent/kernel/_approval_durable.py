@@ -110,6 +110,7 @@ class DurableApprovalLedger:
             require_principal=True,
         )
         self._grant: ApprovalGrant | None = None
+        self._identity: tuple[str, int, str] | None = None
 
     @property
     def grant(self) -> ApprovalGrant | None:
@@ -120,6 +121,11 @@ class DurableApprovalLedger:
             raise ApprovalError("approval quorum already granted")
         if item.quorum != self.session.quorum:
             raise ApprovalError("vote quorum does not match the retained approval policy")
+        identity = (item.operation_id, item.attempt, item.request_id)
+        if self._identity is None:
+            self._identity = identity
+        elif self._identity != identity:
+            raise ApprovalError("vote operation or request identity does not match the pending approval")
         self.session.submit(item.vote)
         self._grant = self.session.grant(granted_ms=item.vote.received_ms)
         return self._grant
