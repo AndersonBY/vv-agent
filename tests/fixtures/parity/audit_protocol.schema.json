@@ -62,7 +62,7 @@
       "oneOf": [
         {"type": "object", "additionalProperties": false,
          "properties": {"policy_digest": {"$ref": "#/$defs/Hex"}, "rule_id": {"type": "string", "minLength": 1}, "effect": {"enum": ["allow", "deny", "require_approval"]}},
-         "required": ["policy_digest", "rule_id", "effect"]},
+         "required": ["policy_digest"]},
         {"type": "null"}
       ]
     },
@@ -75,11 +75,9 @@
     "Event": {
       "type": "object", "additionalProperties": false,
       "properties": {
-        "schema_version": {"const": "vv-agent.audit-event.v1"}, "tenant_id": {"type": "string", "minLength": 1}, "session_id": {"type": "string", "minLength": 1}, "seq": {"type": "integer", "minimum": 1}, "record_digest": {"$ref": "#/$defs/Hex"}, "chain_digest": {"$ref": "#/$defs/Hex"}, "writer_epoch": {"type": "integer", "minimum": 0}, "created_ms": {"type": "integer", "minimum": 0},
-        "record": {"type": "object", "additionalProperties": false, "properties": {"record_id": {"type": "string", "minLength": 1}, "kind": {"type": "string", "minLength": 1}, "turn_id": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "operation_id": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "attempt": {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]}, "principal": {"anyOf": [{"$ref": "#/$defs/Principal"}, {"type": "null"}]}, "policy_decision": {"$ref": "#/$defs/PolicyDecision"}}, "required": ["record_id", "kind", "turn_id", "operation_id", "attempt", "principal", "policy_decision"]},
-        "content": {"$ref": "#/$defs/Content"}
+        "schema_version": {"const": "audit.v1"}, "tenant_id": {"type": "string", "minLength": 1}, "session_id": {"type": "string", "minLength": 1}, "seq": {"type": "integer", "minimum": 1}, "record_digest": {"$ref": "#/$defs/Hex"}, "chain_digest": {"$ref": "#/$defs/Hex"}, "record_kind": {"type": "string", "minLength": 1}, "turn_id": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "operation_id": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "attempt": {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]}, "policy": {"$ref": "#/$defs/PolicyDecision"}, "identity": {"anyOf": [{"type": "object", "additionalProperties": true}, {"type": "null"}]}
       },
-      "required": ["schema_version", "tenant_id", "session_id", "seq", "record_digest", "chain_digest", "writer_epoch", "created_ms", "record", "content"]
+      "required": ["schema_version", "tenant_id", "session_id", "seq", "record_digest", "chain_digest", "record_kind", "turn_id", "operation_id", "attempt", "policy", "identity"]
     },
     "Case": {
       "type": "object", "additionalProperties": false,
