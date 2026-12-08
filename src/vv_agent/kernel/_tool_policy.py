@@ -45,6 +45,16 @@ class ToolPolicy:
             field_name="denied_cost_dimensions",
         )
 
+    def to_policy_document(self, *, version: str = "tool-policy-v1"):
+        """Return the W6b declarative representation of this policy.
+
+        Importing lazily keeps the W6a policy module dependency-free and avoids
+        a cycle while preserving the existing ``ToolPolicy`` import path.
+        """
+        from ._policy import tool_policy_to_document
+
+        return tool_policy_to_document(self, version=version)
+
 
 def merge_tool_policies(
     agent_policy: ToolPolicy | None,

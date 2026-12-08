@@ -126,6 +126,22 @@ if TYPE_CHECKING:
     from vv_agent.output_validation import OutputValidator as OutputValidator
     from vv_agent.output_validation import output_repair as output_repair
     from vv_agent.output_validation import output_validator as output_validator
+    from vv_agent.policy import DeclarativePolicyDecisionPoint as DeclarativePolicyDecisionPoint
+    from vv_agent.policy import PolicyDecisionPoint as PolicyDecisionPoint
+    from vv_agent.policy import PolicyDocument as PolicyDocument
+    from vv_agent.policy import PolicyEffect as PolicyEffect
+    from vv_agent.policy import PolicyRule as PolicyRule
+    from vv_agent.policy import evaluate_policy as evaluate_policy
+    from vv_agent.policy import explain_operation as explain_operation
+    from vv_agent.policy import explain_operation_policy as explain_operation_policy
+    from vv_agent.policy import explain_policy_decision as explain_policy_decision
+    from vv_agent.policy import match_policy as match_policy
+    from vv_agent.policy import normalize_policy as normalize_policy
+    from vv_agent.policy import normalize_policy_document as normalize_policy_document
+    from vv_agent.policy import policy_digest as policy_digest
+    from vv_agent.policy import policy_document_digest as policy_document_digest
+    from vv_agent.policy import policy_explanation as policy_explanation
+    from vv_agent.policy import tool_policy_to_document as tool_policy_to_document
     from vv_agent.prompt import PromptBundle as PromptBundle
     from vv_agent.prompt import PromptSection as PromptSection
     from vv_agent.result import RunResult as RunResult
@@ -266,9 +282,14 @@ _EXPORT_MODULES = {
     "DefaultAppServerHost": "vv_agent.app_server",
     "Definitive": "vv_agent.session.providers",
     "DiagnosticEvent": "vv_agent.events",
+    "DeclarativePolicyDecisionPoint": "vv_agent.policy",
     "EndpointConfig": "vv_agent.config",
     "EndpointOption": "vv_agent.config",
     "EventStoreError": "vv_agent.event_store",
+    "PolicyDecisionPoint": "vv_agent.policy",
+    "PolicyDocument": "vv_agent.policy",
+    "PolicyEffect": "vv_agent.policy",
+    "PolicyRule": "vv_agent.policy",
     "FunctionTool": "vv_agent.tools",
     "GuardrailResult": "vv_agent.guardrails",
     "Handoff": "vv_agent.handoffs",
@@ -378,6 +399,10 @@ _EXPORT_MODULES = {
     "ToolOutputJson": "vv_agent.tools",
     "ToolOutputText": "vv_agent.tools",
     "ToolPolicy": "vv_agent.run_config",
+    "evaluate_policy": "vv_agent.policy",
+    "explain_operation": "vv_agent.policy",
+    "explain_operation_policy": "vv_agent.policy",
+    "explain_policy_decision": "vv_agent.policy",
     "ToolRegistry": "vv_agent.tools",
     "ToolResultCursor": "vv_agent.types",
     "ToolResultReadParams": "vv_agent.app_server",
@@ -413,7 +438,14 @@ _EXPORT_MODULES = {
     "output_guardrail": "vv_agent.guardrails",
     "output_repair": "vv_agent.output_validation",
     "output_validator": "vv_agent.output_validation",
+    "normalize_policy_document": "vv_agent.policy",
+    "normalize_policy": "vv_agent.policy",
+    "policy_document_digest": "vv_agent.policy",
+    "policy_digest": "vv_agent.policy",
+    "policy_explanation": "vv_agent.policy",
     "resolve_model_endpoint": "vv_agent.config",
+    "match_policy": "vv_agent.policy",
+    "tool_policy_to_document": "vv_agent.policy",
     "skills": "vv_agent.skills",
 }
 
