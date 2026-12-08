@@ -131,6 +131,12 @@ class PostgresStore(CorePostgresStore, SQLStore):
             self._require_schema_owner("strict policy write activation")
             super().enable_strict_policy_writes()
 
+    def enable_w6b_policy_writes(self) -> None:
+        """Explicitly enable level-six W6b policy publication as the schema owner."""
+        with self._transaction():
+            self._require_schema_owner("W6b policy write activation")
+            super().enable_w6b_policy_writes()
+
     def _install_runtime_role(
         self,
         *,

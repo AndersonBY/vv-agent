@@ -226,8 +226,8 @@ def test_file_heartbeat_and_tenant_facades_share_runtime_configuration(tmp_path)
         assert isinstance(tenant, _TenantSQLStore)
         assert tenant.worker_level == 1
         tenant.configure_worker(level=3)
-        with pytest.raises(UnsupportedFeatureLevel, match="level 6"):
-            tenant.configure_worker(level=6)
+        with pytest.raises(UnsupportedFeatureLevel, match="level 7"):
+            tenant.configure_worker(level=7)
         assert store.worker_level == 3
 
         with store.heartbeat_store() as heartbeat:

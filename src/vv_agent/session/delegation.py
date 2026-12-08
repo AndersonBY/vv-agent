@@ -371,7 +371,7 @@ def _w3_parent_turn(store: SessionStore, child: Record) -> StoredRecord | None:
     minimum = child_environment_requirements(start)
     if minimum is None:
         return None
-    creation_level = 5 if state.strict_policy else 2
+    creation_level = state.policy_feature_level if state.strict_policy else 2
     if child.feature_level != creation_level or not supports_parent_environment(
         normalize_requirements(child._payload["bootstrap"]), minimum
     ):
@@ -731,7 +731,7 @@ class ChildTasks:
 
     def _status_request_labels(self, key: str | None, arguments: dict[str, Any], *, plan: Record | None) -> ContentLabels | None:
         created = self.store.read(self.parent_id, limit=1).records[0].record
-        if created.feature_level != 5:
+        if created.feature_level not in {5, 6}:
             return None
         if key is None:
             raise RecordError("Strict child status message requires a retained request")

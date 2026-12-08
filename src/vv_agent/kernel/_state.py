@@ -91,6 +91,7 @@ class ExecutionState:
 
     session_id: str | None = None
     strict_policy: bool = False
+    policy_feature_level: int = 0
     operations: dict[str, Operation] = field(default_factory=dict)
     turns: dict[str, Turn] = field(default_factory=dict)
     active_turn_id: str | None = None

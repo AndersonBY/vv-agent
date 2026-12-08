@@ -622,7 +622,7 @@ SESSION_CREATED_LEVEL_5 = closed(
 SESSION_CREATED_LEVEL_6 = closed(
     **(
         SESSION_CREATED_LEVEL_5["properties"]
-        | {"bootstrap": closed(**(REQUIREMENTS["properties"] | {"level": POS | {"maximum": 6}}))}
+        | {"bootstrap": closed(**(REQUIREMENTS["properties"] | {"level": POS | {"maximum": 3}}))}
     )
 )
 

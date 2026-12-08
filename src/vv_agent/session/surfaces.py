@@ -1106,14 +1106,14 @@ class SessionDriver:
             raise UnsupportedFeatureLevel("W3 work requires an explicitly configured level-3 worker")
         if current.level == 3 and level == 4:
             raise UnsupportedFeatureLevel("level-3 workers cannot enable retained compaction counting")
-        if {current.level, level} == {4, 5}:
+        if {current.level, level} in ({4, 5}, {4, 6}):
             raise UnsupportedFeatureLevel("strict policy and retained counting require separate profiles")
         support_level = max(current.level, level)
         active = self.store if store is None else store
         _require_inline_counting_content(active, support_level)
         legacy_level = min(level, MAX_WORKER_FEATURE_LEVEL)
-        if level == 5 and self._temporary_store_directory is not None:
-            legacy_level = 5
+        if level in {5, 6} and self._temporary_store_directory is not None:
+            legacy_level = level
         if legacy_level >= 2 and self._owns_store and isinstance(self._root_store, CoreSQLiteStore):
             write_level = cast(Any, active).max_feature_level
             if write_level < legacy_level:

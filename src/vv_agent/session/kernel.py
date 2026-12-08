@@ -225,7 +225,7 @@ class _Driver(CoreDriver):
         if self.runtime.config.strict_policy != self.state.strict_policy:
             raise Conflict("runtime strict_policy does not match retained session activation")
         self._counting_bootstrap_handoff = None
-        if self.records and self.records[0].record.feature_level in {2, 5}:
+        if self.records and self.records[0].record.feature_level in {2, 5, 6}:
             created = self.records[0].record
             bootstrap_level = normalize_requirements(created._payload["bootstrap"]).level
             # The locked SQL route may select a typed lower-level input in place of the counting bootstrap.

@@ -2489,7 +2489,8 @@ class _KernelRunAdapter(RunAdapter):
             child_id, child, child_records, stored_inputs=self.kernel._inbox_entries(store, child_id)
         )
         worker_supports = self.kernel._client_worker_supports()
-        supported = (not child.strict_policy or worker_supports.max_level == 5) and worker_supports.accepts(
+        required_creation_level = child_records[0].record.feature_level if child.strict_policy else 0
+        supported = (not child.strict_policy or worker_supports.max_level >= required_creation_level) and worker_supports.accepts(
             level=required.level, handler_version=required.handler_version, capabilities=required.capabilities
         )
         armed = self.kernel._has_armed_client_runtime(thread_id)

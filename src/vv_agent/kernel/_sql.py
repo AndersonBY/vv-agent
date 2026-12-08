@@ -871,7 +871,7 @@ class SQLStore:
         self._require_reader_level(row[6] if len(row) >= 10 else row[3])
 
     def _require_strict_reader_floor(self, level: int) -> None:
-        if level == 5:
+        if level in {5, 6}:
             self._require_reader_level(level)
 
     @staticmethod
@@ -927,8 +927,8 @@ class SQLStore:
             params += ready_params
         elif supports.max_level == 4:
             sql = f"({sql}) AND {session_alias}.level<>3"
-        elif supports.max_level == 5:
-            sql = f"({sql}) AND {session_alias}.level<>4 AND ({session_alias}.level<>5 OR {_STRICT_WRITES_ENABLED_SQL})"
+        elif supports.max_level >= 5:
+            sql = f"({sql}) AND {session_alias}.level<>4 AND ({session_alias}.level NOT IN (5,6) OR {_STRICT_WRITES_ENABLED_SQL})"
         return sql, params
 
     def _worker_accepts_ready_inbox(self, session_id: str) -> bool:
@@ -1071,7 +1071,7 @@ class SQLStore:
         created = prefix.records[0].record
         if created.kind != "session_created":
             raise LedgerIntegrityError("session creation record is missing")
-        if created.feature_level in {2, 5}:
+        if created.feature_level in {2, 5, 6}:
             return normalize_requirements(created._payload["bootstrap"])
         return SessionRequirements(1, None, ())
 
@@ -1384,7 +1384,7 @@ class SQLStore:
         )
 
     def _locked_worker_accepts_route(self, session_id: str, row: tuple[Any, ...]) -> bool:
-        if row[6] == 5 and self.worker_level != 5:
+        if row[6] in {5, 6} and self.worker_level < row[6]:
             return False
         try:
             prefix = self._prefix(session_id, row, require_worker=False) if self.worker_level == 4 else None
@@ -2674,10 +2674,10 @@ class SQLStore:
         _positive(ttl_ms, "ttl_ms")
         self._require_claim_capable(direct=True)
         with self._transaction():
-            strict_allowed = self.worker_level == 5 and self._write_ceiling() >= 5
+            strict_allowed = self.worker_level >= 5 and self._write_ceiling() >= 5
             row = self._lock(session_id)
             self._require_live_row(row)
-            if row[6] == 5 and not strict_allowed:
+            if row[6] in {5, 6} and not strict_allowed:
                 return None
             if not self._worker_accepts_row(row) and not self._worker_accepts_ready_inbox(session_id):
                 return None
@@ -2753,7 +2753,7 @@ class SQLStore:
             if lease is not None:
                 self._check_lease(session_id, lease, row, now)
                 self._require_worker_accepts_row(row)
-            if row[6] == 5 and not self._one(f"SELECT {_STRICT_WRITES_ENABLED_SQL}")[0]:
+            if row[6] in {5, 6} and not self._one(f"SELECT {_STRICT_WRITES_ENABLED_SQL}")[0]:
                 return None
             next_drive_ms, drive_retry_at_ms = self._one(
                 "SELECT next_drive_ms,drive_retry_at_ms FROM sk_session WHERE tenant_id=%s AND session_id=%s",
@@ -2773,7 +2773,7 @@ class SQLStore:
     def _strict_idle_handler_mismatch(self, row: tuple[Any, ...]) -> bool:
         handler = row[8]
         return (
-            self.worker_level == row[6] == 5
+            self.worker_level >= 5 and row[6] in {5, 6}
             and row[10] is None
             and handler is not None
             and handler not in self.worker_supports.handler_versions
@@ -3172,7 +3172,7 @@ class SQLStore:
         _identity(owner)
         _positive(ttl_ms, "ttl_ms")
         candidate_predicate, worker_params = self._worker_candidate_predicate()
-        if self.worker_level == 5 and self._write_ceiling() < 5:
+        if self.worker_level >= 5 and self._write_ceiling() < 5:
             candidate_predicate = f"({candidate_predicate}) AND s.level<5"
         claim_lock_clause = self._runnable_lock_clause()
         rows = self._rows(
@@ -4007,12 +4007,14 @@ class SQLSessionTx:
                 return CreateReceipt(spec.session_id, 1, old[1], True)
             bootstrap = (
                 normalize_requirements(record._payload["bootstrap"])
-                if record.feature_level in {2, 5}
+                if record.feature_level in {2, 5, 6}
                 else SessionRequirements(1, None, ())
             )
-            if record.feature_level == 5:
-                if self.store.worker_level != 5:
-                    raise UnsupportedFeatureLevel("strict session creation requires a level-5 worker")
+            if record.feature_level in {5, 6}:
+                if self.store.worker_level < record.feature_level:
+                    raise UnsupportedFeatureLevel(
+                        f"strict session creation requires a level-{record.feature_level} worker"
+                    )
                 if bootstrap.level not in {1, 2, 3}:
                     raise UnsupportedFeatureLevel("strict policy and retained counting require separate profiles")
             if s.worker_level == 4 and bootstrap.level == 3:

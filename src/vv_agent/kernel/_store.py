@@ -54,10 +54,8 @@ class LeaseLost(Conflict):
 def _supports_required_level(worker_level: int, required_level: int) -> bool:
     if required_level <= 2:
         return required_level <= worker_level
-    if worker_level == 5:
-        return required_level in {3, 5}
-    if worker_level >= 6:
-        return required_level in {3, 5, 6}
+    if worker_level >= 5:
+        return required_level in {3, 5, 6} and required_level <= worker_level
     return required_level == worker_level and worker_level in {3, 4}
 
 

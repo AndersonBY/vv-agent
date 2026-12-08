@@ -294,7 +294,7 @@ def assemble(
                         created._payload["principal"],
                         (yield ChildRead.WORKSPACE),
                         attributes={"child_admission": admission},
-                        feature_level=5 if created.feature_level == 5 else 2,
+                        feature_level=created.feature_level if created.feature_level in {5, 6} else 2,
                         bootstrap=requirements,
                     ),
                     child_task.user_prompt,

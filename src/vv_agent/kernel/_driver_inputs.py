@@ -1412,7 +1412,7 @@ def start_turn(self: CoreDriver) -> Generator[object, Any, bool]:
         bound = normalize_requirements(item["requirements"]) if item["feature_level"] == 2 else None
         if bound is None:
             created = self.records[0].record
-            if created.feature_level in {2, 5}:
+            if created.feature_level in {2, 5, 6}:
                 bound = normalize_requirements(created._payload["bootstrap"])
         control = compaction_request(logical_item) is not None
         seed_attributes = attributes.get("seed")

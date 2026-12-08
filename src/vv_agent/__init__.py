@@ -132,6 +132,7 @@ if TYPE_CHECKING:
     from vv_agent.output_validation import output_repair as output_repair
     from vv_agent.output_validation import output_validator as output_validator
     from vv_agent.policy import DeclarativePolicyDecisionPoint as DeclarativePolicyDecisionPoint
+    from vv_agent.policy import PolicyAdmission as PolicyAdmission
     from vv_agent.policy import PolicyDecisionPoint as PolicyDecisionPoint
     from vv_agent.policy import PolicyDocument as PolicyDocument
     from vv_agent.policy import PolicyEffect as PolicyEffect
@@ -296,6 +297,7 @@ _EXPORT_MODULES = {
     "Definitive": "vv_agent.session.providers",
     "DiagnosticEvent": "vv_agent.events",
     "DeclarativePolicyDecisionPoint": "vv_agent.policy",
+    "PolicyAdmission": "vv_agent.policy",
     "EndpointConfig": "vv_agent.config",
     "EndpointOption": "vv_agent.config",
     "EventStoreError": "vv_agent.event_store",

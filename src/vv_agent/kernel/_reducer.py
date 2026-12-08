@@ -47,6 +47,18 @@ _APPROVAL_DECISION_ALIASES = {"approve_once": "approve", "approve_for_session": 
 _APPROVAL_DECISIONS = frozenset({"approve", "allow_session", "deny", "timeout"}) | frozenset(_APPROVAL_DECISION_ALIASES)
 
 
+def _valid_w6b_decision(value: Any, policy_digest: str | None) -> bool:
+    return (
+        isinstance(value, dict)
+        and set(value) == {"policy_digest", "rule_id", "effect"}
+        and isinstance(policy_digest, str)
+        and value.get("policy_digest") == policy_digest
+        and isinstance(value.get("rule_id"), str)
+        and bool(value["rule_id"])
+        and value.get("effect") in {"allow", "deny", "require_approval"}
+    )
+
+
 @contextmanager
 def logical_turn_wait_results(results: dict[str, dict[str, Any]]):
     token = _LOGICAL_WAIT_RESULTS.set(results)
@@ -508,12 +520,18 @@ def _plan(state: ExecutionState, record: Record, *, tenant_id: str, history: Seq
             op.kind == "model" and all(isinstance(e, str) and bool(e) for e in order) and len(set(order)) == len(order),
             "invalid frozen endpoint order",
         )
-        if governed_model:
+        if governed_model and state.policy_feature_level == 5:
             authority = session.get("endpoint_authority")
             expected = decision("W6A-07", "allow") if order else decision("W6A-06", "deny")
             require(
                 isinstance(authority, dict) and set(authority) == set(order) and p.get("policy_decision") == expected,
                 "strict model plan disagrees with its frozen endpoint authorization",
+            )
+        elif governed_model and state.policy_feature_level == 6:
+            policy_digest = state.turns[state.active_turn_id or ""].start._payload.get("policy_digest")
+            require(
+                _valid_w6b_decision(p.get("policy_decision"), policy_digest),
+                "level-6 model plan lacks its retained policy decision",
             )
         else:
             require(bool(order), "invalid frozen endpoint order")
@@ -531,7 +549,16 @@ def _operation(state: ExecutionState, record: Record) -> None:
     attempt, turn = op.attempts[number], state.turns[op.turn_id]
     execution_plan_payload = logical_payloads.get(attempt.execution_plan.record_id, attempt.execution_plan._payload)
     if state.strict_policy:
-        require(turn.start._payload.get("policy_digest") == BASELINE_DIGEST, "strict turn has no current baseline policy")
+        if state.policy_feature_level == 6:
+            turn_digest = turn.start._payload.get("policy_digest")
+            require(
+                _valid_w6b_decision(
+                    {"policy_digest": turn_digest, "rule_id": "turn", "effect": "allow"}, turn_digest
+                ),
+                "level-6 turn has no retained policy digest",
+            )
+        else:
+            require(turn.start._payload.get("policy_digest") == BASELINE_DIGEST, "strict turn has no current baseline policy")
     strict_tool = state.strict_policy and op.kind != "model"
     strict_model = state.strict_policy and op.kind == "model"
     if record.kind == "op_prepared":
@@ -568,7 +595,13 @@ def _operation(state: ExecutionState, record: Record) -> None:
             )
             require(p["op_kind"] == ("interaction" if p["request"]["name"] == "ask_user" else "tool"), "hook kind mismatch")
         if strict_tool:
-            require(valid_tool_decision(p.get("policy_decision")), "strict tool preparation lacks a baseline decision")
+            if state.policy_feature_level == 6:
+                require(
+                    _valid_w6b_decision(p.get("policy_decision"), turn.start._payload.get("policy_digest")),
+                    "level-6 tool preparation lacks a retained decision",
+                )
+            else:
+                require(valid_tool_decision(p.get("policy_decision")), "strict tool preparation lacks a baseline decision")
         attempt.prepared = record
     elif record.kind == "op_started":
         require(
@@ -584,12 +617,14 @@ def _operation(state: ExecutionState, record: Record) -> None:
         require(ready, "start requires plan or approved before-dispatch wait")
         if strict_tool:
             policy = attempt.execution_plan._payload.get("policy_decision")
+            valid = (
+                _valid_w6b_decision(policy, turn.start._payload.get("policy_digest"))
+                if state.policy_feature_level == 6
+                else valid_tool_decision(policy)
+            )
             require(
-                attempt.prepared is not None
-                and policy is not None
-                and valid_tool_decision(policy)
-                and policy["effect"] != "deny",
-                "strict tool start lacks an allowing baseline decision",
+                attempt.prepared is not None and policy is not None and valid and policy["effect"] != "deny",
+                "strict tool start lacks an allowing policy decision",
             )
             if requires_approval(policy):
                 require(
@@ -597,10 +632,18 @@ def _operation(state: ExecutionState, record: Record) -> None:
                     "strict tool start lacks its operation-specific approval",
                 )
         if strict_model:
-            require(
-                attempt.plan._payload.get("policy_decision") == decision("W6A-07", "allow"),
-                "strict model start lacks an allowing baseline decision",
-            )
+            model_policy = attempt.plan._payload.get("policy_decision")
+            if state.policy_feature_level == 6:
+                require(
+                    _valid_w6b_decision(model_policy, turn.start._payload.get("policy_digest"))
+                    and model_policy["effect"] == "allow",
+                    "level-6 model start lacks an allowing policy decision",
+                )
+            else:
+                require(
+                    model_policy == decision("W6A-07", "allow"),
+                    "strict model start lacks an allowing baseline decision",
+                )
         if attempt.plan.feature_level == 3:
             require(attempt.prepared is not None, "level-3 dispatch requires preparation")
         require(
@@ -734,19 +777,33 @@ def _operation(state: ExecutionState, record: Record) -> None:
             "result request/provider mismatch",
         )
         if strict_tool:
-            require(
-                p.get("policy_decision") == attempt.execution_plan._payload.get("policy_decision"),
-                "strict tool result changed or omitted its retained baseline decision",
-            )
+            if state.policy_feature_level == 6:
+                require(
+                    p.get("policy_decision") == attempt.execution_plan._payload.get("policy_decision")
+                    and _valid_w6b_decision(p.get("policy_decision"), turn.start._payload.get("policy_digest")),
+                    "level-6 tool result changed or omitted its retained decision",
+                )
+            else:
+                require(
+                    p.get("policy_decision") == attempt.execution_plan._payload.get("policy_decision"),
+                    "strict tool result changed or omitted its retained baseline decision",
+                )
         if strict_model:
             planned_policy = attempt.plan._payload.get("policy_decision")
             completed_policy = p.get("policy_decision")
-            allow, deny = decision("W6A-07", "allow"), decision("W6A-06", "deny")
-            require(
-                (planned_policy == completed_policy == allow)
-                or (not attempt.started and completed_policy == deny and planned_policy in (allow, deny)),
-                "strict model result changed or omitted its retained baseline decision",
-            )
+            if state.policy_feature_level == 6:
+                require(
+                    planned_policy == completed_policy
+                    and _valid_w6b_decision(completed_policy, turn.start._payload.get("policy_digest")),
+                    "level-6 model result changed or omitted its retained decision",
+                )
+            else:
+                allow, deny = decision("W6A-07", "allow"), decision("W6A-06", "deny")
+                require(
+                    (planned_policy == completed_policy == allow)
+                    or (not attempt.started and completed_policy == deny and planned_policy in (allow, deny)),
+                    "strict model result changed or omitted its retained baseline decision",
+                )
         require(p["execution_started"] == attempt.started, "execution_started disagrees with dispatch")
         if attempt.started:
             require(bool(p["evidence"]), "dispatched result requires authenticated evidence reference")
@@ -1184,7 +1241,8 @@ class Fold:
             if kind == "session_created":
                 require(seq == 1, "session already created")
                 state.session_id = record.session_id
-                state.strict_policy = record.feature_level == 5
+                state.strict_policy = record.feature_level in {5, 6}
+                state.policy_feature_level = record.feature_level if record.feature_level in {5, 6} else 0
                 state._draft_counting_possible = record.feature_level == 2 and p["bootstrap"]["level"] >= 4
                 if p["attributes"].get("seed", {}).get("unseen_input_protection", False):
                     state._protection = InputProtection()
@@ -1199,7 +1257,15 @@ class Fold:
                 )
                 assert tid is not None
                 if state.strict_policy:
-                    require(p["policy_digest"] == BASELINE_DIGEST, "strict turn requires the retained baseline policy")
+                    if state.policy_feature_level == 6:
+                        require(
+                            isinstance(p["policy_digest"], str)
+                            and len(p["policy_digest"]) == 64
+                            and all(char in "0123456789abcdef" for char in p["policy_digest"]),
+                            "level-6 turn requires the retained policy digest",
+                        )
+                    else:
+                        require(p["policy_digest"] == BASELINE_DIGEST, "strict turn requires the retained baseline policy")
                     require(p["requirements"]["level"] in {1, 2, 3}, "strict turn has an unsupported execution requirement")
                 require(len(p["input_ids"]) == len(set(p["input_ids"])), "duplicate turn input")
                 for input_id in p["input_ids"]:

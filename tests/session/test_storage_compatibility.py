@@ -7,7 +7,7 @@ import pytest
 from vv_agent.kernel._postgres import PostgresStore as CorePostgresStore
 from vv_agent.kernel._postgres import RuntimeBinding
 from vv_agent.kernel._requirements import SessionRequirements
-from vv_agent.kernel._sql import _RoutingCache
+from vv_agent.kernel._sql import UnsupportedFeatureLevel, _RoutingCache
 from vv_agent.kernel._store import WorkerSupports
 from vv_agent.session.postgres import PostgresStore
 from vv_agent.session.records import SessionSpec
@@ -188,6 +188,28 @@ def test_fully_matching_worker_claims_and_scans_session(store) -> None:
     lease = store.acquire("match", owner="matching", ttl_ms=10_000)
     assert lease is not None
     store.release(lease)
+
+
+def test_level_six_worker_compatibility_skips_level_five_and_claims_at_six(store) -> None:
+    store._rows("UPDATE sk_settings SET write_level=%s WHERE singleton=1", (6,))
+    spec = SessionSpec(
+        "level-six",
+        principal(),
+        content_ref("workspace-level-six"),
+        attributes=content_ref("attributes-level-six"),
+        feature_level=6,
+        bootstrap=SessionRequirements(1, "1", ()),
+    )
+    store.configure_worker(level=5, handler_versions=("1",))
+    with pytest.raises(UnsupportedFeatureLevel, match="level-6 worker"), store.atomic() as tx:
+        tx.create(spec, consumers=("host",))
+
+    store.configure_worker(level=6, handler_versions=("1",))
+    with store.atomic() as tx:
+        tx.create(spec, consumers=("host",))
+    lease = store.acquire("level-six", owner="level-six-worker", ttl_ms=10_000)
+    assert lease is not None
+    assert store.release(lease)
 
 
 def test_unmatched_workers_leave_session_for_upgraded_worker(store) -> None:

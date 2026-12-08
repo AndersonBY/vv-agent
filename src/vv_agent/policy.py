@@ -1,6 +1,7 @@
 """Public W6b policy document and decision-point interfaces."""
 
 from vv_agent.kernel._policy import DeclarativePolicyDecisionPoint as DeclarativePolicyDecisionPoint
+from vv_agent.kernel._policy import PolicyAdmission as PolicyAdmission
 from vv_agent.kernel._policy import PolicyDecisionPoint as PolicyDecisionPoint
 from vv_agent.kernel._policy import PolicyDocument as PolicyDocument
 from vv_agent.kernel._policy import PolicyEffect as PolicyEffect
@@ -19,6 +20,7 @@ from vv_agent.kernel._policy import tool_policy_to_document as tool_policy_to_do
 
 __all__ = [
     "DeclarativePolicyDecisionPoint",
+    "PolicyAdmission",
     "PolicyDecisionPoint",
     "PolicyDocument",
     "PolicyEffect",

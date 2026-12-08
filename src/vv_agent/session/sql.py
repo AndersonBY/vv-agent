@@ -25,6 +25,10 @@ class SQLStore(CoreSQLStore):
         """Explicitly raise an installed S1 store's write ceiling to 5 as its owner."""
         self._enable_feature_writes(5, "strict policy write activation")
 
+    def enable_w6b_policy_writes(self) -> None:
+        """Raise an installed S1 store's write ceiling to the level-6 policy format."""
+        self._enable_feature_writes(6, "W6b policy write activation")
+
     def _enable_feature_writes(self, target: int, action: str) -> None:
         if self._root_store is not None or getattr(self, "runtime_mode", "unbound-internal") != "unbound-internal":
             raise ValueError(f"{action} requires the database owner store")
@@ -33,7 +37,7 @@ class SQLStore(CoreSQLStore):
             if len(rows) != 1 or rows[0][0] != "S1":
                 raise LedgerIntegrityError("settings do not identify an S1 store")
             level = rows[0][1]
-            if type(level) is not int or not 1 <= level <= 5:
+            if type(level) is not int or not 1 <= level <= 6:
                 raise UnsupportedFeatureLevel("unsupported database write level")
             if level < target:
                 self._rows("UPDATE sk_settings SET write_level=%s WHERE singleton=1", (target,))

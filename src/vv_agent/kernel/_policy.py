@@ -1,9 +1,8 @@
-"""Pure declarative policy evaluation for the W6b preparation track.
+"""Pure declarative policy evaluation and durable W6b admission seam.
 
-The session contract currently only carries the W6a policy decision shape.  This
-module therefore has no storage or reducer hooks.  It normalizes a policy
-document, evaluates facts supplied by trusted host code, and returns the same
-small decision object that S1 already records.
+The policy document and decision remain compact S1 values. The admission helper
+freezes them into the existing turn and operation slots at feature level 6.
+Recovery consumes those slots without consulting the decision point again.
 """
 
 from __future__ import annotations
@@ -29,6 +28,7 @@ _MATCH_FIELDS = frozenset(
         "environment_network",
         "context_contains",
         "classification",
+        "classification_at_least",
         "principal_attributes",
         "terminal",
     }
@@ -129,9 +129,11 @@ class PolicyDocument:
     version: str
     default: PolicyEffect = "deny"
     rules: tuple[PolicyRule, ...] = ()
+    schema_version: str = "vv-agent.policy.v1"
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "version", _require_text(self.version, "policy.version"))
+        object.__setattr__(self, "schema_version", _require_text(self.schema_version, "policy.schema_version"))
         if self.default not in _EFFECTS:
             raise ValueError(f"policy.default must be one of: {', '.join(sorted(_EFFECTS))}")
         rules = tuple(rule if isinstance(rule, PolicyRule) else PolicyRule.from_dict(rule) for rule in self.rules)
@@ -144,7 +146,7 @@ class PolicyDocument:
     def from_dict(cls, value: Mapping[str, Any]) -> PolicyDocument:
         if not isinstance(value, Mapping):
             raise TypeError("policy document must be an object")
-        unknown = set(value) - {"version", "default", "rules"}
+        unknown = set(value) - {"schema_version", "version", "default", "rules", "digest"}
         if unknown:
             raise ValueError(f"policy document contains unknown fields: {', '.join(sorted(map(str, unknown)))}")
         if "version" not in value or "rules" not in value:
@@ -152,14 +154,36 @@ class PolicyDocument:
         rules = value["rules"]
         if not isinstance(rules, Sequence) or isinstance(rules, str | bytes | bytearray):
             raise TypeError("policy.rules must be a sequence")
-        return cls(value["version"], value.get("default", "deny"), tuple(PolicyRule.from_dict(rule) for rule in rules))
+        document = cls(
+            value["version"],
+            value.get("default", "deny"),
+            tuple(PolicyRule.from_dict(rule) for rule in rules),
+            value.get("schema_version", "vv-agent.policy.v1"),
+        )
+        declared = value.get("digest")
+        if declared is not None and (type(declared) is not str or declared != document.digest):
+            raise ValueError("policy.digest does not match the canonical policy document")
+        return document
 
     def to_dict(self) -> dict[str, Any]:
-        return {"version": self.version, "default": self.default, "rules": [rule.to_dict() for rule in self.rules]}
+        body = {
+            "schema_version": self.schema_version,
+            "version": self.version,
+            "default": self.default,
+            "rules": [rule.to_dict() for rule in self.rules],
+        }
+        body["digest"] = self.digest
+        return body
 
     @property
     def digest(self) -> str:
-        return canonical_json_sha256(self.to_dict(), "policy document")
+        body = {
+            "schema_version": self.schema_version,
+            "version": self.version,
+            "default": self.default,
+            "rules": [rule.to_dict() for rule in self.rules],
+        }
+        return canonical_json_sha256(body, "policy document")
 
     @property
     def policy_digest(self) -> str:
@@ -230,6 +254,10 @@ def _matches(rule_match: Mapping[str, Any], facts: Mapping[str, Any]) -> bool:
         elif isinstance(actual, Sequence) and isinstance(expected, str) and not isinstance(actual, str | bytes | bytearray):
             if expected not in actual:
                 return False
+        elif field == "classification_at_least":
+            levels = ("public", "internal", "confidential", "restricted")
+            if actual not in levels or expected not in levels or levels.index(actual) < levels.index(expected):
+                return False
         elif field in {"side_effect", "classification"} or isinstance(expected, list):
             if actual not in expected:
                 return False
@@ -295,6 +323,68 @@ def evaluate_policy(
         if not bool(can_use_tool(tool_name, dict(arguments))):
             return _decision(document, "can_use_tool", "deny")
     return result
+
+
+@dataclass(frozen=True, slots=True)
+class PolicyAdmission:
+    """Freeze W6b decisions at the record boundary.
+
+    The admission call may use an external :class:`PolicyDecisionPoint`.  The
+    replay path accepts only a previously persisted decision and never calls
+    that point, which keeps recovery deterministic when the policy service is
+    unavailable or has changed.
+    """
+
+    policy: PolicyDocument
+    decision_point: PolicyDecisionPoint | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "policy", normalize_policy_document(self.policy))
+
+    @property
+    def policy_digest(self) -> str:
+        return self.policy.digest
+
+    def turn_fields(self, *, feature_level: int) -> dict[str, str]:
+        """Return the durable turn fields, gated to level 6."""
+
+        if type(feature_level) is not int or feature_level < 1:
+            raise ValueError("feature_level must be a positive integer")
+        return {"policy_digest": self.policy.digest} if feature_level >= 6 else {}
+
+    def decide(self, facts: Mapping[str, Any]) -> dict[str, str]:
+        return evaluate_policy(self.policy, facts, decision_point=self.decision_point)
+
+    def operation_fields(
+        self,
+        facts: Mapping[str, Any],
+        *,
+        feature_level: int,
+        persisted: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Return a persisted operation decision without widening old levels."""
+
+        if type(feature_level) is not int or feature_level < 1:
+            raise ValueError("feature_level must be a positive integer")
+        if feature_level < 6:
+            return {}
+        if persisted is not None:
+            return {"policy_decision": self.replay_decision(persisted)}
+        return {"policy_decision": self.decide(facts)}
+
+    def replay_decision(self, persisted: Mapping[str, Any]) -> dict[str, str]:
+        """Validate and return the frozen decision without consulting a PDP."""
+
+        if not isinstance(persisted, Mapping):
+            raise ValueError("persisted policy decision must be an object")
+        expected = {"policy_digest", "rule_id", "effect"}
+        if set(persisted) != expected or persisted.get("policy_digest") != self.policy.digest:
+            raise ValueError("persisted policy decision does not match the admitted policy")
+        effect = persisted.get("effect")
+        rule_id = persisted.get("rule_id")
+        if effect not in _EFFECTS or type(rule_id) is not str or not rule_id:
+            raise ValueError("persisted policy decision is invalid")
+        return {key: cast(str, persisted[key]) for key in ("policy_digest", "rule_id", "effect")}
 
 
 def tool_policy_to_document(policy: ToolPolicy, *, version: str = "tool-policy-v1") -> PolicyDocument:
@@ -366,6 +456,7 @@ policy_digest = policy_document_digest
 
 __all__ = [
     "DeclarativePolicyDecisionPoint",
+    "PolicyAdmission",
     "PolicyDecisionPoint",
     "PolicyDocument",
     "PolicyEffect",

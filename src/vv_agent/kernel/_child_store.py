@@ -210,16 +210,16 @@ def create_child(
         parent_level = parent_created.feature_level
         if parent_created.feature_level == 2 and (child.spec.feature_level != 2 or child.spec.bootstrap is None):
             raise ValueError("child admission in a level-2 parent requires an explicit trusted child bootstrap")
-    if parent_level == 5 and (child.spec.feature_level not in {2, 5} or child.spec.bootstrap is None):
+    if parent_level in {5, 6} and (child.spec.feature_level not in {2, parent_level} or child.spec.bootstrap is None):
         raise ValueError("strict parent requires an explicit trusted child bootstrap")
-    if child.spec.feature_level == 5 and parent_level != 5:
+    if child.spec.feature_level in {5, 6} and parent_level != child.spec.feature_level:
         raise ValueError("strict child admission requires its retained strict parent")
     requirements = None
-    if child.spec.feature_level in {2, 5}:
+    if child.spec.feature_level in {2, 5, 6}:
         if child.spec.bootstrap is None:
             raise ValueError("child admission requires bootstrap requirements")
         requirements = normalize_requirements(child.spec.bootstrap)
-        if parent_level == 5 and requirements.level not in {1, 2, 3}:
+        if parent_level in {5, 6} and requirements.level not in {1, 2, 3}:
             raise ValueError("strict policy and retained counting require separate profiles")
     parent_writer = _content_writer(tx, tenant_id=tenant_id, session_id=plan.session_id)
     child_writer = _content_writer(tx, tenant_id=tenant_id, session_id=child.spec.session_id)
@@ -248,7 +248,7 @@ def create_child(
             parent_session_id=plan.session_id,
             parent_operation_id=plan.operation_id,
             attributes=attributes,
-            feature_level=5 if parent_level == 5 else child.spec.feature_level,
+            feature_level=parent_level if parent_level in {5, 6} else child.spec.feature_level,
         )
 
     consumers = (*child.consumers, "child_delivery")
