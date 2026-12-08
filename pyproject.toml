@@ -30,6 +30,7 @@ gateway = ["uvicorn>=0.30", "websockets>=14"]
 gateway-redis = ["redis>=5"]
 postgres = ["psycopg[binary]>=3.2"]
 s3 = ["boto3>=1.35"]
+otel = ["opentelemetry-api>=1.36,<2", "opentelemetry-sdk>=1.36,<2"]
 
 [dependency-groups]
 dev = [

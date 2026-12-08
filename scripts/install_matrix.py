@@ -21,6 +21,7 @@ EXTRAS = (
     "gateway",
     "gateway-redis",
     "gateway,postgres,gateway-redis",
+    "otel",
 )
 PROBE = r"""
 import base64
@@ -81,6 +82,10 @@ assert get_default_tool_schemas(), 'builtin schemas absent'
 installed = packages()
 for extra, package in (('postgres', 'psycopg'), ('s3', 'boto3'), ('aliyun-kms', 'alibabacloud-kms20160120')):
     assert (package in installed) == (extra in extras), installed
+# vv-llm currently brings the OpenTelemetry API transitively.  The SDK is the
+# exporter-side dependency owned by this optional extra and is the matrix
+# boundary we can assert without coupling to vv-llm's dependency graph.
+assert ('opentelemetry-sdk' in installed) == ('otel' in extras), installed
 assert callable(cli_main) and 'alibabacloud_kms20160120' not in sys.modules
 assert ('redis' in installed) == ('gateway-redis' in extras)
 assert ('uvicorn' in installed) == ('gateway' in extras)
@@ -95,8 +100,13 @@ if 'gateway-redis' in extras:
     from vv_agent.gateway.bus import RedisStreamBus, RedisWakeBus
     assert callable(Redis.from_url) and callable(RedisStreamBus) and callable(RedisWakeBus)
 if not extras:
-    assert not any(p in installed for p in ('psycopg', 'psycopg-binary', 'boto3', 'redis', 'celery'))
+    assert not any(p in installed for p in ('psycopg', 'psycopg-binary', 'boto3', 'redis', 'celery', 'opentelemetry-sdk'))
     assert not any(p in sys.modules for p in ('psycopg', 'boto3', 'redis', 'celery'))
+if 'otel' in extras:
+    from vv_agent import MetricRecorder, OpenTelemetryTraceProcessor
+    from opentelemetry import metrics, trace
+    assert callable(MetricRecorder) and callable(OpenTelemetryTraceProcessor)
+    assert callable(metrics.get_meter) and callable(trace.get_tracer)
 
 def kms_signer(patches):
     key_id, version = 'fixture-key', 'fixture-version'

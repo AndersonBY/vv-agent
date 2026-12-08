@@ -195,6 +195,9 @@ if TYPE_CHECKING:
     from vv_agent.tools import function_tool as function_tool
     from vv_agent.tools.metadata import ToolIdempotency as ToolIdempotency
     from vv_agent.tracing import JsonlTraceExporter as JsonlTraceExporter
+    from vv_agent.tracing import MetricRecorder as MetricRecorder
+    from vv_agent.tracing import OpenTelemetryMetricRecorder as OpenTelemetryMetricRecorder
+    from vv_agent.tracing import OpenTelemetryTraceProcessor as OpenTelemetryTraceProcessor
     from vv_agent.tracing import Span as Span
     from vv_agent.tracing import TraceProcessor as TraceProcessor
     from vv_agent.tracing import TraceSink as TraceSink
@@ -306,6 +309,9 @@ _EXPORT_MODULES = {
     "InteractiveAgentDefinition": "vv_agent.interactive",
     "JsonlRunEventStore": "vv_agent.event_store",
     "JsonlTraceExporter": "vv_agent.tracing",
+    "MetricRecorder": "vv_agent.tracing",
+    "OpenTelemetryMetricRecorder": "vv_agent.tracing",
+    "OpenTelemetryTraceProcessor": "vv_agent.tracing",
     "LeaseLost": "vv_agent.session.store",
     "MemoryCompactCompleted": "vv_agent.events",
     "MemoryCompactStarted": "vv_agent.events",
