@@ -21,11 +21,16 @@ if TYPE_CHECKING:
     from vv_agent.app_server import ToolResultRef as ToolResultRef
     from vv_agent.app_server import ToolResultResourceAuthorizationRequest as ToolResultResourceAuthorizationRequest
     from vv_agent.app_server import ToolResultSummary as ToolResultSummary
+    from vv_agent.approval import ApprovalBinding as ApprovalBinding
     from vv_agent.approval import ApprovalBroker as ApprovalBroker
     from vv_agent.approval import ApprovalDecision as ApprovalDecision
     from vv_agent.approval import ApprovalError as ApprovalError
+    from vv_agent.approval import ApprovalGrant as ApprovalGrant
     from vv_agent.approval import ApprovalProvider as ApprovalProvider
     from vv_agent.approval import ApprovalRequest as ApprovalRequest
+    from vv_agent.approval import ApprovalVote as ApprovalVote
+    from vv_agent.approval import ScopedApprovalSession as ScopedApprovalSession
+    from vv_agent.approval import SessionApprovalRegistry as SessionApprovalRegistry
     from vv_agent.background_task import BackgroundAgentTask as BackgroundAgentTask
     from vv_agent.background_task import BackgroundAgentTaskHandle as BackgroundAgentTaskHandle
     from vv_agent.background_task import BackgroundAgentTaskSnapshot as BackgroundAgentTaskSnapshot
@@ -249,13 +254,18 @@ _EXPORT_MODULES = {
     "AppServerHost": "vv_agent.app_server",
     "AppServerUserInteraction": "vv_agent.interaction",
     "ApprovalBroker": "vv_agent.approval",
+    "ApprovalBinding": "vv_agent.approval",
     "ApprovalDecision": "vv_agent.approval",
     "ApprovalError": "vv_agent.approval",
+    "ApprovalGrant": "vv_agent.approval",
     "ApprovalPolicy": "vv_agent.run_config",
     "ApprovalProvider": "vv_agent.approval",
     "ApprovalRequest": "vv_agent.approval",
+    "ApprovalVote": "vv_agent.approval",
     "ApprovalRequestedEvent": "vv_agent.events",
     "ApprovalResolvedEvent": "vv_agent.events",
+    "ScopedApprovalSession": "vv_agent.approval",
+    "SessionApprovalRegistry": "vv_agent.approval",
     "AssistantDeltaEvent": "vv_agent.events",
     "BackgroundAgentTask": "vv_agent.background_task",
     "BackgroundAgentTaskHandle": "vv_agent.background_task",
