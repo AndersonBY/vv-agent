@@ -1,8 +1,14 @@
 import assert from "node:assert/strict";
+import {createRequire} from "node:module";
 import {pathToFileURL} from "node:url";
 
 const [entry, kind, originA, originB, threadId] = process.argv.slice(2);
 const {GatewayClient} = await import(pathToFileURL(entry));
+let dispatcher;
+if (kind === "sse") {
+  const {Agent} = createRequire(entry)("undici");
+  dispatcher = new Agent();
+}
 const headers = {authorization: "Bearer member"};
 const origins = [originA, originB];
 const sseRequestSignals = new Map();
@@ -21,11 +27,11 @@ function sseFault() {
     kind,
     headers: () => ({...headers, connection: "close"}),
     async fetch(url, init) {
-      if (init.method !== "GET") return fetch(url, init);
+      if (init.method !== "GET") return fetch(url, {...init, dispatcher});
       const abort = new AbortController();
       const signal = AbortSignal.any([init.signal, abort.signal]);
       sseRequestSignals.set(url.origin, signal);
-      const response = await fetch(url, {...init, signal});
+      const response = await fetch(url, {...init, signal, dispatcher});
       if (url.origin !== originA || !response.ok) return response;
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
@@ -205,4 +211,6 @@ try {
 } finally {
   client.close();
   clearTimeout(deadline);
+  // Wait for cancellation of live requests and close the fixture's idle sockets before natural exit.
+  await dispatcher?.close();
 }
