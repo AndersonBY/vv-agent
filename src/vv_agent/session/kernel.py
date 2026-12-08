@@ -1261,6 +1261,10 @@ class _Driver(CoreDriver):
         )
         return super().hydrate_parked_wait(operation_id, attempt, stored._payload if stored is not None else wait)
 
+    @property
+    def policy_enabled(self) -> bool:
+        return self.runtime.config.policy_document is not None
+
     def effective_model(self) -> dict[str, Any]:
         return _driver_planning.effective_model(self)
 

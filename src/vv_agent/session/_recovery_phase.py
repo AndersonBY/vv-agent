@@ -347,6 +347,13 @@ class _Host:
             )
         if isinstance(request, planning.ProviderAvailable):
             return request.name in driver.runtime.providers
+        if isinstance(request, planning.EvaluateToolPolicy):
+            return driver.runtime.evaluate_tool_policy(
+                request.request,
+                request.capability,
+                context_labels=request.context_labels,
+                environment=request.environment,
+            )
         if request is planning.PlanningRead.HAS_HOOKS:
             return driver.runtime.hooks.has_hooks()
         if request is planning.PlanningRead.SHARED_STATE or isinstance(request, cycle.ReadSharedState):

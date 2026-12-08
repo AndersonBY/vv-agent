@@ -440,8 +440,10 @@ def dispatch(driver: CoreDriver, attempt: Attempt) -> Generator[object, Any, Non
         if w3_command:
             yield ValidateW3CommandProvider(plan)
         needs_preparation = kind != "model" and attempt.prepared is None
+        runtime = getattr(driver, "runtime", None)
+        policy_bound = kind != "model" and runtime is not None and runtime.config.policy_document is not None
         has_tool_hooks = needs_preparation and (w3_command or (yield DispatchRead.HAS_HOOKS))
-        if needs_preparation and (strict_tool or has_tool_hooks):
+        if needs_preparation and (strict_tool or policy_bound or has_tool_hooks):
             call = ToolCall.from_dict(plan.payload["request"])
             patched, short = (yield BeforeTool(task, call)) if has_tool_hooks else (call, None)
             if w3_command:
@@ -459,7 +461,7 @@ def dispatch(driver: CoreDriver, attempt: Attempt) -> Generator[object, Any, Non
             if w3_command and prepared._payload["provider_binding"] != plan._payload["provider_binding"]:
                 raise InvalidW3Command("level-3 command changed provider during preparation")
             prepared_tool = capabilities.get(patched.name, {})
-            policy = None
+            policy = plan._payload.get("policy_decision") if policy_bound else None
             if strict_tool:
                 if definition.policy_authority is None:
                     raise RecordError("Strict turn did not retain its policy authority")
@@ -492,7 +494,7 @@ def dispatch(driver: CoreDriver, attempt: Attempt) -> Generator[object, Any, Non
                 object.__setattr__(prepared_record, "_w7_result_labels", short.output_labels)
             yield CommitDispatch([prepared_record], guarded=True)
             return
-        policy = plan._payload.get("policy_decision") if strict_tool else None
+        policy = plan._payload.get("policy_decision") if (strict_tool or policy_bound) else None
         if strict_tool and (policy is None or policy["policy_digest"] != BASELINE_DIGEST):
             raise RecordError("Strict tool dispatch has no retained baseline decision")
         if policy is not None and policy["effect"] == "deny":

@@ -64,6 +64,8 @@ class PlanningView(Protocol):
     def hydrate_plan(self, record: Record) -> Record: ...
     def stored_record(self, record: Record) -> StoredRecord: ...
     def session_attributes(self) -> dict[str, Any]: ...
+    @property
+    def policy_enabled(self) -> bool: ...
 
 
 class PlanningRead(Enum):
@@ -98,6 +100,14 @@ class GovernedEndpoints:
 @dataclass(frozen=True, slots=True)
 class ProviderAvailable:
     name: str
+
+
+@dataclass(frozen=True, slots=True)
+class EvaluateToolPolicy:
+    request: dict[str, Any]
+    capability: dict[str, Any] | None
+    context_labels: ContentLabels | None
+    environment: dict[str, Any] | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,6 +153,7 @@ PlanningRequest = (
     | OrderedEndpoints
     | GovernedEndpoints
     | ProviderAvailable
+    | EvaluateToolPolicy
     | ResolveW3Command
     | BeforeCycle
     | BeforeLLM
@@ -253,6 +264,25 @@ def plan(
             request, command_fields = _w3_command_plan_fields(view, oid, request, command_spec)
             feature_level = 3
             binding = W3_COMMAND_TOOL
+        if kind != "model" and getattr(view, "policy_enabled", False):
+            existing = view.state.operations.get(oid)
+            retained_policy = None
+            if existing is not None:
+                retained_policy = next(
+                    (attempt.plan._payload.get("policy_decision") for attempt in existing.attempts.values()
+                     if attempt.plan._payload.get("policy_decision") is not None),
+                    None,
+                )
+            if retained_policy is not None:
+                policy_fields["policy_decision"] = copy_json(retained_policy)
+            else:
+                tid = view.state.active_turn_id
+                environment = None
+                if tid is not None:
+                    environment = view.state.turns[tid].start._payload.get("environment")
+                policy_fields["policy_decision"] = yield EvaluateToolPolicy(
+                    request, capability, context_labels, environment
+                )
         request_digest = digest(_tool_call_request(request)) if kind != "model" else digest(request)
         return make_record_before_publication(
             "op_planned",

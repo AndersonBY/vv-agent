@@ -521,6 +521,39 @@ class Runtime:
             )
         return self._requirements_bound
 
+    def evaluate_tool_policy(
+        self,
+        request: Mapping[str, Any],
+        capability: Mapping[str, Any] | None,
+        *,
+        context_labels: Any = None,
+        environment: Mapping[str, Any] | None = None,
+    ) -> dict[str, str] | None:
+        """Evaluate the optional W6b policy exactly at tool planning time."""
+        document = self.config.policy_document
+        if document is None:
+            return None
+        from vv_agent.policy import evaluate_policy
+
+        facts: dict[str, Any] = {
+            "tool": request.get("name"),
+            "tool_name": request.get("name"),
+            "arguments": copy_json(request.get("arguments", {})),
+            "metadata": copy_json(dict(capability or {})),
+        }
+        if environment is not None:
+            facts["environment"] = copy_json(environment)
+        if context_labels is not None:
+            facts["context"] = copy_json(context_labels.to_dict() if hasattr(context_labels, "to_dict") else context_labels)
+        policy = self.config.tool_policy
+        can_use_tool = getattr(policy, "can_use_tool", None) if policy is not None else None
+        return evaluate_policy(
+            document,
+            facts,
+            decision_point=self.config.policy_decision_point,
+            can_use_tool=can_use_tool,
+        )
+
     def turn_environment_binding(self, *, measure: bool = False) -> TrustedEnvironmentBinding | None:
         """Snapshot the host-owned level-3 binding before turn publication."""
 
