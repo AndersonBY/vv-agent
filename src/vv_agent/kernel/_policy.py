@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
 PolicyEffect = Literal["allow", "deny", "require_approval"]
 _EFFECTS = frozenset({"allow", "deny", "require_approval"})
+_NETWORK_MATCH_VALUES = frozenset({"none", "allowlist", "open", "unknown"})
 _MATCH_FIELDS = frozenset(
     {
         "tool",
@@ -70,7 +71,13 @@ def _normalize_match(value: Any) -> dict[str, Any]:
         raise ValueError(f"policy rule match contains unknown fields: {', '.join(sorted(map(str, unknown)))}")
     result: dict[str, Any] = {}
     for field, item in value.items():
-        if field in {"tool", "environment_isolation", "environment_network", "context_contains"}:
+        if field == "network":
+            network = _require_text(item, "match.network")
+            if network not in _NETWORK_MATCH_VALUES:
+                supported = ", ".join(sorted(_NETWORK_MATCH_VALUES))
+                raise ValueError(f"match.network must be one of: {supported}")
+            result[field] = network
+        elif field in {"tool", "environment_isolation", "environment_network", "context_contains"}:
             result[field] = _require_text(item, f"match.{field}")
         elif field in {"side_effect", "capability_tags", "classification"}:
             result[field] = _normalize_text_list(item, f"match.{field}")

@@ -1,5 +1,7 @@
 from types import SimpleNamespace
 
+import pytest
+
 from vv_agent.policy import (
     PolicyDocument,
     evaluate_policy,
@@ -57,6 +59,27 @@ def test_policy_matcher_handles_environment_context_and_principal() -> None:
         "principal": {"attributes": {"role": "operator", "team": "ops"}},
     }
     assert evaluate_policy(document, facts)["effect"] == "require_approval"
+
+
+def test_policy_network_match_is_retained_validated_and_not_a_wildcard() -> None:
+    document = PolicyDocument.from_dict(
+        {
+            "version": "network-match",
+            "default": "deny",
+            "rules": [{"id": "offline", "effect": "allow", "match": {"network": "none"}}],
+        }
+    )
+    assert document.to_dict()["rules"][0]["match"]["network"] == "none"
+    assert evaluate_policy(document, {"network": "none"})["effect"] == "allow"
+    assert evaluate_policy(document, {"network": "open"})["effect"] == "deny"
+    with pytest.raises(ValueError, match="match.network must be one of"):
+        PolicyDocument.from_dict(
+            {
+                "version": "invalid-network-match",
+                "default": "deny",
+                "rules": [{"id": "bad", "effect": "allow", "match": {"network": "egress"}}],
+            }
+        )
 
 
 def test_can_use_tool_only_tightens_allow() -> None:
