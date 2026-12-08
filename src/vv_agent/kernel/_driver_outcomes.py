@@ -14,6 +14,7 @@ from vv_agent.kernel._budget_values import BudgetExhaustion, BudgetUsageSnapshot
 from vv_agent.kernel._canonical_json import canonical_json_bytes
 from vv_agent.kernel._content import ContentRef
 from vv_agent.kernel._content_publication import make_record_before_publication
+from vv_agent.kernel._content_trust import retained_request_labels
 from vv_agent.kernel._driver import CoreDriver
 from vv_agent.kernel._driver_planning import W3_COMMAND_TOOL, PlanningRequest
 from vv_agent.kernel._driver_planning import plan as plan_steps
@@ -43,6 +44,13 @@ class OutcomeRead(Enum):
     APPROVAL_DB_NOW = "approval_db_now"
     POLL_LEASE = "poll_lease"
     POLL_INTERVAL = "poll_interval"
+
+
+def _plan_context_labels(plan: Record) -> Any:
+    try:
+        return retained_request_labels(plan)
+    except (TypeError, ValueError):
+        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -404,6 +412,7 @@ def completion_effects_steps(
                     "interaction" if call["name"] == "ask_user" else "tool",
                     dependencies=[plan.operation_id],
                     capability=definition.capabilities.get(call["name"], {}),
+                    context_labels=_plan_context_labels(plan),
                 )
                 records.append(planned)
         elif op.kind != "model" and context == "normal":

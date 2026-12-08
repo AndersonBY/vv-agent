@@ -207,8 +207,11 @@ def test_level_six_worker_compatibility_skips_level_five_and_claims_at_six(store
     store.configure_worker(level=6, handler_versions=("1",))
     with store.atomic() as tx:
         tx.create(spec, consumers=("host",))
-    store._rows("UPDATE sk_settings SET write_level=%s WHERE singleton=1", (4,))
-    assert "level-six" not in {work.session_id for work in store.list_runnable(work_kinds=("drive",))}
+    for write_level in (5, 4):
+        store._rows("UPDATE sk_settings SET write_level=%s WHERE singleton=1", (write_level,))
+        assert "level-six" not in {work.session_id for work in store.list_runnable(work_kinds=("drive",))}
+        assert store.acquire("level-six", owner="blocked", ttl_ms=10_000) is None
+        assert store.next_drive_delay_ms("level-six") is None
     store._rows("UPDATE sk_settings SET write_level=%s WHERE singleton=1", (6,))
     lease = store.acquire("level-six", owner="level-six-worker", ttl_ms=10_000)
     assert lease is not None

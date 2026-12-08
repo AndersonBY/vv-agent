@@ -49,6 +49,25 @@ from ._tool_result_checks import provider_result_identity
 from ._tool_values import ToolDirective, ToolExecutionResult, ToolResultStatus
 
 _PROVIDER_RECOVERY_LOOKUP_PREFIX = "provider-recovery/lookup/"
+
+
+def _approval_actor_matches_rule(driver: Any, policy: dict[str, Any] | None, actor: dict[str, Any]) -> bool:
+    if not policy or policy.get("effect") != "require_approval":
+        return True
+    document = getattr(getattr(getattr(driver, "runtime", None), "config", None), "policy_document", None)
+    rule = next((candidate for candidate in getattr(document, "rules", ()) if candidate.id == policy.get("rule_id")), None)
+    approvers = getattr(rule, "approvers", None)
+    if not isinstance(approvers, dict):
+        return True
+    attribute = approvers.get("attribute")
+    attributes = actor.get("attributes")
+    return (
+        isinstance(attribute, dict)
+        and isinstance(attributes, dict)
+        and attributes.get(attribute.get("name")) == attribute.get("value")
+    )
+
+
 _PARKED_PROVIDER_HANDLE_FIELDS = (
     "kind",
     "provider",
@@ -1064,10 +1083,16 @@ def apply_input(self: CoreDriver, *, one_turn: bool) -> Generator[object, Any, b
                 or any(handle[key] != vote[key] for key in ("request_id", "request_digest", "scope"))
             ):
                 disposition, reason = "rejected", "approval vote identity or scope mismatch"
-            elif actor.get("tenant_id") != self.state.principal_tenant_id or actor.get("subject_kind") != "user":
+            elif actor.get("tenant_id") != self.state.principal_tenant_id or actor.get("subject_kind") not in {
+                "user",
+                "service",
+                "agent",
+            }:
                 disposition, reason = "rejected", "approval vote requires a same-tenant user Principal"
             elif actor.get("subject_id") == self.state.principal_subject_id:
                 disposition, reason = "rejected", "approval vote cannot self-approve"
+            elif not _approval_actor_matches_rule(self, policy, actor):
+                disposition, reason = "rejected", "approval vote actor does not satisfy approver binding"
             elif policy is None or not requires_approval(policy) or not valid_session_approval_binding(
                 policy, attempt.wait["deadline_ms"], vote
             ):

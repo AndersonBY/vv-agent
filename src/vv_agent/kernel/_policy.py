@@ -24,6 +24,7 @@ _MATCH_FIELDS = frozenset(
         "side_effect",
         "capability_tags",
         "cost_dimensions",
+        "network",
         "environment_isolation",
         "environment_network",
         "context_contains",
@@ -71,8 +72,10 @@ def _normalize_match(value: Any) -> dict[str, Any]:
     for field, item in value.items():
         if field in {"tool", "environment_isolation", "environment_network", "context_contains"}:
             result[field] = _require_text(item, f"match.{field}")
-        elif field in {"side_effect", "capability_tags", "cost_dimensions", "classification"}:
+        elif field in {"side_effect", "capability_tags", "classification"}:
             result[field] = _normalize_text_list(item, f"match.{field}")
+        elif field == "cost_dimensions":
+            result[field] = _copy_json(item, "match.cost_dimensions")
         elif field == "classification_at_least":
             result[field] = _require_text(item, "match.classification_at_least")
         elif field == "principal_attributes":
@@ -102,6 +105,20 @@ class PolicyRule:
             if not isinstance(self.approvers, Mapping):
                 raise TypeError("rule.approvers must be an object")
             object.__setattr__(self, "approvers", _copy_json(self.approvers, "rule.approvers"))
+        if self.effect == "require_approval":
+            approvers = self.approvers
+            if approvers is not None:
+                attribute = approvers.get("attribute")
+                if not isinstance(attribute, Mapping) or not _require_text(attribute.get("name"), "approvers.attribute.name"):
+                    raise ValueError("approvers.attribute requires a name")
+                if "value" not in attribute:
+                    raise ValueError("approvers.attribute requires a value")
+                if type(approvers.get("count")) is not int or approvers["count"] < 1:
+                    raise ValueError("approvers.count must be positive")
+                if type(approvers.get("distinct_from_requester")) is not bool:
+                    raise ValueError("approvers.distinct_from_requester must be boolean")
+        elif self.approvers is not None:
+            raise ValueError("approvers are only valid for require_approval rules")
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> PolicyRule:
@@ -228,9 +245,13 @@ def _fact(facts: Mapping[str, Any], name: str) -> Any:
     context = facts.get("context")
     if isinstance(context, Mapping):
         if name == "context_contains":
-            return context.get("contains") or context.get("sources")
+            return context.get("contains") or context.get("source") or context.get("sources")
         if name == "classification":
             return context.get("classification")
+        if name == "classification_at_least":
+            return context.get("classification")
+    if name == "network":
+        return _fact(facts, "environment_network")
     return None
 
 
@@ -248,7 +269,10 @@ def _matches(rule_match: Mapping[str, Any], facts: Mapping[str, Any]) -> bool:
             actual = principal.get("attributes") if isinstance(principal, Mapping) else None
             if not _subset(expected, actual):
                 return False
-        elif field in {"capability_tags", "cost_dimensions"}:
+        elif field == "cost_dimensions" and isinstance(expected, Mapping):
+            if not _subset(expected, actual):
+                return False
+        elif field == "capability_tags":
             if not isinstance(actual, Sequence) or isinstance(actual, str | bytes | bytearray):
                 return False
             if not set(expected).issubset(actual):

@@ -43,6 +43,13 @@ from ._tool_behavior import apply_tool_use_behavior, build_skipped_result
 from ._tool_values import ToolCall, ToolExecutionResult
 
 
+def _plan_context_labels(plan: Record) -> Any:
+    try:
+        return retained_request_labels(plan)
+    except (TypeError, ValueError):
+        return None
+
+
 class DispatchRead(Enum):
     HAS_HOOKS = auto()
     PREPARE_AFTER_TOOL = auto()
@@ -247,9 +254,9 @@ class EndPreflight(Enum):
 
 
 def _approval_answer_payload(driver: CoreDriver, record: Record) -> dict[str, Any]:
-    """Hydrate one applied approval answer through its input-owned content slots."""
-    if record.kind != "input_applied" or record._payload["input"]["kind"] != "approval_answer":
-        raise TypeError("approval answer hydration requires an input_applied approval record")
+    """Hydrate one applied approval response through input-owned content slots."""
+    if record.kind != "input_applied" or record._payload["input"]["kind"] not in {"approval_answer", "approval_vote"}:
+        raise TypeError("approval response hydration requires an input_applied approval record")
     return hydrate_input(driver, InboxItem(**record._payload["input"])).payload
 
 
@@ -465,6 +472,7 @@ def dispatch(driver: CoreDriver, attempt: Attempt) -> Generator[object, Any, Non
                 "interaction" if patched.name == "ask_user" else "tool",
                 dependencies=plan._payload["dependencies"],
                 capability=capabilities.get(patched.name, {}),
+                context_labels=_plan_context_labels(attempt.plan),
             )
             if w3_command and prepared._payload["provider_binding"] != plan._payload["provider_binding"]:
                 raise InvalidW3Command("level-3 command changed provider during preparation")
@@ -474,7 +482,7 @@ def dispatch(driver: CoreDriver, attempt: Attempt) -> Generator[object, Any, Non
                 policy = yield planning.EvaluateToolPolicy(
                     prepared._payload["request"],
                     prepared_tool,
-                    None,
+                    _plan_context_labels(attempt.plan),
                     start._payload.get("environment"),
                 )
             if strict_tool:
@@ -484,7 +492,7 @@ def dispatch(driver: CoreDriver, attempt: Attempt) -> Generator[object, Any, Non
                 policy = tool_decision(
                     patched.name,
                     capabilities.get(patched.name),
-                    retained_request_labels(attempt.plan),
+                    _plan_context_labels(attempt.plan),
                     start._payload.get("environment") if uses_environment else None,
                     definition.policy_authority["allow_tools"],
                 )

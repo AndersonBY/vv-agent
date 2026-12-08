@@ -68,7 +68,7 @@ def _configure_owned_driver(
         extra_capabilities=extra_capabilities,
     )
     driver._configure_static_worker(
-        level=5 if config.strict_policy else requirements.level,
+        level=6 if config.policy_document is not None else 5 if config.strict_policy else requirements.level,
         capabilities=supports,
         requirements=requirements,
     )

@@ -336,6 +336,7 @@ def _input(state: ExecutionState, record: Record, consumed: dict[str, InboxItem]
         assert op is not None
         attempt = op.attempts[vote["attempt"]]
         require(attempt.state == "parked" and attempt.wait is not None, "approval vote has no wait")
+        require(attempt.approval is None, "approval already resolved")
         handle = attempt.wait["handle"]
         require(
             handle["kind"] == "approval"
@@ -366,7 +367,6 @@ def _input(state: ExecutionState, record: Record, consumed: dict[str, InboxItem]
             attempt.approval = "deny" if vote["decision"] == "deny" else "timeout"
             attempt.approval_answer = record
         elif len(attempt.approval_votes) >= quorum:
-            require(attempt.approval is None, "approval already resolved")
             attempt.approval = "allow_session"
             attempt.approval_answer = record
             attempt.approval_grant = record
@@ -1201,7 +1201,10 @@ class Fold:
         if oid in self._shared_operations:
             assert oid is not None
             op = self.state.operations[oid]
-            self.state.operations[oid] = replace(op, attempts={n: Attempt(**vars(a)) for n, a in op.attempts.items()})
+            self.state.operations[oid] = replace(
+                op,
+                attempts={n: Attempt(**(vars(a) | {"approval_votes": a.approval_votes.copy()})) for n, a in op.attempts.items()},
+            )
             self._shared_operations.remove(oid)
 
     def _own_turn(self, tid: str | None) -> None:
@@ -1218,7 +1221,16 @@ class Fold:
                 oid: replace(
                     op,
                     attempts={
-                        n: Attempt(**(vars(a) | {"wait": copy_json(a.wait), "child_handle": copy_json(a.child_handle)}))
+                        n: Attempt(
+                            **(
+                                vars(a)
+                                | {
+                                    "wait": copy_json(a.wait),
+                                    "child_handle": copy_json(a.child_handle),
+                                    "approval_votes": a.approval_votes.copy(),
+                                }
+                            )
+                        )
                         for n, a in op.attempts.items()
                     },
                 )

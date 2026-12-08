@@ -216,7 +216,7 @@ def _verified_routing_cache(
 
 
 def _without_retained_counting(requirements: SessionRequirements, *, route_level: int) -> SessionRequirements:
-    if requirements.level == 5:
+    if requirements.level in {5, 6}:
         return replace(requirements, level=route_level)
     if requirements.level != 4:
         return requirements
@@ -3322,7 +3322,7 @@ class SessionDriver:
 
     def _prepare_item(self, sid: str, item: InboxItem, writer: SessionContentWriter) -> InboxItem:
         page = self.store.read(sid, limit=1)
-        labels = input_content_labels(item) if page.records and page.records[0].record.feature_level == 5 else None
+        labels = input_content_labels(item) if page.records and page.records[0].record.feature_level in {5, 6} else None
         return declare_input_content(writer, item, content_labels=labels).item
 
     def _session_principal(self, sid: str) -> Principal:
@@ -3375,7 +3375,7 @@ class SessionDriver:
             )
         if strict_policy:
             bootstrap = bootstrap or SessionRequirements(1, self.default_handler_version, self.capabilities)
-            self._prepare_strict_session(bootstrap)
+            self._prepare_strict_session(bootstrap, policy_level=6 if policy_digest is not None else 5)
         elif bootstrap is not None:
             _require_inline_counting_content(self.store, bootstrap.level)
             if bootstrap.level == 1:
@@ -3434,7 +3434,7 @@ class SessionDriver:
                 creation_values, consumers=self._creation_consumers(("events", "app_server", "traces"))
             )
 
-    def _prepare_strict_session(self, bootstrap: SessionRequirements) -> None:
+    def _prepare_strict_session(self, bootstrap: SessionRequirements, *, policy_level: int = 5) -> None:
         if bootstrap.level not in {1, 2, 3} or self._worker.support.level == 4:
             raise UnsupportedFeatureLevel("strict policy and retained counting require separate profiles")
         if _uses_postgres_objects(self.store):
@@ -3442,9 +3442,9 @@ class SessionDriver:
         support = self._worker.support
         if bootstrap.level == 3 and not _supports_required_level(support.level, 3):
             raise UnsupportedFeatureLevel("W3 work requires an explicitly configured level-3 worker")
-        if self._temporary_store_directory is None and self.store.max_feature_level < 5:
-            raise UnsupportedFeatureLevel("strict session requires database write level 5")
-        self._ensure_static_worker_support(level=5, capabilities=bootstrap.capabilities)
+        if self._temporary_store_directory is None and self.store.max_feature_level < policy_level:
+            raise UnsupportedFeatureLevel(f"strict session requires database write level {policy_level}")
+        self._ensure_static_worker_support(level=policy_level, capabilities=bootstrap.capabilities)
 
     def _prepare_client_static_session(self, requirements: SessionRequirements, *, strict_policy: bool = False) -> bool:
         requirements = normalize_requirements(requirements)

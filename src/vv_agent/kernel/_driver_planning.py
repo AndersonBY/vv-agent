@@ -221,18 +221,25 @@ def plan(
                 start = view.state.turns[view.state.active_turn_id or ""].start
                 authority = view.hydrated_definition(start).policy_authority
                 candidates = {}
-                if (
-                    purpose != "output_repair"
-                    and start._payload.get("policy_digest") == BASELINE_DIGEST
-                    and authority is not None
-                ):
-                    candidates = yield GovernedEndpoints(
-                        view.state.preferred_endpoint_id,
-                        context_labels or effective_context_labels(view),
-                        authority["model_endpoints"]["allowed_regions"],
-                    )
+                if purpose != "output_repair":
+                    if start._payload.get("policy_digest") == BASELINE_DIGEST and authority is not None:
+                        candidates = yield GovernedEndpoints(
+                            view.state.preferred_endpoint_id,
+                            context_labels or effective_context_labels(view),
+                            authority["model_endpoints"]["allowed_regions"],
+                        )
+                    elif view.state.policy_feature_level == 6:
+                        policy_fields["policy_decision"] = yield EvaluateToolPolicy(
+                            request,
+                            None,
+                            context_labels or effective_context_labels(view),
+                            start._payload.get("environment"),
+                        )
+                        if policy_fields["policy_decision"].get("effect") == "allow":
+                            candidates = yield OrderedEndpoints(view.state.preferred_endpoint_id)
                 session = session | {"endpoint_order": list(candidates), "endpoint_authority": candidates}
-                policy_fields["policy_decision"] = decision("W6A-07", "allow") if candidates else decision("W6A-06", "deny")
+                if not (view.state.policy_feature_level == 6 and "policy_decision" in policy_fields):
+                    policy_fields["policy_decision"] = decision("W6A-07", "allow") if candidates else decision("W6A-06", "deny")
             elif (yield PlanningRead.ENDPOINT_SUPPORT):
                 preferred = view.state.preferred_endpoint_id
                 order = yield OrderedEndpoints(preferred)

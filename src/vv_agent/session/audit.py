@@ -62,7 +62,7 @@ def _skeleton_value(record: StoredRecord) -> dict[str, Any]:
     policy = value.get("policy_decision")
     if policy is None:
         policy_fields = {key: value[key] for key in ("policy_digest", "rule_id", "effect") if key in value}
-        policy = policy_fields or None
+        policy = policy_fields if set(policy_fields) == {"policy_digest", "rule_id", "effect"} else None
     identity = value.get("execution_identity")
     if identity is None:
         identity = value.get("principal")
@@ -112,6 +112,26 @@ def encode_audit_envelope(envelope: Mapping[str, Any]) -> bytes:
     value = dict(envelope)
     if set(value) != _AUDIT_FIELDS:
         raise ValueError("audit envelope fields do not match audit.v1")
+    if value.get("schema_version") != AUDIT_SCHEMA_VERSION:
+        raise ValueError("unsupported audit envelope schema")
+    for key in ("tenant_id", "session_id", "record_kind"):
+        if not isinstance(value.get(key), str) or not value[key]:
+            raise ValueError(f"audit envelope {key} must be non-empty text")
+    if type(value.get("seq")) is not int or value["seq"] < 1:
+        raise ValueError("audit envelope seq must be positive")
+    validate_sha256(value.get("record_digest"), "record_digest")
+    validate_sha256(value.get("chain_digest"), "chain_digest")
+    policy = value.get("policy")
+    if policy is not None:
+        if not isinstance(policy, Mapping) or set(policy) != {"policy_digest", "rule_id", "effect"}:
+            raise ValueError("audit envelope policy is not a closed decision")
+        validate_sha256(policy.get("policy_digest"), "policy_digest")
+        if (
+            type(policy.get("rule_id")) is not str
+            or not policy["rule_id"]
+            or policy.get("effect") not in {"allow", "deny", "require_approval"}
+        ):
+            raise ValueError("audit envelope policy decision is invalid")
     return canonical_json_bytes(value, "audit envelope")
 
 
@@ -261,7 +281,12 @@ class HttpAuditSink:
     def __init__(self, url: str, *, timeout: float = 10.0, headers: Mapping[str, str] | None = None) -> None:
         self.url = url
         self.timeout = timeout
-        self.headers = {"Content-Type": "application/json", **(dict(headers) if headers else {})}
+        supplied = {
+            key: value
+            for key, value in (headers or {}).items()
+            if key.lower() not in {"content-type", "idempotency-key"}
+        }
+        self.headers = {**supplied, "Content-Type": "application/json"}
 
     def deliver(self, envelope: Mapping[str, Any]) -> bool:
         headers = dict(self.headers)

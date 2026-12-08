@@ -85,6 +85,7 @@ _DRIVE_RUNNABLE_SQL = f"""
     AND {_DRIVE_DUE_SQL}
 """
 _STRICT_WRITES_ENABLED_SQL = "EXISTS (SELECT 1 FROM sk_settings WHERE singleton=1 AND storage_major='S1' AND write_level>=5)"
+_W6B_WRITES_ENABLED_SQL = "EXISTS (SELECT 1 FROM sk_settings WHERE singleton=1 AND storage_major='S1' AND write_level>=6)"
 
 _INPUT_ADMISSION_DOMAIN = "vv-agent/S1/input"
 _CHAIN_DOMAIN = b"vv-agent/S1"
@@ -928,7 +929,12 @@ class SQLStore:
         elif supports.max_level == 4:
             sql = f"({sql}) AND {session_alias}.level<>3"
         elif supports.max_level >= 5:
-            sql = f"({sql}) AND {session_alias}.level<>4 AND ({session_alias}.level NOT IN (5,6) OR {_STRICT_WRITES_ENABLED_SQL})"
+            sql = (
+                f"({sql}) AND {session_alias}.level<>4 AND "
+                f"({session_alias}.level NOT IN (5,6) "
+                f"OR ({session_alias}.level=5 AND {_STRICT_WRITES_ENABLED_SQL}) "
+                f"OR ({session_alias}.level=6 AND {_W6B_WRITES_ENABLED_SQL}))"
+            )
         return sql, params
 
     def _worker_accepts_ready_inbox(self, session_id: str) -> bool:
@@ -1062,7 +1068,7 @@ class SQLStore:
         *,
         inherited: SessionRequirements | None = None,
     ) -> SessionRequirements:
-        if item.feature_level == 1 or (item.feature_level == 3 and item.requirements is None):
+        if item.feature_level in {1, 6} or (item.feature_level == 3 and item.requirements is None):
             return inherited or SessionRequirements(item.feature_level, None, ())
         assert item.requirements is not None
         return normalize_requirements(item.requirements)
@@ -2674,10 +2680,9 @@ class SQLStore:
         _positive(ttl_ms, "ttl_ms")
         self._require_claim_capable(direct=True)
         with self._transaction():
-            strict_allowed = self.worker_level >= 5 and self._write_ceiling() >= 5
             row = self._lock(session_id)
             self._require_live_row(row)
-            if row[6] in {5, 6} and not strict_allowed:
+            if row[6] in {5, 6} and (self.worker_level < row[6] or self._write_ceiling() < row[6]):
                 return None
             if not self._worker_accepts_row(row) and not self._worker_accepts_ready_inbox(session_id):
                 return None
@@ -2753,7 +2758,7 @@ class SQLStore:
             if lease is not None:
                 self._check_lease(session_id, lease, row, now)
                 self._require_worker_accepts_row(row)
-            if row[6] in {5, 6} and not self._one(f"SELECT {_STRICT_WRITES_ENABLED_SQL}")[0]:
+            if row[6] in {5, 6} and self._write_ceiling() < row[6]:
                 return None
             next_drive_ms, drive_retry_at_ms = self._one(
                 "SELECT next_drive_ms,drive_retry_at_ms FROM sk_session WHERE tenant_id=%s AND session_id=%s",
@@ -3007,7 +3012,11 @@ class SQLStore:
             candidate_predicate, worker_params = self._worker_candidate_predicate()
             worker_predicate = f"AND {candidate_predicate}"
         else:
-            worker_predicate = f"AND (s.level NOT IN (5,6) OR {_STRICT_WRITES_ENABLED_SQL})"
+            worker_predicate = (
+                f"AND (s.level NOT IN (5,6) "
+                f"OR (s.level=5 AND {_STRICT_WRITES_ENABLED_SQL}) "
+                f"OR (s.level=6 AND {_W6B_WRITES_ENABLED_SQL}))"
+            )
             worker_params = ()
         reader_predicate = "AND s.level<=%s"
         reader_params = (self.reader_level,)
@@ -4569,7 +4578,7 @@ class SQLSessionTx:
                             raise SequenceConflict("strict tool approval expired before dispatch append")
                 elif state.strict_policy and record.kind == "input_applied" and record._payload["disposition"] == "applied":
                     incoming = record._payload["input"]
-                    if incoming["kind"] == "approval_answer" and incoming["payload"]["decision"] != "timeout":
+                    if incoming["kind"] in {"approval_answer", "approval_vote"} and incoming["payload"]["decision"] != "timeout":
                         answer = incoming["payload"]
                         attempt = state.operations[answer["operation_id"]].attempts[answer["attempt"]]
                         if requires_approval(attempt.execution_plan._payload.get("policy_decision")):

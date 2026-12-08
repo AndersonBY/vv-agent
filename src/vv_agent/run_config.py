@@ -121,6 +121,8 @@ class RunConfig:
 
             self.policy_document = normalize_policy_document(self.policy_document)
             self.policy_admission = PolicyAdmission(self.policy_document, self.policy_decision_point)
+        if self.policy_document is not None or self.policy_admission is not None:
+            self.strict_policy = True
         if not isinstance(self.tool_providers, dict):
             raise TypeError("RunConfig.tool_providers must be a dict of exact tool names to providers")
         for name, provider in self.tool_providers.items():
