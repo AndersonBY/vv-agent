@@ -3007,7 +3007,7 @@ class SQLStore:
             candidate_predicate, worker_params = self._worker_candidate_predicate()
             worker_predicate = f"AND {candidate_predicate}"
         else:
-            worker_predicate = f"AND (s.level<>5 OR {_STRICT_WRITES_ENABLED_SQL})"
+            worker_predicate = f"AND (s.level NOT IN (5,6) OR {_STRICT_WRITES_ENABLED_SQL})"
             worker_params = ()
         reader_predicate = "AND s.level<=%s"
         reader_params = (self.reader_level,)
