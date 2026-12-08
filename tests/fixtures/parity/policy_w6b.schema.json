@@ -1,0 +1,467 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "vv-agent-policy-w6b",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": "vv-agent.policy.w6b.v1",
+      "type": "string"
+    },
+    "contract_version": {
+      "const": "45.0.0",
+      "type": "string"
+    },
+    "status": {
+      "const": "contract-allocation-only",
+      "type": "string"
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "producer_capture": {
+          "const": false,
+          "type": "boolean"
+        },
+        "capture": {
+          "const": "none",
+          "type": "string"
+        },
+        "adoption_evidence": {
+          "const": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "producer_capture",
+        "capture",
+        "adoption_evidence"
+      ]
+    },
+    "policy": {
+      "$ref": "#/$defs/PolicyDocument"
+    },
+    "decision_cases": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "request": {
+            "type": "object"
+          },
+          "expected": {
+            "$ref": "#/$defs/PolicyDecision"
+          }
+        },
+        "required": [
+          "name",
+          "request",
+          "expected"
+        ]
+      }
+    },
+    "approval_cases": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "approval": {
+            "$ref": "#/$defs/ApprovalRecord"
+          },
+          "valid": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "approval",
+          "valid"
+        ]
+      }
+    }
+  },
+  "required": [
+    "schema_version",
+    "contract_version",
+    "status",
+    "provenance",
+    "policy",
+    "decision_cases",
+    "approval_cases"
+  ],
+  "$defs": {
+    "Principal": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tenant_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "subject_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "subject_kind": {
+          "type": "string",
+          "enum": [
+            "user",
+            "service",
+            "agent"
+          ]
+        },
+        "attributes": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "tenant_id",
+        "subject_id",
+        "subject_kind",
+        "attributes"
+      ]
+    },
+    "PolicyMatch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tool": {
+          "type": "string",
+          "minLength": 1
+        },
+        "side_effect": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "unknown",
+              "none",
+              "read",
+              "write",
+              "execute",
+              "network",
+              "external"
+            ]
+          },
+          "uniqueItems": true
+        },
+        "capability_tags": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "cost_dimensions": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "environment_isolation": {
+          "type": "string",
+          "enum": [
+            "none",
+            "process",
+            "container",
+            "vm"
+          ]
+        },
+        "network": {
+          "type": "string",
+          "enum": [
+            "none",
+            "allowlist",
+            "open",
+            "unknown"
+          ]
+        },
+        "context_contains": {
+          "type": "string",
+          "enum": [
+            "untrusted",
+            "trusted"
+          ]
+        },
+        "classification_at_least": {
+          "type": "string",
+          "enum": [
+            "public",
+            "internal",
+            "confidential",
+            "restricted"
+          ]
+        },
+        "principal_attributes": {
+          "type": "object"
+        }
+      },
+      "required": []
+    },
+    "ApproverRequirement": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "attribute": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "type": "string",
+              "minLength": 1
+            },
+            "value": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "name",
+            "value"
+          ]
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "distinct_from_requester": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "attribute",
+        "count",
+        "distinct_from_requester"
+      ]
+    },
+    "PolicyRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "effect": {
+          "type": "string",
+          "enum": [
+            "allow",
+            "deny",
+            "require_approval"
+          ]
+        },
+        "match": {
+          "$ref": "#/$defs/PolicyMatch"
+        },
+        "approvers": {
+          "$ref": "#/$defs/ApproverRequirement"
+        }
+      },
+      "required": [
+        "id",
+        "effect",
+        "match"
+      ]
+    },
+    "PolicyDocument": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {
+          "const": "vv-agent.policy.v1",
+          "type": "string"
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "default": {
+          "type": "string",
+          "enum": [
+            "allow",
+            "deny",
+            "require_approval"
+          ]
+        },
+        "rules": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PolicyRule"
+          }
+        },
+        "digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64
+        }
+      },
+      "required": [
+        "schema_version",
+        "version",
+        "default",
+        "rules",
+        "digest"
+      ]
+    },
+    "PolicyDecision": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "policy_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64
+        },
+        "rule_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "effect": {
+          "type": "string",
+          "enum": [
+            "allow",
+            "deny",
+            "require_approval"
+          ]
+        }
+      },
+      "required": [
+        "policy_digest",
+        "rule_id",
+        "effect"
+      ]
+    },
+    "ApprovalScope": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "turn_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "operation_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "request_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64
+        },
+        "tool": {
+          "type": "string",
+          "minLength": 1
+        },
+        "arguments_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64
+        },
+        "policy_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64
+        },
+        "rule_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "expires_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "session_id",
+        "turn_id",
+        "operation_id",
+        "attempt",
+        "request_digest",
+        "tool",
+        "arguments_digest",
+        "policy_digest",
+        "rule_id",
+        "expires_ms"
+      ]
+    },
+    "ApprovalRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "requester": {
+          "$ref": "#/$defs/Principal"
+        },
+        "request_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64
+        },
+        "policy_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64
+        },
+        "rule_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "expires_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "scope": {
+          "$ref": "#/$defs/ApprovalScope"
+        },
+        "approvers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "actor": {
+                "$ref": "#/$defs/Principal"
+              },
+              "approved_ms": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "actor",
+              "approved_ms"
+            ]
+          }
+        }
+      },
+      "required": [
+        "requester",
+        "request_digest",
+        "policy_digest",
+        "rule_id",
+        "expires_ms",
+        "scope",
+        "approvers"
+      ]
+    }
+  }
+}

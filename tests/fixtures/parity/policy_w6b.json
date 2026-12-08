@@ -1,0 +1,163 @@
+{
+  "schema_version": "vv-agent.policy.w6b.v1",
+  "contract_version": "45.0.0",
+  "status": "contract-allocation-only",
+  "provenance": {
+    "producer_capture": false,
+    "capture": "none",
+    "adoption_evidence": false
+  },
+  "policy": {
+    "schema_version": "vv-agent.policy.v1",
+    "version": "2026-11-01",
+    "default": "deny",
+    "rules": [
+      {
+        "id": "r1",
+        "effect": "allow",
+        "match": {
+          "side_effect": [
+            "none",
+            "read"
+          ]
+        }
+      },
+      {
+        "id": "r2",
+        "effect": "require_approval",
+        "match": {
+          "side_effect": [
+            "external",
+            "network"
+          ],
+          "context_contains": "untrusted"
+        },
+        "approvers": {
+          "attribute": {
+            "name": "role",
+            "value": "security"
+          },
+          "count": 2,
+          "distinct_from_requester": true
+        }
+      },
+      {
+        "id": "r3",
+        "effect": "deny",
+        "match": {
+          "tool": "bash",
+          "environment_isolation": "none"
+        }
+      }
+    ],
+    "digest": "176df41620adfcb839f6e81979b5c6f86bb28bbffb2f3ace83f33aebd78697b0"
+  },
+  "decision_cases": [
+    {
+      "name": "default_deny",
+      "request": {
+        "tool": "delete_account",
+        "side_effect": "external"
+      },
+      "expected": {
+        "policy_digest": "176df41620adfcb839f6e81979b5c6f86bb28bbffb2f3ace83f33aebd78697b0",
+        "rule_id": "default",
+        "effect": "deny"
+      }
+    },
+    {
+      "name": "untrusted_external_quorum",
+      "request": {
+        "tool": "send_mail",
+        "side_effect": "external",
+        "context_contains": "untrusted"
+      },
+      "expected": {
+        "policy_digest": "176df41620adfcb839f6e81979b5c6f86bb28bbffb2f3ace83f33aebd78697b0",
+        "rule_id": "r2",
+        "effect": "require_approval"
+      }
+    },
+    {
+      "name": "safe_read",
+      "request": {
+        "tool": "read_file",
+        "side_effect": "read"
+      },
+      "expected": {
+        "policy_digest": "176df41620adfcb839f6e81979b5c6f86bb28bbffb2f3ace83f33aebd78697b0",
+        "rule_id": "r1",
+        "effect": "allow"
+      }
+    },
+    {
+      "name": "unsafe_bash",
+      "request": {
+        "tool": "bash",
+        "side_effect": "execute",
+        "environment_isolation": "none"
+      },
+      "expected": {
+        "policy_digest": "176df41620adfcb839f6e81979b5c6f86bb28bbffb2f3ace83f33aebd78697b0",
+        "rule_id": "r3",
+        "effect": "deny"
+      }
+    }
+  ],
+  "approval_cases": [
+    {
+      "name": "two_distinct_security_approvers",
+      "approval": {
+        "requester": {
+          "tenant_id": "tenant-1",
+          "subject_id": "requester",
+          "subject_kind": "user",
+          "attributes": {
+            "role": "operator"
+          }
+        },
+        "request_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "policy_digest": "176df41620adfcb839f6e81979b5c6f86bb28bbffb2f3ace83f33aebd78697b0",
+        "rule_id": "r2",
+        "expires_ms": 1800000060000,
+        "scope": {
+          "session_id": "s1",
+          "turn_id": "t1",
+          "operation_id": "op1",
+          "attempt": 1,
+          "request_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "tool": "send_mail",
+          "arguments_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "policy_digest": "176df41620adfcb839f6e81979b5c6f86bb28bbffb2f3ace83f33aebd78697b0",
+          "rule_id": "r2",
+          "expires_ms": 1800000060000
+        },
+        "approvers": [
+          {
+            "actor": {
+              "tenant_id": "tenant-1",
+              "subject_id": "alice",
+              "subject_kind": "user",
+              "attributes": {
+                "role": "security"
+              }
+            },
+            "approved_ms": 1800000000000
+          },
+          {
+            "actor": {
+              "tenant_id": "tenant-1",
+              "subject_id": "bob",
+              "subject_kind": "user",
+              "attributes": {
+                "role": "security"
+              }
+            },
+            "approved_ms": 1800000001000
+          }
+        ]
+      },
+      "valid": true
+    }
+  ]
+}

@@ -1,0 +1,95 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {"const": "vv-agent.audit-protocol.v1"},
+    "status": {"const": "contract-allocation-only"},
+    "consumer": {"$ref": "#/$defs/Consumer"},
+    "sinks": {"$ref": "#/$defs/Sinks"},
+    "canonicalization": {"$ref": "#/$defs/Canonicalization"},
+    "chain": {"$ref": "#/$defs/Chain"},
+    "events": {"type": "array", "minItems": 2, "items": {"$ref": "#/$defs/Case"}},
+    "delivery_cases": {"type": "array", "minItems": 4, "items": {"$ref": "#/$defs/DeliveryCase"}}
+  },
+  "required": ["schema_version", "status", "consumer", "sinks", "canonicalization", "chain", "events", "delivery_cases"],
+  "$defs": {
+    "Hex": {"type": "string", "pattern": "^[0-9a-f]{64}$", "minLength": 64, "maxLength": 64},
+    "Consumer": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "name": {"const": "audit"},
+        "delivery": {"const": "at_least_once"},
+        "cursor_ack": {"const": "after_sink_accept"},
+        "deduplication_key": {"const": ["session_id", "seq"]},
+        "batch_boundary": {"const": "whole_commit"},
+        "requires_execution_lease": {"const": false}
+      },
+      "required": ["name", "delivery", "cursor_ack", "deduplication_key", "batch_boundary", "requires_execution_lease"]
+    },
+    "Sinks": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "jsonl": {
+          "type": "object", "additionalProperties": false,
+          "properties": {"framing": {"const": "one_canonical_json_object_per_line"}, "durability_before_ack": {"const": "flush_and_fsync"}, "partial_final_line": {"const": "reject_and_retry"}},
+          "required": ["framing", "durability_before_ack", "partial_final_line"]
+        },
+        "http": {
+          "type": "object", "additionalProperties": false,
+          "properties": {"method": {"const": "POST"}, "content_type": {"const": "application/json"}, "idempotency_key": {"const": "audit/{session_id}/{seq}"}, "ack_status": {"const": "authenticated_2xx"}},
+          "required": ["method", "content_type", "idempotency_key", "ack_status"]
+        }
+      },
+      "required": ["jsonl", "http"]
+    },
+    "Canonicalization": {
+      "type": "object", "additionalProperties": false,
+      "properties": {"format": {"const": "RFC8785_JCS"}, "encoding": {"const": "UTF-8"}, "trailing_newline": {"const": false}, "digest": {"const": "SHA256(canonical_event_bytes)"}},
+      "required": ["format", "encoding", "trailing_newline", "digest"]
+    },
+    "Chain": {
+      "type": "object", "additionalProperties": false,
+      "properties": {"initial": {"const": "SHA256(UTF8(\"vv-agent/S1\")||LP(tenant_id)||LP(session_id))"}, "next": {"const": "SHA256(previous_chain||U64BE(seq)||HEX_DECODE(record_digest))"}, "length_prefix": {"const": "U32BE(byte_length)||UTF8(value)"}, "record_digest_source": {"const": "logical_record_canonical_bytes"}},
+      "required": ["initial", "next", "length_prefix", "record_digest_source"]
+    },
+    "Principal": {
+      "type": "object", "additionalProperties": false,
+      "properties": {"tenant_id": {"type": "string", "minLength": 1}, "subject_kind": {"type": "string", "minLength": 1}, "subject_id": {"type": "string", "minLength": 1}, "attributes": {"type": "object", "additionalProperties": true}},
+      "required": ["tenant_id", "subject_kind", "subject_id", "attributes"]
+    },
+    "PolicyDecision": {
+      "oneOf": [
+        {"type": "object", "additionalProperties": false,
+         "properties": {"policy_digest": {"$ref": "#/$defs/Hex"}, "rule_id": {"type": "string", "minLength": 1}, "effect": {"enum": ["allow", "deny", "require_approval"]}},
+         "required": ["policy_digest", "rule_id", "effect"]},
+        {"type": "null"}
+      ]
+    },
+    "Content": {
+      "oneOf": [
+        {"type": "null"},
+        {"type": "object", "additionalProperties": false, "properties": {"mode": {"const": "included"}, "body": {"type": "object", "additionalProperties": true}}, "required": ["mode", "body"]}
+      ]
+    },
+    "Event": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "schema_version": {"const": "vv-agent.audit-event.v1"}, "tenant_id": {"type": "string", "minLength": 1}, "session_id": {"type": "string", "minLength": 1}, "seq": {"type": "integer", "minimum": 1}, "record_digest": {"$ref": "#/$defs/Hex"}, "chain_digest": {"$ref": "#/$defs/Hex"}, "writer_epoch": {"type": "integer", "minimum": 0}, "created_ms": {"type": "integer", "minimum": 0},
+        "record": {"type": "object", "additionalProperties": false, "properties": {"record_id": {"type": "string", "minLength": 1}, "kind": {"type": "string", "minLength": 1}, "turn_id": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "operation_id": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "attempt": {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]}, "principal": {"anyOf": [{"$ref": "#/$defs/Principal"}, {"type": "null"}]}, "policy_decision": {"$ref": "#/$defs/PolicyDecision"}}, "required": ["record_id", "kind", "turn_id", "operation_id", "attempt", "principal", "policy_decision"]},
+        "content": {"$ref": "#/$defs/Content"}
+      },
+      "required": ["schema_version", "tenant_id", "session_id", "seq", "record_digest", "chain_digest", "writer_epoch", "created_ms", "record", "content"]
+    },
+    "Case": {
+      "type": "object", "additionalProperties": false,
+      "properties": {"name": {"type": "string", "minLength": 1}, "accepted": {"type": "boolean"}, "event": {"$ref": "#/$defs/Event"}, "canonical_bytes_base64": {"type": "string", "minLength": 1}, "event_digest": {"$ref": "#/$defs/Hex"}, "reason": {"anyOf": [{"type": "string"}, {"type": "null"}]}},
+      "required": ["name", "accepted", "event", "canonical_bytes_base64", "event_digest", "reason"]
+    },
+    "DeliveryCase": {
+      "type": "object", "additionalProperties": false,
+      "properties": {"name": {"type": "string", "minLength": 1}, "input": {"type": "object", "additionalProperties": false, "properties": {"session_id": {"type": "string", "minLength": 1}, "seq": {"type": "integer", "minimum": 1}, "record_digest": {"$ref": "#/$defs/Hex"}, "chain_digest": {"$ref": "#/$defs/Hex"}}, "required": ["session_id", "seq", "record_digest", "chain_digest"]}, "sink_result": {"enum": ["acknowledged", "retry", "conflict"]}, "cursor_advance": {"type": "boolean"}, "reason": {"type": "string", "minLength": 1}},
+      "required": ["name", "input", "sink_result", "cursor_advance", "reason"]
+    }
+  }
+}

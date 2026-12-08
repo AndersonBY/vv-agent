@@ -1,0 +1,205 @@
+{
+  "schema_version": "vv-agent.audit-protocol.v1",
+  "status": "contract-allocation-only",
+  "consumer": {
+    "name": "audit",
+    "delivery": "at_least_once",
+    "cursor_ack": "after_sink_accept",
+    "deduplication_key": [
+      "session_id",
+      "seq"
+    ],
+    "batch_boundary": "whole_commit",
+    "requires_execution_lease": false
+  },
+  "sinks": {
+    "jsonl": {
+      "framing": "one_canonical_json_object_per_line",
+      "durability_before_ack": "flush_and_fsync",
+      "partial_final_line": "reject_and_retry"
+    },
+    "http": {
+      "method": "POST",
+      "content_type": "application/json",
+      "idempotency_key": "audit/{session_id}/{seq}",
+      "ack_status": "authenticated_2xx"
+    }
+  },
+  "canonicalization": {
+    "format": "RFC8785_JCS",
+    "encoding": "UTF-8",
+    "trailing_newline": false,
+    "digest": "SHA256(canonical_event_bytes)"
+  },
+  "chain": {
+    "initial": "SHA256(UTF8(\"vv-agent/S1\")||LP(tenant_id)||LP(session_id))",
+    "next": "SHA256(previous_chain||U64BE(seq)||HEX_DECODE(record_digest))",
+    "length_prefix": "U32BE(byte_length)||UTF8(value)",
+    "record_digest_source": "logical_record_canonical_bytes"
+  },
+  "events": [
+    {
+      "name": "accepted_1",
+      "accepted": true,
+      "event": {
+        "schema_version": "vv-agent.audit-event.v1",
+        "tenant_id": "default",
+        "session_id": "audit/demo",
+        "seq": 1,
+        "record_digest": "1111111111111111111111111111111111111111111111111111111111111111",
+        "chain_digest": "46eb99ce88dc0552204f4634bd50586e7759a13f4718c6419c6828223ba465a9",
+        "writer_epoch": 3,
+        "created_ms": 1800000000001,
+        "record": {
+          "record_id": "record/1",
+          "kind": "turn_started",
+          "turn_id": "turn/1",
+          "operation_id": null,
+          "attempt": null,
+          "principal": {
+            "tenant_id": "default",
+            "subject_kind": "service",
+            "subject_id": "audit-fixture",
+            "attributes": {}
+          },
+          "policy_decision": {
+            "policy_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "rule_id": "baseline",
+            "effect": "allow"
+          }
+        },
+        "content": null
+      },
+      "canonical_bytes_base64": "eyJjaGFpbl9kaWdlc3QiOiI0NmViOTljZTg4ZGMwNTUyMjA0ZjQ2MzRiZDUwNTg2ZTc3NTlhMTNmNDcxOGM2NDE5YzY4MjgyMjNiYTQ2NWE5IiwiY29udGVudCI6bnVsbCwiY3JlYXRlZF9tcyI6MTgwMDAwMDAwMDAwMSwicmVjb3JkIjp7ImF0dGVtcHQiOm51bGwsImtpbmQiOiJ0dXJuX3N0YXJ0ZWQiLCJvcGVyYXRpb25faWQiOm51bGwsInBvbGljeV9kZWNpc2lvbiI6eyJlZmZlY3QiOiJhbGxvdyIsInBvbGljeV9kaWdlc3QiOiJhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhIiwicnVsZV9pZCI6ImJhc2VsaW5lIn0sInByaW5jaXBhbCI6eyJhdHRyaWJ1dGVzIjp7fSwic3ViamVjdF9pZCI6ImF1ZGl0LWZpeHR1cmUiLCJzdWJqZWN0X2tpbmQiOiJzZXJ2aWNlIiwidGVuYW50X2lkIjoiZGVmYXVsdCJ9LCJyZWNvcmRfaWQiOiJyZWNvcmQvMSIsInR1cm5faWQiOiJ0dXJuLzEifSwicmVjb3JkX2RpZ2VzdCI6IjExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCJzY2hlbWFfdmVyc2lvbiI6InZ2LWFnZW50LmF1ZGl0LWV2ZW50LnYxIiwic2VxIjoxLCJzZXNzaW9uX2lkIjoiYXVkaXQvZGVtbyIsInRlbmFudF9pZCI6ImRlZmF1bHQiLCJ3cml0ZXJfZXBvY2giOjN9",
+      "event_digest": "62ba423495e48dfef1d9c9b8b73adf0c6cf3812c8cb35795eb1d0061e764f950",
+      "reason": null
+    },
+    {
+      "name": "accepted_2",
+      "accepted": true,
+      "event": {
+        "schema_version": "vv-agent.audit-event.v1",
+        "tenant_id": "default",
+        "session_id": "audit/demo",
+        "seq": 2,
+        "record_digest": "2222222222222222222222222222222222222222222222222222222222222222",
+        "chain_digest": "bebf4e313193ada97b3e1b761d0c82330f624ba33413765744a4c87c9bdf15c8",
+        "writer_epoch": 3,
+        "created_ms": 1800000000002,
+        "record": {
+          "record_id": "record/2",
+          "kind": "op_completed",
+          "turn_id": "turn/1",
+          "operation_id": "turn/1/op/1",
+          "attempt": 1,
+          "principal": {
+            "tenant_id": "default",
+            "subject_kind": "service",
+            "subject_id": "audit-fixture",
+            "attributes": {}
+          },
+          "policy_decision": {
+            "policy_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "rule_id": "tool",
+            "effect": "require_approval"
+          }
+        },
+        "content": {
+          "mode": "included",
+          "body": {
+            "approval": "required"
+          }
+        }
+      },
+      "canonical_bytes_base64": "eyJjaGFpbl9kaWdlc3QiOiJiZWJmNGUzMTMxOTNhZGE5N2IzZTFiNzYxZDBjODIzMzBmNjI0YmEzMzQxMzc2NTc0NGE0Yzg3YzliZGYxNWM4IiwiY29udGVudCI6eyJib2R5Ijp7ImFwcHJvdmFsIjoicmVxdWlyZWQifSwibW9kZSI6ImluY2x1ZGVkIn0sImNyZWF0ZWRfbXMiOjE4MDAwMDAwMDAwMDIsInJlY29yZCI6eyJhdHRlbXB0IjoxLCJraW5kIjoib3BfY29tcGxldGVkIiwib3BlcmF0aW9uX2lkIjoidHVybi8xL29wLzEiLCJwb2xpY3lfZGVjaXNpb24iOnsiZWZmZWN0IjoicmVxdWlyZV9hcHByb3ZhbCIsInBvbGljeV9kaWdlc3QiOiJhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhIiwicnVsZV9pZCI6InRvb2wifSwicHJpbmNpcGFsIjp7ImF0dHJpYnV0ZXMiOnt9LCJzdWJqZWN0X2lkIjoiYXVkaXQtZml4dHVyZSIsInN1YmplY3Rfa2luZCI6InNlcnZpY2UiLCJ0ZW5hbnRfaWQiOiJkZWZhdWx0In0sInJlY29yZF9pZCI6InJlY29yZC8yIiwidHVybl9pZCI6InR1cm4vMSJ9LCJyZWNvcmRfZGlnZXN0IjoiMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMiIsInNjaGVtYV92ZXJzaW9uIjoidnYtYWdlbnQuYXVkaXQtZXZlbnQudjEiLCJzZXEiOjIsInNlc3Npb25faWQiOiJhdWRpdC9kZW1vIiwidGVuYW50X2lkIjoiZGVmYXVsdCIsIndyaXRlcl9lcG9jaCI6M30=",
+      "event_digest": "100c80be0a5c20e8972630f6f2009429eee453732b59c6a3d655793ff29b6092",
+      "reason": null
+    },
+    {
+      "name": "chain_mismatch",
+      "accepted": false,
+      "event": {
+        "schema_version": "vv-agent.audit-event.v1",
+        "tenant_id": "default",
+        "session_id": "audit/demo",
+        "seq": 1,
+        "record_digest": "1111111111111111111111111111111111111111111111111111111111111111",
+        "chain_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+        "writer_epoch": 3,
+        "created_ms": 1800000000001,
+        "record": {
+          "record_id": "record/1",
+          "kind": "turn_started",
+          "turn_id": "turn/1",
+          "operation_id": null,
+          "attempt": null,
+          "principal": {
+            "tenant_id": "default",
+            "subject_kind": "service",
+            "subject_id": "audit-fixture",
+            "attributes": {}
+          },
+          "policy_decision": {
+            "policy_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "rule_id": "baseline",
+            "effect": "allow"
+          }
+        },
+        "content": null
+      },
+      "canonical_bytes_base64": "eyJjaGFpbl9kaWdlc3QiOiIwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwIiwiY29udGVudCI6bnVsbCwiY3JlYXRlZF9tcyI6MTgwMDAwMDAwMDAwMSwicmVjb3JkIjp7ImF0dGVtcHQiOm51bGwsImtpbmQiOiJ0dXJuX3N0YXJ0ZWQiLCJvcGVyYXRpb25faWQiOm51bGwsInBvbGljeV9kZWNpc2lvbiI6eyJlZmZlY3QiOiJhbGxvdyIsInBvbGljeV9kaWdlc3QiOiJhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhIiwicnVsZV9pZCI6ImJhc2VsaW5lIn0sInByaW5jaXBhbCI6eyJhdHRyaWJ1dGVzIjp7fSwic3ViamVjdF9pZCI6ImF1ZGl0LWZpeHR1cmUiLCJzdWJqZWN0X2tpbmQiOiJzZXJ2aWNlIiwidGVuYW50X2lkIjoiZGVmYXVsdCJ9LCJyZWNvcmRfaWQiOiJyZWNvcmQvMSIsInR1cm5faWQiOiJ0dXJuLzEifSwicmVjb3JkX2RpZ2VzdCI6IjExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCJzY2hlbWFfdmVyc2lvbiI6InZ2LWFnZW50LmF1ZGl0LWV2ZW50LnYxIiwic2VxIjoxLCJzZXNzaW9uX2lkIjoiYXVkaXQvZGVtbyIsInRlbmFudF9pZCI6ImRlZmF1bHQiLCJ3cml0ZXJfZXBvY2giOjN9",
+      "event_digest": "661113a662a318e12fde2074bfd8342a112bb2aed6e555cad9f642e0794b87c3",
+      "reason": "chain_digest does not match the previous chain and record digest."
+    }
+  ],
+  "delivery_cases": [
+    {
+      "name": "ack_after_sink",
+      "input": {
+        "session_id": "audit/demo",
+        "seq": 1,
+        "record_digest": "1111111111111111111111111111111111111111111111111111111111111111",
+        "chain_digest": "46eb99ce88dc0552204f4634bd50586e7759a13f4718c6419c6828223ba465a9"
+      },
+      "sink_result": "acknowledged",
+      "cursor_advance": true,
+      "reason": "The sink accepted the canonical event."
+    },
+    {
+      "name": "sink_failure_retries",
+      "input": {
+        "session_id": "audit/demo",
+        "seq": 2,
+        "record_digest": "2222222222222222222222222222222222222222222222222222222222222222",
+        "chain_digest": "bebf4e313193ada97b3e1b761d0c82330f624ba33413765744a4c87c9bdf15c8"
+      },
+      "sink_result": "retry",
+      "cursor_advance": false,
+      "reason": "A failed sink leaves the audit cursor unchanged."
+    },
+    {
+      "name": "duplicate_same_bytes",
+      "input": {
+        "session_id": "audit/demo",
+        "seq": 1,
+        "record_digest": "1111111111111111111111111111111111111111111111111111111111111111",
+        "chain_digest": "46eb99ce88dc0552204f4634bd50586e7759a13f4718c6419c6828223ba465a9"
+      },
+      "sink_result": "acknowledged",
+      "cursor_advance": true,
+      "reason": "The (session_id, seq) duplicate has identical bytes."
+    },
+    {
+      "name": "duplicate_conflicting_bytes",
+      "input": {
+        "session_id": "audit/demo",
+        "seq": 1,
+        "record_digest": "1111111111111111111111111111111111111111111111111111111111111111",
+        "chain_digest": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "sink_result": "conflict",
+      "cursor_advance": false,
+      "reason": "A reused (session_id, seq) with different bytes is an integrity conflict."
+    }
+  ]
+}
