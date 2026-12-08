@@ -189,16 +189,12 @@ def test_capture_and_replay_authoritative_counts(compaction, monkeypatch):
 def test_canonical_counting_vectors():
     python_root = Path(__file__).resolve().parents[2]
     contract_source = os.environ.get("VV_AGENT_CONTRACT_SOURCE")
-    if contract_source:
-        root = Path(contract_source)
-        contract_version = json.loads((root / "contract.json").read_text())["version"]
-        fixtures = root / "fixtures"
-    else:
-        lock = json.loads((python_root / "contract.lock.json").read_text())
-        contract_version = lock["contract_version"]
-        fixtures = python_root / lock["snapshot_path"]
+    source = Path(contract_source) if contract_source else None
+    lock = capture.check_lock(python_root, "contract.lock.json", source=source)
+    contract_version = lock["contract_version"]
     if contract_version not in capture.CAPTURE_CONTRACT_VERSIONS:
-        pytest.skip("requires a reviewed Contract lock for A17")
+        pytest.fail(f"canonical counting vectors require a reviewed Contract lock for A17, got {contract_version}")
+    fixtures = source / "fixtures" if source is not None else python_root / lock["snapshot_path"]
     vectors = json.loads((fixtures / "session_compaction_counting.json").read_text())
     assert vectors["contract_version"] == "42.0.0" and vectors["status"] == "contract-allocation-only"
     assert vectors["provenance"]["producer_capture"] is False and vectors["provenance"]["adoption_evidence"] is False
@@ -232,6 +228,7 @@ def test_canonical_counting_vectors():
         ("43.0.2", None, None),
         ("44.0.0", None, None),
         ("44.1.0", None, None),
+        ("44.2.0", None, None),
         ("43.0.3", None, "reviewed Contract lock for A17"),
         ("41.1.0", None, "reviewed Contract lock for A17"),
     ],
@@ -244,6 +241,7 @@ def test_canonical_counting_vectors():
         "v43-w3-evidence-patch-2",
         "v44-level-4-counting",
         "v44-host-api-additions",
+        "v44-w5-gateway",
         "unreviewed-patch",
         "historical-draft",
     ),
