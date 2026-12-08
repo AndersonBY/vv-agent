@@ -7,6 +7,7 @@ import pytest
 from vv_agent.session.audit import (
     HttpAuditSink,
     JsonlAuditSink,
+    deliver_audit,
     envelopes_for_batch,
     make_audit_envelope,
     verify_audit_chain,
@@ -148,3 +149,87 @@ def test_legacy_deliver_sink_remains_supported() -> None:
     row = make_audit_envelope("tenant", _stored(1, "a" * 64), "c" * 64)
     assert _deliver_to_sink(sink, row)
     assert sink.envelopes == [row]
+
+
+class _ConcurrentAuditStore:
+    tenant_id = "tenant"
+
+    def __init__(self) -> None:
+        self.records = tuple(_stored(seq, chr(96 + seq) * 64) for seq in range(1, 5))
+        self.cursor = 0
+
+    def read_state(self, _session_id: str):
+        return None, self.records, None
+
+    def atomic(self):
+        store = self
+
+        class Scope:
+            def __enter__(self):
+                return _ConcurrentAuditTx(store)
+
+            def __exit__(self, *_):
+                return None
+
+        return Scope()
+
+
+class _ConcurrentAuditTx:
+    def __init__(self, store: _ConcurrentAuditStore) -> None:
+        self.store = store
+
+    def consumer_batch(self, _session_id: str, consumer: str, *, limit: int = 256):
+        assert consumer == "audit"
+        remaining = self.store.records[self.store.cursor :]
+        if not remaining:
+            return None
+        # C1 is seq 1-2 and C2 is seq 3-4.  A limit of one returns one whole
+        # commit, matching SQL consumer_batch's whole-commit boundary.
+        through = 4 if limit > 2 else 2
+        if remaining[0].seq > 2:
+            through = 4
+        rows = tuple(row for row in remaining if row.seq <= through)
+        return ConsumerBatch("session", consumer, self.store.cursor + 1, rows[-1].seq, rows)
+
+    def ack(self, batch: ConsumerBatch) -> None:
+        self.store.cursor = batch.through_seq
+
+
+def test_delivery_ack_race_accepts_prefix_or_full_batch_without_overack() -> None:
+    store = _ConcurrentAuditStore()
+
+    class PrefixSink:
+        def __init__(self, store):
+            self.store = store
+            self.sent = []
+
+        def deliver(self, envelope):
+            self.sent.append(envelope["seq"])
+            if len(self.sent) == 1:
+                # Another worker acknowledged C1 after this worker read C1+C2.
+                self.store.cursor = 2
+            return True
+
+    sink = PrefixSink(store)
+    assert deliver_audit(store, "session", sink) == 4
+    assert store.cursor == 4
+
+    store = _ConcurrentAuditStore()
+
+    class FullSink:
+        def deliver(self, envelope):
+            if envelope["seq"] == 1:
+                # Another worker acknowledged the complete original batch.
+                store.cursor = 4
+            return True
+
+    assert deliver_audit(store, "session", FullSink(), limit=256) == 4
+    assert store.cursor == 4
+
+    store = _ConcurrentAuditStore()
+    class StopBeforeSecondCommit:
+        def deliver(self, envelope):
+            return envelope["seq"] < 3
+
+    assert deliver_audit(store, "session", StopBeforeSecondCommit(), limit=2) == 2
+    assert store.cursor == 2

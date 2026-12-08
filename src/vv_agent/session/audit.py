@@ -323,11 +323,17 @@ def deliver_audit(
             if not _deliver_to_sink(sink, envelope):
                 return delivered
         with store.atomic() as tx:
-            current = tx.consumer_batch(session_id, consumer, limit=len(batch.records))
-            if current is None:
-                delivered += len(batch.records)
-                continue
-            if (current.from_seq, current.through_seq) != (batch.from_seq, batch.through_seq):
-                raise RuntimeError("audit cursor changed before acknowledgement")
-            tx.ack(current)
+            while True:
+                # Ask for one commit at a time.  The original batch may span
+                # several commits, while another worker may already have
+                # acknowledged its first commit.  Never ack a commit beyond
+                # the records this invocation sent to the sink.
+                current = tx.consumer_batch(session_id, consumer, limit=1)
+                if current is None or current.from_seq > batch.through_seq:
+                    break
+                if current.from_seq < batch.from_seq or current.through_seq > batch.through_seq:
+                    raise RuntimeError("audit cursor moved outside the delivered range")
+                tx.ack(current)
+                if current.through_seq == batch.through_seq:
+                    break
         delivered += len(batch.records)
