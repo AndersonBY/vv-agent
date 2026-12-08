@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from vv_agent.session.audit import (
+    HttpAuditSink,
     JsonlAuditSink,
     envelopes_for_batch,
     make_audit_envelope,
@@ -93,3 +94,31 @@ def test_configured_driver_registers_audit_cursor_and_rejection_keeps_cursor() -
             assert retry.from_seq == 1
     finally:
         driver.close()
+
+
+def test_http_sink_overrides_caller_idempotency_key_and_accepts_only_2xx(monkeypatch) -> None:
+    row = make_audit_envelope("tenant", _stored(1, "a" * 64), "c" * 64)
+    captured = []
+
+    class Response:
+        def __init__(self, status):
+            self.status = status
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return None
+
+    statuses = iter((201, 500))
+
+    def open_request(request, timeout):
+        del timeout
+        captured.append(request)
+        return Response(next(statuses))
+
+    monkeypatch.setattr("vv_agent.session.audit.urlopen", open_request)
+    sink = HttpAuditSink("https://audit.example.test/records", headers={"Idempotency-Key": "caller-value"})
+    assert sink.send(row)
+    assert captured[0].headers["Idempotency-key"] == "audit/session/1"
+    assert not sink.send(row)

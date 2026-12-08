@@ -230,7 +230,7 @@ class HttpAuditSink:
 
     def send(self, envelope: Mapping[str, Any]) -> bool:
         headers = dict(self.headers)
-        headers.setdefault("Idempotency-Key", f"audit/{envelope['session_id']}/{envelope['seq']}")
+        headers["Idempotency-Key"] = f"audit/{envelope['session_id']}/{envelope['seq']}"
         request = Request(self.url, data=encode_audit_envelope(envelope), headers=headers, method="POST")
         try:
             with urlopen(request, timeout=self.timeout) as response:
