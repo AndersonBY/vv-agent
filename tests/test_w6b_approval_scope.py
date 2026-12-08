@@ -89,14 +89,13 @@ def test_durable_scope_requires_a_complete_same_tenant_principal() -> None:
 
     session.submit(
         ApprovalVote(
-            "alice",
-            binding,
-            principal={
+            {
                 "tenant_id": "tenant-a",
                 "subject_id": "alice",
                 "subject_kind": "user",
                 "attributes": {"role": "approver"},
             },
+            binding,
         )
     )
     grant = session.grant(granted_ms=10)

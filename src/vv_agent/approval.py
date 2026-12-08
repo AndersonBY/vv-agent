@@ -75,13 +75,20 @@ class ApprovalBinding:
 class ApprovalVote:
     """One authenticated approver's decision over an exact binding."""
 
-    actor: str
+    actor: str | PrincipalInput
     binding: ApprovalBinding
     decision: ApprovalAction = "allow_session"
     received_ms: int | None = None
     principal: PrincipalInput | None = None
 
     def __post_init__(self) -> None:
+        if not isinstance(self.actor, str):
+            actor_principal = self.actor
+            identity = _principal_identity(actor_principal)
+            if self.principal is not None and _principal_identity(self.principal) != identity:
+                raise ValueError("approval actor does not match the Principal subject")
+            object.__setattr__(self, "actor", identity[1])
+            object.__setattr__(self, "principal", actor_principal)
         if type(self.actor) is not str or not self.actor:
             raise ValueError("actor must be a non-empty string")
         if self.decision not in {"allow_session", "deny", "timeout"}:
