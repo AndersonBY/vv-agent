@@ -41,20 +41,21 @@ _AUDIT_FIELDS = frozenset(
 
 
 class AuditSink(Protocol):
-    """A sink confirms one envelope by returning true.
+    """A sink confirms one envelope by returning true from ``send``.
 
     Returning false or raising leaves the consumer cursor unchanged, so the
-    next delivery retries the complete batch.
+    next delivery retries the complete batch. Implementations may retain the
+    legacy ``deliver`` spelling.
     """
 
-    def deliver(self, envelope: Mapping[str, Any]) -> bool: ...
+    def send(self, envelope: Mapping[str, Any]) -> bool: ...
 
 
 def _deliver_to_sink(sink: AuditSink, envelope: Mapping[str, Any]) -> bool:
-    deliver = getattr(sink, "deliver", None) or getattr(sink, "send", None)
-    if not callable(deliver):
-        raise TypeError("audit sink must provide deliver(envelope)")
-    return bool(deliver(envelope))
+    send = getattr(sink, "send", None) or getattr(sink, "deliver", None)
+    if not callable(send):
+        raise TypeError("audit sink must provide send(envelope) or deliver(envelope)")
+    return bool(send(envelope))
 
 
 def _skeleton_value(record: StoredRecord) -> dict[str, Any]:
