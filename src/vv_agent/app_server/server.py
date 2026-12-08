@@ -27,6 +27,7 @@ class AppServer:
         stream_bus: StreamBus | None = None,
         authorize_stream: AuthorizeStream | None = None,
         claim_owner: str | None = None,
+        audit_sink=None,
     ) -> None:
         from vv_agent.session.app_server import _KernelRunAdapter, _KernelThreadStore
         from vv_agent.session.surfaces import SessionDriver
@@ -41,6 +42,7 @@ class AppServer:
             stream_bus=stream_bus,
             authorize_stream=authorize_stream,
             claim_owner=claim_owner,
+            audit_sink=audit_sink,
         )
         self.store = _KernelThreadStore(self.kernel)
         self.state_manager = state_manager or ThreadStateManager()

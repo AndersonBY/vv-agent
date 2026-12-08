@@ -251,7 +251,12 @@ def create_child(
             feature_level=5 if parent_level == 5 else child.spec.feature_level,
         )
 
-    child_writer.create_session(child_spec, consumers=(*child.consumers, "child_delivery"), parent_session_id=plan.session_id)
+    consumers = (*child.consumers, "child_delivery")
+    # Session hosts can opt into the audit projection without coupling the
+    # kernel to the session audit implementation.
+    if getattr(tx_store, "_audit_consumer_enabled", False) and "audit" not in consumers:
+        consumers = (*consumers, "audit")
+    child_writer.create_session(child_spec, consumers=consumers, parent_session_id=plan.session_id)
     content_ref = (
         child_writer.put_json(child.content, labels=input_labels)
         if input_labels is not None

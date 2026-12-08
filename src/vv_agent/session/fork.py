@@ -288,10 +288,11 @@ def _fork_from_source(kernel, host, params, principal, sid, source, source_fence
                     attributes=spec.attributes,
                 )
 
-            receipt = destination.create_session(
-                destination_spec,
-                consumers=("events", "app_server", "traces"),
-            )
+            consumers = ("events", "app_server", "traces")
+            register_consumers = getattr(kernel, "_creation_consumers", None)
+            if callable(register_consumers):
+                consumers = register_consumers(consumers)
+            receipt = destination.create_session(destination_spec, consumers=consumers)
             if source_fence is not None:
                 source_fence()
     except Conflict:

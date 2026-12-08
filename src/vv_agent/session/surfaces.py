@@ -97,6 +97,7 @@ from vv_agent.types import AgentTask, Message
 
 from ._driver_scope import _sqlite_lock_error
 from ._gateway_stream import AuthorizeStream, GatewayStream
+from .audit import AuditSink, deliver_audit
 from .children import child_delivery, child_handles
 from .content_runtime import (
     INPUT_CONTENT,
@@ -823,6 +824,7 @@ class SessionDriver:
         wake_bus: WakeBus | None = None,
         stream_bus: StreamBus | None = None,
         authorize_stream: AuthorizeStream | None = None,
+        audit_sink: AuditSink | None = None,
     ) -> None:
         if runtime_factory is not None and not callable(runtime_factory):
             raise TypeError("runtime_factory must be callable or None")
@@ -832,6 +834,8 @@ class SessionDriver:
             authorize_stream is not None and not callable(authorize_stream)
         ):
             raise TypeError("stream_bus requires an authorize_stream callback")
+        if audit_sink is not None and not callable(getattr(audit_sink, "send", None)):
+            raise TypeError("audit_sink must expose a callable send method")
         if claim_owner is not None:
             try:
                 valid_owner = isinstance(claim_owner, str) and bool(claim_owner) and "\x00" not in claim_owner
@@ -860,6 +864,7 @@ class SessionDriver:
         self.runtime_factory = runtime_factory
         self.bind_runtime_claim = bind_runtime_claim
         self._wake_bus = wake_bus
+        self.audit_sink = audit_sink
         self._gateway_stream = (
             GatewayStream(stream_bus, authorize_stream) if stream_bus is not None and authorize_stream is not None else None
         )
@@ -878,6 +883,9 @@ class SessionDriver:
             self._root_store = SQLiteStore(str(path))
             if self._temporary_store_directory is not None:
                 self._root_store.configure_input_admission(allow_unsigned=True)
+        # This marker is read by the kernel child admission path without
+        # importing the session audit module. It keeps audit registration opt-in.
+        self._root_store._audit_consumer_enabled = audit_sink is not None
         concrete_store = self._root_store
         seen: set[int] = set()
         while id(concrete_store) not in seen:
@@ -3379,6 +3387,16 @@ class SessionDriver:
         )
         _DRIVERS[(self.tenant_id, sid)] = self
 
+    def _creation_consumers(self, consumers: tuple[str, ...]) -> tuple[str, ...]:
+        if self.audit_sink is None or "audit" in consumers:
+            return consumers
+        return (*consumers, "audit")
+
+    def deliver_audit(self, sid: str, *, limit: int = 256) -> int:
+        if self.audit_sink is None:
+            raise RuntimeError("audit delivery is not configured")
+        return deliver_audit(self.store, sid, self.audit_sink, limit=limit)
+
     def _create_session_receipt(
         self,
         sid: str,
@@ -3402,7 +3420,9 @@ class SessionDriver:
                     strict_policy=strict_policy,
                 )
 
-            return writer._create_session_from_factory(creation_values, consumers=("events", "app_server", "traces"))
+            return writer._create_session_from_factory(
+                creation_values, consumers=self._creation_consumers(("events", "app_server", "traces"))
+            )
 
     def _prepare_strict_session(self, bootstrap: SessionRequirements) -> None:
         if bootstrap.level not in {1, 2, 3} or self._worker.support.level == 4:

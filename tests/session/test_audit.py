@@ -62,3 +62,34 @@ def test_jsonl_sink_fsyncs_and_deduplicates(tmp_path, monkeypatch) -> None:
         assert sink.send(row)
     assert path.read_text().count("\n") == 1
 
+
+class _RejectingAuditSink:
+    def __init__(self) -> None:
+        self.envelopes: list[dict[str, object]] = []
+
+    def send(self, envelope):
+        self.envelopes.append(dict(envelope))
+        return False
+
+
+def test_configured_driver_registers_audit_cursor_and_rejection_keeps_cursor() -> None:
+    from vv_agent.session.surfaces import SessionDriver
+
+    sink = _RejectingAuditSink()
+    driver = SessionDriver(audit_sink=sink)
+    try:
+        driver.create("audit-session", "/workspace")
+        with driver.store.atomic() as tx:
+            batch = tx.consumer_batch("audit-session", "audit")
+            assert batch is not None
+            assert batch.from_seq == 1
+
+        assert driver.deliver_audit("audit-session") == 0
+        assert len(sink.envelopes) == 1
+
+        with driver.store.atomic() as tx:
+            retry = tx.consumer_batch("audit-session", "audit")
+            assert retry is not None
+            assert retry.from_seq == 1
+    finally:
+        driver.close()
