@@ -67,7 +67,22 @@ jobs:
         uses: astral-sh/setup-uv@v8.2.0
 
       - name: Install dependencies
-        run: uv sync --locked --dev --extra s3 --extra gateway
+        shell: bash
+        run: |
+          set -euo pipefail
+          extras=(--extra s3)
+          has_gateway="$(python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+
+          project = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]
+          print("gateway" in project.get("optional-dependencies", {}))
+          PY
+          )"
+          if [[ "$has_gateway" == "True" ]]; then
+            extras+=(--extra gateway)
+          fi
+          uv sync --locked --dev "${extras[@]}"
 
       - name: Verify locked contract snapshot
         run: python3 scripts/contract_snapshot.py check
