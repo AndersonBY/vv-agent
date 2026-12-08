@@ -63,6 +63,15 @@ def test_jsonl_sink_fsyncs_and_deduplicates(tmp_path, monkeypatch) -> None:
         assert sink.send(row)
     assert path.read_text().count("\n") == 1
 
+    conflicting = row | {"record_digest": "d" * 64}
+    with JsonlAuditSink(path) as sink, pytest.raises(ValueError, match="conflicting duplicate"):
+        sink.send(conflicting)
+
+    partial = tmp_path / "partial.jsonl"
+    partial.write_bytes(b'{"session_id":"session"')
+    with pytest.raises(ValueError, match="partial final line"):
+        JsonlAuditSink(partial)
+
 
 class _RejectingAuditSink:
     def __init__(self) -> None:

@@ -206,8 +206,11 @@ class JsonlAuditSink:
                 for line in stream:
                     if not line.strip():
                         continue
+                    if not line.endswith(b"\n"):
+                        raise ValueError("audit JSONL contains a partial final line")
+                    raw = line[:-1]
                     try:
-                        value = json.loads(line)
+                        value = json.loads(raw)
                     except (TypeError, ValueError) as exc:
                         raise ValueError("audit JSONL contains malformed JSON") from exc
                     if (
@@ -218,6 +221,8 @@ class JsonlAuditSink:
                         raise ValueError("audit JSONL contains an invalid envelope")
                     key = (value["session_id"], value["seq"])
                     encoded = encode_audit_envelope(value)
+                    if encoded != raw:
+                        raise ValueError("audit JSONL contains non-canonical JSON")
                     previous = self._seen.get(key)
                     if previous is not None and previous != encoded:
                         raise ValueError("audit JSONL contains conflicting duplicate")
