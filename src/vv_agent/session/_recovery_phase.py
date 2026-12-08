@@ -291,7 +291,7 @@ class _Host:
                         "turn_started",
                         payload,
                         tid=request.tid,
-                        feature_level=3 if driver.state.policy_feature_level == 6 else 1,
+                        feature_level=1,
                     )
                 ]
 

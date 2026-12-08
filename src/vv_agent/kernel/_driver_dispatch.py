@@ -601,7 +601,13 @@ def dispatch(driver: CoreDriver, attempt: Attempt) -> Generator[object, Any, Non
                     driver,
                     stored_plan,
                     Definitive(result, ()),
-                    policy_decision=decision("W6A-06", "deny") if denied else None,
+                    policy_decision=(
+                        plan._payload.get("policy_decision")
+                        if w6b_session
+                        else decision("W6A-06", "deny")
+                        if denied
+                        else None
+                    ),
                 )
                 yield CommitDispatch(records, guarded=True)
                 return
@@ -780,7 +786,16 @@ def dispatch(driver: CoreDriver, attempt: Attempt) -> Generator[object, Any, Non
                         yield CommitDispatch([unknown])
                         return
             outcome = replace(outcome, shared_state=(yield DispatchRead.DURABLE_CONTEXT))
-            yield CommitDispatch((yield from outcomes.completed_steps(driver, stored_plan, outcome)))
+            yield CommitDispatch(
+                (
+                    yield from outcomes.completed_steps(
+                        driver,
+                        stored_plan,
+                        outcome,
+                        policy_decision=plan._payload.get("policy_decision") if w6b_session else None,
+                    )
+                )
+            )
         elif isinstance(outcome, Accepted):
             yield CommitDispatch([(yield from outcomes.accepted_steps(driver, stored_plan, outcome))])
         elif w3_command and not isinstance(outcome, _CommandNotSubmitted):
