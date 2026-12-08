@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 
 from vv_agent.approval import ApprovalBinding, ApprovalError, ApprovalVote
-from vv_agent.kernel._approval_durable import CONTRACT45_APPROVAL_VOTE_SCHEMA, DurableApprovalLedger, DurableApprovalVote
+from vv_agent.approval_durable import CONTRACT45_APPROVAL_VOTE_SCHEMA, DurableApprovalLedger, DurableApprovalVote
 
 
 def _principal(tenant: str, subject: str) -> dict[str, object]:

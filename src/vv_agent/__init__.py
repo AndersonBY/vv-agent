@@ -110,8 +110,8 @@ if TYPE_CHECKING:
     from vv_agent.interactive import InteractiveAgentClient as InteractiveAgentClient
     from vv_agent.interactive import InteractiveAgentDefinition as InteractiveAgentDefinition
     from vv_agent.interactive import create_agent_session as create_agent_session
-    from vv_agent.kernel._approval_durable import DurableApprovalLedger as DurableApprovalLedger
-    from vv_agent.kernel._approval_durable import DurableApprovalVote as DurableApprovalVote
+    from vv_agent.approval_durable import DurableApprovalLedger as DurableApprovalLedger
+    from vv_agent.approval_durable import DurableApprovalVote as DurableApprovalVote
     from vv_agent.llm import VvLlmClient as VvLlmClient
     from vv_agent.memory.input_protection import UnseenInputCapacityError as UnseenInputCapacityError
     from vv_agent.memory.input_protection import UnseenInputError as UnseenInputError
@@ -267,8 +267,8 @@ _EXPORT_MODULES = {
     "ApprovalVote": "vv_agent.approval",
     "ApprovalRequestedEvent": "vv_agent.events",
     "ApprovalResolvedEvent": "vv_agent.events",
-    "DurableApprovalLedger": "vv_agent.kernel._approval_durable",
-    "DurableApprovalVote": "vv_agent.kernel._approval_durable",
+    "DurableApprovalLedger": "vv_agent.approval_durable",
+    "DurableApprovalVote": "vv_agent.approval_durable",
     "ScopedApprovalSession": "vv_agent.approval",
     "SessionApprovalRegistry": "vv_agent.approval",
     "AssistantDeltaEvent": "vv_agent.events",
