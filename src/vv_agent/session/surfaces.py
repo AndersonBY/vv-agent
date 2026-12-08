@@ -582,7 +582,7 @@ def _drive_flags_in_snapshot(store: SessionStore, sid: str) -> tuple[bool, bool]
     """Return current runnability and pending schedule from one SQL snapshot."""
 
     concrete = _tenant_bound_sql_store(store)
-    if not isinstance(concrete, (CoreSQLiteStore, CorePostgresStore)):
+    if not isinstance(concrete, CoreSQLiteStore | CorePostgresStore):
         return store.is_runnable(sid), False
     candidate_predicate, worker_params = concrete._worker_candidate_predicate()
     row = concrete._one(
