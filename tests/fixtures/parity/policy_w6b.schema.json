@@ -462,6 +462,38 @@
         "scope",
         "approvers"
       ]
+    },
+    "ApprovalVote": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "operation_id": {"type": "string", "minLength": 1},
+        "attempt": {"type": "integer", "minimum": 1},
+        "request_id": {"type": "string", "minLength": 1},
+        "request_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$", "maxLength": 64},
+        "decision": {"type": "string", "enum": ["allow_session", "deny", "timeout"]},
+        "scope": {"$ref": "#/$defs/ApprovalScope"},
+        "policy_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$", "maxLength": 64},
+        "rule_id": {"type": "string", "minLength": 1},
+        "expires_ms": {"type": "integer", "minimum": 0},
+        "quorum": {"type": "integer", "minimum": 1},
+        "actor": {"$ref": "#/$defs/Principal"},
+        "approved_ms": {"type": "integer", "minimum": 0}
+      },
+      "required": [
+        "operation_id",
+        "attempt",
+        "request_id",
+        "request_digest",
+        "decision",
+        "scope",
+        "policy_digest",
+        "rule_id",
+        "expires_ms",
+        "quorum",
+        "actor",
+        "approved_ms"
+      ]
     }
   }
 }

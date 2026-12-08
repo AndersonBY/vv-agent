@@ -3348,6 +3348,10 @@ class SessionDriver:
         """Create a session with its trusted execution bound and optional strict format floor."""
         if type(strict_policy) is not bool:
             raise TypeError("strict_policy must be a boolean")
+        if policy_digest is not None:
+            if type(policy_digest) is not str or len(policy_digest) != 64:
+                raise ValueError("policy_digest must be a SHA-256 hex digest")
+            strict_policy = True
         if attributes is not None:
             seed = attributes.get("seed") if isinstance(attributes, Mapping) else None
             if isinstance(seed, Mapping) and "messages" in seed:

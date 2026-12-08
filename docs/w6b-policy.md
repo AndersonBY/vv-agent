@@ -17,28 +17,17 @@ answer. It does not re-evaluate policy or read request and result bodies, so it
 is safe to use as a ledger-only explanation while the Contract 44 S1 reducer
 remains active.
 
-<<<<<<< HEAD
 Feature level 5 retains the W6a baseline bytes and skips the W6b decision point.
 `PolicyAdmission.operation_fields()` evaluates the decision point only at
 admission. Recovery callers pass the retained decision to `replay_decision()`
-and therefore never re-query policy. Full host-facing session creation and
-multi-approver record publication remain pending the producer adoption gate.
+and therefore never re-query policy.
 
-`vv_agent.kernel._approval_durable` provides the Contract 45 vote payload
-shape and deterministic replay ledger used by parity tests. It validates the
-retained request, policy, rule, expiry, tenant, scope and complete Principal
-for each vote, rejects duplicate actors, and emits one quorum grant. The
-active S1 reducer consumes the vote only after the canonical Contract 45
-schema is adopted.
-=======
-The current package contract is 44.2.0. This module deliberately does not add
-level-6 persistence, approval quorum, or reducer changes until the corresponding
-contract snapshot is adopted.
+Feature level 6 records the retained policy digest and decision. The S1 reducer
+accepts only Contract 45 `approval_vote` records whose operation, request,
+policy, rule, expiry, tenant, scope and Principal match the parked approval.
+Votes from distinct same-tenant users are counted toward the declared quorum.
+Duplicate actors and self-approval are rejected, and a quorum creates one
+durable `allow_session` grant that the start gate consumes.
 
-`vv_agent.kernel._approval_durable` contains the Contract 45 vote payload shape
-and a deterministic replay ledger for preparation and parity tests. It validates
-the retained request, policy, rule, expiry, tenant, scope and complete Principal
-for every vote, rejects duplicate actors, and emits one quorum grant. The active
-S1 reducer does not consume this payload until the canonical Contract 45 schema
-and its cross-runtime fixtures are adopted.
->>>>>>> 571def93 (feat(approval): add contract45 durable vote replay)
+The Contract 45 snapshot and cross-runtime fixture validation are complete in
+the candidate worktrees. Central adoption and release remain separate gates.
