@@ -67,7 +67,7 @@ jobs:
         uses: astral-sh/setup-uv@v8.2.0
 
       - name: Install dependencies
-        run: uv sync --locked --dev --extra s3
+        run: uv sync --locked --dev --extra s3 --extra gateway
 
       - name: Verify locked contract snapshot
         run: python3 scripts/contract_snapshot.py check
@@ -87,8 +87,8 @@ jobs:
         run: |
           # tracemalloc measures every thread in the pytest process.
           peak_test=tests/test_workspace_io_parity.py::test_read_file_peak_allocations_stay_below_source_size
-          uv run pytest "$peak_test" --junitxml="$RUNNER_TEMP/release-peak-allocations.xml"
-          uv run pytest -k 'not simulation_smoke' --deselect="$peak_test" \
+          uv run --no-sync pytest "$peak_test" --junitxml="$RUNNER_TEMP/release-peak-allocations.xml"
+          uv run --no-sync pytest -k 'not simulation_smoke' --deselect="$peak_test" \
             -o junit_family=xunit1 --junitxml="$RUNNER_TEMP/release-full-tests.xml"
 
       - name: Run simulation smoke
@@ -112,13 +112,13 @@ jobs:
             ${{ runner.temp }}/release-simulation-smoke.xml
 
       - name: Verify formatting
-        run: uv run ruff format --check .
+        run: uv run --no-sync ruff format --check .
 
       - name: Run linting
-        run: uv run ruff check .
+        run: uv run --no-sync ruff check .
 
       - name: Run type check
-        run: uv run ty check
+        run: uv run --no-sync ty check
 
       - name: Build package
         shell: bash
