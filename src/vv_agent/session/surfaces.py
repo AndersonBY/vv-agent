@@ -3343,6 +3343,7 @@ class SessionDriver:
         principal: PrincipalInput | None = None,
         w3_bootstrap: SessionRequirements | None = None,
         strict_policy: bool = False,
+        policy_digest: str | None = None,
     ) -> None:
         """Create a session with its trusted execution bound and optional strict format floor."""
         if type(strict_policy) is not bool:
@@ -3386,6 +3387,7 @@ class SessionDriver:
             subject_id="local",
             bootstrap=bootstrap,
             strict_policy=strict_policy,
+            policy_digest=policy_digest,
         )
         _DRIVERS[(self.tenant_id, sid)] = self
 
@@ -3409,6 +3411,7 @@ class SessionDriver:
         subject_id: str,
         bootstrap: SessionRequirements | None,
         strict_policy: bool = False,
+        policy_digest: str | None = None,
     ) -> CreateReceipt:
         with _root_content_publication(self.store, ("session/create", sid)) as tx:
             writer = SessionContentWriter.bind(tx, tenant_id=self.tenant_id, session_id=sid)
@@ -3420,6 +3423,7 @@ class SessionDriver:
                     attributes=attributes,
                     bootstrap=bootstrap,
                     strict_policy=strict_policy,
+                    policy_digest=policy_digest,
                 )
 
             return writer._create_session_from_factory(

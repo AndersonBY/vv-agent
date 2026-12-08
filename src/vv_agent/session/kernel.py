@@ -1265,6 +1265,10 @@ class _Driver(CoreDriver):
     def policy_enabled(self) -> bool:
         return self.runtime.config.policy_document is not None
 
+    def runtime_policy_digest(self) -> str | None:
+        document = self.runtime.config.policy_document
+        return document.digest if document is not None else None
+
     def effective_model(self) -> dict[str, Any]:
         return _driver_planning.effective_model(self)
 

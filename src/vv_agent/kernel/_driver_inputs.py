@@ -98,6 +98,7 @@ class PublishTurnStarted:
     admission_definition_digest: str | None = None
     requirements: dict[str, Any] | None = None
     tokenizer_binding: dict[str, str] | None = None
+    policy_digest: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1527,6 +1528,11 @@ def start_turn(self: CoreDriver) -> Generator[object, Any, bool]:
             admission_definition_digest=admission_digest,
             requirements=actual_requirements.to_dict() if actual_requirements is not None else None,
             tokenizer_binding=tokenizer_binding,
+            policy_digest=(
+                self.runtime_policy_digest()
+                if callable(getattr(self, "runtime_policy_digest", None)) and self.state.policy_feature_level == 6
+                else None
+            ),
         )
         yield InputSetting.RESET_TOKEN
         return True

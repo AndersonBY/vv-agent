@@ -264,7 +264,8 @@ def plan(
             request, command_fields = _w3_command_plan_fields(view, oid, request, command_spec)
             feature_level = 3
             binding = W3_COMMAND_TOOL
-        if kind != "model" and getattr(view, "policy_enabled", False):
+        policy_enabled = getattr(view, "policy_enabled", False)
+        if policy_enabled and (kind != "model" or getattr(view.state, "policy_feature_level", 0) == 6):
             existing = view.state.operations.get(oid)
             retained_policy = None
             if existing is not None:

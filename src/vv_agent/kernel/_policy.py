@@ -73,6 +73,8 @@ def _normalize_match(value: Any) -> dict[str, Any]:
             result[field] = _require_text(item, f"match.{field}")
         elif field in {"side_effect", "capability_tags", "cost_dimensions", "classification"}:
             result[field] = _normalize_text_list(item, f"match.{field}")
+        elif field == "classification_at_least":
+            result[field] = _require_text(item, "match.classification_at_least")
         elif field == "principal_attributes":
             if not isinstance(item, Mapping):
                 raise TypeError("match.principal_attributes must be an object")

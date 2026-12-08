@@ -88,6 +88,7 @@ class RunConfig:
     model_allowed_regions: tuple[str, ...] | None = None
     policy_document: Any | None = None
     policy_decision_point: Any | None = None
+    policy_admission: Any | None = None
 
     def __post_init__(self) -> None:
         if type(self.strict_policy) is not bool:
@@ -108,10 +109,18 @@ class RunConfig:
             self.model_allowed_regions = tuple(sorted(set(regions), key=str.encode))
         if self.policy_decision_point is not None and not callable(getattr(self.policy_decision_point, "decide", None)):
             raise TypeError("RunConfig.policy_decision_point must provide decide()")
-        if self.policy_document is not None:
-            from vv_agent.policy import normalize_policy_document
+        if self.policy_admission is not None:
+            from vv_agent.policy import PolicyAdmission
+
+            if not isinstance(self.policy_admission, PolicyAdmission):
+                raise TypeError("RunConfig.policy_admission must be PolicyAdmission")
+            self.policy_document = self.policy_admission.policy
+            self.policy_decision_point = self.policy_admission.decision_point
+        elif self.policy_document is not None:
+            from vv_agent.policy import PolicyAdmission, normalize_policy_document
 
             self.policy_document = normalize_policy_document(self.policy_document)
+            self.policy_admission = PolicyAdmission(self.policy_document, self.policy_decision_point)
         if not isinstance(self.tool_providers, dict):
             raise TypeError("RunConfig.tool_providers must be a dict of exact tool names to providers")
         for name, provider in self.tool_providers.items():
@@ -215,6 +224,7 @@ def effective_run_config(
         model_allowed_regions=allowed_regions,
         policy_document=prefer_run("policy_document"),
         policy_decision_point=prefer_run("policy_decision_point"),
+        policy_admission=prefer_run("policy_admission"),
         model=model,
         model_provider=config.model_provider or defaults.model_provider,
         tool_providers={**defaults.tool_providers, **config.tool_providers},

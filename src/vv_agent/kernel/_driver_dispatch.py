@@ -11,6 +11,7 @@ from typing import Any
 
 from . import _child_delegation as delegation
 from . import _driver_outcomes as outcomes
+from . import _driver_planning as planning
 from . import _tool_admission as admission
 from ._baseline_policy import BASELINE_DIGEST, decision, requires_approval, tool_decision, tool_denial_code
 from ._boundary_hydration import hydrate_input
@@ -351,7 +352,7 @@ def admit_children(driver: CoreDriver, tx: SessionTx, request: AdmitChildren) ->
         assert specs is not None
         parent_turn = driver.state.turns[plan.turn_id or ""].start
         minimum_requirements = delegation.child_environment_requirements(parent_turn)
-        allowed_creation_levels = {2, 5} if driver.state.strict_policy else {2}
+        allowed_creation_levels = {2, 5, 6} if driver.state.strict_policy else {2}
         if minimum_requirements is not None and any(
             child.spec.feature_level not in allowed_creation_levels
             or child.spec.bootstrap is None
@@ -418,9 +419,16 @@ def dispatch(driver: CoreDriver, attempt: Attempt) -> Generator[object, Any, Non
         w3_command = kind != "model" and is_w3_command_plan(driver, plan)
         assert driver.state.active_turn_id is not None
         start = driver.state.turns[driver.state.active_turn_id].start
-        strict_tool = kind != "model" and driver.state.strict_policy
+        w6b_session = driver.state.policy_feature_level == 6
+        strict_tool = kind != "model" and driver.state.strict_policy and not w6b_session
+        policy_bound = kind != "model" and (
+            w6b_session
+            or (getattr(driver, "runtime", None) is not None and driver.runtime.config.policy_document is not None)
+        )
         if strict_tool and start._payload.get("policy_digest") != BASELINE_DIGEST:
             raise RecordError("Unsupported tool baseline policy digest")
+        if w6b_session and not isinstance(start._payload.get("policy_digest"), str):
+            raise RecordError("Level-6 dispatch has no retained policy digest")
         task = _task(driver) if kind == "model" and not (yield DispatchRead.HAS_HOOKS) else _task(driver, copy=True)
         retained_approval_required = strict_tool and requires_approval(plan._payload.get("policy_decision"))
         approved = approval == "approve" or (not retained_approval_required and approval == "allow_session")
@@ -441,7 +449,7 @@ def dispatch(driver: CoreDriver, attempt: Attempt) -> Generator[object, Any, Non
             yield ValidateW3CommandProvider(plan)
         needs_preparation = kind != "model" and attempt.prepared is None
         runtime = getattr(driver, "runtime", None)
-        policy_bound = kind != "model" and runtime is not None and runtime.config.policy_document is not None
+        policy_bound = policy_bound or (kind != "model" and runtime is not None and runtime.config.policy_document is not None)
         has_tool_hooks = needs_preparation and (w3_command or (yield DispatchRead.HAS_HOOKS))
         if needs_preparation and (strict_tool or policy_bound or has_tool_hooks):
             call = ToolCall.from_dict(plan.payload["request"])
@@ -462,6 +470,13 @@ def dispatch(driver: CoreDriver, attempt: Attempt) -> Generator[object, Any, Non
                 raise InvalidW3Command("level-3 command changed provider during preparation")
             prepared_tool = capabilities.get(patched.name, {})
             policy = plan._payload.get("policy_decision") if policy_bound else None
+            if policy_bound and not strict_tool and prepared._payload["request_digest"] != plan._payload["request_digest"]:
+                policy = yield planning.EvaluateToolPolicy(
+                    prepared._payload["request"],
+                    prepared_tool,
+                    None,
+                    start._payload.get("environment"),
+                )
             if strict_tool:
                 if definition.policy_authority is None:
                     raise RecordError("Strict turn did not retain its policy authority")
@@ -506,6 +521,15 @@ def dispatch(driver: CoreDriver, attempt: Attempt) -> Generator[object, Any, Non
             )
             return
         mandatory = requires_approval(policy)
+        approval_quorum = 1
+        if mandatory and w6b_session and policy is not None:
+            configured_policy = getattr(getattr(driver, "runtime", None), "config", None)
+            document = getattr(configured_policy, "policy_document", None)
+            if document is not None:
+                rule = next((rule for rule in document.rules if rule.id == policy["rule_id"]), None)
+                approvers = getattr(rule, "approvers", None)
+                if isinstance(approvers, dict):
+                    approval_quorum = approvers.get("count", 1)
         if attempt.prepared is not None:
             shared = yield DispatchRead.CONTEXT_SHARED
             shared.clear()
@@ -542,6 +566,8 @@ def dispatch(driver: CoreDriver, attempt: Attempt) -> Generator[object, Any, Non
                         "request_digest": plan._payload["request_digest"],
                         "scope": [plan._payload["request"]["name"]],
                     }
+                    if approval_quorum > 1:
+                        handle["quorum"] = approval_quorum
                     yield CommitDispatch([(yield from outcomes.parked_steps(driver, plan, handle, after=False))], guarded=True)
                 else:
                     final = yield from finalize_tool(
@@ -552,7 +578,11 @@ def dispatch(driver: CoreDriver, attempt: Attempt) -> Generator[object, Any, Non
         if kind == "model":
             readiness = (
                 MODEL_ENDPOINT_DENIED
-                if driver.state.strict_policy and plan._payload.get("policy_decision") != decision("W6A-07", "allow")
+                if driver.state.strict_policy
+                and (
+                    (w6b_session and plan._payload.get("policy_decision", {}).get("effect") != "allow")
+                    or (not w6b_session and plan._payload.get("policy_decision") != decision("W6A-07", "allow"))
+                )
                 else (yield PrepareModel(plan))
             )
             if readiness is not True:
@@ -599,7 +629,8 @@ def dispatch(driver: CoreDriver, attempt: Attempt) -> Generator[object, Any, Non
         if poll.inbox_seq != driver.watermark or (yield DispatchRead.CANCELLED):
             raise SequenceConflict("input arrived before dispatch")
         if mandatory:
-            if approval != "approve" or attempt.wait is None or attempt.wait["deadline_ms"] is None:
+            allowed = {"approve", "allow_session"} if w6b_session else {"approve"}
+            if approval not in allowed or attempt.wait is None or attempt.wait["deadline_ms"] is None:
                 raise RecordError("Strict tool dispatch lacks a bounded, operation-specific approval")
             if (yield outcomes.OutcomeRead.APPROVAL_DB_NOW) >= attempt.wait["deadline_ms"]:
                 denied = admission._error_result(

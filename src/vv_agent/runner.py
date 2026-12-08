@@ -165,6 +165,7 @@ class Runner:
                 str(config.workspace or Path.cwd()),
                 {"seed": seed},
                 strict_policy=config.strict_policy,
+                policy_digest=config.policy_document.digest if config.policy_document is not None else None,
             )
             handle = driver.start(sid, agent, config, input, input_id="initial")
         except BaseException:
@@ -190,6 +191,7 @@ class Runner:
                 sid,
                 str(config.workspace or Path.cwd()),
                 strict_policy=config.strict_policy,
+                policy_digest=config.policy_document.digest if config.policy_document is not None else None,
             )
             handle = driver.start(sid, agent, config, input, task=task)
         except BaseException:

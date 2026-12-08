@@ -528,6 +528,7 @@ class Runtime:
         *,
         context_labels: Any = None,
         environment: Mapping[str, Any] | None = None,
+        principal: Mapping[str, Any] | None = None,
     ) -> dict[str, str] | None:
         """Evaluate the optional W6b policy exactly at tool planning time."""
         document = self.config.policy_document
@@ -543,6 +544,8 @@ class Runtime:
         }
         if environment is not None:
             facts["environment"] = copy_json(environment)
+        if principal is not None:
+            facts["principal"] = copy_json(principal)
         if context_labels is not None:
             facts["context"] = copy_json(context_labels.to_dict() if hasattr(context_labels, "to_dict") else context_labels)
         policy = self.config.tool_policy

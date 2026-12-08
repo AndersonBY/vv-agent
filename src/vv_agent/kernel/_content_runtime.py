@@ -118,6 +118,7 @@ class _RootSessionCreation:
     attributes: dict[str, Any]
     bootstrap: SessionRequirements | None
     strict_policy: bool = False
+    policy_digest: str | None = None
 
 
 class _DeferredContentBackend:
@@ -1046,7 +1047,15 @@ class SessionContentWriter:
                 created_content.principal,
                 created_content.workspace.to_dict(),
                 attributes=created_content.attributes.to_dict(),
-                feature_level=5 if supplied.strict_policy else 2 if supplied.bootstrap is not None else 1,
+                feature_level=(
+                    6
+                    if supplied.policy_digest is not None
+                    else 5
+                    if supplied.strict_policy
+                    else 2
+                    if supplied.bootstrap is not None
+                    else 1
+                ),
                 bootstrap=supplied.bootstrap,
             )
         else:

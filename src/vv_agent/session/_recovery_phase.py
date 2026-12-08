@@ -224,7 +224,17 @@ class _Host:
             return _draft_message_counting_binding(request.model_binding)
         if isinstance(request, inputs.PublishTurnStarted):
             strict_policy = driver.state.strict_policy
-            if strict_policy != (request.definition.get("policy_authority") is not None):
+            policy_digest = request.policy_digest
+            if strict_policy and driver.state.policy_feature_level == 6:
+                if policy_digest is None:
+                    raise Conflict("level-6 turn requires the admitted policy digest")
+            elif policy_digest is not None:
+                raise Conflict("policy digest requires a level-6 session")
+            if (
+                strict_policy
+                and driver.state.policy_feature_level != 6
+                and strict_policy != (request.definition.get("policy_authority") is not None)
+            ):
                 raise Conflict("turn definition policy authority does not match retained session activation")
             requires_environment = request.requirements is not None and request.requirements["level"] == 3
             try:
@@ -253,7 +263,13 @@ class _Host:
                     "binding": None,
                     "generation": request.generation,
                     "tokenizer_binding": request.tokenizer_binding,
-                    "policy_digest": BASELINE_DIGEST if strict_policy else None,
+                    "policy_digest": (
+                        policy_digest
+                        if driver.state.policy_feature_level == 6
+                        else BASELINE_DIGEST
+                        if strict_policy
+                        else None
+                    ),
                 }
                 if request.requirements is not None:
                     payload["requirements"] = request.requirements
@@ -262,8 +278,22 @@ class _Host:
                         "descriptor": writer.put_json(environment.descriptor).to_dict(),
                         "operational_policy": writer.put_json(environment.operational_policy).to_dict(),
                     }
-                    return [driver.record("turn_started", payload, tid=request.tid, feature_level=3)]
-                return [driver.record("turn_started", payload, tid=request.tid)]
+                    return [
+                        driver.record(
+                            "turn_started",
+                            payload,
+                            tid=request.tid,
+                            feature_level=6 if driver.state.policy_feature_level == 6 else 3,
+                        )
+                    ]
+                return [
+                    driver.record(
+                        "turn_started",
+                        payload,
+                        tid=request.tid,
+                        feature_level=6 if driver.state.policy_feature_level == 6 else 1,
+                    )
+                ]
 
             return driver.commit([], guarded=True, prepare=prepare_turn_started)
         if isinstance(request, inputs.CommitInput):
@@ -353,6 +383,10 @@ class _Host:
                 request.capability,
                 context_labels=request.context_labels,
                 environment=request.environment,
+                principal={
+                    "tenant_id": driver.state.principal_tenant_id,
+                    "subject_id": driver.state.principal_subject_id,
+                },
             )
         if request is planning.PlanningRead.HAS_HOOKS:
             return driver.runtime.hooks.has_hooks()
