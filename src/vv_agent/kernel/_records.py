@@ -35,9 +35,11 @@ from vv_agent.kernel._record_schema import (
     RECORD_SCHEMA_LEVEL_3,
     RECORD_SCHEMA_LEVEL_4,
     RECORD_SCHEMA_LEVEL_5,
+    RECORD_SCHEMA_LEVEL_6,
     SEED_POLICIES,
     SESSION_CREATED_LEVEL_2,
     SESSION_CREATED_LEVEL_5,
+    SESSION_CREATED_LEVEL_6,
     TURN_STARTED_LEVEL_3,
 )
 from vv_agent.kernel._record_schema import CHILD_ADMISSION as CHILD_ADMISSION
@@ -54,6 +56,7 @@ _RECORD_LEVEL_SCHEMAS = {
     3: RECORD_SCHEMA_LEVEL_3,
     4: RECORD_SCHEMA_LEVEL_4,
     5: RECORD_SCHEMA_LEVEL_5,
+    6: RECORD_SCHEMA_LEVEL_6,
 }
 
 
@@ -641,8 +644,14 @@ class Record:
         return self._validate_payload(value)
 
     def _validate_payload(self, value: dict[str, Any]) -> dict[str, bytes]:
-        if self.feature_level in {2, 5}:
-            payload_schema = SESSION_CREATED_LEVEL_5 if self.feature_level == 5 else SESSION_CREATED_LEVEL_2
+        if self.feature_level in {2, 5, 6}:
+            payload_schema = (
+                SESSION_CREATED_LEVEL_6
+                if self.feature_level == 6
+                else SESSION_CREATED_LEVEL_5
+                if self.feature_level == 5
+                else SESSION_CREATED_LEVEL_2
+            )
         elif self.feature_level == 3:
             payload_schema = {
                 "turn_started": TURN_STARTED_LEVEL_3,
@@ -697,7 +706,7 @@ class Record:
                 )
             ):
                 raise RecordError("input proof does not copy admission proof")
-        if self.feature_level in {2, 5}:
+        if self.feature_level in {2, 5, 6}:
             try:
                 bootstrap = normalize_requirements(self.payload["bootstrap"])
             except (TypeError, ValueError) as exc:
@@ -800,11 +809,11 @@ def make_record(
         raise RecordError("record feature level 3 is limited to turn_started, op_planned and op_prepared")
     if feature_level == 4 and kind != "context_compacted":
         raise RecordError("record feature level 4 is limited to context_compacted")
-    if feature_level == 5 and kind != "session_created":
-        raise RecordError("record feature level 5 is limited to session_created")
+    if feature_level in {5, 6} and kind != "session_created":
+        raise RecordError(f"record feature level {feature_level} is limited to session_created")
     if bootstrap is not None:
-        if feature_level not in {2, 5} or kind != "session_created":
-            raise RecordError("bootstrap is limited to level-2 and level-5 session_created records")
+        if feature_level not in {2, 5, 6} or kind != "session_created":
+            raise RecordError("bootstrap is limited to level-2, level-5 and level-6 session_created records")
         try:
             payload["bootstrap"] = normalize_requirements(bootstrap).to_dict()
         except (TypeError, ValueError) as exc:
@@ -819,8 +828,14 @@ def make_record(
         payload.setdefault("environment", None)
     elif kind in {"op_planned", "op_prepared", "op_completed"}:
         payload.setdefault("policy_decision", None)
-    if feature_level in {2, 5}:
-        payload_schema = SESSION_CREATED_LEVEL_5 if feature_level == 5 else SESSION_CREATED_LEVEL_2
+    if feature_level in {2, 5, 6}:
+        payload_schema = (
+            SESSION_CREATED_LEVEL_6
+            if feature_level == 6
+            else SESSION_CREATED_LEVEL_5
+            if feature_level == 5
+            else SESSION_CREATED_LEVEL_2
+        )
     elif feature_level == 3:
         payload_schema = {
             "turn_started": TURN_STARTED_LEVEL_3,
@@ -864,7 +879,7 @@ class SessionSpec:
         if attributes is None:
             raise RecordError("attributes requires a ContentRef produced by the content store")
         bootstrap = copy_json(self.bootstrap)
-        if bootstrap is None and _existing is not None and _existing.feature_level in {2, 5}:
+        if bootstrap is None and _existing is not None and _existing.feature_level in {2, 5, 6}:
             bootstrap = copy_json(_existing._payload["bootstrap"])
         validate(self.principal, PRINCIPAL, canonical=False)
         _validate_ref(self.workspace, "workspace")

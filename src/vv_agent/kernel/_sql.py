@@ -133,7 +133,7 @@ MAX_WORKER_FEATURE_LEVEL = 2
 
 
 def _supports_worker_level(level: int) -> bool:
-    return 1 <= level <= 5
+    return 1 <= level <= 6
 
 
 class UnsupportedFeatureLevel(Conflict):
