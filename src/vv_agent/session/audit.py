@@ -13,7 +13,7 @@ import os
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any, Protocol
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from vv_agent.kernel._canonical_json import canonical_json_bytes, validate_sha256
@@ -172,7 +172,7 @@ class JsonlAuditSink:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._seen: set[tuple[str, int]] = set()
+        self._seen: dict[tuple[str, int], bytes] = {}
         if self.path.exists():
             with self.path.open("rb") as stream:
                 for line in stream:
@@ -188,18 +188,26 @@ class JsonlAuditSink:
                         or type(value.get("seq")) is not int
                     ):
                         raise ValueError("audit JSONL contains an invalid envelope")
-                    self._seen.add((value["session_id"], value["seq"]))
+                    key = (value["session_id"], value["seq"])
+                    encoded = encode_audit_envelope(value)
+                    previous = self._seen.get(key)
+                    if previous is not None and previous != encoded:
+                        raise ValueError("audit JSONL contains conflicting duplicate")
+                    self._seen[key] = encoded
         self._file = self.path.open("ab")
 
     def send(self, envelope: Mapping[str, Any]) -> bool:
         key = (envelope["session_id"], envelope["seq"])
-        if key in self._seen:
+        body = encode_audit_envelope(envelope)
+        previous = self._seen.get(key)
+        if previous is not None:
+            if previous != body:
+                raise ValueError("audit sink received conflicting duplicate")
             return True
-        body = encode_audit_envelope(envelope) + b"\n"
-        self._file.write(body)
+        self._file.write(body + b"\n")
         self._file.flush()
         os.fsync(self._file.fileno())
-        self._seen.add(key)
+        self._seen[key] = body
         return True
 
     def close(self) -> None:
@@ -221,11 +229,13 @@ class HttpAuditSink:
         self.headers = {"Content-Type": "application/json", **(dict(headers) if headers else {})}
 
     def send(self, envelope: Mapping[str, Any]) -> bool:
-        request = Request(self.url, data=encode_audit_envelope(envelope), headers=self.headers, method="POST")
+        headers = dict(self.headers)
+        headers.setdefault("Idempotency-Key", f"audit/{envelope['session_id']}/{envelope['seq']}")
+        request = Request(self.url, data=encode_audit_envelope(envelope), headers=headers, method="POST")
         try:
             with urlopen(request, timeout=self.timeout) as response:
                 return 200 <= response.status < 300
-        except HTTPError:
+        except (HTTPError, URLError, TimeoutError, OSError):
             return False
 
 
