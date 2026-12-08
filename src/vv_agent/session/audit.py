@@ -297,7 +297,7 @@ def deliver_audit(
             if not _deliver_to_sink(sink, envelope):
                 return delivered
         with store.atomic() as tx:
-            current = tx.consumer_batch(session_id, consumer, limit=limit)
+            current = tx.consumer_batch(session_id, consumer, limit=len(batch.records))
             if current is None:
                 delivered += len(batch.records)
                 continue
