@@ -31,7 +31,14 @@ class AuditSink(Protocol):
     next delivery retries the complete batch.
     """
 
-    def send(self, envelope: Mapping[str, Any]) -> bool: ...
+    def deliver(self, envelope: Mapping[str, Any]) -> bool: ...
+
+
+def _deliver_to_sink(sink: AuditSink, envelope: Mapping[str, Any]) -> bool:
+    deliver = getattr(sink, "deliver", None) or getattr(sink, "send", None)
+    if not callable(deliver):
+        raise TypeError("audit sink must provide deliver(envelope)")
+    return bool(deliver(envelope))
 
 
 def _skeleton_value(record: StoredRecord) -> dict[str, Any]:
@@ -196,7 +203,7 @@ class JsonlAuditSink:
                     self._seen[key] = encoded
         self._file = self.path.open("ab")
 
-    def send(self, envelope: Mapping[str, Any]) -> bool:
+    def deliver(self, envelope: Mapping[str, Any]) -> bool:
         key = (envelope["session_id"], envelope["seq"])
         body = encode_audit_envelope(envelope)
         previous = self._seen.get(key)
@@ -209,6 +216,8 @@ class JsonlAuditSink:
         os.fsync(self._file.fileno())
         self._seen[key] = body
         return True
+
+    send = deliver
 
     def close(self) -> None:
         self._file.close()
@@ -228,7 +237,7 @@ class HttpAuditSink:
         self.timeout = timeout
         self.headers = {"Content-Type": "application/json", **(dict(headers) if headers else {})}
 
-    def send(self, envelope: Mapping[str, Any]) -> bool:
+    def deliver(self, envelope: Mapping[str, Any]) -> bool:
         headers = dict(self.headers)
         headers["Idempotency-Key"] = f"audit/{envelope['session_id']}/{envelope['seq']}"
         request = Request(self.url, data=encode_audit_envelope(envelope), headers=headers, method="POST")
@@ -237,6 +246,8 @@ class HttpAuditSink:
                 return 200 <= response.status < 300
         except (HTTPError, URLError, TimeoutError, OSError):
             return False
+
+    send = deliver
 
 
 def deliver_audit(
@@ -256,8 +267,15 @@ def deliver_audit(
             if batch is None:
                 return delivered
             envelopes = envelopes_for_batch(store, batch)
-            for envelope in envelopes:
-                if not sink.send(envelope):
-                    return delivered
-            tx.ack(batch)
-            delivered += len(batch.records)
+        for envelope in envelopes:
+            if not _deliver_to_sink(sink, envelope):
+                return delivered
+        with store.atomic() as tx:
+            current = tx.consumer_batch(session_id, consumer, limit=limit)
+            if current is None:
+                delivered += len(batch.records)
+                continue
+            if (current.from_seq, current.through_seq) != (batch.from_seq, batch.through_seq):
+                raise RuntimeError("audit cursor changed before acknowledgement")
+            tx.ack(current)
+        delivered += len(batch.records)
