@@ -1,0 +1,64 @@
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+
+from vv_agent.session.audit import (
+    JsonlAuditSink,
+    envelopes_for_batch,
+    make_audit_envelope,
+    verify_audit_chain,
+)
+from vv_agent.session.store import ConsumerBatch, StoredRecord
+
+
+def _stored(seq: int, digest: str) -> StoredRecord:
+    record = SimpleNamespace(
+        session_id="session",
+        kind="usage_observed",
+        turn_id=None,
+        operation_id=None,
+        attempt=None,
+        _payload={"policy_digest": "b" * 64},
+        digest=digest,
+    )
+    return StoredRecord(record, seq, f"commit-{seq}", 1, 1)
+
+
+class _Store:
+    tenant_id = "tenant"
+
+    def read_state(self, _session_id: str):
+        return None, tuple(_stored(seq, chr(96 + seq) * 64) for seq in range(1, 4)), None
+
+
+def test_audit_envelopes_have_stable_chain_and_independent_verification() -> None:
+    store = _Store()
+    records = tuple(_stored(seq, chr(96 + seq) * 64) for seq in range(1, 4))
+    batch = ConsumerBatch("session", "audit", 1, 3, records)
+    envelopes = envelopes_for_batch(store, batch)
+
+    assert [row["seq"] for row in envelopes] == [1, 2, 3]
+    assert {"tenant_id", "session_id", "record_digest", "chain_digest", "policy", "identity"} <= envelopes[0].keys()
+    assert verify_audit_chain(envelopes)
+    tampered = list(envelopes)
+    tampered[1] = tampered[1] | {"record_digest": "f" * 64}
+    with pytest.raises(ValueError, match="chain digest mismatch"):
+        verify_audit_chain(tampered)
+
+
+def test_jsonl_sink_fsyncs_and_deduplicates(tmp_path, monkeypatch) -> None:
+    calls: list[int] = []
+    monkeypatch.setattr("vv_agent.session.audit.os.fsync", lambda fd: calls.append(fd))
+    row = make_audit_envelope("tenant", _stored(1, "a" * 64), "c" * 64)
+    path = tmp_path / "audit.jsonl"
+    with JsonlAuditSink(path) as sink:
+        assert sink.send(row)
+        assert sink.send(row)
+    assert path.read_text().count("\n") == 1
+    assert len(calls) == 1
+    with JsonlAuditSink(path) as sink:
+        assert sink.send(row)
+    assert path.read_text().count("\n") == 1
+
