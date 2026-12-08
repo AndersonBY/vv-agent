@@ -198,15 +198,23 @@ def test_level_six_worker_compatibility_skips_level_five_and_claims_at_six(store
         content_ref("workspace-level-six"),
         attributes=content_ref("attributes-level-six"),
         feature_level=6,
-        bootstrap=SessionRequirements(1, "1", ()),
+        bootstrap=SessionRequirements(2, "level6-handler", ("cap:level6",)),
     )
-    store.configure_worker(level=5, handler_versions=("1",))
+    store.configure_worker(level=5, handler_versions=("level6-handler",), capabilities=("cap:level6",))
     with pytest.raises(UnsupportedFeatureLevel, match="level-6 worker"), store.atomic() as tx:
         tx.create(spec, consumers=("host",))
 
-    store.configure_worker(level=6, handler_versions=("1",))
+    store.configure_worker(level=6, handler_versions=("level6-handler",), capabilities=("cap:level6",))
     with store.atomic() as tx:
         tx.create(spec, consumers=("host",))
+    level, handler, capabilities = store._one(
+        "SELECT level,handler_version,required_capabilities FROM sk_session "
+        "WHERE tenant_id=%s AND session_id=%s",
+        (store.tenant_id, "level-six"),
+    )
+    assert level == 6
+    assert handler == "level6-handler"
+    assert json.loads(capabilities) == ["cap:level6"]
     for write_level in (5, 4):
         store._rows("UPDATE sk_settings SET write_level=%s WHERE singleton=1", (write_level,))
         assert "level-six" not in {work.session_id for work in store.list_runnable(work_kinds=("drive",))}
