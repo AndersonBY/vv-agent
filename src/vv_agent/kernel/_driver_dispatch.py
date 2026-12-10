@@ -603,7 +603,11 @@ def dispatch(driver: CoreDriver, attempt: Attempt) -> Generator[object, Any, Non
                     stored_plan,
                     Definitive(result, ()),
                     policy_decision=(
-                        plan._payload.get("policy_decision")
+                        {
+                            "policy_digest": plan._payload.get("policy_decision", {}).get("policy_digest"),
+                            "rule_id": "model_endpoint",
+                            "effect": "deny",
+                        }
                         if w6b_session
                         else decision("W6A-06", "deny")
                         if denied

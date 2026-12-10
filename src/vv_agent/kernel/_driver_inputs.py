@@ -55,7 +55,11 @@ def _approval_actor_matches_rule(driver: Any, policy: dict[str, Any] | None, act
     if not policy or policy.get("effect") != "require_approval":
         return True
     document = getattr(getattr(getattr(driver, "runtime", None), "config", None), "policy_document", None)
+    if document is None or getattr(document, "digest", None) != policy.get("policy_digest"):
+        return False
     rule = next((candidate for candidate in getattr(document, "rules", ()) if candidate.id == policy.get("rule_id")), None)
+    if rule is None:
+        return False
     approvers = getattr(rule, "approvers", None)
     if not isinstance(approvers, dict):
         return True
@@ -1051,7 +1055,7 @@ def apply_input(self: CoreDriver, *, one_turn: bool) -> Generator[object, Any, b
                 and not valid_approval_binding(policy, hydrated_wait["deadline_ms"], logical_item.payload, decision=decision)
             ):
                 disposition, reason = "rejected", "approval baseline policy, scope or expiry mismatch"
-            elif self.state.policy_feature_level == 6 and governed and decision != "timeout":
+            elif self.state.policy_feature_level == 6 and governed:
                 disposition, reason = "rejected", "level-6 approval requires durable approval votes"
             elif governed and decision == "approve" and (logical_item.actor or {}).get("subject_kind") != "user":
                 disposition, reason = "rejected", "strict tool approval requires an authenticated user"
@@ -1087,16 +1091,14 @@ def apply_input(self: CoreDriver, *, one_turn: bool) -> Generator[object, Any, b
                 or any(handle[key] != vote[key] for key in ("request_id", "request_digest", "scope"))
             ):
                 disposition, reason = "rejected", "approval vote identity or scope mismatch"
-            elif actor.get("tenant_id") != self.state.principal_tenant_id or actor.get("subject_kind") not in {
-                "user",
-                "service",
-                "agent",
-            }:
+            elif actor.get("tenant_id") != self.state.principal_tenant_id or actor.get("subject_kind") != "user":
                 disposition, reason = "rejected", "approval vote requires a same-tenant user Principal"
             elif actor.get("subject_id") == self.state.principal_subject_id:
                 disposition, reason = "rejected", "approval vote cannot self-approve"
             elif not _approval_actor_matches_rule(self, policy, actor):
                 disposition, reason = "rejected", "approval vote actor does not satisfy approver binding"
+            elif vote.get("quorum") != handle.get("quorum", 1):
+                disposition, reason = "rejected", "approval vote quorum mismatch"
             elif policy is None or not requires_approval(policy) or hydrated_wait is None or not valid_session_approval_binding(
                 policy, hydrated_wait["deadline_ms"], vote
             ):
@@ -1105,11 +1107,17 @@ def apply_input(self: CoreDriver, *, one_turn: bool) -> Generator[object, Any, b
                 disposition, reason = "rejected", "approval already resolved"
             elif actor.get("subject_id") in attempt.approval_votes:
                 disposition, reason = "rejected", "duplicate approval vote"
-            elif hydrated_wait["deadline_ms"] is not None and (
-                stored.received_ms >= hydrated_wait["deadline_ms"]
-                or (yield OutcomeRead.APPROVAL_DB_NOW) >= hydrated_wait["deadline_ms"]
-            ):
-                disposition, reason = "rejected", "approval deadline expired"
+            elif hydrated_wait["deadline_ms"] is not None:
+                now_ms = yield OutcomeRead.APPROVAL_DB_NOW
+                approved_ms = vote.get("approved_ms")
+                if type(approved_ms) is not int or approved_ms > now_ms or approved_ms > hydrated_wait["deadline_ms"]:
+                    disposition, reason = "rejected", "approval vote timestamp is invalid"
+                elif vote["decision"] == "timeout" and now_ms < hydrated_wait["deadline_ms"]:
+                    disposition, reason = "rejected", "approval timeout arrived before the deadline"
+                elif vote["decision"] != "timeout" and (
+                    stored.received_ms >= hydrated_wait["deadline_ms"] or now_ms >= hydrated_wait["deadline_ms"]
+                ):
+                    disposition, reason = "rejected", "approval deadline expired"
         elif item.kind in {"user", "follow_up"}:
             content = logical_item.payload["content"]
             previous = next(

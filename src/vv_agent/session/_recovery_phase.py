@@ -230,11 +230,7 @@ class _Host:
                     raise Conflict("level-6 turn requires the admitted policy digest")
             elif policy_digest is not None:
                 raise Conflict("policy digest requires a level-6 session")
-            if (
-                strict_policy
-                and driver.state.policy_feature_level != 6
-                and strict_policy != (request.definition.get("policy_authority") is not None)
-            ):
+            if strict_policy and strict_policy != (request.definition.get("policy_authority") is not None):
                 raise Conflict("turn definition policy authority does not match retained session activation")
             requires_environment = request.requirements is not None and request.requirements["level"] == 3
             try:

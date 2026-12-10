@@ -4458,7 +4458,9 @@ class SessionDriver:
             decision = ApprovalDecision.from_input(decision)
         state, _, _ = self._read_state(sid)
         if state.policy_feature_level == 6:
-            return self._approve_level6_vote(sid, runtime, request_id, decision, input_id, actor=actor)
+            return self._approve_level6_vote(
+                sid, runtime, request_id, decision, input_id, actor=actor, authorize_target=authorize_target
+            )
         previous = self._retained_reply(sid, input_id)
         if previous:
             target, item = previous
@@ -4519,16 +4521,25 @@ class SessionDriver:
         input_id: str,
         *,
         actor: PrincipalInput | None,
+        authorize_target: Callable[[str, str | None], None] | None = None,
     ):
-        existing = self.store.read_input(sid, input_id)
-        if existing is not None:
-            if existing.item.kind != "approval_vote":
+        previous = self._retained_reply(sid, input_id)
+        if previous is not None:
+            target, existing_item = previous
+            if existing_item.kind != "approval_vote":
                 raise Conflict("input_id reused with different bytes")
-            return self.push(sid, existing.item, actor=actor, actor_subject_id="approval")
+            expected_action = "allow_session" if decision.action in {"allow", "allow_session"} else decision.action
+            if existing_item.payload.get("request_id") != request_id or existing_item.payload.get("decision") != expected_action:
+                raise Conflict("input_id reused with different approval vote")
+            if authorize_target is not None:
+                authorize_target(target, existing_item.target_turn_id)
+            return self.push(target, existing_item, actor=actor, actor_subject_id="approval")
         waits = [wait for wait in self.waits(sid, runtime) if wait[2].get("request_id") == request_id]
         if len(waits) != 1:
             raise KeyError(f"Unknown approval request: {request_id}")
         target, _, wait = waits[0]
+        if authorize_target is not None:
+            authorize_target(target, wait["turn_id"])
         state, _, _ = self._read_state(target)
         attempt = state.operations[wait["operation_id"]].attempts[wait["attempt"]]
         policy = attempt.execution_plan._payload.get("policy_decision")

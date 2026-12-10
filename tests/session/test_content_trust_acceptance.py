@@ -703,7 +703,7 @@ def test_level6_quorum_uses_durable_approval_votes_before_tool_dispatch(
                 parks = [row for row in rows if row.record.kind == "op_parked"]
                 if parks:
                     break
-                    assert monotonic() < deadline, "level-6 tool did not reach its durable approval wait"
+                assert monotonic() < deadline, "level-6 tool did not reach its durable approval wait"
                 Event().wait(0.02)
 
             (park,) = parks

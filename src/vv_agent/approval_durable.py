@@ -54,6 +54,7 @@ CONTRACT45_APPROVAL_VOTE_SCHEMA: dict[str, Any] = {
         "rule_id": {"type": "string", "minLength": 1},
         "expires_ms": {"type": "integer", "minimum": 0},
         "quorum": {"type": "integer", "minimum": 1},
+        "approved_ms": {"type": "integer", "minimum": 0},
     },
     "required": [
         "operation_id",
@@ -66,6 +67,7 @@ CONTRACT45_APPROVAL_VOTE_SCHEMA: dict[str, Any] = {
         "rule_id",
         "expires_ms",
         "quorum",
+        "approved_ms",
     ],
 }
 
@@ -137,6 +139,7 @@ class DurableApprovalVote:
             "rule_id": binding.rule_id,
             "expires_ms": binding.expires_ms,
             "quorum": self.quorum,
+            "approved_ms": self.vote.received_ms if self.vote.received_ms is not None else 0,
         }
 
 

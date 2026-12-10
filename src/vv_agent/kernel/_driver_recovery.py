@@ -614,11 +614,13 @@ def _approval(driver: CoreDriver, attempt: Attempt):
         has_provider, has_broker = False, False
     deadline = wait["deadline_ms"]
     decision = None
+    timeout_now = None
     if has_broker:
         decision = yield ApprovalRead.DRAIN
     if decision is None and deadline is not None:
         now = (yield outcomes.OutcomeRead.APPROVAL_DB_NOW) if governed else (yield outcomes.OutcomeRead.POLL_LEASE).db_now_ms
         if now >= deadline:
+            timeout_now = now
             decision = yield ApprovalRead.TIMEOUT
             if has_broker:
                 yield ApprovalRead.DISCARD
@@ -656,13 +658,31 @@ def _approval(driver: CoreDriver, attempt: Attempt):
     if governed:
         assert policy is not None and deadline is not None
         payload.update(approval_fields(policy, deadline))
-    answer = InboxItem(
-        f"approval/{plan.operation_id}/{plan.attempt}/answer/{digest(payload)}",
-        "approval_answer",
-        payload,
-        plan.turn_id,
-        driver.state.turns[plan.turn_id].start._payload["generation"],
-    )
+    if governed and driver.state.policy_feature_level == 6:
+        payload = {
+            key: handle[key] for key in ("operation_id", "attempt", "request_id", "request_digest", "scope")
+        } | {
+            **approval_fields(policy, deadline),
+            "decision": "timeout" if decision.action == "timeout" else "allow_session",
+            "quorum": handle.get("quorum", 1),
+            "approved_ms": timeout_now if timeout_now is not None else (yield outcomes.OutcomeRead.APPROVAL_DB_NOW),
+        }
+        answer = InboxItem(
+            f"approval/{plan.operation_id}/{plan.attempt}/vote/{digest(payload)}",
+            "approval_vote",
+            payload,
+            plan.turn_id,
+            driver.state.turns[plan.turn_id].start._payload["generation"],
+            feature_level=6,
+        )
+    else:
+        answer = InboxItem(
+            f"approval/{plan.operation_id}/{plan.attempt}/answer/{digest(payload)}",
+            "approval_answer",
+            payload,
+            plan.turn_id,
+            driver.state.turns[plan.turn_id].start._payload["generation"],
+        )
     yield PushApprovalAnswer(answer)
     return True
 

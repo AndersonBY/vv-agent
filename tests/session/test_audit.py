@@ -49,8 +49,8 @@ class _CollectingAuditSink:
 
 @pytest.mark.persistent_store
 def test_real_sql_store_produces_auditable_skeleton(database: Database, tmp_path) -> None:
-    from vv_agent.session.surfaces import SessionDriver
     from vv_agent.session.content_store import LocalKeyProvider
+    from vv_agent.session.surfaces import SessionDriver
 
     sink = _CollectingAuditSink()
     with open_store(database) as store:
@@ -69,6 +69,8 @@ def test_real_sql_store_produces_auditable_skeleton(database: Database, tmp_path
     assert sink.envelopes
     assert verify_audit_chain(sink.envelopes)
     assert all("body" not in envelope for envelope in sink.envelopes)
+    for envelope in sink.envelopes:
+        encode_audit_envelope(envelope)
 
 
 def test_audit_envelopes_have_stable_chain_and_independent_verification() -> None:

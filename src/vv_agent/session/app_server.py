@@ -3035,6 +3035,9 @@ class _KernelRunAdapter(RunAdapter):
 
         state, _, _ = self.kernel.store.read_state(thread_id)
         input_id = f"approval/{request_id}/answer"
+        if state.policy_feature_level == 6:
+            subject_id = (actor or {}).get("subject_id") or "anonymous"
+            input_id = f"approval/{request_id}/vote/{subject_id}"
         previous = self.kernel._retained_reply(thread_id, input_id)
         if state.active_turn_id != turn_id and not previous:
             raise TurnResumeError("Turn does not belong to the active thread")

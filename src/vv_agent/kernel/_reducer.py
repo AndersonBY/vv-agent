@@ -171,22 +171,23 @@ def _approval_vote_scope_matches(
     }
     if set(scope) != required:
         return False
-    request = attempt.execution_plan._payload.get("request")
     return (
-        scope["session_id"] == session_id
-        and scope["turn_id"] == turn_id
-        and scope["operation_id"] == operation_id
-        and scope["attempt"] == attempt_number
-        and scope["request_digest"] == attempt.execution_plan._payload.get("request_digest")
-        and scope["policy_digest"] == policy.get("policy_digest")
-        and scope["rule_id"] == policy.get("rule_id")
-        and scope["expires_ms"] == deadline_ms
+        isinstance(scope["session_id"], str)
+        and bool(scope["session_id"])
+        and isinstance(scope["turn_id"], str)
+        and bool(scope["turn_id"])
+        and isinstance(scope["operation_id"], str)
+        and isinstance(scope["attempt"], int)
+        and isinstance(scope["request_digest"], str)
         and isinstance(scope["tool"], str)
         and bool(scope["tool"])
         and isinstance(scope["arguments_digest"], str)
         and len(scope["arguments_digest"]) == 64
         and all(character in "0123456789abcdef" for character in scope["arguments_digest"])
-        and (request is None or isinstance(request, dict) or _is_retained(request, "approval vote request is malformed"))
+        and isinstance(scope["policy_digest"], str)
+        and isinstance(scope["rule_id"], str)
+        and isinstance(scope["expires_ms"], int)
+        and scope["expires_ms"] >= 0
     )
 
 
@@ -900,8 +901,21 @@ def _operation(state: ExecutionState, record: Record) -> None:
             planned_policy = attempt.plan._payload.get("policy_decision")
             completed_policy = p.get("policy_decision")
             if state.policy_feature_level == 6:
+                allow = attempt.plan._payload.get("policy_decision")
+                deny = {
+                    "policy_digest": turn.start._payload.get("policy_digest"),
+                    "rule_id": "model_endpoint",
+                    "effect": "deny",
+                }
                 require(
-                    planned_policy == completed_policy
+                    (
+                        planned_policy == completed_policy
+                        or (
+                            not attempt.started
+                            and completed_policy == deny
+                            and _valid_w6b_decision(allow, turn.start._payload.get("policy_digest"))
+                        )
+                    )
                     and _valid_w6b_decision(completed_policy, turn.start._payload.get("policy_digest")),
                     "level-6 model result changed or omitted its retained decision",
                 )
