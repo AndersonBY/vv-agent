@@ -752,7 +752,7 @@ class Author:
             }
 
         before = inventory_names(d)
-        d.update(contract="vv-agent-public-api-v15", schema_version=15)
+        d.update(contract="vv-agent-public-api-v16", schema_version=16)
         drive_surface = next(surface for surface in d["surfaces"] if surface["id"] == "session_drive")
         drive_member = next(member for member in drive_surface["members"] if member["id"] == "drive")
         drive_member["python"]["signature"] = signature(resolve("vv_agent.session.kernel").drive)

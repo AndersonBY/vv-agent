@@ -18,7 +18,12 @@ from vv_agent import events, types
 from vv_agent.app_server.schema import export_schema_bundles
 from vv_agent.interaction import CONTROLLER_COMMAND_ID_SCHEMA, HOST_OUTCOME_SCHEMA, HOST_REQUEST_SCHEMA
 from vv_agent.kernel._event_validation import _EVENT_FIELDS, _EVENT_REQUIRED_FIELDS
-from vv_agent.kernel._record_schema import INPUT_SCHEMA_LEVEL_3, RECORD_ITEM_SCHEMA, SESSION_CREATED_LEVEL_5
+from vv_agent.kernel._record_schema import (
+    INPUT_SCHEMA_LEVEL_3,
+    INPUT_SCHEMA_LEVEL_6,
+    RECORD_ITEM_SCHEMA,
+    SESSION_CREATED_LEVEL_5,
+)
 from vv_agent.prompt import PromptSection
 from vv_agent.runtime.lifecycle import AFTER_CYCLE_CONTROL_SCHEMA
 from vv_agent.session.records import INPUT_SCHEMA, RECORD_SCHEMA
@@ -92,6 +97,7 @@ def session_schema_validators(load):
         *((1, kind) for kind in INPUT_SCHEMA["properties"]["kind"]["enum"]),
         *((2, kind) for kind in ("user", "follow_up", "model_selection")),
         *((3, kind) for kind in INPUT_SCHEMA_LEVEL_3["properties"]["kind"]["enum"]),
+        (6, INPUT_SCHEMA_LEVEL_6["properties"]["kind"]["const"]),
     }
 
     validators = {}
@@ -140,7 +146,7 @@ def validate_outputs(values, base: Path, keep, replacements):
         for name, value in baseline.items()
         if isinstance(value.get("schema_version"), str) and name != "run_definition.json"
     )
-    current.add("vv-agent-public-api-v15")
+    current.add("vv-agent-public-api-v16")
     current.add(baseline["memory_local.json"]["microcompact"]["schema_version"])
     current.update(
         {
@@ -236,7 +242,7 @@ def validate_outputs(values, base: Path, keep, replacements):
                             current
                             if isinstance(item, str)
                             else {
-                                15
+                                16
                                 if name == "public_api.json" and not path
                                 else INPUT_SCHEMA["properties"]["schema_version"]["const"]
                                 if "input_id" in node and "available_ms" in node

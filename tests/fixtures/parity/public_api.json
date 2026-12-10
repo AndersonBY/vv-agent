@@ -7634,7 +7634,7 @@
 }
 }
 ],
-"python_target": "vv_agent.session.audit.verify_audit_chain"
+"python_target": "vv_agent.session.audit"
 },
 {
 "behavior": "deliver audit batches and acknowledge cursor only after sink acceptance",
@@ -7679,7 +7679,7 @@
 }
 }
 ],
-"python_target": "vv_agent.session.audit.deliver_audit"
+"python_target": "vv_agent.session.audit"
 }
 ],
 "verification": {

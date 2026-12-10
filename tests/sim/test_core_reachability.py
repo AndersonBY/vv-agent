@@ -341,7 +341,7 @@ def origin(function):
 
 
 manifest = json.loads(Path(manifest_path).read_text())
-assert manifest["contract"] == "vv-agent-public-api-v15"
+assert manifest["contract"] == "vv-agent-public-api-v16"
 
 discovered = {}
 for domain in manifest["domains"]:
@@ -460,7 +460,7 @@ def test_contract_core_origins_have_explicit_producer_or_execution_ownership(tmp
         no_site=False,
     )
 
-    assert evidence["contract"] == "vv-agent-public-api-v15"
+    assert evidence["contract"] == "vv-agent-public-api-v16"
     _require_exact("contract core-origin callables", CONTRACT_ORIGINS, evidence["discovered"])
     assert evidence["discovered"] == CONTRACT_ORIGINS
     _require_exact("contract callable ownership", CONTRACT_ORIGINS, CONTRACT_OWNERSHIP)
