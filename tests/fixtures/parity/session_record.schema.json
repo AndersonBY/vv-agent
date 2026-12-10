@@ -4544,7 +4544,7 @@
         "level": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 6
+          "maximum": 3
         },
         "handler_version": {
           "anyOf": [
@@ -5532,7 +5532,7 @@
           "$ref": "#/$defs/ContentRef"
         },
         "bootstrap": {
-          "$ref": "#/$defs/SessionRequirementsLevel5Creation"
+          "$ref": "#/$defs/SessionRequirementsLevel6Creation"
         }
       },
       "required": [
@@ -5542,6 +5542,56 @@
         "parent_operation_id",
         "attributes",
         "bootstrap"
+      ]
+    },
+    "SessionRequirementsLevel6Creation": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "level": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "const": 1
+            },
+            {
+              "type": "integer",
+              "const": 2
+            },
+            {
+              "type": "integer",
+              "const": 3
+            },
+            {
+              "type": "integer",
+              "const": 6
+            }
+          ]
+        },
+        "handler_version": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "level",
+        "handler_version",
+        "capabilities"
       ]
     }
   }

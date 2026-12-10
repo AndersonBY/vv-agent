@@ -230,9 +230,10 @@ def plan(
                         )
                     elif view.state.policy_feature_level == 6:
                         candidates = yield OrderedEndpoints(view.state.preferred_endpoint_id)
+                authority = candidates if isinstance(candidates, dict) else {}
                 session = session | {
                     "endpoint_order": list(candidates),
-                    "endpoint_authority": {"endpoints": list(candidates)},
+                    "endpoint_authority": authority,
                 }
                 if not (view.state.policy_feature_level == 6 and "policy_decision" in policy_fields):
                     if view.state.policy_feature_level == 6:

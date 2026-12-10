@@ -323,21 +323,23 @@ class _DispatchHost:
                 start = driver.state.turns[plan.turn_id or ""].start
                 definition = driver.hydrated_definition(start)
                 authority = definition.policy_authority
-                if start._payload.get("policy_digest") != BASELINE_DIGEST or authority is None:
+                level6_policy = driver.state.policy_feature_level == 6
+                if not level6_policy and (start._payload.get("policy_digest") != BASELINE_DIGEST or authority is None):
                     return core.MODEL_ENDPOINT_DENIED
-                stored = driver.stored_record(plan).record
-                self.model_message_labels = model_context_labels(driver, plan)
-                labels = join_content_labels(
-                    retained_request_labels(stored), effective_context_labels(driver), *self.model_message_labels
-                )
-                if plan._payload["purpose"] == "primary" and any(
-                    session_memory_prompt_section(section) for section in definition.task.prompt_bundle.sections
-                ):
-                    from .memory import session_memory_labels
+                if authority is not None:
+                    stored = driver.stored_record(plan).record
+                    self.model_message_labels = model_context_labels(driver, plan)
+                    labels = join_content_labels(
+                        retained_request_labels(stored), effective_context_labels(driver), *self.model_message_labels
+                    )
+                    if plan._payload["purpose"] == "primary" and any(
+                        session_memory_prompt_section(section) for section in definition.task.prompt_bundle.sections
+                    ):
+                        from .memory import session_memory_labels
 
-                    self.model_memory_labels = session_memory_labels(driver, definition.task) or UNKNOWN_LABELS
-                    labels = join_content_labels(labels, self.model_memory_labels)
-                regions = authority["model_endpoints"]["allowed_regions"]
+                        self.model_memory_labels = session_memory_labels(driver, definition.task) or UNKNOWN_LABELS
+                        labels = join_content_labels(labels, self.model_memory_labels)
+                    regions = authority["model_endpoints"]["allowed_regions"]
             try:
                 self.prepared_client = driver.runtime.prepare_model(
                     plan._payload["request"], plan._payload["purpose"], plan.attempt or 1, labels=labels, regions=regions

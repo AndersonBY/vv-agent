@@ -561,11 +561,8 @@ def dispatch(driver: CoreDriver, attempt: Attempt) -> Generator[object, Any, Non
                 r._payload["disposition"] == "applied"
                 and r._payload["input"]["kind"] == "approval_answer"
                 and normalize_approval_decision((answer := _approval_answer_payload(driver, r))["decision"]) == "allow_session"
-                and (
-                    name in answer["scope"]
-                    if isinstance(answer.get("scope"), list)
-                    else answer.get("scope", {}).get("tool") == name
-                )
+                and isinstance(answer.get("scope"), list)
+                and name in answer["scope"]
                 for r in driver.state.applied_inputs.values()
             ):
                 yield ApproveSessionCall(ToolCall.from_dict(plan.payload["request"]))

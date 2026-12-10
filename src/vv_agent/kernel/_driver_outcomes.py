@@ -126,7 +126,7 @@ def parked_steps(
             now = yield OutcomeRead.APPROVAL_DB_NOW
         else:
             now = (yield OutcomeRead.POLL_LEASE).db_now_ms if handle["kind"] == "provider" or timeout is not None else 0
-        if governed:
+        if governed and self.state.policy_feature_level == 6:
             request = plan._payload["request"]
             policy = plan._payload["policy_decision"]
             expires_ms = now + max(0, int(timeout * 1000))

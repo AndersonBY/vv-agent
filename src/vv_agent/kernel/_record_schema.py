@@ -237,7 +237,7 @@ APPROVAL_SCOPE = closed(
     rule_id=TEXT,
     expires_ms=NAT,
 )
-APPROVAL_HANDLE = closed(kind={"const": "approval"}, request_id=TEXT, request_digest=HASH, scope=APPROVAL_SCOPE, quorum=POS)
+APPROVAL_HANDLE = closed(kind={"const": "approval"}, request_id=TEXT, request_digest=HASH, scope=CONTENT_REF, quorum=POS)
 APPROVAL_HANDLE["required"].remove("quorum")
 USER_HANDLE = closed(kind={"const": "user"}, interaction_id=TEXT, question=CONTENT_REF)
 CHILD_HANDLE = closed(
@@ -660,7 +660,14 @@ SESSION_CREATED_LEVEL_5 = closed(
 SESSION_CREATED_LEVEL_6 = closed(
     **(
         SESSION_CREATED_LEVEL_5["properties"]
-        | {"bootstrap": closed(**(REQUIREMENTS["properties"] | {"level": POS | {"maximum": 6}}))}
+        | {
+            "bootstrap": closed(
+                **(
+                    REQUIREMENTS["properties"]
+                    | {"level": {"anyOf": [{"type": "integer", "const": level} for level in (1, 2, 3, 6)]}}
+                )
+            )
+        }
     )
 )
 
