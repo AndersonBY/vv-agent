@@ -428,7 +428,13 @@ class Fixtures:
                 ),
                 requirements=bootstrap,
             )
-        self.kernel.create(sid, "/fixture", attributes)
+        self.kernel.create(
+            sid,
+            "/fixture",
+            attributes,
+            strict_policy=config.strict_policy,
+            policy_digest=config.policy_document.digest if config.policy_document is not None else None,
+        )
         rt = self.kernel.runtime(agent, config, session_id=sid)
         if bootstrap is not None:
             rt._requirements_bound = bootstrap

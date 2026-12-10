@@ -365,6 +365,8 @@ class _Host:
         if isinstance(request, planning.OrderedEndpoints):
             assert self.route is not None
             client, _ = self.route
+            if not _is_vv_endpoint_client(client):
+                return ["default"]
             preferred = request.preferred
             if preferred not in {t.endpoint_id for t in client.endpoint_targets}:
                 preferred = None

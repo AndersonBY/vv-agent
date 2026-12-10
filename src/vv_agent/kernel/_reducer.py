@@ -1327,7 +1327,11 @@ class Fold:
                         )
                     else:
                         require(p["policy_digest"] == BASELINE_DIGEST, "strict turn requires the retained baseline policy")
-                    require(p["requirements"]["level"] in {1, 2, 3}, "strict turn has an unsupported execution requirement")
+                    allowed_requirements = {1, 2, 3, 6} if state.policy_feature_level == 6 else {1, 2, 3}
+                    require(
+                        p["requirements"]["level"] in allowed_requirements,
+                        "strict turn has an unsupported execution requirement",
+                    )
                 require(len(p["input_ids"]) == len(set(p["input_ids"])), "duplicate turn input")
                 for input_id in p["input_ids"]:
                     require(input_id not in state.admitted_inputs, "input already admitted to a turn")
@@ -1341,7 +1345,7 @@ class Fold:
                         incoming["target_turn_id"] in {None, tid} and incoming["generation"] in {None, p["generation"]},
                         "turn input target mismatch",
                     )
-                if state._draft_counting_possible or p["requirements"]["level"] >= 4:
+                if state._draft_counting_possible or p["requirements"]["level"] == 4:
                     from ._compaction_counting import _verify_fold_counting_authority
 
                     _verify_fold_counting_authority(state, history[0].record, record)
@@ -1349,8 +1353,11 @@ class Fold:
                 state.turns[tid], state.active_turn_id = Turn(record), tid
             elif kind == "input_applied":
                 incoming = p["input"]
-                if (incoming.get("requirements") or {}).get("level", 1) >= 4:
-                    require(not state.strict_policy, "strict policy and retained counting require separate profiles")
+                if (incoming.get("requirements") or {}).get("level", 1) == 4:
+                    require(
+                        not state.strict_policy or (p["input"].get("requirements") or {}).get("level") == 6,
+                        "strict policy and retained counting require separate profiles",
+                    )
                     state._draft_counting_possible = True
                 self._own_turn(incoming["target_turn_id"])
                 self._own_turn(state.active_turn_id)

@@ -1046,7 +1046,7 @@ class SQLStore:
     ) -> None:
         cached = _level(cached_level, "session level")
         required = self._level_floor(records, stored_inputs)
-        if required >= 4:
+        if required == 4:
             by_input = {stored.item.input_id: stored for stored in stored_inputs}
             for row in records:
                 if row.record.kind != "turn_started" or row.record._payload["requirements"]["level"] != 4:
@@ -1419,7 +1419,12 @@ class SQLStore:
 
     def _require_input_execution_profile(self, prefix: _Prefix, item: InboxItem, input_level: int) -> None:
         session_id = prefix.session_id
-        if prefix.reducer.state.strict_policy and item.requirements is not None and item._requirements().level >= 4:
+        if (
+            prefix.reducer.state.strict_policy
+            and item.requirements is not None
+            and item._requirements().level >= 4
+            and item._requirements().level != 6
+        ):
             raise UnsupportedFeatureLevel("strict policy and retained counting require separate profiles")
         if self.worker_level == 4 and (
             input_level == 3
@@ -4024,7 +4029,7 @@ class SQLSessionTx:
                     raise UnsupportedFeatureLevel(
                         f"strict session creation requires a level-{record.feature_level} worker"
                     )
-                if bootstrap.level not in {1, 2, 3}:
+                if bootstrap.level not in {1, 2, 3, 6}:
                     raise UnsupportedFeatureLevel("strict policy and retained counting require separate profiles")
             if s.worker_level == 4 and bootstrap.level == 3:
                 raise UnsupportedFeatureLevel("draft compaction counting worker cannot create a W3 session")
@@ -4349,7 +4354,7 @@ class SQLSessionTx:
         captured = s._head(session_id) if expected_head is not None else None
         turn_starts = tuple(record for record in records if record.kind == "turn_started")
         latest_turn = turn_starts[-1] if turn_starts else None
-        counting_start = next((record for record in turn_starts if record._payload["requirements"]["level"] >= 4), None)
+        counting_start = next((record for record in turn_starts if record._payload["requirements"]["level"] == 4), None)
         if expected_head is not None:
             assert captured is not None
             if s._ledger_integrity_mode() == "unconfigured":

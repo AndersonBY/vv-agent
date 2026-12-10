@@ -3435,7 +3435,7 @@ class SessionDriver:
             )
 
     def _prepare_strict_session(self, bootstrap: SessionRequirements, *, policy_level: int = 5) -> None:
-        if bootstrap.level not in {1, 2, 3} or self._worker.support.level == 4:
+        if bootstrap.level not in {1, 2, 3, 6} or self._worker.support.level == 4:
             raise UnsupportedFeatureLevel("strict policy and retained counting require separate profiles")
         if _uses_postgres_objects(self.store):
             raise ContentRuntimeUnavailable("PostgreSQL object publication does not support level-five root sessions")
