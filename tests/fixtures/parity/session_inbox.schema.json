@@ -3071,7 +3071,7 @@
           ]
         },
         "scope": {
-          "$ref": "#/$defs/ContentRef"
+          "$ref": "#/$defs/ApprovalScope"
         },
         "policy_digest": {
           "type": "string",
@@ -3089,6 +3089,10 @@
         "quorum": {
           "type": "integer",
           "minimum": 1
+        },
+        "approved_ms": {
+          "type": "integer",
+          "minimum": 0
         }
       },
       "required": [
@@ -3101,7 +3105,69 @@
         "policy_digest",
         "rule_id",
         "expires_ms",
-        "quorum"
+        "quorum",
+        "approved_ms"
+      ]
+    },
+    "ApprovalScope": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "turn_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "operation_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "request_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64
+        },
+        "tool": {
+          "type": "string",
+          "minLength": 1
+        },
+        "arguments_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64
+        },
+        "policy_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64
+        },
+        "rule_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "expires_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "session_id",
+        "turn_id",
+        "operation_id",
+        "attempt",
+        "request_digest",
+        "tool",
+        "arguments_digest",
+        "policy_digest",
+        "rule_id",
+        "expires_ms"
       ]
     }
   }

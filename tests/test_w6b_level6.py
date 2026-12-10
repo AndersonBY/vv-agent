@@ -96,7 +96,18 @@ def test_level_six_session_creation_is_a_distinct_wire_level() -> None:
 
 
 def test_level_six_approval_vote_has_a_closed_forward_wire_shape() -> None:
-    scope = _ref("scope")
+    scope = {
+        "session_id": "level-six",
+        "turn_id": "turn-1",
+        "operation_id": "op-1",
+        "attempt": 1,
+        "request_digest": "a" * 64,
+        "tool": "approved",
+        "arguments_digest": "c" * 64,
+        "policy_digest": "b" * 64,
+        "rule_id": "r2",
+        "expires_ms": 100,
+    }
     item = InboxItem(
         "vote-1",
         "approval_vote",
@@ -111,6 +122,7 @@ def test_level_six_approval_vote_has_a_closed_forward_wire_shape() -> None:
             "rule_id": "r2",
             "expires_ms": 100,
             "quorum": 2,
+            "approved_ms": 50,
         },
         target_turn_id="turn-1",
         actor=_principal(),

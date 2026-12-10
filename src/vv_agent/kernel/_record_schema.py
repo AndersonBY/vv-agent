@@ -225,7 +225,19 @@ PROVIDER_LOOKUP_RESULT = closed(
     outcome=PROVIDER_LOOKUP_OUTCOME,
     evidence=STRINGS,
 )
-APPROVAL_HANDLE = closed(kind={"const": "approval"}, request_id=TEXT, request_digest=HASH, scope=CONTENT_REF, quorum=POS)
+APPROVAL_SCOPE = closed(
+    session_id=TEXT,
+    turn_id=TEXT,
+    operation_id=TEXT,
+    attempt=POS,
+    request_digest=HASH,
+    tool=TEXT,
+    arguments_digest=HASH,
+    policy_digest=HASH,
+    rule_id=TEXT,
+    expires_ms=NAT,
+)
+APPROVAL_HANDLE = closed(kind={"const": "approval"}, request_id=TEXT, request_digest=HASH, scope=APPROVAL_SCOPE, quorum=POS)
 APPROVAL_HANDLE["required"].remove("quorum")
 USER_HANDLE = closed(kind={"const": "user"}, interaction_id=TEXT, question=CONTENT_REF)
 CHILD_HANDLE = closed(
@@ -477,11 +489,12 @@ APPROVAL_VOTE_PAYLOAD = closed(
     request_id=TEXT,
     request_digest=HASH,
     decision=enum("allow_session", "deny", "timeout"),
-    scope=CONTENT_REF,
-    policy_digest=NULLABLE_HASH,
-    rule_id=NULLABLE_TEXT,
-    expires_ms=NULLABLE_NAT,
+    scope=APPROVAL_SCOPE,
+    policy_digest=HASH,
+    rule_id=TEXT,
+    expires_ms=NAT,
     quorum=POS,
+    approved_ms=NAT,
 )
 INPUT_SCHEMA_LEVEL_6 = closed(
     schema_version={"const": "S1"},
@@ -805,6 +818,7 @@ SCHEMAS = (
     MODEL_BINDING,
     DEFINITION_MODEL_BINDING,
     MODEL_SELECTION,
+    APPROVAL_SCOPE,
     HANDLE,
     *PAYLOADS.values(),
     *INPUT_PAYLOADS.values(),
