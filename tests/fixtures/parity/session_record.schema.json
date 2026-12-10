@@ -373,7 +373,7 @@
               "const": "session_created"
             },
             "payload": {
-              "$ref": "#/$defs/SessionCreatedPayload"
+              "$ref": "#/$defs/SessionCreatedPayloadLevel6"
             }
           }
         }
@@ -4544,7 +4544,7 @@
         "level": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 3
+          "maximum": 6
         },
         "handler_version": {
           "anyOf": [
@@ -5494,6 +5494,54 @@
         "policy_digest",
         "rule_id",
         "expires_ms"
+      ]
+    },
+    "SessionCreatedPayloadLevel6": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "principal": {
+          "$ref": "#/$defs/Principal"
+        },
+        "workspace": {
+          "$ref": "#/$defs/ContentRef"
+        },
+        "parent_session_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "parent_operation_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "attributes": {
+          "$ref": "#/$defs/ContentRef"
+        },
+        "bootstrap": {
+          "$ref": "#/$defs/SessionRequirementsLevel5Creation"
+        }
+      },
+      "required": [
+        "principal",
+        "workspace",
+        "parent_session_id",
+        "parent_operation_id",
+        "attributes",
+        "bootstrap"
       ]
     }
   }

@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
   "contract_version": "45.0.0",
-  "contract_revision": "c240d268890392c94b1537bfbf722c2ad343875c",
+  "contract_revision": "82b5a57f5412f323e0e599ffb5af9b9d8879c5b2",
   "source_repository": "https://github.com/AndersonBY/vv-agent-contract",
   "artifact_url": "https://github.com/AndersonBY/vv-agent-contract/releases/download/v45.0.0/vv-agent-contract-45.0.0.zip",
-  "artifact_sha256": "241c09ac2788b30e91d321d3b66c2076c4c0d4827169fcf28a0c92c81cbd7ff6",
+  "artifact_sha256": "ef539b7f05d61c004f8db3334544c3ea0f1e161736a40b6e3ea3b4125c198cdf",
   "snapshot_path": "tests/fixtures/parity",
-  "fixture_manifest_sha256": "f5e81c7553fc43ee9334d3292bc28e29158797942d0673d5c7c35655072c0ac4"
+  "fixture_manifest_sha256": "0cb0c8a5ed6b04d2ef27b85d108368a44ba26cf0f75f454542dd64e3bda57083"
 }
