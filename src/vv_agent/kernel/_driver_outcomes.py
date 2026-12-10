@@ -126,6 +126,23 @@ def parked_steps(
             now = yield OutcomeRead.APPROVAL_DB_NOW
         else:
             now = (yield OutcomeRead.POLL_LEASE).db_now_ms if handle["kind"] == "provider" or timeout is not None else 0
+        if governed:
+            request = plan._payload["request"]
+            policy = plan._payload["policy_decision"]
+            expires_ms = now + max(0, int(timeout * 1000))
+            handle = dict(handle)
+            handle["scope"] = {
+                "session_id": self.sid,
+                "turn_id": plan.turn_id,
+                "operation_id": plan.operation_id,
+                "attempt": plan.attempt,
+                "request_digest": plan._payload["request_digest"],
+                "tool": request["name"],
+                "arguments_digest": digest(request["arguments"]),
+                "policy_digest": policy["policy_digest"],
+                "rule_id": policy["rule_id"],
+                "expires_ms": expires_ms,
+            }
         poll_at_ms = None
         if handle["kind"] == "provider":
             interval = yield OutcomeRead.POLL_INTERVAL
