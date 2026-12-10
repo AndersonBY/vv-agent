@@ -1073,9 +1073,11 @@ def apply_input(self: CoreDriver, *, one_turn: bool) -> Generator[object, Any, b
             target = vote["operation_id"]
             op = self.state.operations.get(target)
             attempt = op.attempts.get(vote["attempt"]) if op else None
-            handle = attempt.wait["handle"] if attempt and attempt.wait else {}
+            hydrated_wait = _hydrated_provider_wait(self, attempt) if attempt and attempt.wait else None
+            handle = hydrated_wait["handle"] if hydrated_wait is not None else {}
             actor = logical_item.actor or {}
             policy = attempt.execution_plan._payload.get("policy_decision") if attempt else None
+            wait = vote["request_id"]
             if (
                 target_tid != (op.turn_id if op else None)
                 or not handle
@@ -1093,17 +1095,17 @@ def apply_input(self: CoreDriver, *, one_turn: bool) -> Generator[object, Any, b
                 disposition, reason = "rejected", "approval vote cannot self-approve"
             elif not _approval_actor_matches_rule(self, policy, actor):
                 disposition, reason = "rejected", "approval vote actor does not satisfy approver binding"
-            elif policy is None or not requires_approval(policy) or not valid_session_approval_binding(
-                policy, attempt.wait["deadline_ms"], vote
+            elif policy is None or not requires_approval(policy) or hydrated_wait is None or not valid_session_approval_binding(
+                policy, hydrated_wait["deadline_ms"], vote
             ):
                 disposition, reason = "rejected", "approval vote policy or expiry mismatch"
             elif attempt.approval:
                 disposition, reason = "rejected", "approval already resolved"
             elif actor.get("subject_id") in attempt.approval_votes:
                 disposition, reason = "rejected", "duplicate approval vote"
-            elif attempt.wait["deadline_ms"] is not None and (
-                stored.received_ms >= attempt.wait["deadline_ms"]
-                or (yield OutcomeRead.APPROVAL_DB_NOW) >= attempt.wait["deadline_ms"]
+            elif hydrated_wait["deadline_ms"] is not None and (
+                stored.received_ms >= hydrated_wait["deadline_ms"]
+                or (yield OutcomeRead.APPROVAL_DB_NOW) >= hydrated_wait["deadline_ms"]
             ):
                 disposition, reason = "rejected", "approval deadline expired"
         elif item.kind in {"user", "follow_up"}:

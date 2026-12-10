@@ -72,7 +72,7 @@ def test_policy_network_match_is_retained_validated_and_not_a_wildcard() -> None
     assert document.to_dict()["rules"][0]["match"]["network"] == "none"
     assert evaluate_policy(document, {"network": "none"})["effect"] == "allow"
     assert evaluate_policy(document, {"network": "open"})["effect"] == "deny"
-    with pytest.raises(ValueError, match="match.network must be one of"):
+    with pytest.raises(ValueError, match=r"match.network must be one of"):
         PolicyDocument.from_dict(
             {
                 "version": "invalid-network-match",

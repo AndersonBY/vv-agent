@@ -342,7 +342,11 @@ def _input(state: ExecutionState, record: Record, consumed: dict[str, InboxItem]
             handle["kind"] == "approval"
             and handle["request_id"] == vote["request_id"]
             and handle["request_digest"] == vote["request_digest"]
-            and handle["scope"] == vote["scope"],
+            and (
+                handle["scope"] == vote["scope"]
+                or (_is_retained(handle["scope"], "approval vote wait scope contains malformed ContentRef")
+                    and _is_retained(vote["scope"], "approval vote scope contains malformed ContentRef"))
+            ),
             "approval vote identity or scope mismatch",
         )
         require(
