@@ -243,7 +243,7 @@ def plan(
                     if view.state.policy_feature_level == 6:
                         configured = getattr(getattr(view, "runtime", None), "config", None)
                         document = getattr(configured, "policy_document", None)
-                        policy_digest = getattr(document, "digest", BASELINE_DIGEST)
+                        policy_digest = start._payload.get("policy_digest") or getattr(document, "digest", BASELINE_DIGEST)
                         policy_fields["policy_decision"] = {
                             "policy_digest": policy_digest,
                             "rule_id": "model",

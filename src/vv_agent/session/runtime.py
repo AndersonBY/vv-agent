@@ -829,8 +829,7 @@ class Runtime:
     ) -> LLMClient:
         """Bind one current endpoint before admitting a dispatch."""
 
-        level6_policy = self.config.policy_document is not None
-        if self.config.strict_policy and labels is None and not level6_policy:
+        if self.config.strict_policy and labels is None:
             raise ModelEndpointDenied("The model request is missing its retained policy labels")
         if labels is not None and (purpose == "output_repair" or not self.config.strict_policy):
             raise ModelEndpointDenied("The model request does not have a governed endpoint")

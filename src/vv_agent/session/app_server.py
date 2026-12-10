@@ -3036,7 +3036,7 @@ class _KernelRunAdapter(RunAdapter):
         state, _, _ = self.kernel.store.read_state(thread_id)
         input_id = f"approval/{request_id}/answer"
         if state.policy_feature_level == 6:
-            subject_id = (actor or {}).get("subject_id") or "anonymous"
+            subject_id = getattr(actor, "subject_id", None) or (actor or {}).get("subject_id") or "anonymous"
             input_id = f"approval/{request_id}/vote/{subject_id}"
         previous = self.kernel._retained_reply(thread_id, input_id)
         if state.active_turn_id != turn_id and not previous:
@@ -3079,6 +3079,17 @@ class _KernelRunAdapter(RunAdapter):
             )
         except Conflict as exc:
             raise SubmissionConflict("submission_conflict") from exc
+        if state.policy_feature_level == 6:
+            updated, _, _ = self.kernel.store.read_state(target_thread_id)
+            pending = any(
+                attempt.approval is None
+                and attempt.wait is not None
+                and attempt.wait.get("handle", {}).get("kind") == "approval"
+                for operation in updated.operations.values()
+                for attempt in operation.attempts.values()
+            )
+            if pending:
+                return
         # The durable answer is authoritative. Release any legacy provider
         # waiter, then attempt execution without changing the replayable receipt.
         self._router.cancel_server_request(RequestId(request_id))

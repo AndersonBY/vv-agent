@@ -177,15 +177,16 @@ def _approval_vote_scope_matches(
         and isinstance(scope["turn_id"], str)
         and bool(scope["turn_id"])
         and isinstance(scope["operation_id"], str)
-        and isinstance(scope["attempt"], int)
-        and isinstance(scope["request_digest"], str)
+        and scope["operation_id"] == operation_id
+        and scope["attempt"] == attempt_number
+        and scope["request_digest"] == attempt.execution_plan._payload.get("request_digest")
         and isinstance(scope["tool"], str)
         and bool(scope["tool"])
         and isinstance(scope["arguments_digest"], str)
         and len(scope["arguments_digest"]) == 64
         and all(character in "0123456789abcdef" for character in scope["arguments_digest"])
-        and isinstance(scope["policy_digest"], str)
-        and isinstance(scope["rule_id"], str)
+        and scope["policy_digest"] == policy.get("policy_digest")
+        and scope["rule_id"] == policy.get("rule_id")
         and isinstance(scope["expires_ms"], int)
         and scope["expires_ms"] >= 0
     )
@@ -370,7 +371,7 @@ def _input(state: ExecutionState, record: Record, consumed: dict[str, InboxItem]
                 valid_approval_binding(policy, expiry, answer, decision=decision),
                 "strict tool approval does not match its retained policy and expiry",
             )
-            if state.policy_feature_level == 6 and decision != "timeout":
+            if state.policy_feature_level == 6:
                 raise TransitionError("level-6 approval requires durable approval votes")
             require(
                 decision != "approve" or (item.actor or {}).get("subject_kind") == "user",
@@ -637,8 +638,17 @@ def _plan(state: ExecutionState, record: Record, *, tenant_id: str, history: Seq
             )
         elif governed_model and state.policy_feature_level == 6:
             policy_digest = state.turns[state.active_turn_id or ""].start._payload.get("policy_digest")
+            authority = session.get("endpoint_authority")
+            expected = {
+                "policy_digest": policy_digest,
+                "rule_id": "model",
+                "effect": "allow" if order else "deny",
+            }
             require(
-                _valid_w6b_decision(p.get("policy_decision"), policy_digest),
+                isinstance(authority, dict)
+                and set(authority) == set(order)
+                and p.get("policy_decision") == expected
+                and _valid_w6b_decision(p.get("policy_decision"), policy_digest),
                 "level-6 model plan lacks its retained policy decision",
             )
         else:

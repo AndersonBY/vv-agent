@@ -1091,11 +1091,18 @@ def apply_input(self: CoreDriver, *, one_turn: bool) -> Generator[object, Any, b
                 or any(handle[key] != vote[key] for key in ("request_id", "request_digest", "scope"))
             ):
                 disposition, reason = "rejected", "approval vote identity or scope mismatch"
-            elif actor.get("tenant_id") != self.state.principal_tenant_id or actor.get("subject_kind") != "user":
+            elif actor.get("tenant_id") != self.state.principal_tenant_id or (
+                actor.get("subject_kind") != "user"
+                and not (
+                    vote["decision"] == "timeout"
+                    and actor.get("subject_kind") == "service"
+                    and actor.get("subject_id") == "approval-provider"
+                )
+            ):
                 disposition, reason = "rejected", "approval vote requires a same-tenant user Principal"
             elif actor.get("subject_id") == self.state.principal_subject_id:
                 disposition, reason = "rejected", "approval vote cannot self-approve"
-            elif not _approval_actor_matches_rule(self, policy, actor):
+            elif vote["decision"] != "timeout" and not _approval_actor_matches_rule(self, policy, actor):
                 disposition, reason = "rejected", "approval vote actor does not satisfy approver binding"
             elif vote.get("quorum") != handle.get("quorum", 1):
                 disposition, reason = "rejected", "approval vote quorum mismatch"
@@ -1110,9 +1117,13 @@ def apply_input(self: CoreDriver, *, one_turn: bool) -> Generator[object, Any, b
             elif hydrated_wait["deadline_ms"] is not None:
                 now_ms = yield OutcomeRead.APPROVAL_DB_NOW
                 approved_ms = vote.get("approved_ms")
-                if type(approved_ms) is not int or approved_ms > now_ms or approved_ms > hydrated_wait["deadline_ms"]:
+                if type(approved_ms) is not int or approved_ms > now_ms or (
+                    vote["decision"] != "timeout" and approved_ms > hydrated_wait["deadline_ms"]
+                ):
                     disposition, reason = "rejected", "approval vote timestamp is invalid"
-                elif vote["decision"] == "timeout" and now_ms < hydrated_wait["deadline_ms"]:
+                elif vote["decision"] == "timeout" and (
+                    now_ms < hydrated_wait["deadline_ms"] or approved_ms < hydrated_wait["deadline_ms"]
+                ):
                     disposition, reason = "rejected", "approval timeout arrived before the deadline"
                 elif vote["decision"] != "timeout" and (
                     stored.received_ms >= hydrated_wait["deadline_ms"] or now_ms >= hydrated_wait["deadline_ms"]

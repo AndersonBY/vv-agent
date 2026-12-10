@@ -660,7 +660,11 @@ def _approval(driver: CoreDriver, attempt: Attempt):
         payload.update(approval_fields(policy, deadline))
     if governed and driver.state.policy_feature_level == 6:
         payload = {
-            key: handle[key] for key in ("operation_id", "attempt", "request_id", "request_digest", "scope")
+            "operation_id": plan.operation_id,
+            "attempt": plan.attempt,
+            "request_id": handle["request_id"],
+            "request_digest": handle["request_digest"],
+            "scope": handle["scope"],
         } | {
             **approval_fields(policy, deadline),
             "decision": "timeout" if decision.action == "timeout" else "allow_session",

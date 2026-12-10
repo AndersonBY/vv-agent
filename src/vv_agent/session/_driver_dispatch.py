@@ -340,6 +340,8 @@ class _DispatchHost:
                         self.model_memory_labels = session_memory_labels(driver, definition.task) or UNKNOWN_LABELS
                         labels = join_content_labels(labels, self.model_memory_labels)
                     regions = authority["model_endpoints"]["allowed_regions"]
+                elif level6_policy:
+                    return core.MODEL_ENDPOINT_DENIED
             try:
                 self.prepared_client = driver.runtime.prepare_model(
                     plan._payload["request"], plan._payload["purpose"], plan.attempt or 1, labels=labels, regions=regions
