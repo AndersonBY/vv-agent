@@ -73,13 +73,29 @@ def _parse(body: bytes | bytearray) -> tuple[Wire | None, str | None]:
         return None, request_id
 
 
+_SINGLE_VALUE_HEADERS = frozenset(
+    {
+        "authorization",
+        "content-length",
+        "content-type",
+        "host",
+        "origin",
+        "proxy-authorization",
+    }
+)
+
+
 def _bound_headers(scope: Wire) -> dict[str, str]:
     decoded = [(name.decode("ascii").lower(), value.decode("latin-1")) for name, value in scope.get("headers", ())]
-    headers = {}
+    headers: dict[str, str] = {}
     for name, value in decoded:
-        if name in headers and (name == "origin" or headers[name] != value):
+        if name not in headers:
+            headers[name] = value
+            continue
+        if name in _SINGLE_VALUE_HEADERS:
             raise ValueError("ambiguous request header")
-        headers[name] = value
+        separator = "; " if name == "cookie" else ", "
+        headers[name] = f"{headers[name]}{separator}{value}"
     return headers
 
 

@@ -159,7 +159,10 @@ ACLs. The PostgreSQL router still supplies cross-node HTTP routing.
 Use TLS at the ASGI server or a trusted reverse proxy that supports WebSocket
 upgrades and disables response buffering for SSE. Restrict direct access to
 the ASGI socket and bound frame sizes and request ingress at the proxy.
-`GatewayLimits` sets connection, message, subscription and delivery budgets.
+Repeated Cookie fields are joined with `; ` and other list-valued fields with
+`, `. Authentication and framing headers that must be singular reject a
+duplicate field. `GatewayLimits` sets connection, message, subscription and
+delivery budgets.
 
 Set `allowed_origins` to the exact browser origins. The default empty tuple
 rejects requests with an Origin header. WebSocket, SSE GET and SSE POST all
