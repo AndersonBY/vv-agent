@@ -63,7 +63,8 @@ def _skeleton_value(record: StoredRecord) -> dict[str, Any]:
     policy = value.get("policy_decision")
     if policy is None:
         policy_fields = {key: value[key] for key in ("policy_digest", "rule_id", "effect") if key in value}
-        policy = policy_fields if set(policy_fields) == {"policy_digest", "rule_id", "effect"} else None
+        if "policy_digest" in policy_fields:
+            policy = policy_fields
     identity = value.get("execution_identity")
     if identity is None:
         identity = value.get("principal")
@@ -124,10 +125,13 @@ def encode_audit_envelope(envelope: Mapping[str, Any]) -> bytes:
     validate_sha256(value.get("chain_digest"), "chain_digest")
     policy = value.get("policy")
     if policy is not None:
-        if not isinstance(policy, Mapping) or set(policy) != {"policy_digest", "rule_id", "effect"}:
+        if not isinstance(policy, Mapping) or set(policy) not in (
+            {"policy_digest"},
+            {"policy_digest", "rule_id", "effect"},
+        ):
             raise ValueError("audit envelope policy is not a closed decision")
         validate_sha256(policy.get("policy_digest"), "policy_digest")
-        if (
+        if set(policy) == {"policy_digest", "rule_id", "effect"} and (
             type(policy.get("rule_id")) is not str
             or not policy["rule_id"]
             or policy.get("effect") not in {"allow", "deny", "require_approval"}
@@ -226,7 +230,7 @@ class JsonlAuditSink:
             with self.path.open("rb") as stream:
                 for line in stream:
                     if not line.strip():
-                        continue
+                        raise ValueError("audit JSONL contains a blank line")
                     if not line.endswith(b"\n"):
                         raise ValueError("audit JSONL contains a partial final line")
                     raw = line[:-1]
