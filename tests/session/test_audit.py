@@ -14,6 +14,8 @@ from vv_agent.session.audit import (
 )
 from vv_agent.session.store import ConsumerBatch, StoredRecord
 
+from .conftest import Database, open_store
+
 
 def _stored(seq: int, digest: str) -> StoredRecord:
     record = SimpleNamespace(
@@ -33,6 +35,39 @@ class _Store:
 
     def read_state(self, _session_id: str):
         return None, tuple(_stored(seq, chr(96 + seq) * 64) for seq in range(1, 4)), None
+
+
+class _CollectingAuditSink:
+    def __init__(self) -> None:
+        self.envelopes: list[dict[str, object]] = []
+
+    def send(self, envelope) -> bool:
+        self.envelopes.append(dict(envelope))
+        return True
+
+
+@pytest.mark.persistent_store
+def test_real_sql_store_produces_auditable_skeleton(database: Database, tmp_path) -> None:
+    from vv_agent.session.surfaces import SessionDriver
+    from vv_agent.session.content_store import LocalKeyProvider
+
+    sink = _CollectingAuditSink()
+    with open_store(database) as store:
+        store.install_schema()
+        store.configure_input_admission(allow_unsigned=True)
+        driver = SessionDriver(
+            store=store,
+            audit_sink=sink,
+            content_key_provider=LocalKeyProvider(b"a" * 32, state_path=tmp_path / "audit-keys.sqlite3"),
+        )
+        try:
+            driver.create("audit-real", "/workspace")
+            assert driver.deliver_audit("audit-real") >= 1
+        finally:
+            driver.close()
+    assert sink.envelopes
+    assert verify_audit_chain(sink.envelopes)
+    assert all("body" not in envelope for envelope in sink.envelopes)
 
 
 def test_audit_envelopes_have_stable_chain_and_independent_verification() -> None:
