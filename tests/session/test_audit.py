@@ -8,6 +8,7 @@ from vv_agent.session.audit import (
     HttpAuditSink,
     JsonlAuditSink,
     deliver_audit,
+    encode_audit_envelope,
     envelopes_for_batch,
     make_audit_envelope,
     verify_audit_chain,
@@ -83,6 +84,14 @@ def test_audit_envelopes_have_stable_chain_and_independent_verification() -> Non
     tampered[1] = tampered[1] | {"record_digest": "f" * 64}
     with pytest.raises(ValueError, match="chain digest mismatch"):
         verify_audit_chain(tampered)
+
+
+def test_audit_omits_nullable_policy_digest_from_plain_records() -> None:
+    stored = _stored(1, "a" * 64)
+    stored.record._payload["policy_digest"] = None
+    envelope = make_audit_envelope("tenant", stored, "c" * 64)
+    assert envelope["policy"] is None
+    encode_audit_envelope(envelope)
 
 
 def test_jsonl_sink_fsyncs_and_deduplicates(tmp_path, monkeypatch) -> None:

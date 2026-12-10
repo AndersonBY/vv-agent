@@ -1740,6 +1740,10 @@
         },
         "scope": {
           "$ref": "#/$defs/ContentRef"
+        },
+        "quorum": {
+          "type": "integer",
+          "minimum": 1
         }
       },
       "required": [

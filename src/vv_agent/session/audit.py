@@ -62,8 +62,9 @@ def _skeleton_value(record: StoredRecord) -> dict[str, Any]:
     value = record.record._payload
     policy = value.get("policy_decision")
     if policy is None:
+        policy_digest = value.get("policy_digest")
         policy_fields = {key: value[key] for key in ("policy_digest", "rule_id", "effect") if key in value}
-        if "policy_digest" in policy_fields:
+        if isinstance(policy_digest, str) and policy_digest:
             policy = policy_fields
     identity = value.get("execution_identity")
     if identity is None:
