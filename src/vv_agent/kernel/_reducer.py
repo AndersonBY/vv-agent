@@ -323,6 +323,8 @@ def _input(state: ExecutionState, record: Record, consumed: dict[str, InboxItem]
                 valid_approval_binding(policy, expiry, answer, decision=decision),
                 "strict tool approval does not match its retained policy and expiry",
             )
+            if state.policy_feature_level == 6 and decision != "timeout":
+                raise TransitionError("level-6 approval requires durable approval votes")
             require(
                 decision != "approve" or (item.actor or {}).get("subject_kind") == "user",
                 "strict tool approval lacks an authenticated user",
