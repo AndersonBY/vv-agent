@@ -229,7 +229,11 @@ def plan(
                             authority["model_endpoints"]["allowed_regions"],
                         )
                     elif view.state.policy_feature_level == 6:
-                        candidates = yield OrderedEndpoints(view.state.preferred_endpoint_id)
+                        candidates = yield GovernedEndpoints(
+                            view.state.preferred_endpoint_id,
+                            context_labels or effective_context_labels(view),
+                            authority["model_endpoints"]["allowed_regions"] if authority is not None else None,
+                        )
                 authority = candidates if isinstance(candidates, dict) else {}
                 session = session | {
                     "endpoint_order": list(candidates),

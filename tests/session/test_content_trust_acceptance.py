@@ -26,6 +26,7 @@ from vv_agent.kernel._content import (
     SourceKind,
 )
 from vv_agent.llm.vv_llm_client import EndpointTarget, VvLlmClient
+from vv_agent.policy import PolicyDocument
 from vv_agent.session.content_store import LocalKeyProvider
 from vv_agent.session.environments import NetworkMode
 from vv_agent.session.ledger import Ed25519LedgerSigner
@@ -135,6 +136,7 @@ def _driver(
     *,
     environment: TrustedEnvironmentBinding | None = None,
     child_attachments: list[str] | None = None,
+    worker_level: int = 5,
 ) -> Iterator[SessionDriver]:
     signer = Ed25519LedgerSigner("p4-fixture", Ed25519PrivateKey.generate())
     extra = HOST_CAPABILITIES if environment is not None else ()
@@ -165,13 +167,15 @@ def _driver(
     with signed_store() as store, closing(LocalKeyProvider(b"p" * 32, state_path=tmp_path / "content-keys.sqlite")) as keys:
         store.install_schema()
         store.enable_strict_policy_writes()
+        if worker_level >= 6:
+            store.enable_w6b_policy_writes()
         with closing(
             SessionDriver(
                 store=store,
                 open_store=signed_store,
                 content_key_provider=keys,
                 runtime_factory=runtime_factory if environment is not None else None,
-                worker_level=5,
+                worker_level=worker_level,
                 capabilities=static_worker_supports(agent, config, extra_capabilities=extra),
             )
         ) as driver:
@@ -656,3 +660,101 @@ def test_confidential_context_denies_open_execution_environment(
                     "ledger_verified": True,
                 },
             )
+
+
+def test_level6_quorum_uses_durable_approval_votes_before_tool_dispatch(
+    database: Database, tmp_path: Path
+) -> None:
+    calls: list[str] = []
+
+    @function_tool(tool_metadata=ToolMetadata(side_effect=ToolSideEffect.EXTERNAL, output_source=SourceKind.INTERNAL))
+    def effect() -> str:
+        calls.append("effect")
+        return "completed"
+
+    policy = PolicyDocument.from_dict(
+        {
+            "version": "level6-approval",
+            "default": "deny",
+            "rules": [
+                {
+                    "id": "security-approval",
+                    "effect": "require_approval",
+                    "match": {"tool": "effect"},
+                    "approvers": {
+                        "attribute": {"name": "role", "value": "security"},
+                        "count": 2,
+                        "distinct_from_requester": True,
+                    },
+                }
+            ],
+        }
+    )
+    agent = Agent("level6-test", "Use the effect tool.", tools=[effect])
+    with _local_model(_call("effect"), {"content": "Done."}) as (model_url, _requests):
+        config = _config(tmp_path, model_url, policy_document=policy)
+        requester = {"tenant_id": "default", "subject_id": "requester", "subject_kind": "user", "attributes": {}}
+        with _driver(database, tmp_path, agent, config, worker_level=6) as driver:
+            driver.create(_SESSION, str(tmp_path), strict_policy=True, policy_digest=policy.digest, principal=requester)
+            handle = driver.start(_SESSION, agent, config, "Use the effect tool.", input_id="level6-request")
+            deadline = monotonic() + 30
+            while True:
+                rows = _stored(driver)
+                parks = [row for row in rows if row.record.kind == "op_parked"]
+                if parks:
+                    break
+                    assert monotonic() < deadline, "level-6 tool did not reach its durable approval wait"
+                Event().wait(0.02)
+
+            (park,) = parks
+            wait = park.record.payload
+            public_wait = driver.waits(_SESSION, handle.runtime)[0][2]
+            assert wait["handle"]["kind"] == "approval"
+            assert set(public_wait["scope"]) == {
+                "session_id",
+                "turn_id",
+                "operation_id",
+                "attempt",
+                "request_digest",
+                "tool",
+                "arguments_digest",
+                "policy_digest",
+                "rule_id",
+                "expires_ms",
+            }
+            assert public_wait["quorum"] == 2 and calls == []
+
+            def approver(subject_id: str) -> dict[str, object]:
+                return {
+                    "tenant_id": "default",
+                    "subject_id": subject_id,
+                    "subject_kind": "user",
+                    "attributes": {"role": "security"},
+                }
+
+            driver.approve(
+                _SESSION,
+                handle.runtime,
+                public_wait["request_id"],
+                ApprovalDecision.allow_session(),
+                "vote-a",
+                actor=approver("alice"),
+            )
+            assert calls == []
+            driver.approve(
+                _SESSION,
+                handle.runtime,
+                public_wait["request_id"],
+                ApprovalDecision.allow_session(),
+                "vote-b",
+                actor=approver("bob"),
+            )
+            assert handle.result(timeout=30).final_output == "Done."
+            assert calls == ["effect"]
+            votes = [
+                row
+                for row in _stored(driver)
+                if row.record.kind == "input_applied" and row.record.payload["input"]["kind"] == "approval_vote"
+            ]
+            assert len(votes) == 2
+            assert all(row.record.payload["disposition"] == "applied" for row in votes)

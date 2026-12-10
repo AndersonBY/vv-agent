@@ -144,6 +144,52 @@ def _is_retained(value: Any, reason: str) -> bool:
         raise TransitionError(reason) from exc
 
 
+def _approval_vote_scope_matches(
+    scope: Any,
+    *,
+    session_id: str | None,
+    turn_id: str,
+    operation_id: str,
+    attempt_number: int,
+    attempt: Attempt,
+    policy: dict[str, Any],
+    deadline_ms: int | None,
+) -> bool:
+    if not isinstance(scope, dict):
+        return False
+    required = {
+        "session_id",
+        "turn_id",
+        "operation_id",
+        "attempt",
+        "request_digest",
+        "tool",
+        "arguments_digest",
+        "policy_digest",
+        "rule_id",
+        "expires_ms",
+    }
+    if set(scope) != required:
+        return False
+    request = attempt.execution_plan._payload.get("request")
+    return (
+        scope["session_id"] == session_id
+        and scope["turn_id"] == turn_id
+        and scope["operation_id"] == operation_id
+        and scope["attempt"] == attempt_number
+        and scope["request_digest"] == attempt.execution_plan._payload.get("request_digest")
+        and scope["policy_digest"] == policy.get("policy_digest")
+        and scope["rule_id"] == policy.get("rule_id")
+        and scope["expires_ms"] == deadline_ms
+        and isinstance(scope["tool"], str)
+        and bool(scope["tool"])
+        and isinstance(scope["arguments_digest"], str)
+        and len(scope["arguments_digest"]) == 64
+        and all(character in "0123456789abcdef" for character in scope["arguments_digest"])
+        and (request is None or isinstance(request, dict) or _is_retained(request, "approval vote request is malformed"))
+    )
+
+
 def retry_request_identity(request: dict[str, Any]) -> str:
     value = copy_json(request)
     metadata = value.get("metadata")
@@ -339,7 +385,12 @@ def _input(state: ExecutionState, record: Record, consumed: dict[str, InboxItem]
         attempt = op.attempts[vote["attempt"]]
         require(attempt.state == "parked" and attempt.wait is not None, "approval vote has no wait")
         require(attempt.approval is None, "approval already resolved")
-        handle = attempt.wait["handle"]
+        wait = attempt.wait
+        assert wait is not None
+        handle = wait["handle"]
+        policy = attempt.execution_plan._payload.get("policy_decision")
+        if not isinstance(tid, str) or not isinstance(policy, dict):
+            raise TransitionError("approval vote has no active turn or policy")
         require(
             handle["kind"] == "approval"
             and handle["request_id"] == vote["request_id"]
@@ -347,7 +398,16 @@ def _input(state: ExecutionState, record: Record, consumed: dict[str, InboxItem]
             and (
                 handle["scope"] == vote["scope"]
                 or (_is_retained(handle["scope"], "approval vote wait scope contains malformed ContentRef")
-                    and _is_retained(vote["scope"], "approval vote scope contains malformed ContentRef"))
+                    and _approval_vote_scope_matches(
+                        vote["scope"],
+                        session_id=state.session_id,
+                        turn_id=tid,
+                        operation_id=vote["operation_id"],
+                        attempt_number=vote["attempt"],
+                        attempt=attempt,
+                        policy=policy,
+                        deadline_ms=wait["deadline_ms"],
+                    ))
             ),
             "approval vote identity or scope mismatch",
         )
@@ -360,10 +420,9 @@ def _input(state: ExecutionState, record: Record, consumed: dict[str, InboxItem]
         require(actor.get("subject_kind") == "user", "approval vote requires an authenticated user")
         require(actor.get("subject_id") != state.principal_subject_id, "approval vote cannot self-approve")
         require(actor.get("subject_id") not in attempt.approval_votes, "duplicate approval vote")
-        policy = attempt.execution_plan._payload.get("policy_decision")
         require(policy is not None and requires_approval(policy), "approval vote requires a governed operation")
         require(
-            valid_session_approval_binding(policy, attempt.wait["deadline_ms"], vote),
+            valid_session_approval_binding(policy, wait["deadline_ms"], vote),
             "approval vote policy or expiry mismatch",
         )
         quorum = handle.get("quorum", 1)

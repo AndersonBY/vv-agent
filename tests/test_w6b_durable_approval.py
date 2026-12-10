@@ -16,6 +16,18 @@ def _principal(tenant: str, subject: str) -> dict[str, object]:
 
 
 def _vote(binding: ApprovalBinding, actor: str, *, tenant: str = "tenant-a") -> DurableApprovalVote:
+    scope = {
+        "session_id": "session-a",
+        "turn_id": "turn-a",
+        "operation_id": "op-1",
+        "attempt": 1,
+        "request_digest": binding.request_digest,
+        "tool": "approved",
+        "arguments_digest": "c" * 64,
+        "policy_digest": binding.policy_digest,
+        "rule_id": binding.rule_id,
+        "expires_ms": binding.expires_ms,
+    }
     return DurableApprovalVote(
         "op-1",
         1,
@@ -23,6 +35,7 @@ def _vote(binding: ApprovalBinding, actor: str, *, tenant: str = "tenant-a") -> 
         binding.request_digest,
         ApprovalVote(actor, binding, principal=_principal(tenant, actor), received_ms=10),
         2,
+        scope,
     )
 
 
@@ -68,6 +81,7 @@ def test_contract45_vote_rejects_tenant_and_duplicate_actor() -> None:
         binding.request_digest,
         ApprovalVote("bob", binding, principal=_principal("tenant-a", "bob"), received_ms=11),
         2,
+        _vote(binding, "bob").scope | {"operation_id": "other-op"},
     )
     with pytest.raises(ApprovalError, match="operation or request"):
         ledger.apply(mismatched)
@@ -78,5 +92,5 @@ def test_contract45_payload_shape_is_closed_and_binding_fields_are_retained() ->
     item = _vote(binding, "alice")
     payload = item.to_payload()
     assert set(payload) == set(CONTRACT45_APPROVAL_VOTE_SCHEMA["properties"])
-    assert payload["scope_digest"] == "scope-1"
+    assert payload["scope"]["operation_id"] == "op-1"
     assert payload["policy_digest"] == "policy-1"

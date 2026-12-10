@@ -4456,6 +4456,9 @@ class SessionDriver:
     ):
         if isinstance(decision, str):
             decision = ApprovalDecision.from_input(decision)
+        state, _, _ = self._read_state(sid)
+        if state.policy_feature_level == 6:
+            return self._approve_level6_vote(sid, runtime, request_id, decision, input_id, actor=actor)
         previous = self._retained_reply(sid, input_id)
         if previous:
             target, item = previous
@@ -4505,6 +4508,55 @@ class SessionDriver:
             # The writer verifies this scope against the original input owner and slot.
             scope = ContentRef.from_dict(stored.item.payload["scope"])
             item = replace(item, payload=item.payload | {"scope": scope})
+        return self.push(target, item, actor=actor, actor_subject_id="approval")
+
+    def _approve_level6_vote(
+        self,
+        sid: str,
+        runtime: Runtime | _ProjectionRuntime,
+        request_id: str,
+        decision: ApprovalDecision,
+        input_id: str,
+        *,
+        actor: PrincipalInput | None,
+    ):
+        existing = self.store.read_input(sid, input_id)
+        if existing is not None:
+            if existing.item.kind != "approval_vote":
+                raise Conflict("input_id reused with different bytes")
+            return self.push(sid, existing.item, actor=actor, actor_subject_id="approval")
+        waits = [wait for wait in self.waits(sid, runtime) if wait[2].get("request_id") == request_id]
+        if len(waits) != 1:
+            raise KeyError(f"Unknown approval request: {request_id}")
+        target, _, wait = waits[0]
+        state, _, _ = self._read_state(target)
+        attempt = state.operations[wait["operation_id"]].attempts[wait["attempt"]]
+        policy = attempt.execution_plan._payload.get("policy_decision")
+        if policy is None or not requires_approval(policy):
+            raise Conflict("level-6 approval vote requires a governed operation")
+        action = "allow_session" if decision.action in {"allow", "allow_session"} else decision.action
+        if action not in {"allow_session", "deny", "timeout"}:
+            raise Conflict(f"unsupported level-6 approval decision: {action}")
+        deadline_ms = attempt.wait["deadline_ms"] if attempt.wait is not None else None
+        if deadline_ms is None:
+            raise Conflict("level-6 approval vote requires an absolute expiry")
+        payload = {
+            key: wait[key] for key in ("operation_id", "attempt", "request_id", "request_digest", "scope")
+        }
+        payload.update(approval_fields(policy, deadline_ms))
+        payload.update(
+            decision=action,
+            quorum=wait.get("quorum", 1),
+            approved_ms=cast(Any, self.store)._now(),
+        )
+        item = InboxItem(
+            input_id,
+            "approval_vote",
+            payload,
+            wait["turn_id"],
+            state.turns[wait["turn_id"]].start._payload["generation"],
+            feature_level=6,
+        )
         return self.push(target, item, actor=actor, actor_subject_id="approval")
 
     def _retained_reply(self, sid: str, input_id: str):

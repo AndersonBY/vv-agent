@@ -266,6 +266,7 @@ _put(
         "payload.handle.attempt",
         "payload.handle.request_digest",
         "payload.handle.request_id",
+        "payload.handle.quorum",
         "payload.handle.interaction_id",
         "payload.handle.session_id",
         "payload.handle.turn_id",
@@ -781,7 +782,7 @@ def test_s1_kind_inventory_and_producer_inventories_are_exhaustive() -> None:
     assert set(INPUT_SCHEMA["properties"]["kind"]["enum"]) == EXPECTED_INPUT_KINDS
     assert set(INPUT_SCHEMA_LEVEL_2["properties"]["kind"]["enum"]) == EXPECTED_INPUT_KINDS
     assert set(_CONTENT_SLOTS) == EXPECTED_RECORD_KINDS
-    assert set(_INPUT_SLOTS) == EXPECTED_INPUT_KINDS
+    assert set(_INPUT_SLOTS) == EXPECTED_INPUT_KINDS | {"approval_vote"}
     assert set(_BOUNDARY_CONTENT_SLOTS) == EXPECTED_BOUNDARIES
     assert len(EXPECTED_BOUNDARIES) == 7
     assert {variant["properties"]["kind"]["const"] for variant in HANDLE["oneOf"]} == EXPECTED_HANDLE_KINDS
