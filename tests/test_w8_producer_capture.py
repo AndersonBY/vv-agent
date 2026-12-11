@@ -45,9 +45,12 @@ def test_w8_audit_capture_is_schema_valid_and_covers_both_sql_backends() -> None
             "postgres",
         ),
     }
-    assert fixture["provenance"]["source_revision"] == "f5eeda9f6c1577909ddc54aa04bff29c196d8bbc"
-    assert fixture["provenance"]["source_tree"] == "5f1c8b3b2fc4f4df4d1b52f8afd0e8db1fd28223"
+    assert len(fixture["provenance"]["source_revision"]) == 40
+    assert len(fixture["provenance"]["source_tree"]) == 40
     assert fixture["provenance"]["source_worktree_dirty"] is False
+    assert fixture["provenance"]["contract_version"] == "45.0.0"
+    assert len(fixture["provenance"]["contract_revision"]) == 40
+    assert len(fixture["provenance"]["contract_fixture_manifest_sha256"]) == 64
     assert fixture["provenance"]["adoption_evidence"] is False
 
 

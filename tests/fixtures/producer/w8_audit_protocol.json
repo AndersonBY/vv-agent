@@ -1,58 +1,84 @@
 {
-  "schema_version": "vv-agent.audit-protocol.producer-capture.v1",
   "contract_version": "45.0.0",
-  "status": "producer-captured",
-  "provenance": {
-    "producer_capture": true,
-    "adoption_evidence": false,
-    "source_revision": "f5eeda9f6c1577909ddc54aa04bff29c196d8bbc",
-    "source_tree": "5f1c8b3b2fc4f4df4d1b52f8afd0e8db1fd28223",
-    "source_worktree_dirty": false,
-    "producer_repository": "https://github.com/AndersonBY/vv-agent",
-    "capture_method": "pytest JUnit producer output",
-    "canonical_contract_fixture": "tests/fixtures/parity/audit_protocol.json",
-    "contract_fixture_manifest_sha256": "1872e3b31347b0915aa74eabff0d39ce033380d2dc1f3a565b0eea556ebc441d",
-    "parity_assertions": "canonical audit_protocol.json and policy_w6b.json vectors"
+  "observed": {
+    "chain_verification": true,
+    "content_free_envelopes": true,
+    "cursor_ack_after_sink_accept": true,
+    "delivery": "at_least_once",
+    "jsonl_flush_and_fsync": true,
+    "level6_policy_projection": {
+      "approval_correlation": "operation_id persisted in vote payload and op_completed envelope",
+      "audit_sink_capture": true,
+      "audit_v1_approval_field": false,
+      "distinct_approvers": true,
+      "durable_votes": true,
+      "producer_test": "tests/session/test_content_trust_acceptance.py::test_level6_quorum_uses_durable_approval_votes_before_tool_dispatch",
+      "quorum": 2
+    },
+    "nullable_policy_omitted": true,
+    "policy_digest_only_encoding": true,
+    "sink_rejection_keeps_cursor": true
   },
   "producer_tests": [
     {
+      "backend": "sqlite",
       "node": "tests/session/test_audit.py::test_real_sql_store_produces_auditable_skeleton[sqlite]",
-      "backend": "sqlite",
       "passed": true
     },
     {
+      "backend": "postgres",
       "node": "tests/session/test_audit.py::test_real_sql_store_produces_auditable_skeleton[postgres]",
-      "backend": "postgres",
       "passed": true
     },
     {
-      "node": "tests/session/test_content_trust_acceptance.py::test_level6_quorum_uses_durable_approval_votes_before_tool_dispatch[sqlite]",
       "backend": "sqlite",
+      "level6_audit": {
+        "approval_correlation": "operation_id persisted in vote payload and op_completed envelope",
+        "approval_vote_count": 2,
+        "audit_envelopes": 30,
+        "audit_tool_seq": 22,
+        "backend": "sqlite",
+        "chain_verified": true,
+        "distinct_approvers": 2,
+        "quorum": 2,
+        "redelivery_deduplicates": true,
+        "sink_rejection_keeps_cursor": true
+      },
+      "node": "tests/session/test_content_trust_acceptance.py::test_level6_quorum_uses_durable_approval_votes_before_tool_dispatch[sqlite]",
       "passed": true
     },
     {
-      "node": "tests/session/test_content_trust_acceptance.py::test_level6_quorum_uses_durable_approval_votes_before_tool_dispatch[postgres]",
       "backend": "postgres",
+      "level6_audit": {
+        "approval_correlation": "operation_id persisted in vote payload and op_completed envelope",
+        "approval_vote_count": 2,
+        "audit_envelopes": 30,
+        "audit_tool_seq": 22,
+        "backend": "postgres",
+        "chain_verified": true,
+        "distinct_approvers": 2,
+        "quorum": 2,
+        "redelivery_deduplicates": true,
+        "sink_rejection_keeps_cursor": true
+      },
+      "node": "tests/session/test_content_trust_acceptance.py::test_level6_quorum_uses_durable_approval_votes_before_tool_dispatch[postgres]",
       "passed": true
     }
   ],
-  "observed": {
-    "delivery": "at_least_once",
-    "sink_rejection_keeps_cursor": true,
-    "cursor_ack_after_sink_accept": true,
-    "jsonl_flush_and_fsync": true,
-    "chain_verification": true,
-    "content_free_envelopes": true,
-    "nullable_policy_omitted": true,
-    "policy_digest_only_encoding": true,
-    "level6_policy_projection": {
-      "producer_test": "tests/session/test_content_trust_acceptance.py::test_level6_quorum_uses_durable_approval_votes_before_tool_dispatch",
-      "durable_votes": true,
-      "distinct_approvers": true,
-      "quorum": 2,
-      "audit_sink_capture": true,
-      "approval_correlation": "operation_id persisted in vote payload and op_completed envelope",
-      "audit_v1_approval_field": false
-    }
-  }
+  "provenance": {
+    "adoption_evidence": false,
+    "canonical_contract_fixture": "tests/fixtures/parity/audit_protocol.json",
+    "capture_method": "pytest JUnit producer output",
+    "contract_fixture_manifest_sha256": "1872e3b31347b0915aa74eabff0d39ce033380d2dc1f3a565b0eea556ebc441d",
+    "contract_revision": "1a2f64b85c67c98a73fe7de1ec6cf74b4f417f8e",
+    "contract_version": "45.0.0",
+    "parity_assertions": "canonical audit_protocol.json and policy_w6b.json vectors",
+    "producer_capture": true,
+    "producer_repository": "https://github.com/AndersonBY/vv-agent",
+    "source_revision": "399f1602053e6f5e16c18609b1a7f09abc1d7ef5",
+    "source_tree": "ef16d42565c9a1f7e332e536d210a452264d163f",
+    "source_worktree_dirty": false
+  },
+  "schema_version": "vv-agent.audit-protocol.producer-capture.v1",
+  "status": "producer-captured"
 }
