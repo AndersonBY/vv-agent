@@ -45,6 +45,7 @@ place to start if you are new.
 
 The current release is [0.43.0](releases/0.43.0.md).
 The W5 gateway is in development for the [1.1.0 candidate](releases/1.1.0.md).
+The P6 policy release is in development for the [1.2.0 candidate](releases/1.2.0.md).
 The [0.42.0 release](releases/0.42.0.md) added remote execution environments.
 [0.41.0](releases/0.41.0.md) introduced the W4 distributed driver.
 The S1 storage release is [0.40.0](releases/0.40.0.md).
