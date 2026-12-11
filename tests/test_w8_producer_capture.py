@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import subprocess
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -52,6 +53,18 @@ def test_w8_audit_capture_is_schema_valid_and_covers_both_sql_backends() -> None
     assert len(fixture["provenance"]["contract_revision"]) == 40
     assert len(fixture["provenance"]["contract_fixture_manifest_sha256"]) == 64
     assert fixture["provenance"]["adoption_evidence"] is False
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=Path(__file__).parents[1], text=True).strip()
+    assert subprocess.run(
+        ["git", "merge-base", "--is-ancestor", fixture["provenance"]["source_revision"], head],
+        cwd=Path(__file__).parents[1],
+        check=False,
+    ).returncode == 0
+    lock = json.loads((Path(__file__).parents[1] / "contract.lock.json").read_text(encoding="utf-8"))
+    assert fixture["provenance"]["contract_revision"] == lock["contract_revision"]
+    assert fixture["provenance"]["contract_fixture_manifest_sha256"] == lock["fixture_manifest_sha256"]
+    for case in fixture["producer_tests"]:
+        if "level6_audit" in case:
+            assert case["level6_audit"]["distinct_approvers"] == 2
 
 
 def test_w8_canonical_audit_and_policy_vectors_execute_without_mutating_contract_fixtures() -> None:
