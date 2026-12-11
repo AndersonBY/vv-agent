@@ -290,8 +290,11 @@ def plan(
             retained_policy = None
             if existing is not None:
                 retained_policy = next(
-                    (attempt.plan._payload.get("policy_decision") for attempt in existing.attempts.values()
-                     if attempt.plan._payload.get("policy_decision") is not None),
+                    (
+                        attempt.plan._payload.get("policy_decision")
+                        for attempt in existing.attempts.values()
+                        if attempt.plan._payload.get("policy_decision") is not None
+                    ),
                     None,
                 )
             if retained_policy is not None:
@@ -301,9 +304,7 @@ def plan(
                 environment = None
                 if tid is not None:
                     environment = view.state.turns[tid].start._payload.get("environment")
-                policy_fields["policy_decision"] = yield EvaluateToolPolicy(
-                    request, capability, context_labels, environment
-                )
+                policy_fields["policy_decision"] = yield EvaluateToolPolicy(request, capability, context_labels, environment)
         request_digest = digest(_tool_call_request(request)) if kind != "model" else digest(request)
         return make_record_before_publication(
             "op_planned",

@@ -96,9 +96,7 @@ def valid_approval_binding(
     )
 
 
-def valid_session_approval_binding(
-    policy_decision: dict[str, str], deadline_ms: int | None, answer: Mapping[str, Any]
-) -> bool:
+def valid_session_approval_binding(policy_decision: dict[str, str], deadline_ms: int | None, answer: Mapping[str, Any]) -> bool:
     """Validate the Contract 45 policy fields retained on a quorum vote."""
 
     return deadline_ms is not None and all(

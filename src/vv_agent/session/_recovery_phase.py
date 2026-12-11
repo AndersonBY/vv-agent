@@ -260,11 +260,7 @@ class _Host:
                     "generation": request.generation,
                     "tokenizer_binding": request.tokenizer_binding,
                     "policy_digest": (
-                        policy_digest
-                        if driver.state.policy_feature_level == 6
-                        else BASELINE_DIGEST
-                        if strict_policy
-                        else None
+                        policy_digest if driver.state.policy_feature_level == 6 else BASELINE_DIGEST if strict_policy else None
                     ),
                 }
                 if request.requirements is not None:

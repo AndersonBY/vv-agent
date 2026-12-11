@@ -208,8 +208,7 @@ def test_level_six_worker_compatibility_skips_level_five_and_claims_at_six(store
     with store.atomic() as tx:
         tx.create(spec, consumers=("host",))
     level, handler, capabilities = store._one(
-        "SELECT level,handler_version,required_capabilities FROM sk_session "
-        "WHERE tenant_id=%s AND session_id=%s",
+        "SELECT level,handler_version,required_capabilities FROM sk_session WHERE tenant_id=%s AND session_id=%s",
         (store.tenant_id, "level-six"),
     )
     assert level == 6

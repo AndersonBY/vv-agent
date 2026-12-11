@@ -158,12 +158,8 @@ class OpenTelemetryMetricRecorder:
                 raise _otel_dependency_error() from exc
             meter = meter_provider.get_meter(name) if meter_provider is not None else metrics.get_meter(name)
         self._meter = meter
-        self._counters = {
-            key: meter.create_counter(metric_name, unit="{events}") for key, metric_name in self._COUNTERS.items()
-        }
-        self._histograms = {
-            key: meter.create_histogram(metric_name, unit="s") for key, metric_name in self._HISTOGRAMS.items()
-        }
+        self._counters = {key: meter.create_counter(metric_name, unit="{events}") for key, metric_name in self._COUNTERS.items()}
+        self._histograms = {key: meter.create_histogram(metric_name, unit="s") for key, metric_name in self._HISTOGRAMS.items()}
         self._depth: dict[tuple[tuple[str, str], ...], float] = {}
         self._depth_gauge = None
         self._depth_counter = None

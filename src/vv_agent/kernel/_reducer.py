@@ -410,7 +410,8 @@ def _input(state: ExecutionState, record: Record, consumed: dict[str, InboxItem]
             and handle["request_digest"] == vote["request_digest"]
             and (
                 handle["scope"] == vote["scope"]
-                or (_is_retained(handle["scope"], "approval vote wait scope contains malformed ContentRef")
+                or (
+                    _is_retained(handle["scope"], "approval vote wait scope contains malformed ContentRef")
                     and _approval_vote_scope_matches(
                         vote["scope"],
                         session_id=state.session_id,
@@ -420,7 +421,8 @@ def _input(state: ExecutionState, record: Record, consumed: dict[str, InboxItem]
                         attempt=attempt,
                         policy=policy,
                         deadline_ms=wait["deadline_ms"],
-                    ))
+                    )
+                )
             ),
             "approval vote identity or scope mismatch",
         )
@@ -688,9 +690,7 @@ def _operation(state: ExecutionState, record: Record) -> None:
         if state.policy_feature_level == 6:
             turn_digest = turn.start._payload.get("policy_digest")
             require(
-                _valid_w6b_decision(
-                    {"policy_digest": turn_digest, "rule_id": "turn", "effect": "allow"}, turn_digest
-                ),
+                _valid_w6b_decision({"policy_digest": turn_digest, "rule_id": "turn", "effect": "allow"}, turn_digest),
                 "level-6 turn has no retained policy digest",
             )
         else:

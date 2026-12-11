@@ -288,9 +288,7 @@ class HttpAuditSink:
         self.url = url
         self.timeout = timeout
         supplied = {
-            key: value
-            for key, value in (headers or {}).items()
-            if key.lower() not in {"content-type", "idempotency-key"}
+            key: value for key, value in (headers or {}).items() if key.lower() not in {"content-type", "idempotency-key"}
         }
         self.headers = {**supplied, "Content-Type": "application/json"}
 

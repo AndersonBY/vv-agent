@@ -299,8 +299,6 @@ def test_level6_projection_emits_resolution_only_after_vote_quorum() -> None:
     first_events = _project_hydrated_records(rows((_approval_vote("vote-a", "alice"),)))
     assert not [event for event in first_events if isinstance(event, ApprovalResolvedEvent)]
 
-    complete_events = _project_hydrated_records(
-        rows((_approval_vote("vote-a", "alice"), _approval_vote("vote-b", "bob")))
-    )
+    complete_events = _project_hydrated_records(rows((_approval_vote("vote-a", "alice"), _approval_vote("vote-b", "bob"))))
     resolved = [event for event in complete_events if isinstance(event, ApprovalResolvedEvent)]
     assert len(resolved) == 1 and resolved[0].action == "allow_session"

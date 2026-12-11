@@ -16,9 +16,7 @@ def _binding(*, policy_digest: str = "policy-1", expires_ms: int | None = 100) -
 
 
 def test_scoped_session_requires_distinct_approvers_for_quorum() -> None:
-    session = ScopedApprovalSession(
-        _binding(), requester_actor="requester", approvers={"alice", "bob"}, quorum=2
-    )
+    session = ScopedApprovalSession(_binding(), requester_actor="requester", approvers={"alice", "bob"}, quorum=2)
 
     session.approve("alice", received_ms=10)
     assert session.granted is False

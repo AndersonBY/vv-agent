@@ -25,10 +25,7 @@ def test_w8_audit_capture_is_schema_valid_and_covers_both_sql_backends() -> None
     errors = sorted(Draft202012Validator(schema).iter_errors(fixture), key=lambda error: list(error.path))
     assert not errors, [error.message for error in errors]
     assert len(fixture["producer_tests"]) == 4
-    assert {
-        (case["node"], case["backend"])
-        for case in fixture["producer_tests"]
-    } == {
+    assert {(case["node"], case["backend"]) for case in fixture["producer_tests"]} == {
         (
             "tests/session/test_audit.py::test_real_sql_store_produces_auditable_skeleton[sqlite]",
             "sqlite",
@@ -54,11 +51,14 @@ def test_w8_audit_capture_is_schema_valid_and_covers_both_sql_backends() -> None
     assert len(fixture["provenance"]["contract_fixture_manifest_sha256"]) == 64
     assert fixture["provenance"]["adoption_evidence"] is False
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=Path(__file__).parents[1], text=True).strip()
-    assert subprocess.run(
-        ["git", "merge-base", "--is-ancestor", fixture["provenance"]["source_revision"], head],
-        cwd=Path(__file__).parents[1],
-        check=False,
-    ).returncode == 0
+    assert (
+        subprocess.run(
+            ["git", "merge-base", "--is-ancestor", fixture["provenance"]["source_revision"], head],
+            cwd=Path(__file__).parents[1],
+            check=False,
+        ).returncode
+        == 0
+    )
     lock = json.loads((Path(__file__).parents[1] / "contract.lock.json").read_text(encoding="utf-8"))
     assert fixture["provenance"]["contract_revision"] == lock["contract_revision"]
     assert fixture["provenance"]["contract_fixture_manifest_sha256"] == lock["fixture_manifest_sha256"]

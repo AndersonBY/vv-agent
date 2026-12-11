@@ -766,9 +766,7 @@ def test_level6_quorum_uses_durable_approval_votes_before_tool_dispatch(
                 assert len(votes) == 2
                 assert all(row.record.payload["disposition"] == "applied" for row in votes)
                 assert {row.record.payload["input"]["actor"]["subject_id"] for row in votes} == {"alice", "bob"}
-                assert all(
-                    row.record.payload["input"]["payload"]["operation_id"] == park.record.operation_id for row in votes
-                )
+                assert all(row.record.payload["input"]["payload"]["operation_id"] == park.record.operation_id for row in votes)
                 completed = next(
                     row
                     for row in _stored(driver)
@@ -799,8 +797,7 @@ def test_level6_quorum_uses_durable_approval_votes_before_tool_dispatch(
                 tool_envelope = next(
                     envelope
                     for envelope in envelopes
-                    if envelope["record_kind"] == "op_completed"
-                    and envelope["operation_id"] == completed.record.operation_id
+                    if envelope["record_kind"] == "op_completed" and envelope["operation_id"] == completed.record.operation_id
                 )
                 assert tool_envelope["policy"] == completed.record.payload["policy_decision"]
                 assert "approval" not in tool_envelope
@@ -824,9 +821,7 @@ def test_level6_quorum_uses_durable_approval_votes_before_tool_dispatch(
                 )
 
 
-def test_level6_expiry_emits_a_durable_timeout_vote(
-    database: Database, tmp_path: Path
-) -> None:
+def test_level6_expiry_emits_a_durable_timeout_vote(database: Database, tmp_path: Path) -> None:
     calls: list[str] = []
 
     @function_tool(tool_metadata=ToolMetadata(side_effect=ToolSideEffect.EXTERNAL, output_source=SourceKind.INTERNAL))

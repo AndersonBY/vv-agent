@@ -2783,7 +2783,8 @@ class SQLStore:
     def _strict_idle_handler_mismatch(self, row: tuple[Any, ...]) -> bool:
         handler = row[8]
         return (
-            self.worker_level >= 5 and row[6] in {5, 6}
+            self.worker_level >= 5
+            and row[6] in {5, 6}
             and row[10] is None
             and handler is not None
             and handler not in self.worker_supports.handler_versions
@@ -4026,9 +4027,7 @@ class SQLSessionTx:
             )
             if record.feature_level in {5, 6}:
                 if self.store.worker_level < record.feature_level:
-                    raise UnsupportedFeatureLevel(
-                        f"strict session creation requires a level-{record.feature_level} worker"
-                    )
+                    raise UnsupportedFeatureLevel(f"strict session creation requires a level-{record.feature_level} worker")
                 if bootstrap.level not in {1, 2, 3, 6}:
                     raise UnsupportedFeatureLevel("strict policy and retained counting require separate profiles")
             if s.worker_level == 4 and bootstrap.level == 3:

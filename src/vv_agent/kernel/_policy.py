@@ -323,9 +323,7 @@ class DeclarativePolicyDecisionPoint:
         return _decision(document, "default", document.default)
 
 
-def match_policy(
-    policy: PolicyDocument | Mapping[str, Any], facts: Mapping[str, Any]
-) -> dict[str, str]:
+def match_policy(policy: PolicyDocument | Mapping[str, Any], facts: Mapping[str, Any]) -> dict[str, str]:
     """Match a normalized document without invoking an external decision point."""
     return dict(DeclarativePolicyDecisionPoint().decide(normalize_policy_document(policy), facts))
 
@@ -422,6 +420,7 @@ class PolicyAdmission:
 
 def tool_policy_to_document(policy: ToolPolicy, *, version: str = "tool-policy-v1") -> PolicyDocument:
     """Convert existing ``ToolPolicy`` fields into ordered declarative rules."""
+
     def rule_id(prefix: str, value: str) -> str:
         safe = "".join(char if not char.isspace() else "_" for char in value)
         return f"{prefix}-{safe}"
@@ -499,11 +498,7 @@ def _approval_time(approval: Mapping[str, Any]) -> Any:
 
 
 def _is_digest(value: Any) -> bool:
-    return (
-        isinstance(value, str)
-        and len(value) == 64
-        and all(character in "0123456789abcdef" for character in value)
-    )
+    return isinstance(value, str) and len(value) == 64 and all(character in "0123456789abcdef" for character in value)
 
 
 def _principal_view(value: Any) -> dict[str, Any] | None:
@@ -629,9 +624,8 @@ def _approval_is_valid(
             return False
         if not isinstance(approval.get("request_id"), str) or not approval["request_id"]:
             return False
-        if (
-            approval.get("request_digest") != context.get("request_digest")
-            or approval.get("policy_digest") != context.get("policy_digest")
+        if approval.get("request_digest") != context.get("request_digest") or approval.get("policy_digest") != context.get(
+            "policy_digest"
         ):
             return False
         if approval.get("rule_id") != context.get("rule_id") or type(approval.get("expires_ms")) is not int:
@@ -838,8 +832,7 @@ def explain_operation_policy(
     if approval is None and session_log is not None and isinstance(operation, Mapping):
         raw_log = tuple(session_log)
         strict = any(
-            (view := _ledger_record_view(raw)) is not None and hasattr(getattr(raw, "record", raw), "kind")
-            for raw in raw_log
+            (view := _ledger_record_view(raw)) is not None and hasattr(getattr(raw, "record", raw), "kind") for raw in raw_log
         )
         matched = _approvals_from_session_log(operation, raw_log, strict=strict)
         if matched:

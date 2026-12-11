@@ -1106,8 +1106,11 @@ def apply_input(self: CoreDriver, *, one_turn: bool) -> Generator[object, Any, b
                 disposition, reason = "rejected", "approval vote actor does not satisfy approver binding"
             elif vote.get("quorum") != handle.get("quorum", 1):
                 disposition, reason = "rejected", "approval vote quorum mismatch"
-            elif policy is None or not requires_approval(policy) or hydrated_wait is None or not valid_session_approval_binding(
-                policy, hydrated_wait["deadline_ms"], vote
+            elif (
+                policy is None
+                or not requires_approval(policy)
+                or hydrated_wait is None
+                or not valid_session_approval_binding(policy, hydrated_wait["deadline_ms"], vote)
             ):
                 disposition, reason = "rejected", "approval vote policy or expiry mismatch"
             elif attempt.approval:
@@ -1117,8 +1120,10 @@ def apply_input(self: CoreDriver, *, one_turn: bool) -> Generator[object, Any, b
             elif hydrated_wait["deadline_ms"] is not None:
                 now_ms = yield OutcomeRead.APPROVAL_DB_NOW
                 approved_ms = vote.get("approved_ms")
-                if type(approved_ms) is not int or approved_ms > now_ms or (
-                    vote["decision"] != "timeout" and approved_ms > hydrated_wait["deadline_ms"]
+                if (
+                    type(approved_ms) is not int
+                    or approved_ms > now_ms
+                    or (vote["decision"] != "timeout" and approved_ms > hydrated_wait["deadline_ms"])
                 ):
                     disposition, reason = "rejected", "approval vote timestamp is invalid"
                 elif vote["decision"] == "timeout" and (

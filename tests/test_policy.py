@@ -72,6 +72,7 @@ def _contract45_records(*, disposition: str = "applied", approved_ms: int = 50, 
             "policy_decision": {"policy_digest": policy_digest, "rule_id": "security", "effect": "require_approval"},
         },
     )
+
     def vote(subject_id: str):
         return _record(
             "input_applied",
@@ -96,6 +97,7 @@ def _contract45_records(*, disposition: str = "applied", approved_ms: int = 50, 
                 },
             },
         )
+
     return operation_id, session, completed, vote("alice"), vote("bob")
 
 
@@ -198,9 +200,7 @@ def test_operation_explanation_reads_decision_and_approval_from_ledger() -> None
     text = explain_operation_policy(
         {
             "session_id": "session-1",
-            "payload": {
-                "policy_decision": {"policy_digest": "a" * 64, "rule_id": "r2", "effect": "require_approval"}
-            },
+            "payload": {"policy_decision": {"policy_digest": "a" * 64, "rule_id": "r2", "effect": "require_approval"}},
         },
         approval={"actor": "security-user", "received_ms": 123},
     )
@@ -317,31 +317,27 @@ def test_operation_explanation_rejects_unapplied_or_invalid_contract45_votes() -
 
     operation_id, session, completed, alice, bob = _contract45_records(disposition="rejected")
     rows = tuple(
-        StoredRecord(record, seq, f"commit-{seq}", 1, seq)
-        for seq, record in enumerate((session, completed, alice, bob), 1)
+        StoredRecord(record, seq, f"commit-{seq}", 1, seq) for seq, record in enumerate((session, completed, alice, bob), 1)
     )
     assert "Approved by" not in explain_operation_policy(rows, operation_id=operation_id, attempt=1)
 
     operation_id, session, completed, alice, bob = _contract45_records()
     del alice.payload["input"]["payload"]["scope"]["turn_id"]
     rows = tuple(
-        StoredRecord(record, seq, f"commit-{seq}", 1, seq)
-        for seq, record in enumerate((session, completed, alice, bob), 1)
+        StoredRecord(record, seq, f"commit-{seq}", 1, seq) for seq, record in enumerate((session, completed, alice, bob), 1)
     )
     assert "Approved by" not in explain_operation_policy(rows, operation_id=operation_id, attempt=1)
 
     operation_id, session, completed, alice, bob = _contract45_records(approved_ms=100)
     rows = tuple(
-        StoredRecord(record, seq, f"commit-{seq}", 1, seq)
-        for seq, record in enumerate((session, completed, alice, bob), 1)
+        StoredRecord(record, seq, f"commit-{seq}", 1, seq) for seq, record in enumerate((session, completed, alice, bob), 1)
     )
     assert "Approved by" not in explain_operation_policy(rows, operation_id=operation_id, attempt=1)
 
     operation_id, session, completed, alice, bob = _contract45_records()
     alice.payload["input"]["actor"]["tenant_id"] = "tenant-b"
     rows = tuple(
-        StoredRecord(record, seq, f"commit-{seq}", 1, seq)
-        for seq, record in enumerate((session, completed, alice, bob), 1)
+        StoredRecord(record, seq, f"commit-{seq}", 1, seq) for seq, record in enumerate((session, completed, alice, bob), 1)
     )
     assert "Approved by" not in explain_operation_policy(rows, operation_id=operation_id, attempt=1)
 

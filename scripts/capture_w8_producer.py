@@ -147,7 +147,7 @@ def parse_junit(path: Path) -> list[dict[str, Any]]:
             expected_class = module.removesuffix(".py").replace("/", ".")
             normalized_class = classname.replace("/", ".").removesuffix(".py")
             if normalized_class == expected_class and name.startswith(function):
-                node = f"{base}{name[len(function):]}"
+                node = f"{base}{name[len(function) :]}"
                 break
         rows.append({"node": node, "passed": _passed(testcase), "level6": _property_value(testcase, LEVEL6_PROPERTY)})
     return rows

@@ -104,10 +104,7 @@ def test_real_sql_store_produces_auditable_skeleton(database: Database, tmp_path
                 )
                 assert handle.result(timeout=30).final_output == "audit result"
                 _, records, _ = store.read_state("audit-real")
-                assert any(
-                    row.record.kind == "turn_ended" and row.record._payload["status"] == "completed"
-                    for row in records
-                )
+                assert any(row.record.kind == "turn_ended" and row.record._payload["status"] == "completed" for row in records)
 
                 with store.atomic() as tx:
                     first_batch = tx.consumer_batch("audit-real", "audit", limit=1)
@@ -350,6 +347,7 @@ def test_delivery_ack_race_accepts_prefix_or_full_batch_without_overack() -> Non
     assert store.cursor == 4
 
     store = _ConcurrentAuditStore()
+
     class StopBeforeSecondCommit:
         def deliver(self, envelope):
             return envelope["seq"] < 3

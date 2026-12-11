@@ -1828,8 +1828,7 @@ class _KernelRunAdapter(RunAdapter):
         items.extend(
             entry.item
             for entry in store.peek_inbox(thread_id)
-            if entry.item.kind in {"approval_answer", "approval_vote"}
-            and entry.item.payload.get("request_id") == request_id
+            if entry.item.kind in {"approval_answer", "approval_vote"} and entry.item.payload.get("request_id") == request_id
         )
         if any(item.kind == "approval_answer" or item.payload.get("decision") != "allow_session" for item in items):
             return bool(items)
@@ -3109,9 +3108,7 @@ class _KernelRunAdapter(RunAdapter):
         if state.policy_feature_level == 6:
             updated, _, _ = self.kernel.store.read_state(target_thread_id)
             pending = any(
-                attempt.approval is None
-                and attempt.wait is not None
-                and attempt.wait.get("handle", {}).get("kind") == "approval"
+                attempt.approval is None and attempt.wait is not None and attempt.wait.get("handle", {}).get("kind") == "approval"
                 for operation in updated.operations.values()
                 for attempt in operation.attempts.values()
             )

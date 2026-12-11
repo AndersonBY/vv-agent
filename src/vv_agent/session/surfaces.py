@@ -834,8 +834,10 @@ class SessionDriver:
             authorize_stream is not None and not callable(authorize_stream)
         ):
             raise TypeError("stream_bus requires an authorize_stream callback")
-        if audit_sink is not None and not callable(getattr(audit_sink, "deliver", None)) and not callable(
-            getattr(audit_sink, "send", None)
+        if (
+            audit_sink is not None
+            and not callable(getattr(audit_sink, "deliver", None))
+            and not callable(getattr(audit_sink, "send", None))
         ):
             raise TypeError("audit_sink must provide deliver(envelope) or send(envelope)")
         if claim_owner is not None:
@@ -4551,9 +4553,7 @@ class SessionDriver:
         deadline_ms = attempt.wait["deadline_ms"] if attempt.wait is not None else None
         if deadline_ms is None:
             raise Conflict("level-6 approval vote requires an absolute expiry")
-        payload = {
-            key: wait[key] for key in ("operation_id", "attempt", "request_id", "request_digest", "scope")
-        }
+        payload = {key: wait[key] for key in ("operation_id", "attempt", "request_id", "request_digest", "scope")}
         payload.update(approval_fields(policy, deadline_ms))
         payload.update(
             decision=action,
