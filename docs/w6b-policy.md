@@ -12,10 +12,12 @@ rules. A `can_use_tool` callback is evaluated only after a declarative `allow`
 and can turn that result into a deny. It cannot widen a deny or bypass an
 approval requirement.
 
-`explain_operation_policy()` reads a recorded operation and optional approval
-answer. It does not re-evaluate policy or read request and result bodies, so it
-is safe to use as a ledger-only explanation while the Contract 45 S1 reducer
-remains active.
+`explain_operation_policy()` reads a recorded operation and can derive durable
+approval votes from the same session log. It matches the operation, request
+digest, policy decision and scope before rendering distinct approvers and their
+approval times. It does not re-evaluate policy or read request and result
+bodies, so it is safe to use as a ledger-only explanation while the Contract
+45 S1 reducer remains active.
 
 Feature level 5 retains the W6a baseline bytes and skips the W6b decision point.
 `PolicyAdmission.operation_fields()` evaluates the decision point only at
