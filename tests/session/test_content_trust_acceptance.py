@@ -27,6 +27,7 @@ from vv_agent.kernel._content import (
 )
 from vv_agent.llm.vv_llm_client import EndpointTarget, VvLlmClient
 from vv_agent.policy import PolicyDocument
+from vv_agent.session.audit import JsonlAuditSink, verify_audit_chain
 from vv_agent.session.content_store import LocalKeyProvider
 from vv_agent.session.environments import NetworkMode
 from vv_agent.session.ledger import Ed25519LedgerSigner
@@ -41,6 +42,7 @@ from vv_agent.types import AgentStatus
 from vv_agent.workspace.local import LocalWorkspaceBackend
 
 from .conftest import Database, open_store
+from .test_audit import _RejectOnceAuditSink
 from .test_w3_command_producer import HOST_CAPABILITIES, CommandProvider, _Attachment, _binding
 
 _SESSION = "p4-acceptance"
@@ -137,6 +139,7 @@ def _driver(
     environment: TrustedEnvironmentBinding | None = None,
     child_attachments: list[str] | None = None,
     worker_level: int = 5,
+    audit_sink: Any | None = None,
 ) -> Iterator[SessionDriver]:
     signer = Ed25519LedgerSigner("p4-fixture", Ed25519PrivateKey.generate())
     extra = HOST_CAPABILITIES if environment is not None else ()
@@ -177,6 +180,7 @@ def _driver(
                 runtime_factory=runtime_factory if environment is not None else None,
                 worker_level=worker_level,
                 capabilities=static_worker_supports(agent, config, extra_capabilities=extra),
+                audit_sink=audit_sink,
             )
         ) as driver:
             yield driver
@@ -663,7 +667,7 @@ def test_confidential_context_denies_open_execution_environment(
 
 
 def test_level6_quorum_uses_durable_approval_votes_before_tool_dispatch(
-    database: Database, tmp_path: Path
+    database: Database, tmp_path: Path, record_property: Callable[[str, object], None]
 ) -> None:
     calls: list[str] = []
 
@@ -694,70 +698,129 @@ def test_level6_quorum_uses_durable_approval_votes_before_tool_dispatch(
     with _local_model(_call("effect"), {"content": "Done."}) as (model_url, _requests):
         config = _config(tmp_path, model_url, policy_document=policy)
         requester = {"tenant_id": "default", "subject_id": "requester", "subject_kind": "user", "attributes": {}}
-        with _driver(database, tmp_path, agent, config, worker_level=6) as driver:
-            driver.create(_SESSION, str(tmp_path), strict_policy=True, policy_digest=policy.digest, principal=requester)
-            handle = driver.start(_SESSION, agent, config, "Use the effect tool.", input_id="level6-request")
-            deadline = monotonic() + 30
-            while True:
-                rows = _stored(driver)
-                parks = [row for row in rows if row.record.kind == "op_parked"]
-                if parks:
-                    break
-                assert monotonic() < deadline, "level-6 tool did not reach its durable approval wait"
-                Event().wait(0.02)
+        audit_path = tmp_path / "level6-audit.jsonl"
+        with JsonlAuditSink(audit_path) as jsonl:
+            sink = _RejectOnceAuditSink(jsonl)
+            with _driver(database, tmp_path, agent, config, worker_level=6, audit_sink=sink) as driver:
+                driver.create(_SESSION, str(tmp_path), strict_policy=True, policy_digest=policy.digest, principal=requester)
+                handle = driver.start(_SESSION, agent, config, "Use the effect tool.", input_id="level6-request")
+                deadline = monotonic() + 30
+                while True:
+                    rows = _stored(driver)
+                    parks = [row for row in rows if row.record.kind == "op_parked"]
+                    if parks:
+                        break
+                    assert monotonic() < deadline, "level-6 tool did not reach its durable approval wait"
+                    Event().wait(0.02)
 
-            (park,) = parks
-            wait = park.record.payload
-            public_wait = driver.waits(_SESSION, handle.runtime)[0][2]
-            assert wait["handle"]["kind"] == "approval"
-            assert set(public_wait["scope"]) == {
-                "session_id",
-                "turn_id",
-                "operation_id",
-                "attempt",
-                "request_digest",
-                "tool",
-                "arguments_digest",
-                "policy_digest",
-                "rule_id",
-                "expires_ms",
-            }
-            assert public_wait["quorum"] == 2 and calls == []
+                (park,) = parks
+                wait = park.record.payload
+                public_wait = driver.waits(_SESSION, handle.runtime)[0][2]
+                assert wait["handle"]["kind"] == "approval"
+                assert set(public_wait["scope"]) == {
+                    "session_id",
+                    "turn_id",
+                    "operation_id",
+                    "attempt",
+                    "request_digest",
+                    "tool",
+                    "arguments_digest",
+                    "policy_digest",
+                    "rule_id",
+                    "expires_ms",
+                }
+                assert public_wait["quorum"] == 2 and calls == []
 
-            def approver(subject_id: str) -> dict[str, object]:
-                return {
-                    "tenant_id": "default",
-                    "subject_id": subject_id,
-                    "subject_kind": "user",
-                    "attributes": {"role": "security"},
+                def approver(subject_id: str) -> dict[str, object]:
+                    return {
+                        "tenant_id": "default",
+                        "subject_id": subject_id,
+                        "subject_kind": "user",
+                        "attributes": {"role": "security"},
+                    }
+
+                driver.approve(
+                    _SESSION,
+                    handle.runtime,
+                    public_wait["request_id"],
+                    ApprovalDecision.allow_session(),
+                    "vote-a",
+                    actor=approver("alice"),
+                )
+                assert calls == []
+                driver.approve(
+                    _SESSION,
+                    handle.runtime,
+                    public_wait["request_id"],
+                    ApprovalDecision.allow_session(),
+                    "vote-b",
+                    actor=approver("bob"),
+                )
+                assert handle.result(timeout=30).final_output == "Done."
+                assert calls == ["effect"]
+                votes = [
+                    row
+                    for row in _stored(driver)
+                    if row.record.kind == "input_applied" and row.record.payload["input"]["kind"] == "approval_vote"
+                ]
+                assert len(votes) == 2
+                assert all(row.record.payload["disposition"] == "applied" for row in votes)
+                assert {row.record.payload["input"]["actor"]["subject_id"] for row in votes} == {"alice", "bob"}
+                assert all(
+                    row.record.payload["input"]["payload"]["operation_id"] == park.record.operation_id for row in votes
+                )
+                completed = next(
+                    row
+                    for row in _stored(driver)
+                    if row.record.kind == "op_completed" and row.record.operation_id == park.record.operation_id
+                )
+                assert completed.record.payload["policy_decision"] == {
+                    "policy_digest": policy.digest,
+                    "rule_id": "security-approval",
+                    "effect": "require_approval",
                 }
 
-            driver.approve(
-                _SESSION,
-                handle.runtime,
-                public_wait["request_id"],
-                ApprovalDecision.allow_session(),
-                "vote-a",
-                actor=approver("alice"),
-            )
-            assert calls == []
-            driver.approve(
-                _SESSION,
-                handle.runtime,
-                public_wait["request_id"],
-                ApprovalDecision.allow_session(),
-                "vote-b",
-                actor=approver("bob"),
-            )
-            assert handle.result(timeout=30).final_output == "Done."
-            assert calls == ["effect"]
-            votes = [
-                row
-                for row in _stored(driver)
-                if row.record.kind == "input_applied" and row.record.payload["input"]["kind"] == "approval_vote"
-            ]
-            assert len(votes) == 2
-            assert all(row.record.payload["disposition"] == "applied" for row in votes)
+                with driver.store.atomic() as tx:
+                    first_batch = tx.consumer_batch(_SESSION, "audit", limit=1)
+                    assert first_batch is not None
+                    assert first_batch.from_seq == 1
+                assert driver.deliver_audit(_SESSION, limit=1) == 0
+                with driver.store.atomic() as tx:
+                    retry_batch = tx.consumer_batch(_SESSION, "audit", limit=1)
+                    assert retry_batch is not None
+                    assert retry_batch.from_seq == 1
+
+                rows = _stored(driver)
+                assert driver.deliver_audit(_SESSION) == len(rows)
+                assert driver.deliver_audit(_SESSION) == 0
+                envelopes = [json.loads(line) for line in audit_path.read_text().splitlines()]
+                assert len(envelopes) == len(rows)
+                assert verify_audit_chain(envelopes)
+                tool_envelope = next(
+                    envelope
+                    for envelope in envelopes
+                    if envelope["record_kind"] == "op_completed"
+                    and envelope["operation_id"] == completed.record.operation_id
+                )
+                assert tool_envelope["policy"] == completed.record.payload["policy_decision"]
+
+                record_property(
+                    "vv_agent_w8_level6_audit",
+                    {
+                        "schema_version": "vv-agent.audit-protocol.level6-producer.v1",
+                        "backend": "sqlite" if isinstance(database, Path) else "postgres",
+                        "quorum": 2,
+                        "approval_votes": [row.record.payload["input"] for row in votes],
+                        "tool_operation_id": completed.record.operation_id,
+                        "tool_completed_seq": completed.seq,
+                        "audit_envelopes": len(envelopes),
+                        "audit_tool_seq": tool_envelope["seq"],
+                        "sink_rejection_keeps_cursor": True,
+                        "redelivery_deduplicates": True,
+                        "chain_verified": True,
+                        "approval_correlation": "operation_id persisted in vote payload and op_completed envelope",
+                    },
+                )
 
 
 def test_level6_expiry_emits_a_durable_timeout_vote(
