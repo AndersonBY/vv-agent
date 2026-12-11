@@ -700,6 +700,7 @@ def test_level6_quorum_uses_durable_approval_votes_before_tool_dispatch(
         requester = {"tenant_id": "default", "subject_id": "requester", "subject_kind": "user", "attributes": {}}
         audit_path = tmp_path / "level6-audit.jsonl"
         with JsonlAuditSink(audit_path) as jsonl:
+
             class RecordingRejectOnceAuditSink(_RejectOnceAuditSink):
                 store: Any
                 first_pending: int | None = None
