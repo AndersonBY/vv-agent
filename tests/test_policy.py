@@ -184,6 +184,82 @@ def test_can_use_tool_only_tightens_allow() -> None:
     assert unchanged["effect"] == "deny"
 
 
+def test_level6_strict_policy_denies_missing_tool_metadata() -> None:
+    document = PolicyDocument.from_dict(
+        {
+            "version": "metadata-required",
+            "default": "allow",
+            "rules": [],
+        }
+    )
+    config = SimpleNamespace(
+        policy_document=document,
+        strict_policy=True,
+        policy_decision_point=None,
+        tool_policy=None,
+    )
+    result = Runtime.evaluate_tool_policy(
+        cast(Any, SimpleNamespace(config=config)),
+        {"name": "undeclared"},
+        None,
+    )
+    assert result == {
+        "policy_digest": document.digest,
+        "rule_id": "tool_metadata_required",
+        "effect": "deny",
+    }
+
+
+def test_external_policy_decision_failure_denies_without_raising() -> None:
+    document = PolicyDocument.from_dict(
+        {
+            "version": "external-failure",
+            "default": "allow",
+            "rules": [],
+        }
+    )
+
+    class FailingDecisionPoint:
+        def decide(self, _policy, _facts):
+            raise RuntimeError("policy service unavailable")
+
+    result = evaluate_policy(document, {}, decision_point=cast(Any, FailingDecisionPoint()))
+    assert result == {
+        "policy_digest": document.digest,
+        "rule_id": "policy_decision_unavailable",
+        "effect": "deny",
+    }
+
+
+def test_recovery_policy_principal_hydrates_creation_attributes() -> None:
+    from vv_agent.session._recovery_phase import _session_policy_principal
+
+    attributes_ref = {"content_id": "content/principal", "mac": "a" * 64, "size": 2, "key_id": "key/test"}
+    created = SimpleNamespace(
+        record=SimpleNamespace(
+            _payload={
+                "principal": {
+                    "tenant_id": "tenant-a",
+                    "subject_id": "requester",
+                    "subject_kind": "user",
+                    "attributes": attributes_ref,
+                }
+            }
+        )
+    )
+    driver = SimpleNamespace(
+        state=SimpleNamespace(principal_tenant_id="tenant-a", principal_subject_id="requester"),
+        records=(created,),
+        read_content_json=lambda owner, slot, ref: {"role": "security"},
+    )
+    assert _session_policy_principal(cast(Any, driver)) == {
+        "tenant_id": "tenant-a",
+        "subject_id": "requester",
+        "subject_kind": "user",
+        "attributes": {"role": "security"},
+    }
+
+
 def test_tool_policy_conversion_keeps_deny_before_allow() -> None:
     policy = ToolPolicy(
         allowed_tools=["read"],
