@@ -5,9 +5,9 @@
   "provenance": {
     "producer_capture": true,
     "adoption_evidence": false,
-    "source_revision": "9ee3d1bcbecf026e35325c8a5af86f6e8c587189",
-    "source_tree": "65cb69eddb8e7c4ceaa80b4cb19ee0225eb21421",
-    "source_worktree_dirty": true,
+    "source_revision": "f1d3135e6eea7c11c5ff1e7b10c8a7bd2cbf2c78",
+    "source_tree": "07a357355f66885cef8f0a96917ee5afcb792779",
+    "source_worktree_dirty": false,
     "producer_repository": "https://github.com/AndersonBY/vv-agent",
     "capture_method": "real SQL store producer tests",
     "canonical_contract_fixture": "tests/fixtures/parity/audit_protocol.json"
