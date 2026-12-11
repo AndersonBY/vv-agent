@@ -5,7 +5,7 @@
   "provenance": {
     "producer_capture": true,
     "adoption_evidence": false,
-    "source_revision": "f1d3135e6eea7c11c5ff1e7b10c8a7bd2cbf2c78",
+    "source_revision": "f1d3135e3879785528de4221aceecf2d6b4f8d4f",
     "source_tree": "07a357355f66885cef8f0a96917ee5afcb792779",
     "source_worktree_dirty": false,
     "producer_repository": "https://github.com/AndersonBY/vv-agent",
