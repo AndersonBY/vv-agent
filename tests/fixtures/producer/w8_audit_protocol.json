@@ -38,7 +38,9 @@
       "durable_votes": true,
       "distinct_approvers": true,
       "quorum": 2,
-      "audit_sink_capture": true
+      "audit_sink_capture": true,
+      "approval_correlation": "operation_id in vote payload and op_completed envelope",
+      "audit_v1_approval_field": false
     }
   }
 }

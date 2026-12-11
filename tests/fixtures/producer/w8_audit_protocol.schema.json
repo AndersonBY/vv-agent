@@ -56,9 +56,11 @@
             "durable_votes": {"const": true},
             "distinct_approvers": {"const": true},
             "quorum": {"const": 2},
-            "audit_sink_capture": {"const": true}
+            "audit_sink_capture": {"const": true},
+            "approval_correlation": {"const": "operation_id in vote payload and op_completed envelope"},
+            "audit_v1_approval_field": {"const": false}
           },
-          "required": ["producer_test", "durable_votes", "distinct_approvers", "quorum", "audit_sink_capture"]
+          "required": ["producer_test", "durable_votes", "distinct_approvers", "quorum", "audit_sink_capture", "approval_correlation", "audit_v1_approval_field"]
         }
       },
       "required": ["delivery", "sink_rejection_keeps_cursor", "cursor_ack_after_sink_accept", "jsonl_flush_and_fsync", "chain_verification", "content_free_envelopes", "nullable_policy_omitted", "policy_digest_only_encoding", "level6_policy_projection"]
