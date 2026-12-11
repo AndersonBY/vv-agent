@@ -1,5 +1,5 @@
 {
-"contract": "vv-agent-public-api-v15",
+"contract": "vv-agent-public-api-v16",
 "domains": [
 {
 "capabilities": [
@@ -603,6 +603,31 @@
 }
 ],
 "id": "tracing"
+},
+{
+"capabilities": [
+{
+"id": "audit.sink",
+"python": "vv_agent.session.audit.AuditSink"
+},
+{
+"id": "audit.jsonl_sink",
+"python": "vv_agent.session.audit.JsonlAuditSink"
+},
+{
+"id": "audit.http_sink",
+"python": "vv_agent.session.audit.HttpAuditSink"
+},
+{
+"id": "audit.verify_chain",
+"python": "vv_agent.session.audit.verify_audit_chain"
+},
+{
+"id": "audit.deliver",
+"python": "vv_agent.session.audit.deliver_audit"
+}
+],
+"id": "audit"
 },
 {
 "capabilities": [
@@ -1308,7 +1333,7 @@
 "id": "exports"
 }
 ],
-"schema_version": 15,
+"schema_version": 16,
 "surfaces": [
 {
 "id": "agent",
@@ -7489,6 +7514,172 @@
 }
 ],
 "python_target": "vv_agent.session.tool_results"
+}
+,
+{
+"behavior": "at-least-once audit sink delivery with canonical envelope and cursor acknowledgement",
+"id": "audit_sink",
+"members": [
+{
+"id": "send",
+"kind": "operation",
+"python": {
+"kind": "method",
+"name": "send",
+"signature": {
+"async": false,
+"parameters": [
+{
+"kind": "positional_or_keyword",
+"name": "self",
+"required": true
+},
+{
+"kind": "positional_or_keyword",
+"name": "envelope",
+"required": true
+}
+ ]
+}
+}
+}
+],
+"python_target": "vv_agent.session.audit.AuditSink"
+},
+{
+"behavior": "durable canonical JSONL sink; duplicate (session_id, seq) is idempotent",
+"id": "audit_jsonl_sink",
+"members": [
+{
+"id": "send",
+"kind": "operation",
+"python": {
+"kind": "method",
+"name": "send",
+"signature": {
+"async": false,
+"parameters": [
+{
+"kind": "positional_or_keyword",
+"name": "self",
+"required": true
+},
+{
+"kind": "positional_or_keyword",
+"name": "envelope",
+"required": true
+}
+ ]
+}
+}
+}
+],
+"python_target": "vv_agent.session.audit.JsonlAuditSink"
+},
+{
+"behavior": "HTTP POST audit sink acknowledges authenticated 2xx responses",
+"id": "audit_http_sink",
+"members": [
+{
+"id": "send",
+"kind": "operation",
+"python": {
+"kind": "method",
+"name": "send",
+"signature": {
+"async": false,
+"parameters": [
+{
+"kind": "positional_or_keyword",
+"name": "self",
+"required": true
+},
+{
+"kind": "positional_or_keyword",
+"name": "envelope",
+"required": true
+}
+ ]
+}
+}
+}
+],
+"python_target": "vv_agent.session.audit.HttpAuditSink"
+},
+{
+"behavior": "independently verify ordered S1 audit chain envelopes",
+"id": "audit_verify_chain",
+"members": [
+{
+"id": "verify_audit_chain",
+"kind": "operation",
+"python": {
+"kind": "function",
+"name": "verify_audit_chain",
+"signature": {
+"async": false,
+"parameters": [
+{
+"kind": "positional_or_keyword",
+"name": "envelopes",
+"required": true
+},
+{
+"kind": "keyword_only",
+"name": "previous_chain_digest",
+"required": false
+}
+]
+}
+}
+}
+],
+"python_target": "vv_agent.session.audit"
+},
+{
+"behavior": "deliver audit batches and acknowledge cursor only after sink acceptance",
+"id": "audit_deliver",
+"members": [
+{
+"id": "deliver_audit",
+"kind": "operation",
+"python": {
+"kind": "function",
+"name": "deliver_audit",
+"signature": {
+"async": false,
+"parameters": [
+{
+"kind": "positional_or_keyword",
+"name": "store",
+"required": true
+},
+{
+"kind": "positional_or_keyword",
+"name": "session_id",
+"required": true
+},
+{
+"kind": "positional_or_keyword",
+"name": "sink",
+"required": true
+},
+{
+"kind": "keyword_only",
+"name": "consumer",
+"required": false
+},
+{
+"kind": "keyword_only",
+"name": "limit",
+"required": false
+}
+]
+}
+}
+}
+],
+"python_target": "vv_agent.session.audit"
 }
 ],
 "verification": {

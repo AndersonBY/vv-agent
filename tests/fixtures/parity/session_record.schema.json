@@ -360,6 +360,24 @@
           }
         }
       ]
+    },
+    {
+      "allOf": [
+        {
+          "$ref": "#/$defs/RecordEnvelopeLevel6"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "session_created"
+            },
+            "payload": {
+              "$ref": "#/$defs/SessionCreatedPayloadLevel6"
+            }
+          }
+        }
+      ]
     }
   ],
   "$defs": {
@@ -1848,6 +1866,10 @@
         },
         "scope": {
           "$ref": "#/$defs/ContentRef"
+        },
+        "quorum": {
+          "type": "integer",
+          "minimum": 1
         }
       },
       "required": [
@@ -5172,6 +5194,24 @@
               }
             }
           ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/$defs/InboxEnvelopeLevel6"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "approval_vote"
+                },
+                "payload": {
+                  "$ref": "#/$defs/ApprovalVotePayload"
+                }
+              }
+            }
+          ]
         }
       ]
     },
@@ -5189,6 +5229,373 @@
         {
           "$ref": "#/$defs/ChildHandle"
         }
+      ]
+    },
+    "RecordEnvelopeLevel6": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {
+          "const": "S1",
+          "type": "string"
+        },
+        "feature_level": {
+          "const": 6,
+          "type": "integer"
+        },
+        "record_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "turn_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "operation_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "attempt": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "payload": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "schema_version",
+        "feature_level",
+        "record_id",
+        "kind",
+        "session_id",
+        "turn_id",
+        "operation_id",
+        "attempt",
+        "payload"
+      ]
+    },
+    "ApprovalVotePayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "operation_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "request_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "request_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64
+        },
+        "decision": {
+          "type": "string",
+          "enum": [
+            "allow_session",
+            "deny",
+            "timeout"
+          ]
+        },
+        "scope": {
+          "$ref": "#/$defs/ApprovalScope"
+        },
+        "policy_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64
+        },
+        "rule_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "expires_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "quorum": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "approved_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "operation_id",
+        "attempt",
+        "request_id",
+        "request_digest",
+        "decision",
+        "scope",
+        "policy_digest",
+        "rule_id",
+        "expires_ms",
+        "quorum",
+        "approved_ms"
+      ]
+    },
+    "InboxEnvelopeLevel6": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "feature_level": {
+          "const": 6,
+          "type": "integer"
+        },
+        "schema_version": {
+          "const": "S1",
+          "type": "string"
+        },
+        "actor": {
+          "$ref": "#/$defs/Principal"
+        },
+        "admission_proof": {
+          "$ref": "#/$defs/AdmissionProof"
+        },
+        "input_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "type": "string"
+        },
+        "target_turn_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "generation": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "available_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "payload": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "feature_level",
+        "schema_version",
+        "actor",
+        "admission_proof",
+        "input_id",
+        "kind",
+        "target_turn_id",
+        "generation",
+        "available_ms",
+        "payload"
+      ]
+    },
+    "ApprovalScope": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "turn_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "operation_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "request_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64
+        },
+        "tool": {
+          "type": "string",
+          "minLength": 1
+        },
+        "arguments_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64
+        },
+        "policy_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64
+        },
+        "rule_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "expires_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "session_id",
+        "turn_id",
+        "operation_id",
+        "attempt",
+        "request_digest",
+        "tool",
+        "arguments_digest",
+        "policy_digest",
+        "rule_id",
+        "expires_ms"
+      ]
+    },
+    "SessionCreatedPayloadLevel6": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "principal": {
+          "$ref": "#/$defs/Principal"
+        },
+        "workspace": {
+          "$ref": "#/$defs/ContentRef"
+        },
+        "parent_session_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "parent_operation_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "attributes": {
+          "$ref": "#/$defs/ContentRef"
+        },
+        "bootstrap": {
+          "$ref": "#/$defs/SessionRequirementsLevel6Creation"
+        }
+      },
+      "required": [
+        "principal",
+        "workspace",
+        "parent_session_id",
+        "parent_operation_id",
+        "attributes",
+        "bootstrap"
+      ]
+    },
+    "SessionRequirementsLevel6Creation": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "level": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "const": 1
+            },
+            {
+              "type": "integer",
+              "const": 2
+            },
+            {
+              "type": "integer",
+              "const": 3
+            },
+            {
+              "type": "integer",
+              "const": 6
+            }
+          ]
+        },
+        "handler_version": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "level",
+        "handler_version",
+        "capabilities"
       ]
     }
   }
