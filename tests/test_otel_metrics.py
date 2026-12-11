@@ -12,6 +12,10 @@ class _FakeSpan:
         self.name = name
         self.kwargs = kwargs
         self.end_calls: list[dict[str, Any]] = []
+        self.attributes: dict[str, Any] = {}
+
+    def set_attribute(self, key: str, value: Any) -> None:
+        self.attributes[key] = value
 
     def end(self, **kwargs: Any) -> None:
         self.end_calls.append(kwargs)
@@ -67,6 +71,8 @@ def test_otel_trace_processor_forwards_structure_without_metadata() -> None:
     processor.on_span_end(root)
 
     assert [span.name for span in tracer.spans] == ["run", "tool"]
+    assert tracer.spans[0].attributes == {"gen_ai.operation.name": "invoke_agent", "gen_ai.system": "vv-agent"}
+    assert tracer.spans[1].attributes == {"gen_ai.operation.name": "execute_tool", "gen_ai.system": "vv-agent"}
     assert tracer.spans[0].kwargs == {"start_time": 1_500_000_000}
     assert tracer.spans[1].kwargs == {"start_time": 2_000_000_000}
     assert tracer.spans[0].end_calls == [{}]

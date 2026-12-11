@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 from contextlib import closing
+from threading import Event
+from time import monotonic
 from types import SimpleNamespace
 
 import pytest
@@ -106,23 +108,16 @@ def test_real_sql_store_produces_auditable_skeleton(database: Database, tmp_path
                 _, records, _ = store.read_state("audit-real")
                 assert any(row.record.kind == "turn_ended" and row.record._payload["status"] == "completed" for row in records)
 
-                with store.atomic() as tx:
-                    first_batch = tx.consumer_batch("audit-real", "audit", limit=1)
-                    assert first_batch is not None
-                    assert first_batch.from_seq == first_batch.through_seq == 1
-
+                deadline = monotonic() + 10
+                while True:
+                    with store.atomic() as tx:
+                        pending = tx.consumer_batch("audit-real", "audit", limit=1)
+                    if pending is None:
+                        break
+                    assert monotonic() < deadline, "local worker did not drain the audit consumer"
+                    Event().wait(0.02)
+                assert path.read_text().count("\n") == len(records)
                 assert driver.deliver_audit("audit-real", limit=1) == 0
-                assert path.read_text().count("\n") == 1
-                with store.atomic() as tx:
-                    retry_batch = tx.consumer_batch("audit-real", "audit", limit=1)
-                    assert retry_batch is not None
-                    assert retry_batch.from_seq == 1
-
-                delivered = driver.deliver_audit("audit-real", limit=1)
-                assert delivered == len(records)
-                assert driver.deliver_audit("audit-real", limit=1) == 0
-                with store.atomic() as tx:
-                    assert tx.consumer_batch("audit-real", "audit", limit=1) is None
 
             envelopes = [json.loads(line) for line in path.read_text().splitlines()]
 
@@ -222,6 +217,49 @@ def test_configured_driver_registers_audit_cursor_and_rejection_keeps_cursor() -
             retry = tx.consumer_batch("audit-session", "audit")
             assert retry is not None
             assert retry.from_seq == 1
+    finally:
+        driver.close()
+
+
+def test_local_worker_retries_audit_sink_after_transient_http_failure(tmp_path, monkeypatch) -> None:
+    from vv_agent.session.surfaces import SessionDriver
+
+    class Response:
+        def __init__(self, status: int) -> None:
+            self.status = status
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return None
+
+    statuses = iter((503, 204))
+    requests = []
+
+    def open_request(request, timeout):
+        del timeout
+        requests.append(request)
+        return Response(next(statuses))
+
+    monkeypatch.setattr("vv_agent.session.audit.urlopen", open_request)
+    from vv_agent.session.audit import HttpAuditSink
+
+    sink = HttpAuditSink("https://audit.example.test/records")
+    driver = SessionDriver(audit_sink=sink)
+    try:
+        driver.create("audit-worker", "/workspace")
+        driver._worker.start()
+        deadline = monotonic() + 10
+        while monotonic() < deadline:
+            with driver.store.atomic() as tx:
+                pending = tx.consumer_batch("audit-worker", "audit")
+            if pending is None:
+                break
+            Event().wait(0.02)
+        assert len(requests) >= 2
+        with driver.store.atomic() as tx:
+            assert tx.consumer_batch("audit-worker", "audit") is None
     finally:
         driver.close()
 

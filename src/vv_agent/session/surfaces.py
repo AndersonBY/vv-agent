@@ -992,7 +992,9 @@ class SessionDriver:
                 drive=self._drive_worker_session if self._execution_capable else None,
                 project=self._project_worker_session if self._execution_capable and not managed_root_turns else None,
                 observe=self._observe_registered_handles,
-                projection_consumers=("child_delivery",) if self._execution_capable and not managed_root_turns else (),
+                projection_consumers=("child_delivery", "audit")
+                if self._execution_capable and not managed_root_turns and audit_sink is not None
+                else (("child_delivery",) if self._execution_capable and not managed_root_turns else ()),
                 level=worker_level,
                 handler_versions=self.handler_versions,
                 capabilities=self.capabilities,
@@ -1823,7 +1825,9 @@ class SessionDriver:
         self._worker.support = replace(
             support,
             observe=with_driver,
-            projection_consumers=("child_delivery",) if support.project is not None else (),
+            projection_consumers=("child_delivery", "audit")
+            if support.project is not None and self.audit_sink is not None
+            else (("child_delivery",) if support.project is not None else ()),
         )
         return with_driver, detach
 
@@ -2232,6 +2236,9 @@ class SessionDriver:
         # closes that gap before the projection cursor is acknowledged.
         if consumer == "child_delivery":
             self._deliver_child_session(store, session_id)
+            return
+        if consumer == "audit" and self.audit_sink is not None:
+            deliver_audit(store, session_id, self.audit_sink)
             return
         # app_server, traces and events have independent owners. A local no-op
         # keeps their durable work pending without adding a writer transaction

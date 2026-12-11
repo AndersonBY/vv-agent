@@ -65,9 +65,9 @@ class OpenTelemetryTraceProcessor:
     """Project structural :class:`Span` values into OpenTelemetry spans.
 
     The session projection deliberately contains no body or prompt fields.  This
-    adapter preserves that boundary by forwarding only the span name, timing and
-    parent relationship.  Arbitrary ``Span.metadata`` is never copied to
-    OpenTelemetry attributes.
+    adapter preserves that boundary by forwarding only structural timing,
+    parent relationship and fixed ``gen_ai.*`` semantic attributes. Arbitrary
+    ``Span.metadata`` is never copied to OpenTelemetry attributes.
     """
 
     def __init__(self, tracer: Any | None = None, *, tracer_provider: Any | None = None, name: str = "vv-agent") -> None:
@@ -88,6 +88,10 @@ class OpenTelemetryTraceProcessor:
     def _timestamp(value: float | None) -> int | None:
         return None if value is None else int(value * 1_000_000_000)
 
+    @staticmethod
+    def _operation_name(span_name: str) -> str:
+        return {"run": "invoke_agent", "agent": "invoke_agent", "tool": "execute_tool"}.get(span_name, span_name)
+
     def on_span_start(self, span: Span) -> None:
         context = None
         if span.parent_id is not None:
@@ -101,6 +105,10 @@ class OpenTelemetryTraceProcessor:
         if context is not None:
             kwargs["context"] = context
         otel_span = self._tracer.start_span(span.name, **kwargs)
+        set_attribute = getattr(otel_span, "set_attribute", None)
+        if callable(set_attribute):
+            set_attribute("gen_ai.operation.name", self._operation_name(span.name))
+            set_attribute("gen_ai.system", "vv-agent")
         self._spans[span.span_id] = otel_span
 
     def on_span_end(self, span: Span) -> None:
