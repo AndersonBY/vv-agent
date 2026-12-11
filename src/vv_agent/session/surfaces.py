@@ -4465,8 +4465,8 @@ class SessionDriver:
     ):
         if isinstance(decision, str):
             decision = ApprovalDecision.from_input(decision)
-        state, _, _ = self._read_state(sid)
-        if state.policy_feature_level == 6:
+        state, _, _ = self.store.read_state(sid)
+        if getattr(state, "policy_feature_level", 0) == 6:
             return self._approve_level6_vote(
                 sid, runtime, request_id, decision, input_id, actor=actor, authorize_target=authorize_target
             )

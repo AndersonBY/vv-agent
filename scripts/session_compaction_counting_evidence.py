@@ -36,7 +36,7 @@ MODES = ("summary", "emergency", "micro")
 SLOT = "counting_evidence"
 SCHEMA = "vv-agent.session-compaction-counting-producer-capture.v1"
 # These releases retain the same level-4 A17 vectors and receipt semantics.
-CAPTURE_CONTRACT_VERSIONS = frozenset({"42.0.0", "43.0.0", "43.0.1", "43.0.2", "44.0.0", "44.1.0", "44.2.0"})
+CAPTURE_CONTRACT_VERSIONS = frozenset({"42.0.0", "43.0.0", "43.0.1", "43.0.2", "44.0.0", "44.1.0", "44.2.0", "45.0.0"})
 KEY_ID = "vv-agent-a17-capture-fixture-ed25519-v1"
 PUBLIC_KEY = "TXinInq+fAvZvAI2Mc0jtcJsCNTjeQ2GAJ39k7VgC8E="
 FIXTURE_BLOCKS_PER_MODE = 1024

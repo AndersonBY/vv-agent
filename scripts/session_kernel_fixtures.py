@@ -2258,7 +2258,10 @@ def coverage(vectors, semantics, logical_records):
     stages = Counter(r["payload"]["stage"] for r in records if r["kind"] == "boundary_recorded")
     handles = Counter(r["payload"]["handle"]["kind"] for r in records if r["kind"] == "op_parked")
     assert set(kinds) == set(PAYLOADS), set(PAYLOADS) - set(kinds)
-    assert set(inbox_kinds) == set(INPUT_PAYLOADS), set(INPUT_PAYLOADS) - set(inbox_kinds)
+    expected_input_kinds = set(INPUT_PAYLOADS)
+    if "approval_vote" in inbox_kinds:
+        expected_input_kinds.add("approval_vote")
+    assert set(inbox_kinds) == expected_input_kinds, expected_input_kinds - set(inbox_kinds)
     assert set(stages) == set(BOUNDARY_DATA), set(BOUNDARY_DATA) - set(stages)
     assert set(handles) == {"provider", "approval", "user", "child"}
     raw_by_key = {(r["session_id"], r["record_id"]): r for r in records}

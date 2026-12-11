@@ -191,7 +191,7 @@ def _provider_items() -> tuple[InboxItem, InboxItem, dict[str, Any], dict[str, A
 def test_content_inventory_covers_all_records_inputs_and_boundaries() -> None:
     assert set(_CONTENT_SLOTS) == set(PAYLOADS)
     assert len(PAYLOADS) == 14
-    assert set(_INPUT_SLOTS) == set(INPUT_PAYLOADS)
+    assert set(_INPUT_SLOTS) == set(INPUT_PAYLOADS) | {"approval_vote"}
     assert len(INPUT_PAYLOADS) == 9
     assert set(_BOUNDARY_CONTENT_SLOTS) == set(BOUNDARY_DATA)
     assert len(BOUNDARY_DATA) == 7

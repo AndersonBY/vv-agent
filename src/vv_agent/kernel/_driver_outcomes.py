@@ -423,15 +423,26 @@ def completion_effects_steps(
             definition = self.hydrated_definition(turn.start)
             for i, call in missing:
                 oid = f"{plan.operation_id}/attempt/{plan.attempt}/tool/{i}"
-                planned = yield from plan_steps(
-                    self,
-                    oid,
-                    call,
-                    "interaction" if call["name"] == "ask_user" else "tool",
-                    dependencies=[plan.operation_id],
-                    capability=definition.capabilities.get(call["name"]),
-                    context_labels=_plan_context_labels(plan),
-                )
+                context_labels = _plan_context_labels(plan)
+                if context_labels is None:
+                    planned = yield from plan_steps(
+                        self,
+                        oid,
+                        call,
+                        "interaction" if call["name"] == "ask_user" else "tool",
+                        dependencies=[plan.operation_id],
+                        capability=definition.capabilities.get(call["name"]),
+                    )
+                else:
+                    planned = yield from plan_steps(
+                        self,
+                        oid,
+                        call,
+                        "interaction" if call["name"] == "ask_user" else "tool",
+                        dependencies=[plan.operation_id],
+                        capability=definition.capabilities.get(call["name"]),
+                        context_labels=context_labels,
+                    )
                 records.append(planned)
         elif op.kind != "model" and context == "normal":
             evaluator = yield from live_budget_steps(self)

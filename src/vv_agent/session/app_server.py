@@ -3061,7 +3061,7 @@ class _KernelRunAdapter(RunAdapter):
 
         state, _, _ = self.kernel.store.read_state(thread_id)
         input_id = f"approval/{request_id}/answer"
-        if state.policy_feature_level == 6:
+        if getattr(state, "policy_feature_level", 0) == 6:
             actor_subject_id = (
                 cast(Mapping[str, Any], actor).get("subject_id")
                 if isinstance(actor, Mapping)
@@ -3110,7 +3110,7 @@ class _KernelRunAdapter(RunAdapter):
             )
         except Conflict as exc:
             raise SubmissionConflict("submission_conflict") from exc
-        if state.policy_feature_level == 6:
+        if getattr(state, "policy_feature_level", 0) == 6:
             updated, _, _ = self.kernel.store.read_state(target_thread_id)
             pending = any(
                 attempt.approval is None and attempt.wait is not None and attempt.wait.get("handle", {}).get("kind") == "approval"

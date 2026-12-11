@@ -1,6 +1,10 @@
 {
   "1": {
     "session_id": "s",
+    "strict_policy": false,
+    "policy_feature_level": 0,
+    "principal_tenant_id": "default",
+    "principal_subject_id": "legacy",
     "operations": [
       [
         "t/model/1",
@@ -32,7 +36,10 @@
                 "approval": null,
                 "superseded": false,
                 "prepared": null,
-                "approval_answer": null
+                "approval_answer": null,
+                "approval_votes": [],
+                "approval_grant": null,
+                "proved_not_started": false
               }
             ]
           ],
@@ -69,7 +76,10 @@
                 "approval": null,
                 "superseded": false,
                 "prepared": null,
-                "approval_answer": null
+                "approval_answer": null,
+                "approval_votes": [],
+                "approval_grant": null,
+                "proved_not_started": false
               }
             ]
           ],
@@ -162,6 +172,10 @@
   },
   "4": {
     "session_id": "s",
+    "strict_policy": false,
+    "policy_feature_level": 0,
+    "principal_tenant_id": "default",
+    "principal_subject_id": "legacy",
     "operations": [
       [
         "t/model/1",
@@ -193,7 +207,10 @@
                 "approval": null,
                 "superseded": false,
                 "prepared": null,
-                "approval_answer": null
+                "approval_answer": null,
+                "approval_votes": [],
+                "approval_grant": null,
+                "proved_not_started": false
               }
             ]
           ],
@@ -230,7 +247,10 @@
                 "approval": null,
                 "superseded": false,
                 "prepared": null,
-                "approval_answer": null
+                "approval_answer": null,
+                "approval_votes": [],
+                "approval_grant": null,
+                "proved_not_started": false
               }
             ]
           ],
@@ -267,7 +287,10 @@
                 "approval": null,
                 "superseded": false,
                 "prepared": null,
-                "approval_answer": null
+                "approval_answer": null,
+                "approval_votes": [],
+                "approval_grant": null,
+                "proved_not_started": false
               }
             ]
           ],
@@ -304,7 +327,10 @@
                 "approval": null,
                 "superseded": false,
                 "prepared": null,
-                "approval_answer": null
+                "approval_answer": null,
+                "approval_votes": [],
+                "approval_grant": null,
+                "proved_not_started": false
               }
             ]
           ],
@@ -341,7 +367,10 @@
                 "approval": null,
                 "superseded": false,
                 "prepared": null,
-                "approval_answer": null
+                "approval_answer": null,
+                "approval_votes": [],
+                "approval_grant": null,
+                "proved_not_started": false
               }
             ]
           ],
@@ -378,7 +407,10 @@
                 "approval": null,
                 "superseded": false,
                 "prepared": null,
-                "approval_answer": null
+                "approval_answer": null,
+                "approval_votes": [],
+                "approval_grant": null,
+                "proved_not_started": false
               }
             ]
           ],
@@ -415,7 +447,10 @@
                 "approval": null,
                 "superseded": false,
                 "prepared": null,
-                "approval_answer": null
+                "approval_answer": null,
+                "approval_votes": [],
+                "approval_grant": null,
+                "proved_not_started": false
               }
             ]
           ],
@@ -452,7 +487,10 @@
                 "approval": null,
                 "superseded": false,
                 "prepared": null,
-                "approval_answer": null
+                "approval_answer": null,
+                "approval_votes": [],
+                "approval_grant": null,
+                "proved_not_started": false
               }
             ]
           ],
