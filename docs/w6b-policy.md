@@ -14,7 +14,7 @@ approval requirement.
 
 `explain_operation_policy()` reads a recorded operation and optional approval
 answer. It does not re-evaluate policy or read request and result bodies, so it
-is safe to use as a ledger-only explanation while the Contract 44 S1 reducer
+is safe to use as a ledger-only explanation while the Contract 45 S1 reducer
 remains active.
 
 Feature level 5 retains the W6a baseline bytes and skips the W6b decision point.
