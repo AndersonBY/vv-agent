@@ -23,7 +23,7 @@
         "recapture_pending": {"type": "boolean"},
         "recapture_reason": {"type": "string", "minLength": 1}
       },
-      "required": ["producer_capture", "adoption_evidence", "source_revision", "source_tree", "source_worktree_dirty", "producer_repository", "capture_method", "canonical_contract_fixture", "parity_assertions", "recapture_pending", "recapture_reason"]
+      "required": ["producer_capture", "adoption_evidence", "source_revision", "source_tree", "source_worktree_dirty", "producer_repository", "capture_method", "canonical_contract_fixture", "parity_assertions"]
     },
     "producer_tests": {
       "type": "array",

@@ -5,15 +5,13 @@
   "provenance": {
     "producer_capture": true,
     "adoption_evidence": false,
-    "source_revision": "e7aecd3988bd3de588ad32e21d2c74ebbcdd4b83",
-    "source_tree": "d69af6068e5c5df3035a3f7174711373a6f9e575",
-    "source_worktree_dirty": true,
+    "source_revision": "f5eeda9f6c1577909ddc54aa04bff29c196d8bbc",
+    "source_tree": "5f1c8b3b2fc4f4df4d1b52f8afd0e8db1fd28223",
+    "source_worktree_dirty": false,
     "producer_repository": "https://github.com/AndersonBY/vv-agent",
     "capture_method": "real SQL store producer tests",
     "canonical_contract_fixture": "tests/fixtures/parity/audit_protocol.json",
-    "parity_assertions": "canonical audit_protocol.json and policy_w6b.json vectors",
-    "recapture_pending": true,
-    "recapture_reason": "Recapture after the shared level-6 policy fixes settle on their final revision."
+    "parity_assertions": "canonical audit_protocol.json and policy_w6b.json vectors"
   },
   "producer_tests": [
     {

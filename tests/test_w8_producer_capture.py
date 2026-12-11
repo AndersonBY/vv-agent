@@ -43,10 +43,9 @@ def test_w8_audit_capture_is_schema_valid_and_covers_both_sql_backends() -> None
             "postgres",
         ),
     }
-    assert fixture["provenance"]["source_revision"] == "e7aecd3988bd3de588ad32e21d2c74ebbcdd4b83"
-    assert fixture["provenance"]["source_tree"] == "d69af6068e5c5df3035a3f7174711373a6f9e575"
-    assert fixture["provenance"]["source_worktree_dirty"] is True
-    assert fixture["provenance"]["recapture_pending"] is True
+    assert fixture["provenance"]["source_revision"] == "f5eeda9f6c1577909ddc54aa04bff29c196d8bbc"
+    assert fixture["provenance"]["source_tree"] == "5f1c8b3b2fc4f4df4d1b52f8afd0e8db1fd28223"
+    assert fixture["provenance"]["source_worktree_dirty"] is False
     assert fixture["provenance"]["adoption_evidence"] is False
 
 
