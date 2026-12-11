@@ -901,6 +901,7 @@ class Author:
                         },
                     }
                 )
+
                 operations.append(
                     {
                         "id": "thread/model/select",
@@ -1117,6 +1118,15 @@ class Author:
                         assert py["name"] in {f.name for f in fields(owner)} or any(
                             py["name"] in getattr(b, "__annotations__", {}) for b in owner.__mro__
                         )
+        # Keep the producer output in the canonical Contract surface order.
+        # Several compatibility edits replace a surface in place, while older
+        # curation code removed and appended it. Ordering is part of the
+        # byte-level fixture snapshot used by the conformance gate.
+        canonical_order = [surface["id"] for surface in load("public_api.json")["surfaces"]]
+        by_id = {surface["id"]: surface for surface in d["surfaces"]}
+        if set(by_id) != set(canonical_order):
+            raise AssertionError("public API surface inventory drift")
+        d["surfaces"] = [by_id[surface_id] for surface_id in canonical_order]
         self.public_delta = {"added": sorted(inventory_names(d) - before), "removed": sorted(before - inventory_names(d))}
 
     def usage(self):

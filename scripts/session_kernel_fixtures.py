@@ -834,6 +834,43 @@ class Fixtures:
         assert self.state(sid).applied_inputs["answer"].payload["disposition"] == "applied"
         assert self.state(sid).active_turn_id is None
 
+        # Retain the Contract 45 level-six vote vector in the producer inventory.
+        # It is a wire-only vector here because this fixture session exercises the
+        # legacy level-one answer path above.
+        answer = self.inbox[(sid, "answer")]
+        self.inbox[(sid, "vote-level6")] = InboxItem(
+            input_id="vote-level6",
+            kind="approval_vote",
+            payload={
+                "attempt": wait["attempt"],
+                "decision": "allow_session",
+                "expires_ms": 100,
+                "operation_id": wait["operation_id"],
+                "policy_digest": "b" * 64,
+                "request_digest": wait["request_digest"],
+                "request_id": wait["request_id"],
+                "rule_id": "r2",
+                "scope": {
+                    "arguments_digest": "c" * 64,
+                    "attempt": wait["attempt"],
+                    "expires_ms": 100,
+                    "operation_id": wait["operation_id"],
+                    "policy_digest": "b" * 64,
+                    "request_digest": wait["request_digest"],
+                    "rule_id": "r2",
+                    "session_id": sid,
+                    "tool": "approved",
+                    "turn_id": wait["turn_id"],
+                },
+                "quorum": 2,
+                "approved_ms": 50,
+            },
+            target_turn_id=wait["turn_id"],
+            generation=answer.generation,
+            actor=answer.actor,
+            feature_level=6,
+        )
+
     def produce(self):
         self.yieldable_wait()
         self.yieldable_provider_recovery()

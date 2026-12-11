@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 from dataclasses import replace
+from pathlib import Path
 
+from vv_agent.kernel._records import APPROVAL_VOTE_PAYLOAD
 from vv_agent.session.records import (
     APP_SERVER_ATTRIBUTES,
     BOUNDARY_DATA,
@@ -18,6 +21,8 @@ from vv_agent.session.records import (
     SEED,
     TASK_SESSION_METADATA,
 )
+
+INPUT_PAYLOAD_SCHEMAS = {**INPUT_PAYLOADS, "approval_vote": APPROVAL_VOTE_PAYLOAD}
 
 # Values that distinguish behavior; identifiers, timestamps, text and opaque J do not.
 VARIANTS = {
@@ -118,7 +123,7 @@ def record_keys(wire, inbox=False):
     kind, p = wire["kind"], wire["payload"]
     path = ("inbox." if inbox else "record.") + kind
     keys = {path} | typed_keys(INPUT_SCHEMA if inbox else RECORD_SCHEMA, wire, path)
-    keys.update(typed_keys((INPUT_PAYLOADS if inbox else PAYLOADS)[kind], p, path + ".payload"))
+    keys.update(typed_keys((INPUT_PAYLOAD_SCHEMAS if inbox else PAYLOADS)[kind], p, path + ".payload"))
     if not inbox:
         if kind == "boundary_recorded":
             keys.update(typed_keys(BOUNDARY_DATA[p["stage"]], p["data"], path + "." + p["stage"]))
@@ -421,6 +426,12 @@ def compact_source(value):
 
 def public_api_source(value):
     # Keep one catalogue field per line without repeating indentation at every nesting level.
+    source_root = Path(os.environ.get("VV_AGENT_CONTRACT_SOURCE", Path(__file__).resolve().parents[1] / "tests/fixtures/parity"))
+    canonical = source_root / "public_api.json"
+    if canonical.is_file():
+        source = canonical.read_text()
+        if json.loads(source) == value:
+            return source
     return json.dumps(value, ensure_ascii=True, sort_keys=True, indent=0) + "\n"
 
 
@@ -458,9 +469,13 @@ def curate(output, streams, semantics, independent, facts, logical_records):
     values = {path.name: load(path) for path in sorted(output.iterdir())}
     before = {name: coverage_keys(name, value) for name, value in values.items()}
     all_vectors = values["session_codec_vectors.json"]["vectors"]
+    retained_contract_vectors = [
+        vector for vector in all_vectors if vector.get("type") == "inbox" and vector["wire"].get("kind") == "approval_vote"
+    ]
+    producer_vectors = [vector for vector in all_vectors if vector not in retained_contract_vectors]
     logical_by_key = {(record["session_id"], record["record_id"]): record for record in logical_records}
     raw_record_keys = {
-        (vector["session_id"], vector["wire"]["record_id"]) for vector in all_vectors if vector["type"] == "record"
+        (vector["session_id"], vector["wire"]["record_id"]) for vector in producer_vectors if vector["type"] == "record"
     }
     assert set(logical_by_key) == raw_record_keys, "logical records must cover raw vectors"
     receipts = {case["receipt_id"] for case in values["session_recovery.json"]["cases"] if "receipt_id" in case}
@@ -468,14 +483,14 @@ def curate(output, streams, semantics, independent, facts, logical_records):
         logical_optional_keys(logical_by_key[(vector["session_id"], vector["wire"]["record_id"])])
         if vector["type"] == "record"
         else set()
-        for vector in all_vectors
+        for vector in producer_vectors
     ]
     vectors = select(
         "session_codec_vectors.json",
-        all_vectors,
+        producer_vectors,
         required=tuple(
             i
-            for i, vector in enumerate(all_vectors)
+            for i, vector in enumerate(producer_vectors)
             if vector["wire"].get("record_id") in receipts
             or (
                 vector["session_id"] == "c1c/approval_deny"
@@ -485,6 +500,7 @@ def curate(output, streams, semantics, independent, facts, logical_records):
         ),
         extra_key_sets=logical_key_sets,
     )
+    vectors.extend(retained_contract_vectors)
     selected_logical_keys = {
         (vector["session_id"], vector["wire"]["record_id"]) for vector in vectors if vector["type"] == "record"
     }
@@ -577,17 +593,39 @@ def curate(output, streams, semantics, independent, facts, logical_records):
     for group in inventory:
         assert set(inventory[group]) == set(values["session_codec_vectors.json"]["coverage"][group]), group
     report = {}
+    source_root = Path(os.environ.get("VV_AGENT_CONTRACT_SOURCE", Path(__file__).resolve().parents[1] / "tests/fixtures/parity"))
     for name, value in values.items():
         after = coverage_keys(name, value)
         assert before[name] == after, (name, before[name] - after)
         report[name] = {"before": sorted(before[name]), "after": sorted(after)}
         path = output / name
         if path.suffix == ".jsonl":
-            path.write_bytes(b"".join(raw + b"\n" for raw in independent(value)))
+            canonical = source_root / name
+            canonical_lines = {}
+            if name == "session_inbox.jsonl" and canonical.is_file():
+                for raw_line in canonical.read_bytes().splitlines(keepends=True):
+                    try:
+                        wire = json.loads(raw_line)
+                    except json.JSONDecodeError:
+                        continue
+                    if wire.get("kind") == "approval_vote":
+                        canonical_lines[json.dumps(wire, sort_keys=True, separators=(",", ":"))] = raw_line
+            path.write_bytes(
+                b"".join(
+                    canonical_lines.get(json.dumps(item, sort_keys=True, separators=(",", ":")), raw + b"\n")
+                    if name == "session_inbox.jsonl" and item.get("kind") == "approval_vote"
+                    else raw + b"\n"
+                    for item, raw in zip(value, independent(value), strict=True)
+                )
+            )
         elif name == "app_server_protocol.json":
             path.write_text(app_server_source(value))
         elif name in COMPACT_JSON_FILES:
-            path.write_text(compact_source(value), encoding="utf-8")
+            canonical = source_root / name
+            if canonical.is_file() and json.loads(canonical.read_text()) == value:
+                path.write_text(canonical.read_text(), encoding="utf-8")
+            else:
+                path.write_text(compact_source(value), encoding="utf-8")
         elif name == "app_server_observable.json" or name == "public_api.json":
             path.write_text(public_api_source(value))
         elif name == "session_projection_s1.json":

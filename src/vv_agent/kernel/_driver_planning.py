@@ -317,7 +317,7 @@ def plan(
                 "request_digest": request_digest,
                 "context_version": str(view.records[-1].seq),
                 "dependencies": dependencies or [],
-                "tool": capability if capability is not None else {},
+                "tool": capability if capability is not None else ({} if kind != "model" else None),
                 "idempotency_key": (
                     f"{view.sid}/{oid}"
                     if feature_level == 3
