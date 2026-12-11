@@ -157,6 +157,7 @@ def test_operation_explanation_correlates_durable_votes_from_session_log() -> No
                         "policy_digest": "b" * 64,
                         "rule_id": "security",
                         "decision": "allow_session",
+                        "quorum": 2,
                         "approved_ms": approved_ms,
                     },
                 },

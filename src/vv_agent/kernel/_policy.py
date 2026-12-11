@@ -498,6 +498,7 @@ def _approvals_from_session_log(operation: Mapping[str, Any], session_log: Itera
     session_id = operation.get("session_id")
     approvals: list[Mapping[str, Any]] = []
     seen_actors: set[str] = set()
+    quorum: int | None = None
     for raw_record in session_log:
         record = _ledger_record_view(raw_record)
         if record is None or record["kind"] not in {"approval_vote", "input_applied"}:
@@ -524,6 +525,19 @@ def _approvals_from_session_log(operation: Mapping[str, Any], session_log: Itera
             continue
         if rule_id is not None and vote_payload.get("rule_id") != rule_id:
             continue
+        scope = vote_payload.get("scope")
+        if isinstance(scope, Mapping):
+            if session_id is not None and scope.get("session_id") not in (None, session_id):
+                continue
+            if scope.get("operation_id") not in (None, operation_id):
+                continue
+        vote_quorum = vote_payload.get("quorum", 1)
+        if type(vote_quorum) is not int or vote_quorum < 1:
+            continue
+        if quorum is None:
+            quorum = vote_quorum
+        elif quorum != vote_quorum:
+            return ()
         actor = vote.get("actor") or record_payload.get("actor")
         approval = dict(vote_payload)
         approval["actor"] = actor
@@ -532,6 +546,8 @@ def _approvals_from_session_log(operation: Mapping[str, Any], session_log: Itera
             continue
         seen_actors.add(actor_key)
         approvals.append(approval)
+    if quorum is None or len(approvals) < quorum:
+        return ()
     return tuple(approvals)
 
 
