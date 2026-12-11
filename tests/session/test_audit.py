@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import json
+from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
 
+from vv_agent import Agent, RunConfig, ScriptedModelProvider
 from vv_agent.session.audit import (
     HttpAuditSink,
     JsonlAuditSink,
@@ -14,6 +17,7 @@ from vv_agent.session.audit import (
     verify_audit_chain,
 )
 from vv_agent.session.store import ConsumerBatch, StoredRecord
+from vv_agent.types import LLMResponse
 
 from .conftest import Database, open_store
 
@@ -38,13 +42,31 @@ class _Store:
         return None, tuple(_stored(seq, chr(96 + seq) * 64) for seq in range(1, 4)), None
 
 
-class _CollectingAuditSink:
-    def __init__(self) -> None:
-        self.envelopes: list[dict[str, object]] = []
+class _RejectOnceAuditSink:
+    def __init__(self, sink: JsonlAuditSink) -> None:
+        self.sink = sink
+        self.rejected = False
 
     def send(self, envelope) -> bool:
-        self.envelopes.append(dict(envelope))
-        return True
+        accepted = self.sink.send(envelope)
+        if not self.rejected:
+            self.rejected = True
+            return False
+        return accepted
+
+
+def _policy_variant(stored: StoredRecord, payload: dict[str, object]) -> StoredRecord:
+    source = stored.record
+    record = SimpleNamespace(
+        session_id=source.session_id,
+        kind=source.kind,
+        turn_id=source.turn_id,
+        operation_id=source.operation_id,
+        attempt=source.attempt,
+        _payload=payload,
+        digest=source.digest,
+    )
+    return StoredRecord(record, stored.seq, stored.commit_id, stored.writer_epoch, stored.created_ms)
 
 
 @pytest.mark.persistent_store
@@ -52,25 +74,76 @@ def test_real_sql_store_produces_auditable_skeleton(database: Database, tmp_path
     from vv_agent.session.content_store import LocalKeyProvider
     from vv_agent.session.surfaces import SessionDriver
 
-    sink = _CollectingAuditSink()
     with open_store(database) as store:
         store.install_schema()
         store.configure_input_admission(allow_unsigned=True)
-        driver = SessionDriver(
-            store=store,
-            audit_sink=sink,
-            content_key_provider=LocalKeyProvider(b"a" * 32, state_path=tmp_path / "audit-keys.sqlite3"),
-        )
-        try:
-            driver.create("audit-real", "/workspace")
-            assert driver.deliver_audit("audit-real") >= 1
-        finally:
-            driver.close()
-    assert sink.envelopes
-    assert verify_audit_chain(sink.envelopes)
-    assert all("body" not in envelope for envelope in sink.envelopes)
-    for envelope in sink.envelopes:
+        tenant_id = store.tenant_id
+        path = tmp_path / "audit-real.jsonl"
+        with JsonlAuditSink(path) as jsonl:
+            sink = _RejectOnceAuditSink(jsonl)
+            with closing(
+                SessionDriver(
+                    store=store,
+                    audit_sink=sink,
+                    content_key_provider=LocalKeyProvider(
+                        b"a" * 32,
+                        state_path=tmp_path / "audit-keys.sqlite3",
+                    ),
+                )
+            ) as driver:
+                driver.create("audit-real", "/workspace")
+                provider = ScriptedModelProvider.from_steps("scripted", "m", [LLMResponse("audit result")])
+                handle = driver.start(
+                    "audit-real",
+                    Agent("audit-agent", "Return a response.", model="m"),
+                    RunConfig(model_provider=provider),
+                    "private prompt",
+                )
+                assert handle.result(timeout=30).final_output == "audit result"
+                _, records, _ = store.read_state("audit-real")
+                assert any(
+                    row.record.kind == "turn_ended" and row.record._payload["status"] == "completed"
+                    for row in records
+                )
+
+                with store.atomic() as tx:
+                    first_batch = tx.consumer_batch("audit-real", "audit", limit=1)
+                    assert first_batch is not None
+                    assert first_batch.from_seq == first_batch.through_seq == 1
+
+                assert driver.deliver_audit("audit-real", limit=1) == 0
+                assert path.read_text().count("\n") == 1
+                with store.atomic() as tx:
+                    retry_batch = tx.consumer_batch("audit-real", "audit", limit=1)
+                    assert retry_batch is not None
+                    assert retry_batch.from_seq == 1
+
+                delivered = driver.deliver_audit("audit-real", limit=1)
+                assert delivered == len(records)
+                assert driver.deliver_audit("audit-real", limit=1) == 0
+                with store.atomic() as tx:
+                    assert tx.consumer_batch("audit-real", "audit", limit=1) is None
+
+            envelopes = [json.loads(line) for line in path.read_text().splitlines()]
+
+    assert len(envelopes) == len(records)
+    assert verify_audit_chain(envelopes)
+    assert all("body" not in envelope for envelope in envelopes)
+    encoded = path.read_bytes()
+    assert b"private prompt" not in encoded
+    assert b"audit result" not in encoded
+    assert any(envelope["policy"] is None for envelope in envelopes)
+    for envelope in envelopes:
         encode_audit_envelope(envelope)
+
+    turn_started = next(row for row in records if row.record.kind == "turn_started")
+    digest_only = make_audit_envelope(
+        tenant_id,
+        _policy_variant(turn_started, {"policy_digest": "b" * 64}),
+        next(row["chain_digest"] for row in envelopes if row["seq"] == turn_started.seq),
+    )
+    assert digest_only["policy"] == {"policy_digest": "b" * 64}
+    encode_audit_envelope(digest_only)
 
 
 def test_audit_envelopes_have_stable_chain_and_independent_verification() -> None:
