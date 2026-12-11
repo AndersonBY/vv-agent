@@ -31,6 +31,8 @@ if TYPE_CHECKING:
     from vv_agent.approval import ApprovalVote as ApprovalVote
     from vv_agent.approval import ScopedApprovalSession as ScopedApprovalSession
     from vv_agent.approval import SessionApprovalRegistry as SessionApprovalRegistry
+    from vv_agent.approval_durable import DurableApprovalLedger as DurableApprovalLedger
+    from vv_agent.approval_durable import DurableApprovalVote as DurableApprovalVote
     from vv_agent.background_task import BackgroundAgentTask as BackgroundAgentTask
     from vv_agent.background_task import BackgroundAgentTaskHandle as BackgroundAgentTaskHandle
     from vv_agent.background_task import BackgroundAgentTaskSnapshot as BackgroundAgentTaskSnapshot
@@ -110,8 +112,6 @@ if TYPE_CHECKING:
     from vv_agent.interactive import InteractiveAgentClient as InteractiveAgentClient
     from vv_agent.interactive import InteractiveAgentDefinition as InteractiveAgentDefinition
     from vv_agent.interactive import create_agent_session as create_agent_session
-    from vv_agent.approval_durable import DurableApprovalLedger as DurableApprovalLedger
-    from vv_agent.approval_durable import DurableApprovalVote as DurableApprovalVote
     from vv_agent.llm import VvLlmClient as VvLlmClient
     from vv_agent.memory.input_protection import UnseenInputCapacityError as UnseenInputCapacityError
     from vv_agent.memory.input_protection import UnseenInputError as UnseenInputError
