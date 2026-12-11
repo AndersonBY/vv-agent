@@ -17,9 +17,12 @@
         "source_tree": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
         "source_worktree_dirty": {"type": "boolean"},
         "producer_repository": {"const": "https://github.com/AndersonBY/vv-agent"},
-        "capture_method": {"const": "real SQL store producer tests"},
+        "capture_method": {"const": "pytest JUnit producer output"},
         "canonical_contract_fixture": {"const": "tests/fixtures/parity/audit_protocol.json"},
         "parity_assertions": {"const": "canonical audit_protocol.json and policy_w6b.json vectors"},
+        "contract_version": {"const": "45.0.0"},
+        "contract_revision": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+        "contract_fixture_manifest_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
         "recapture_pending": {"type": "boolean"},
         "recapture_reason": {"type": "string", "minLength": 1}
       },
@@ -34,7 +37,24 @@
         "properties": {
           "node": {"type": "string", "minLength": 1},
           "backend": {"enum": ["sqlite", "postgres"]},
-          "passed": {"const": true}
+          "passed": {"const": true},
+          "level6_audit": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "backend": {"enum": ["sqlite", "postgres"]},
+              "quorum": {"const": 2},
+              "approval_vote_count": {"const": 2},
+              "distinct_approvers": {"const": 2},
+              "audit_envelopes": {"type": "integer", "minimum": 1},
+              "audit_tool_seq": {"type": "integer", "minimum": 1},
+              "sink_rejection_keeps_cursor": {"const": true},
+              "redelivery_deduplicates": {"const": true},
+              "chain_verified": {"const": true},
+              "approval_correlation": {"const": "operation_id persisted in vote payload and op_completed envelope"}
+            },
+            "required": ["backend", "quorum", "approval_vote_count", "distinct_approvers", "audit_envelopes", "audit_tool_seq", "sink_rejection_keeps_cursor", "redelivery_deduplicates", "chain_verified", "approval_correlation"]
+          }
         },
         "required": ["node", "backend", "passed"]
       }
@@ -60,7 +80,7 @@
             "distinct_approvers": {"const": true},
             "quorum": {"const": 2},
             "audit_sink_capture": {"const": true},
-            "approval_correlation": {"const": "operation_id in vote payload and op_completed envelope"},
+            "approval_correlation": {"const": "operation_id persisted in vote payload and op_completed envelope"},
             "audit_v1_approval_field": {"const": false}
           },
           "required": ["producer_test", "durable_votes", "distinct_approvers", "quorum", "audit_sink_capture", "approval_correlation", "audit_v1_approval_field"]

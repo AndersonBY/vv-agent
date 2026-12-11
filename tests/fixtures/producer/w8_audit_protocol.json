@@ -9,8 +9,9 @@
     "source_tree": "5f1c8b3b2fc4f4df4d1b52f8afd0e8db1fd28223",
     "source_worktree_dirty": false,
     "producer_repository": "https://github.com/AndersonBY/vv-agent",
-    "capture_method": "real SQL store producer tests",
+    "capture_method": "pytest JUnit producer output",
     "canonical_contract_fixture": "tests/fixtures/parity/audit_protocol.json",
+    "contract_fixture_manifest_sha256": "1872e3b31347b0915aa74eabff0d39ce033380d2dc1f3a565b0eea556ebc441d",
     "parity_assertions": "canonical audit_protocol.json and policy_w6b.json vectors"
   },
   "producer_tests": [
@@ -50,7 +51,7 @@
       "distinct_approvers": true,
       "quorum": 2,
       "audit_sink_capture": true,
-      "approval_correlation": "operation_id in vote payload and op_completed envelope",
+      "approval_correlation": "operation_id persisted in vote payload and op_completed envelope",
       "audit_v1_approval_field": false
     }
   }
