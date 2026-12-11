@@ -105,7 +105,14 @@ def test_w8_capture_is_derived_from_junit_nodes_and_level6_properties(tmp_path, 
     }
     suite = ElementTree.Element("testsuite")
     for item in capture_w8_producer.expected_nodes():
-        testcase = ElementTree.SubElement(suite, "testcase", name=item["node"])
+        module = item["node"].split("::", 1)[0]
+        function = item["node"].split("::", 1)[1]
+        testcase = ElementTree.SubElement(
+            suite,
+            "testcase",
+            classname=module.removesuffix(".py").replace("/", "."),
+            name=function,
+        )
         if item["kind"] == "level6":
             value = json.dumps({**properties, "backend": item["backend"]})
             ElementTree.SubElement(

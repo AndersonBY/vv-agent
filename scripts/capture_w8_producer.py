@@ -145,7 +145,8 @@ def parse_junit(path: Path) -> list[dict[str, Any]]:
         for base, _kind, _property in _NODES:
             module, function = base.split("::", 1)
             expected_class = module.removesuffix(".py").replace("/", ".")
-            if classname == expected_class and name.startswith(function):
+            normalized_class = classname.replace("/", ".").removesuffix(".py")
+            if normalized_class == expected_class and name.startswith(function):
                 node = f"{base}{name[len(function):]}"
                 break
         rows.append({"node": node, "passed": _passed(testcase), "level6": _property_value(testcase, LEVEL6_PROPERTY)})
@@ -173,7 +174,9 @@ def build_capture(
             == 0,
             "canonical Contract checkout does not contain the locked revision",
         )
-    rows = {row["node"]: row for row in parse_junit(junit)}
+    parsed_rows = parse_junit(junit)
+    require(len(parsed_rows) == len({row["node"] for row in parsed_rows}), "JUnit output contains duplicate W8 nodes")
+    rows = {row["node"]: row for row in parsed_rows}
     expected = expected_nodes()
     require(set(rows) == {row["node"] for row in expected}, "JUnit output does not cover exactly the four W8 nodes")
     producer_tests: list[dict[str, Any]] = []
