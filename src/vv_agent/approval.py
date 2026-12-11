@@ -5,7 +5,7 @@ import uuid
 from collections.abc import Collection, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 if TYPE_CHECKING:
     from vv_agent.runtime.cancellation import CancellationToken
@@ -30,6 +30,9 @@ def _principal_identity(value: PrincipalInput) -> tuple[str, str, str]:
     tenant_id, subject_id, subject_kind = (payload.get(key) for key in ("tenant_id", "subject_id", "subject_kind"))
     if any(type(item) is not str or not item for item in (tenant_id, subject_id, subject_kind)):
         raise ValueError("approval Principal identity fields must be non-empty strings")
+    tenant_id = cast(str, tenant_id)
+    subject_id = cast(str, subject_id)
+    subject_kind = cast(str, subject_kind)
     if subject_kind not in {"user", "service", "agent"}:
         raise ValueError("approval Principal subject_kind is invalid")
     if not isinstance(payload["attributes"], Mapping) and not hasattr(payload["attributes"], "to_dict"):
@@ -203,7 +206,7 @@ class ScopedApprovalSession:
             raise ApprovalError("a complete Principal is required for durable approval")
         if self.granted or self.denied:
             raise ApprovalError("approval session is already resolved")
-        self._votes[vote.actor] = vote
+        self._votes[cast(str, vote.actor)] = vote
 
     def approve(self, actor: str, *, received_ms: int | None = None) -> None:
         self.submit(ApprovalVote(actor, self.binding, received_ms=received_ms))
@@ -219,7 +222,9 @@ class ScopedApprovalSession:
         if not self.granted:
             return None
         actors = tuple(sorted(self.approved_actors))
-        principals = tuple(self._votes[actor].principal for actor in actors if self._votes[actor].principal is not None)
+        principals = tuple(
+            cast(PrincipalInput, self._votes[actor].principal) for actor in actors if self._votes[actor].principal is not None
+        )
         return ApprovalGrant(self.binding, actors, granted_ms, principals)
 
 

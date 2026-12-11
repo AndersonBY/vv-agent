@@ -42,7 +42,8 @@ def test_level_five_skips_level_six_policy_admission() -> None:
     calls = 0
 
     class CountingPdp:
-        def decide(self, _policy, _facts):
+        def decide(self, policy, facts):
+            del policy, facts
             nonlocal calls
             calls += 1
             raise AssertionError("level five must not invoke the W6b PDP")

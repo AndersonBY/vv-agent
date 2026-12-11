@@ -1113,9 +1113,9 @@ def apply_input(self: CoreDriver, *, one_turn: bool) -> Generator[object, Any, b
                 or not valid_session_approval_binding(policy, hydrated_wait["deadline_ms"], vote)
             ):
                 disposition, reason = "rejected", "approval vote policy or expiry mismatch"
-            elif attempt.approval:
+            elif attempt is not None and attempt.approval:
                 disposition, reason = "rejected", "approval already resolved"
-            elif actor.get("subject_id") in attempt.approval_votes:
+            elif attempt is not None and actor.get("subject_id") in attempt.approval_votes:
                 disposition, reason = "rejected", "duplicate approval vote"
             elif hydrated_wait["deadline_ms"] is not None:
                 now_ms = yield OutcomeRead.APPROVAL_DB_NOW
@@ -1571,6 +1571,7 @@ def start_turn(self: CoreDriver) -> Generator[object, Any, bool]:
                     capabilities=tuple(sorted((*actual_requirements.capabilities, _tokenizer_capability(tokenizer_binding)))),
                 )
             _validate_actual_requirements(bound, actual_requirements)
+        runtime_policy_digest = getattr(self, "runtime_policy_digest", None)
         yield PublishTurnStarted(
             input_id=input_id,
             tid=tid,
@@ -1582,9 +1583,7 @@ def start_turn(self: CoreDriver) -> Generator[object, Any, bool]:
             requirements=actual_requirements.to_dict() if actual_requirements is not None else None,
             tokenizer_binding=tokenizer_binding,
             policy_digest=(
-                self.runtime_policy_digest()
-                if callable(getattr(self, "runtime_policy_digest", None)) and self.state.policy_feature_level == 6
-                else None
+                runtime_policy_digest() if self.state.policy_feature_level == 6 and callable(runtime_policy_digest) else None
             ),
         )
         yield InputSetting.RESET_TOKEN

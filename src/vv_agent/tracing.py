@@ -79,7 +79,12 @@ class OpenTelemetryTraceProcessor:
                 raise _otel_dependency_error() from exc
             self._trace_api = trace
         if tracer is None:
-            tracer = tracer_provider.get_tracer(name) if tracer_provider is not None else self._trace_api.get_tracer(name)
+            if tracer_provider is not None:
+                tracer = tracer_provider.get_tracer(name)
+            else:
+                trace_api = self._trace_api
+                assert trace_api is not None
+                tracer = trace_api.get_tracer(name)
         self._tracer = tracer
         self._tracer_provider = tracer_provider
         self._spans: dict[str, Any] = {}
@@ -177,8 +182,10 @@ class OpenTelemetryMetricRecorder:
             try:
                 from opentelemetry.metrics import Observation
             except ModuleNotFoundError:
-                Observation = None
-            self._observation_factory = Observation
+                observation_factory: Any = None
+            else:
+                observation_factory = Observation
+            self._observation_factory = observation_factory
             self._depth_gauge = create_gauge("vv_agent.due_queue_depth", unit="{items}", callbacks=[self._observe_depth])
         else:
             create_up_down = getattr(meter, "create_up_down_counter", None)

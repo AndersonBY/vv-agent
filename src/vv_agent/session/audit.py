@@ -122,8 +122,12 @@ def encode_audit_envelope(envelope: Mapping[str, Any]) -> bytes:
             raise ValueError(f"audit envelope {key} must be non-empty text")
     if type(value.get("seq")) is not int or value["seq"] < 1:
         raise ValueError("audit envelope seq must be positive")
-    validate_sha256(value.get("record_digest"), "record_digest")
-    validate_sha256(value.get("chain_digest"), "chain_digest")
+    record_digest = value.get("record_digest")
+    chain_digest = value.get("chain_digest")
+    if not isinstance(record_digest, str) or not isinstance(chain_digest, str):
+        raise ValueError("audit envelope digests must be strings")
+    validate_sha256(record_digest, "record_digest")
+    validate_sha256(chain_digest, "chain_digest")
     policy = value.get("policy")
     if policy is not None:
         if not isinstance(policy, Mapping) or set(policy) not in (
@@ -142,13 +146,16 @@ def encode_audit_envelope(envelope: Mapping[str, Any]) -> bytes:
 
 
 def _chain_before(store: SessionStore, session_id: str, seq: int) -> str:
+    tenant_id = getattr(store, "tenant_id", None)
+    if not isinstance(tenant_id, str) or not tenant_id:
+        raise ValueError("audit store must expose a non-empty tenant_id")
     if seq <= 0:
-        return _initial_chain_digest(store.tenant_id, session_id)
+        return _initial_chain_digest(tenant_id, session_id)
     anchor = getattr(store, "_chain_anchor", None)
     if callable(anchor):
         return anchor(session_id, seq)
     _, records, _ = store.read_state(session_id)
-    previous = _initial_chain_digest(store.tenant_id, session_id)
+    previous = _initial_chain_digest(tenant_id, session_id)
     for stored in records:
         if stored.seq > seq:
             break
@@ -165,7 +172,10 @@ def envelopes_for_batch(store: SessionStore, batch: ConsumerBatch) -> tuple[dict
         if stored.seq <= 0 or stored.seq != (batch.from_seq if not envelopes else envelopes[-1]["seq"] + 1):
             raise ValueError("audit batch sequence is not contiguous")
         chain = _extend_chain_digest(previous, stored.seq, stored.record.digest)
-        envelope = make_audit_envelope(store.tenant_id, stored, chain)
+        tenant_id = getattr(store, "tenant_id", None)
+        if not isinstance(tenant_id, str) or not tenant_id:
+            raise ValueError("audit store must expose a non-empty tenant_id")
+        envelope = make_audit_envelope(tenant_id, stored, chain)
         envelopes.append(envelope)
         previous = chain
     return tuple(envelopes)
@@ -210,6 +220,8 @@ def verify_audit_chain(
             raise ValueError("audit chain sequence gap")
         record_digest = envelope.get("record_digest")
         chain_digest = envelope.get("chain_digest")
+        if not isinstance(record_digest, str) or not isinstance(chain_digest, str):
+            raise ValueError("audit envelope digests must be strings")
         validate_sha256(record_digest, "record_digest")
         validate_sha256(chain_digest, "chain_digest")
         expected = _extend_chain_digest(previous, expected_seq, record_digest)

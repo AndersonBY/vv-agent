@@ -5,6 +5,7 @@ from contextlib import closing
 from threading import Event
 from time import monotonic
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
@@ -34,7 +35,7 @@ def _stored(seq: int, digest: str) -> StoredRecord:
         _payload={"policy_digest": "b" * 64},
         digest=digest,
     )
-    return StoredRecord(record, seq, f"commit-{seq}", 1, 1)
+    return StoredRecord(cast(Any, record), seq, f"commit-{seq}", 1, 1)
 
 
 class _Store:
@@ -68,7 +69,7 @@ def _policy_variant(stored: StoredRecord, payload: dict[str, object]) -> StoredR
         _payload=payload,
         digest=source.digest,
     )
-    return StoredRecord(record, stored.seq, stored.commit_id, stored.writer_epoch, stored.created_ms)
+    return StoredRecord(cast(Any, record), stored.seq, stored.commit_id, stored.writer_epoch, stored.created_ms)
 
 
 @pytest.mark.persistent_store
@@ -146,7 +147,7 @@ def test_audit_envelopes_have_stable_chain_and_independent_verification() -> Non
     store = _Store()
     records = tuple(_stored(seq, chr(96 + seq) * 64) for seq in range(1, 4))
     batch = ConsumerBatch("session", "audit", 1, 3, records)
-    envelopes = envelopes_for_batch(store, batch)
+    envelopes = envelopes_for_batch(cast(Any, store), batch)
 
     assert [row["seq"] for row in envelopes] == [1, 2, 3]
     assert {"tenant_id", "session_id", "record_digest", "chain_digest", "policy", "identity"} <= envelopes[0].keys()
@@ -305,7 +306,7 @@ def test_legacy_deliver_sink_remains_supported() -> None:
 
     sink = LegacySink()
     row = make_audit_envelope("tenant", _stored(1, "a" * 64), "c" * 64)
-    assert _deliver_to_sink(sink, row)
+    assert _deliver_to_sink(cast(Any, sink), row)
     assert sink.envelopes == [row]
 
 
@@ -369,7 +370,7 @@ def test_delivery_ack_race_accepts_prefix_or_full_batch_without_overack() -> Non
             return True
 
     sink = PrefixSink(store)
-    assert deliver_audit(store, "session", sink) == 4
+    assert deliver_audit(cast(Any, store), "session", cast(Any, sink)) == 4
     assert store.cursor == 4
 
     store = _ConcurrentAuditStore()
@@ -381,7 +382,7 @@ def test_delivery_ack_race_accepts_prefix_or_full_batch_without_overack() -> Non
                 store.cursor = 4
             return True
 
-    assert deliver_audit(store, "session", FullSink(), limit=256) == 4
+    assert deliver_audit(cast(Any, store), "session", cast(Any, FullSink()), limit=256) == 4
     assert store.cursor == 4
 
     store = _ConcurrentAuditStore()
@@ -390,5 +391,5 @@ def test_delivery_ack_race_accepts_prefix_or_full_batch_without_overack() -> Non
         def deliver(self, envelope):
             return envelope["seq"] < 3
 
-    assert deliver_audit(store, "session", StopBeforeSecondCommit(), limit=2) == 2
+    assert deliver_audit(cast(Any, store), "session", cast(Any, StopBeforeSecondCommit()), limit=2) == 2
     assert store.cursor == 2

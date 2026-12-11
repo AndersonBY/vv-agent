@@ -772,7 +772,8 @@ def _operation(state: ExecutionState, record: Record) -> None:
             model_policy = attempt.plan._payload.get("policy_decision")
             if state.policy_feature_level == 6:
                 require(
-                    _valid_w6b_decision(model_policy, turn.start._payload.get("policy_digest"))
+                    model_policy is not None
+                    and _valid_w6b_decision(model_policy, turn.start._payload.get("policy_digest"))
                     and model_policy["effect"] == "allow",
                     "level-6 model start lacks an allowing policy decision",
                 )
@@ -1311,7 +1312,7 @@ class Fold:
             op = self.state.operations[oid]
             self.state.operations[oid] = replace(
                 op,
-                attempts={n: Attempt(**(vars(a) | {"approval_votes": a.approval_votes.copy()})) for n, a in op.attempts.items()},
+                attempts={n: replace(a, approval_votes=a.approval_votes.copy()) for n, a in op.attempts.items()},
             )
             self._shared_operations.remove(oid)
 
@@ -1329,15 +1330,11 @@ class Fold:
                 oid: replace(
                     op,
                     attempts={
-                        n: Attempt(
-                            **(
-                                vars(a)
-                                | {
-                                    "wait": copy_json(a.wait),
-                                    "child_handle": copy_json(a.child_handle),
-                                    "approval_votes": a.approval_votes.copy(),
-                                }
-                            )
+                        n: replace(
+                            a,
+                            wait=copy_json(a.wait),
+                            child_handle=copy_json(a.child_handle),
+                            approval_votes=a.approval_votes.copy(),
                         )
                         for n, a in op.attempts.items()
                     },

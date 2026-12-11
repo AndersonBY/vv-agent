@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 from ._canonical_json import canonical_json_sha256
+from ._tool_metadata import ToolSideEffect
 
 if TYPE_CHECKING:
     from ._tool_policy import ToolPolicy
@@ -436,9 +437,8 @@ def tool_policy_to_document(policy: ToolPolicy, *, version: str = "tool-policy-v
     for name in policy.disallowed_tools:
         rules.append(PolicyRule(rule_id("tool-policy-disallowed", name), "deny", {"tool": name}))
     for effect_name in policy.denied_side_effects:
-        rules.append(
-            PolicyRule(rule_id("tool-policy-side-effect", effect_name.value), "deny", {"side_effect": effect_name.value})
-        )
+        effect_value = effect_name.value if isinstance(effect_name, ToolSideEffect) else effect_name
+        rules.append(PolicyRule(rule_id("tool-policy-side-effect", effect_value), "deny", {"side_effect": effect_value}))
     for tag in policy.denied_capability_tags:
         rules.append(PolicyRule(rule_id("tool-policy-capability", tag), "deny", {"capability_tags": [tag]}))
     for dimension in policy.denied_cost_dimensions:
@@ -519,7 +519,9 @@ def _principal_view(value: Any) -> dict[str, Any] | None:
 
 
 def _operation_context(operation: Mapping[str, Any]) -> dict[str, Any] | None:
-    payload = operation.get("payload") if isinstance(operation.get("payload"), Mapping) else operation
+    payload: Mapping[str, Any] = (
+        cast(Mapping[str, Any], operation.get("payload")) if isinstance(operation.get("payload"), Mapping) else operation
+    )
     decision = payload.get("policy_decision")
     if not isinstance(decision, Mapping):
         return None
@@ -693,6 +695,8 @@ def _approvals_from_session_log(
         if not isinstance(vote, Mapping) or vote.get("kind") not in {"approval_vote", "approval_answer"}:
             continue
         vote_payload = vote.get("payload")
+        if isinstance(vote_payload, Mapping):
+            vote_payload = cast(Mapping[str, Any], vote_payload)
         if not isinstance(vote_payload, Mapping) or vote_payload.get("decision") not in {
             "allow_session",
             "approve",
@@ -777,22 +781,27 @@ def explain_operation_policy(
         if session_log is None:
             session_log = (operation,)
         operation = direct_view
-    elif isinstance(operation, Mapping) and session_log is None and isinstance(operation.get("records"), Iterable):
-        session_log = tuple(operation["records"])
-        supplied = dict(operation)
-        supplied.pop("records", None)
-        if "policy_decision" not in supplied and not isinstance(supplied.get("payload"), Mapping):
-            views = tuple(view for raw in session_log if (view := _ledger_record_view(raw)) is not None)
-            candidates = [
-                view
-                for view in views
-                if view["kind"] == "op_completed"
-                and (operation_id is None or view["operation_id"] == operation_id)
-                and (attempt is None or view["attempt"] == attempt)
-            ]
-            operation = candidates[0] if len(candidates) == 1 else supplied
+    elif isinstance(operation, Mapping) and session_log is None:
+        operation_mapping = cast(Mapping[str, Any], operation)
+        records = operation_mapping.get("records")
+        if isinstance(records, Iterable):
+            session_log = tuple(records)
+            supplied = dict(operation_mapping)
+            supplied.pop("records", None)
+            if "policy_decision" not in supplied and not isinstance(supplied.get("payload"), Mapping):
+                views = tuple(view for raw in session_log if (view := _ledger_record_view(raw)) is not None)
+                candidates = [
+                    view
+                    for view in views
+                    if view["kind"] == "op_completed"
+                    and (operation_id is None or view["operation_id"] == operation_id)
+                    and (attempt is None or view["attempt"] == attempt)
+                ]
+                operation = candidates[0] if len(candidates) == 1 else supplied
+            else:
+                operation = supplied
         else:
-            operation = supplied
+            operation = dict(operation_mapping)
     elif not isinstance(operation, Mapping):
         records = tuple(operation) if isinstance(operation, Iterable) else ()
         if session_log is None:
@@ -823,7 +832,9 @@ def explain_operation_policy(
             operation = candidates[0]
         session_log = raw_log
 
-    payload = operation.get("payload") if isinstance(operation.get("payload"), Mapping) else operation
+    payload: Mapping[str, Any] = (
+        cast(Mapping[str, Any], operation.get("payload")) if isinstance(operation.get("payload"), Mapping) else operation
+    )
     if operation_id is not None and operation.get("operation_id") not in (None, operation_id):
         operation = {}
         payload = operation

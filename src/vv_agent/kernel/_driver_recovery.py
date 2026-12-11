@@ -659,6 +659,7 @@ def _approval(driver: CoreDriver, attempt: Attempt):
         assert policy is not None and deadline is not None
         payload.update(approval_fields(policy, deadline))
     if governed and driver.state.policy_feature_level == 6:
+        assert policy is not None and deadline is not None
         payload = {
             "operation_id": plan.operation_id,
             "attempt": plan.attempt,

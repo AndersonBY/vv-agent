@@ -428,12 +428,9 @@ def dispatch(driver: CoreDriver, attempt: Attempt) -> Generator[object, Any, Non
         start = driver.state.turns[driver.state.active_turn_id].start
         w6b_session = driver.state.policy_feature_level == 6
         strict_tool = kind != "model" and driver.state.strict_policy and not w6b_session
+        runtime = getattr(driver, "runtime", None)
         policy_bound = kind != "model" and (
-            w6b_session
-            or (
-                getattr(driver, "runtime", None) is not None
-                and getattr(driver.runtime.config, "policy_document", None) is not None
-            )
+            w6b_session or (runtime is not None and getattr(runtime.config, "policy_document", None) is not None)
         )
         if strict_tool and start._payload.get("policy_digest") != BASELINE_DIGEST:
             raise RecordError("Unsupported tool baseline policy digest")

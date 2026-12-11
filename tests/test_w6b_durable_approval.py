@@ -81,7 +81,7 @@ def test_contract45_vote_rejects_tenant_and_duplicate_actor() -> None:
         binding.request_digest,
         ApprovalVote("bob", binding, principal=_principal("tenant-a", "bob"), received_ms=11),
         2,
-        _vote(binding, "bob").scope | {"operation_id": "other-op"},
+        dict(_vote(binding, "bob").scope) | {"operation_id": "other-op"},
     )
     with pytest.raises(ApprovalError, match="operation or request"):
         ledger.apply(mismatched)

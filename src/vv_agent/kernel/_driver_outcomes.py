@@ -129,7 +129,8 @@ def parked_steps(
         if governed and self.state.policy_feature_level == 6:
             request = plan._payload["request"]
             policy = plan._payload["policy_decision"]
-            expires_ms = now + max(0, int(timeout * 1000))
+            timeout_seconds = timeout if isinstance(timeout, (int, float)) else DEFAULT_APPROVAL_TIMEOUT_SECONDS
+            expires_ms = now + max(0, int(timeout_seconds * 1000))
             handle = dict(handle)
             handle["scope"] = {
                 "session_id": self.sid,
@@ -428,7 +429,7 @@ def completion_effects_steps(
                     call,
                     "interaction" if call["name"] == "ask_user" else "tool",
                     dependencies=[plan.operation_id],
-                    capability=definition.capabilities.get(call["name"], {}),
+                    capability=definition.capabilities.get(call["name"]),
                     context_labels=_plan_context_labels(plan),
                 )
                 records.append(planned)

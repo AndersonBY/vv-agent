@@ -889,7 +889,7 @@ class SessionDriver:
                 self._root_store.configure_input_admission(allow_unsigned=True)
         # This marker is read by the kernel child admission path without
         # importing the session audit module. It keeps audit registration opt-in.
-        self._root_store._audit_consumer_enabled = audit_sink is not None
+        cast(Any, self._root_store)._audit_consumer_enabled = audit_sink is not None
         concrete_store = self._root_store
         seen: set[int] = set()
         while id(concrete_store) not in seen:

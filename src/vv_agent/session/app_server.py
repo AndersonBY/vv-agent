@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from enum import StrEnum
@@ -3062,7 +3062,12 @@ class _KernelRunAdapter(RunAdapter):
         state, _, _ = self.kernel.store.read_state(thread_id)
         input_id = f"approval/{request_id}/answer"
         if state.policy_feature_level == 6:
-            subject_id = getattr(actor, "subject_id", None) or (actor or {}).get("subject_id") or "anonymous"
+            actor_subject_id = (
+                cast(Mapping[str, Any], actor).get("subject_id")
+                if isinstance(actor, Mapping)
+                else getattr(actor, "subject_id", None)
+            )
+            subject_id = actor_subject_id or "anonymous"
             input_id = f"approval/{request_id}/vote/{subject_id}"
         previous = self.kernel._retained_reply(thread_id, input_id)
         if state.active_turn_id != turn_id and not previous:
