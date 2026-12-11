@@ -5,8 +5,8 @@
   "provenance": {
     "producer_capture": true,
     "adoption_evidence": false,
-    "source_revision": "f1d3135e3879785528de4221aceecf2d6b4f8d4f",
-    "source_tree": "07a357355f66885cef8f0a96917ee5afcb792779",
+    "source_revision": "8fd0529a69a6ed70bd3374a3123edea7c681e60e",
+    "source_tree": "f660a197e468ad6bcf1521d7ab3faae734687629",
     "source_worktree_dirty": false,
     "producer_repository": "https://github.com/AndersonBY/vv-agent",
     "capture_method": "real SQL store producer tests",
@@ -38,7 +38,7 @@
       "durable_votes": true,
       "distinct_approvers": true,
       "quorum": 2,
-      "audit_sink_capture": false
+      "audit_sink_capture": true
     }
   }
 }

@@ -16,7 +16,7 @@ def test_w8_audit_capture_is_schema_valid_and_covers_both_sql_backends() -> None
     errors = sorted(Draft202012Validator(schema).iter_errors(fixture), key=lambda error: list(error.path))
     assert not errors, [error.message for error in errors]
     assert {case["backend"] for case in fixture["producer_tests"]} == {"sqlite", "postgres"}
-    assert fixture["provenance"]["source_revision"] == "f1d3135e3879785528de4221aceecf2d6b4f8d4f"
+    assert fixture["provenance"]["source_revision"] == "8fd0529a69a6ed70bd3374a3123edea7c681e60e"
     assert fixture["provenance"]["adoption_evidence"] is False
 
 

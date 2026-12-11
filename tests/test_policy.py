@@ -130,6 +130,77 @@ def test_operation_explanation_does_not_require_content_bodies() -> None:
     assert text == "Session s has no recorded policy decision for this operation."
 
 
+def test_operation_explanation_correlates_durable_votes_from_session_log() -> None:
+    operation_id = "s/turn/initial/tool/1"
+    operation = {
+        "session_id": "s",
+        "kind": "op_completed",
+        "operation_id": operation_id,
+        "payload": {
+            "request_digest": "a" * 64,
+            "policy_decision": {"policy_digest": "b" * 64, "rule_id": "security", "effect": "require_approval"},
+        },
+    }
+
+    def vote(input_id: str, subject_id: str, approved_ms: int) -> dict[str, object]:
+        return {
+            "session_id": "s",
+            "kind": "input_applied",
+            "payload": {
+                "target_operation_id": operation_id,
+                "input": {
+                    "kind": "approval_vote",
+                    "actor": {"subject_id": subject_id},
+                    "payload": {
+                        "operation_id": operation_id,
+                        "request_digest": "a" * 64,
+                        "policy_digest": "b" * 64,
+                        "rule_id": "security",
+                        "decision": "allow_session",
+                        "approved_ms": approved_ms,
+                    },
+                },
+            },
+        }
+
+    text = explain_operation_policy(
+        operation,
+        session_log=(vote("vote-a", "alice", 50), vote("vote-b", "bob", 60)),
+    )
+    assert text == (
+        "Session s used policy " + "b" * 64 + " and matched rule security, resulting in require_approval. "
+        "Approved by alice at 50, bob at 60."
+    )
+
+
+def test_operation_explanation_accepts_a_session_log_sequence() -> None:
+    operation_id = "s/turn/initial/tool/1"
+    completed = {
+        "session_id": "s",
+        "kind": "op_completed",
+        "operation_id": operation_id,
+        "payload": {
+            "request_digest": "a" * 64,
+            "policy_decision": {"policy_digest": "b" * 64, "rule_id": "security", "effect": "require_approval"},
+        },
+    }
+    vote = {
+        "session_id": "s",
+        "kind": "approval_vote",
+        "operation_id": operation_id,
+        "payload": {
+            "decision": "allow_session",
+            "request_digest": "a" * 64,
+            "policy_digest": "b" * 64,
+            "rule_id": "security",
+            "approved_ms": 0,
+            "actor": {"subject_id": "alice"},
+        },
+    }
+    assert "Approved by alice at 0." in explain_operation_policy((completed, vote))
+    assert "Approved by alice at 0." in explain_operation_policy({"records": (completed, vote)})
+
+
 def test_runtime_policy_decision_point_is_called_once_for_a_frozen_decision() -> None:
     document = PolicyDocument.from_dict(
         {

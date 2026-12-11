@@ -7,7 +7,7 @@ Recovery consumes those slots without consulting the decision point again.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
@@ -451,15 +451,119 @@ def tool_policy_to_document(policy: ToolPolicy, *, version: str = "tool-policy-v
     return PolicyDocument(version=version, default=default, rules=tuple(rules))
 
 
+def _ledger_record_view(record: Any) -> dict[str, Any] | None:
+    """Read the identity and payload fields shared by ledger record wrappers."""
+    candidate = getattr(record, "record", record)
+    if isinstance(candidate, Mapping):
+        payload = candidate.get("payload")
+        return {
+            "kind": candidate.get("kind"),
+            "session_id": candidate.get("session_id"),
+            "operation_id": candidate.get("operation_id"),
+            "payload": payload if isinstance(payload, Mapping) else {},
+        }
+    kind = getattr(candidate, "kind", None)
+    payload = getattr(candidate, "_payload", None)
+    if payload is None:
+        payload = getattr(candidate, "payload", None)
+    return {
+        "kind": kind,
+        "session_id": getattr(candidate, "session_id", None),
+        "operation_id": getattr(candidate, "operation_id", None),
+        "payload": payload if isinstance(payload, Mapping) else {},
+    }
+
+
+def _approval_actor(approval: Mapping[str, Any]) -> Any:
+    actor = approval.get("actor") or approval.get("principal") or approval.get("subject_id")
+    if isinstance(actor, Mapping):
+        return actor.get("subject_id") or actor.get("principal") or "unknown approver"
+    return actor or "unknown approver"
+
+
+def _approval_time(approval: Mapping[str, Any]) -> Any:
+    for field in ("approved_ms", "received_ms", "created_ms", "approved_at_ms"):
+        if field in approval and approval[field] is not None:
+            return approval[field]
+    return "unknown time"
+
+
+def _approvals_from_session_log(operation: Mapping[str, Any], session_log: Iterable[Any]) -> tuple[Mapping[str, Any], ...]:
+    operation_id = operation.get("operation_id")
+    operation_payload = operation.get("payload") if isinstance(operation.get("payload"), Mapping) else operation
+    request_digest = operation_payload.get("request_digest")
+    decision = operation_payload.get("policy_decision")
+    policy_digest = decision.get("policy_digest") if isinstance(decision, Mapping) else None
+    rule_id = decision.get("rule_id") if isinstance(decision, Mapping) else None
+    session_id = operation.get("session_id")
+    approvals: list[Mapping[str, Any]] = []
+    seen_actors: set[str] = set()
+    for raw_record in session_log:
+        record = _ledger_record_view(raw_record)
+        if record is None or record["kind"] not in {"approval_vote", "input_applied"}:
+            continue
+        record_payload = record["payload"]
+        if record["kind"] == "approval_vote":
+            vote = {"kind": "approval_vote", "payload": record_payload, "actor": record_payload.get("actor")}
+        else:
+            vote = record_payload.get("input")
+        if not isinstance(vote, Mapping) or vote.get("kind") != "approval_vote":
+            continue
+        vote_payload = vote.get("payload")
+        if not isinstance(vote_payload, Mapping) or vote_payload.get("decision") != "allow_session":
+            continue
+        target_operation = vote_payload.get("operation_id") or vote.get("operation_id")
+        target_operation = target_operation or record_payload.get("target_operation_id") or record["operation_id"]
+        if operation_id is None or target_operation != operation_id:
+            continue
+        if session_id is not None and record["session_id"] not in (None, session_id):
+            continue
+        if request_digest is not None and vote_payload.get("request_digest") != request_digest:
+            continue
+        if policy_digest is not None and vote_payload.get("policy_digest") != policy_digest:
+            continue
+        if rule_id is not None and vote_payload.get("rule_id") != rule_id:
+            continue
+        actor = vote.get("actor") or record_payload.get("actor")
+        approval = dict(vote_payload)
+        approval["actor"] = actor
+        actor_key = str(_approval_actor(approval))
+        if actor_key in seen_actors:
+            continue
+        seen_actors.add(actor_key)
+        approvals.append(approval)
+    return tuple(approvals)
+
+
 def explain_operation_policy(
-    operation: Mapping[str, Any],
+    operation: Mapping[str, Any] | Sequence[Any],
     *,
     approval: Mapping[str, Any] | None = None,
+    session_log: Iterable[Any] | None = None,
 ) -> str:
     """Explain a recorded operation using ledger fields only.
 
     No policy is re-evaluated and no plaintext request or result is required.
     """
+    if not isinstance(operation, Mapping):
+        records = tuple(operation)
+        operation_record = next(
+            (view for view in (_ledger_record_view(record) for record in records) if view and view["kind"] == "op_completed"),
+            None,
+        )
+        operation = operation_record or {}
+        if session_log is None:
+            session_log = records
+    elif session_log is None and isinstance(operation.get("records"), Iterable):
+        session_log = operation["records"]
+        if "policy_decision" not in operation and not isinstance(operation.get("payload"), Mapping):
+            records = tuple(session_log)
+            operation_record = next(
+                (view for view in (_ledger_record_view(record) for record in records) if view and view["kind"] == "op_completed"),
+                None,
+            )
+            operation = operation_record or operation
+            session_log = records
     payload = operation.get("payload") if isinstance(operation.get("payload"), Mapping) else operation
     decision = payload.get("policy_decision") if isinstance(payload, Mapping) else None
     session_id = operation.get("session_id") or payload.get("session_id") or "unknown"
@@ -467,6 +571,10 @@ def explain_operation_policy(
         candidate = operation.get("approval") or payload.get("approval")
         if isinstance(candidate, Mapping):
             approval = candidate
+    if approval is None and session_log is not None and isinstance(operation, Mapping):
+        matched = _approvals_from_session_log(operation, session_log)
+        if matched:
+            approval = matched[0] if len(matched) == 1 else {"_approvals": matched}
     if not isinstance(decision, Mapping):
         return f"Session {session_id} has no recorded policy decision for this operation."
     text = (
@@ -474,9 +582,14 @@ def explain_operation_policy(
         f"{decision.get('rule_id', 'unknown')}, resulting in {decision.get('effect', 'unknown')}."
     )
     if approval is not None:
-        actor = approval.get("actor") or approval.get("principal") or approval.get("subject_id") or "unknown approver"
-        when = approval.get("received_ms") or approval.get("created_ms") or approval.get("approved_at_ms") or "unknown time"
-        text += f" Approved by {actor} at {when}."
+        approvals = approval.get("_approvals")
+        if isinstance(approvals, Sequence) and not isinstance(approvals, str | bytes | bytearray):
+            details = ", ".join(f"{_approval_actor(item)} at {_approval_time(item)}" for item in approvals)
+            text += f" Approved by {details}."
+        else:
+            actor = _approval_actor(approval)
+            when = _approval_time(approval)
+            text += f" Approved by {actor} at {when}."
     return text
 
 

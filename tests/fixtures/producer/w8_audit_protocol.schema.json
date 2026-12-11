@@ -56,7 +56,7 @@
             "durable_votes": {"const": true},
             "distinct_approvers": {"const": true},
             "quorum": {"const": 2},
-            "audit_sink_capture": {"const": false}
+            "audit_sink_capture": {"const": true}
           },
           "required": ["producer_test", "durable_votes", "distinct_approvers", "quorum", "audit_sink_capture"]
         }
