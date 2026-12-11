@@ -5,14 +5,27 @@
   "provenance": {
     "producer_capture": true,
     "adoption_evidence": false,
-    "source_revision": "8fd0529a69a6ed70bd3374a3123edea7c681e60e",
-    "source_tree": "f660a197e468ad6bcf1521d7ab3faae734687629",
-    "source_worktree_dirty": false,
+    "source_revision": "e7aecd3988bd3de588ad32e21d2c74ebbcdd4b83",
+    "source_tree": "d69af6068e5c5df3035a3f7174711373a6f9e575",
+    "source_worktree_dirty": true,
     "producer_repository": "https://github.com/AndersonBY/vv-agent",
     "capture_method": "real SQL store producer tests",
-    "canonical_contract_fixture": "tests/fixtures/parity/audit_protocol.json"
+    "canonical_contract_fixture": "tests/fixtures/parity/audit_protocol.json",
+    "parity_assertions": "canonical audit_protocol.json and policy_w6b.json vectors",
+    "recapture_pending": true,
+    "recapture_reason": "Recapture after the shared level-6 policy fixes settle on their final revision."
   },
   "producer_tests": [
+    {
+      "node": "tests/session/test_audit.py::test_real_sql_store_produces_auditable_skeleton[sqlite]",
+      "backend": "sqlite",
+      "passed": true
+    },
+    {
+      "node": "tests/session/test_audit.py::test_real_sql_store_produces_auditable_skeleton[postgres]",
+      "backend": "postgres",
+      "passed": true
+    },
     {
       "node": "tests/session/test_content_trust_acceptance.py::test_level6_quorum_uses_durable_approval_votes_before_tool_dispatch[sqlite]",
       "backend": "sqlite",

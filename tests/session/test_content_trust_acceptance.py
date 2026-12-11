@@ -803,6 +803,7 @@ def test_level6_quorum_uses_durable_approval_votes_before_tool_dispatch(
                     and envelope["operation_id"] == completed.record.operation_id
                 )
                 assert tool_envelope["policy"] == completed.record.payload["policy_decision"]
+                assert "approval" not in tool_envelope
 
                 record_property(
                     "vv_agent_w8_level6_audit",

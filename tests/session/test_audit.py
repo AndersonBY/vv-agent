@@ -70,9 +70,12 @@ def _policy_variant(stored: StoredRecord, payload: dict[str, object]) -> StoredR
 
 
 @pytest.mark.persistent_store
-def test_real_sql_store_produces_auditable_skeleton(database: Database, tmp_path) -> None:
+def test_real_sql_store_produces_auditable_skeleton(database: Database, tmp_path, monkeypatch) -> None:
     from vv_agent.session.content_store import LocalKeyProvider
     from vv_agent.session.surfaces import SessionDriver
+
+    fsync_calls: list[int] = []
+    monkeypatch.setattr("vv_agent.session.audit.os.fsync", lambda fd: fsync_calls.append(fd))
 
     with open_store(database) as store:
         store.install_schema()
@@ -127,6 +130,7 @@ def test_real_sql_store_produces_auditable_skeleton(database: Database, tmp_path
             envelopes = [json.loads(line) for line in path.read_text().splitlines()]
 
     assert len(envelopes) == len(records)
+    assert len(fsync_calls) == len(envelopes)
     assert verify_audit_chain(envelopes)
     assert all("body" not in envelope for envelope in envelopes)
     encoded = path.read_bytes()
