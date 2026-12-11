@@ -700,8 +700,26 @@ def test_level6_quorum_uses_durable_approval_votes_before_tool_dispatch(
         requester = {"tenant_id": "default", "subject_id": "requester", "subject_kind": "user", "attributes": {}}
         audit_path = tmp_path / "level6-audit.jsonl"
         with JsonlAuditSink(audit_path) as jsonl:
-            sink = _RejectOnceAuditSink(jsonl)
+            class RecordingRejectOnceAuditSink(_RejectOnceAuditSink):
+                store: Any
+                first_pending: int | None = None
+                first_after: int | None = None
+
+                def send(self, envelope) -> bool:
+                    if not self.rejected:
+                        with self.store.atomic() as tx:
+                            pending = tx.consumer_batch(_SESSION, "audit", limit=1)
+                            self.first_pending = None if pending is None else pending.from_seq
+                        accepted = super().send(envelope)
+                        with self.store.atomic() as tx:
+                            pending = tx.consumer_batch(_SESSION, "audit", limit=1)
+                            self.first_after = None if pending is None else pending.from_seq
+                        return accepted
+                    return super().send(envelope)
+
+            sink = RecordingRejectOnceAuditSink(jsonl)
             with _driver(database, tmp_path, agent, config, worker_level=6, audit_sink=sink) as driver:
+                sink.store = driver.store
                 driver.create(_SESSION, str(tmp_path), strict_policy=True, policy_digest=policy.digest, principal=requester)
                 handle = driver.start(_SESSION, agent, config, "Use the effect tool.", input_id="level6-request")
                 deadline = monotonic() + 30
@@ -778,18 +796,17 @@ def test_level6_quorum_uses_durable_approval_votes_before_tool_dispatch(
                     "effect": "require_approval",
                 }
 
-                with driver.store.atomic() as tx:
-                    first_batch = tx.consumer_batch(_SESSION, "audit", limit=1)
-                    assert first_batch is not None
-                    assert first_batch.from_seq == 1
-                assert driver.deliver_audit(_SESSION, limit=1) == 0
-                with driver.store.atomic() as tx:
-                    retry_batch = tx.consumer_batch(_SESSION, "audit", limit=1)
-                    assert retry_batch is not None
-                    assert retry_batch.from_seq == 1
-
                 rows = _stored(driver)
-                assert driver.deliver_audit(_SESSION) == len(rows)
+                deadline = monotonic() + 10
+                while True:
+                    with driver.store.atomic() as tx:
+                        pending = tx.consumer_batch(_SESSION, "audit", limit=1)
+                    if pending is None:
+                        break
+                    assert monotonic() < deadline, "local worker did not drain the level-6 audit consumer"
+                    Event().wait(0.02)
+                assert sink.first_pending == 1
+                assert sink.first_after == 1
                 assert driver.deliver_audit(_SESSION) == 0
                 envelopes = [json.loads(line) for line in audit_path.read_text().splitlines()]
                 assert len(envelopes) == len(rows)

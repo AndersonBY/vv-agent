@@ -536,6 +536,13 @@ class Runtime:
             return None
         from vv_agent.policy import evaluate_policy
 
+        if getattr(self.config, "strict_policy", False) and not capability:
+            return {
+                "policy_digest": document.digest,
+                "rule_id": "tool_metadata_required",
+                "effect": "deny",
+            }
+
         facts: dict[str, Any] = {
             "tool": request.get("name"),
             "tool_name": request.get("name"),

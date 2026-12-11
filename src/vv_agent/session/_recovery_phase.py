@@ -53,6 +53,35 @@ _HOST_COMMAND_MANAGEMENT_ALLOWANCE_MS = 10_000
 _HOST_ADMISSION_PENDING_EVIDENCE = ("host_original_admission_pending",)
 
 
+def _session_policy_principal(driver: _Driver) -> dict[str, Any]:
+    """Return the creation Principal with its durable attributes hydrated."""
+
+    principal: dict[str, Any] = {
+        "tenant_id": driver.state.principal_tenant_id,
+        "subject_id": driver.state.principal_subject_id,
+    }
+    records = getattr(driver, "records", ())
+    if not records:
+        return principal
+    created = records[0].record
+    payload = created._payload.get("principal")
+    if not isinstance(payload, dict):
+        return principal
+    for field in ("subject_kind",):
+        value = payload.get(field)
+        if isinstance(value, str) and value:
+            principal[field] = value
+    attributes_ref = payload.get("attributes")
+    if attributes_ref is not None:
+        try:
+            attributes = driver.read_content_json("record:1", "principal.attributes", attributes_ref)
+        except Exception:
+            attributes = None
+        if isinstance(attributes, dict):
+            principal["attributes"] = attributes
+    return principal
+
+
 @dataclass(frozen=True, slots=True)
 class _ProviderCallFailure:
     """A provider-scoped failure that invokers pass through unchanged."""
@@ -377,10 +406,7 @@ class _Host:
                 request.capability,
                 context_labels=request.context_labels,
                 environment=request.environment,
-                principal={
-                    "tenant_id": driver.state.principal_tenant_id,
-                    "subject_id": driver.state.principal_subject_id,
-                },
+                principal=_session_policy_principal(driver),
             )
         if request is planning.PlanningRead.HAS_HOOKS:
             return driver.runtime.hooks.has_hooks()

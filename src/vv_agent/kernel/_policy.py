@@ -337,21 +337,28 @@ def evaluate_policy(
 ) -> dict[str, str]:
     """Evaluate one policy decision, with ``can_use_tool`` as a tightening layer."""
     document = normalize_policy_document(policy)
-    raw = (decision_point or DeclarativePolicyDecisionPoint()).decide(document, facts)
+    try:
+        raw = (decision_point or DeclarativePolicyDecisionPoint()).decide(document, facts)
+    except Exception:
+        return _decision(document, "policy_decision_unavailable", "deny")
     if not isinstance(raw, Mapping):
-        raise TypeError("policy decision point must return an object")
+        return _decision(document, "policy_decision_invalid", "deny")
     digest = raw.get("policy_digest")
     rule_id = raw.get("rule_id")
     effect = raw.get("effect")
-    if digest != document.digest or not isinstance(rule_id, str) or effect not in _EFFECTS:
-        raise ValueError("policy decision point returned an invalid decision")
+    if not isinstance(digest, str) or digest != document.digest or not isinstance(rule_id, str) or effect not in _EFFECTS:
+        return _decision(document, "policy_decision_invalid", "deny")
     result = {"policy_digest": digest, "rule_id": rule_id, "effect": cast(PolicyEffect, effect)}
     if callable(can_use_tool) and result["effect"] == "allow":
         tool_name = str(facts.get("tool") or facts.get("tool_name") or "")
         arguments = facts.get("arguments", {})
         if not isinstance(arguments, dict):
             arguments = {}
-        if not bool(can_use_tool(tool_name, dict(arguments))):
+        try:
+            allowed = bool(can_use_tool(tool_name, dict(arguments)))
+        except Exception:
+            allowed = False
+        if not allowed:
             return _decision(document, "can_use_tool", "deny")
     return result
 

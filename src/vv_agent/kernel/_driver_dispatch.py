@@ -539,12 +539,22 @@ def dispatch(driver: CoreDriver, attempt: Attempt) -> Generator[object, Any, Non
             configured_policy = getattr(getattr(driver, "runtime", None), "config", None)
             document = getattr(configured_policy, "policy_document", None)
             if document is None or getattr(document, "digest", None) != policy.get("policy_digest"):
-                raise RecordError("level-6 policy document does not match the retained digest")
-            rule = next((rule for rule in document.rules if rule.id == policy["rule_id"]), None)
-            approvers = getattr(rule, "approvers", None)
-            if not isinstance(approvers, dict) or type(approvers.get("count")) is not int or approvers["count"] < 1:
-                raise RecordError("level-6 approval rule has no bounded quorum")
-            approval_quorum = approvers["count"]
+                policy = {
+                    "policy_digest": policy.get("policy_digest", ""),
+                    "rule_id": "approval_policy_invalid",
+                    "effect": "deny",
+                }
+            else:
+                rule = next((rule for rule in document.rules if rule.id == policy["rule_id"]), None)
+                approvers = getattr(rule, "approvers", None)
+                if not isinstance(approvers, dict) or type(approvers.get("count")) is not int or approvers["count"] < 1:
+                    policy = {
+                        "policy_digest": policy.get("policy_digest", ""),
+                        "rule_id": "approval_configuration_invalid",
+                        "effect": "deny",
+                    }
+                else:
+                    approval_quorum = approvers["count"]
         if attempt.prepared is not None:
             shared = yield DispatchRead.CONTEXT_SHARED
             shared.clear()
