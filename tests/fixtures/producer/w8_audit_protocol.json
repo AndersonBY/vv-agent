@@ -14,12 +14,12 @@
   },
   "producer_tests": [
     {
-      "node": "tests/session/test_audit.py::test_real_sql_store_produces_auditable_skeleton[sqlite]",
+      "node": "tests/session/test_content_trust_acceptance.py::test_level6_quorum_uses_durable_approval_votes_before_tool_dispatch[sqlite]",
       "backend": "sqlite",
       "passed": true
     },
     {
-      "node": "tests/session/test_audit.py::test_real_sql_store_produces_auditable_skeleton[postgres]",
+      "node": "tests/session/test_content_trust_acceptance.py::test_level6_quorum_uses_durable_approval_votes_before_tool_dispatch[postgres]",
       "backend": "postgres",
       "passed": true
     }
