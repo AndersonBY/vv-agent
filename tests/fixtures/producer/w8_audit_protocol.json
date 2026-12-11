@@ -1,0 +1,44 @@
+{
+  "schema_version": "vv-agent.audit-protocol.producer-capture.v1",
+  "contract_version": "45.0.0",
+  "status": "producer-captured",
+  "provenance": {
+    "producer_capture": true,
+    "adoption_evidence": false,
+    "source_revision": "d0ea368da5bb777832edb910f09a386e3acdb521",
+    "source_tree": "87458bd697333c2c54f3bc67b19f872aeccfd9f4",
+    "source_worktree_dirty": true,
+    "producer_repository": "https://github.com/AndersonBY/vv-agent",
+    "capture_method": "real SQL store producer tests",
+    "canonical_contract_fixture": "tests/fixtures/parity/audit_protocol.json"
+  },
+  "producer_tests": [
+    {
+      "node": "tests/session/test_audit.py::test_real_sql_store_produces_auditable_skeleton[sqlite]",
+      "backend": "sqlite",
+      "passed": true
+    },
+    {
+      "node": "tests/session/test_audit.py::test_real_sql_store_produces_auditable_skeleton[postgres]",
+      "backend": "postgres",
+      "passed": true
+    }
+  ],
+  "observed": {
+    "delivery": "at_least_once",
+    "sink_rejection_keeps_cursor": true,
+    "cursor_ack_after_sink_accept": true,
+    "jsonl_flush_and_fsync": true,
+    "chain_verification": true,
+    "content_free_envelopes": true,
+    "nullable_policy_omitted": true,
+    "policy_digest_only_encoding": true,
+    "level6_policy_projection": {
+      "producer_test": "tests/session/test_content_trust_acceptance.py::test_level6_quorum_uses_durable_approval_votes_before_tool_dispatch",
+      "durable_votes": true,
+      "distinct_approvers": true,
+      "quorum": 2,
+      "audit_sink_capture": false
+    }
+  }
+}

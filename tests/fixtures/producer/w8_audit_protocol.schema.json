@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "vv-agent-w8-audit-producer-capture",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {"const": "vv-agent.audit-protocol.producer-capture.v1"},
+    "contract_version": {"const": "45.0.0"},
+    "status": {"const": "producer-captured"},
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "producer_capture": {"const": true},
+        "adoption_evidence": {"const": false},
+        "source_revision": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+        "source_tree": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+        "source_worktree_dirty": {"type": "boolean"},
+        "producer_repository": {"const": "https://github.com/AndersonBY/vv-agent"},
+        "capture_method": {"const": "real SQL store producer tests"},
+        "canonical_contract_fixture": {"const": "tests/fixtures/parity/audit_protocol.json"}
+      },
+      "required": ["producer_capture", "adoption_evidence", "source_revision", "source_tree", "source_worktree_dirty", "producer_repository", "capture_method", "canonical_contract_fixture"]
+    },
+    "producer_tests": {
+      "type": "array",
+      "minItems": 2,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "node": {"type": "string", "minLength": 1},
+          "backend": {"enum": ["sqlite", "postgres"]},
+          "passed": {"const": true}
+        },
+        "required": ["node", "backend", "passed"]
+      }
+    },
+    "observed": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "delivery": {"const": "at_least_once"},
+        "sink_rejection_keeps_cursor": {"const": true},
+        "cursor_ack_after_sink_accept": {"const": true},
+        "jsonl_flush_and_fsync": {"const": true},
+        "chain_verification": {"const": true},
+        "content_free_envelopes": {"const": true},
+        "nullable_policy_omitted": {"const": true},
+        "policy_digest_only_encoding": {"const": true},
+        "level6_policy_projection": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "producer_test": {"type": "string", "minLength": 1},
+            "durable_votes": {"const": true},
+            "distinct_approvers": {"const": true},
+            "quorum": {"const": 2},
+            "audit_sink_capture": {"const": false}
+          },
+          "required": ["producer_test", "durable_votes", "distinct_approvers", "quorum", "audit_sink_capture"]
+        }
+      },
+      "required": ["delivery", "sink_rejection_keeps_cursor", "cursor_ack_after_sink_accept", "jsonl_flush_and_fsync", "chain_verification", "content_free_envelopes", "nullable_policy_omitted", "policy_digest_only_encoding", "level6_policy_projection"]
+    }
+  },
+  "required": ["schema_version", "contract_version", "status", "provenance", "producer_tests", "observed"]
+}
