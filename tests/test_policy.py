@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
@@ -387,7 +388,7 @@ def test_tool_plan_reuses_retained_policy_without_a_second_decision_point_reques
         policy_enabled=True,
     )
     request = {"id": "call-1", "name": "read", "arguments": {"path": "/tmp/x"}}
-    first = plan(view, "tool-1", request, "tool", capability={"side_effect": "read"})
+    first = plan(cast(Any, view), "tool-1", request, "tool", capability={"side_effect": "read"})
     assert isinstance(next(first), ProviderAvailable)
     policy_request = first.send(True)
     assert isinstance(policy_request, EvaluateToolPolicy)
@@ -401,7 +402,7 @@ def test_tool_plan_reuses_retained_policy_without_a_second_decision_point_reques
     state.operations["tool-1"] = SimpleNamespace(
         attempts={1: SimpleNamespace(plan=record)},
     )
-    replay = plan(view, "tool-1", request, "tool", capability={"side_effect": "read"}, number=2)
+    replay = plan(cast(Any, view), "tool-1", request, "tool", capability={"side_effect": "read"}, number=2)
     assert isinstance(next(replay), ProviderAvailable)
     try:
         replay.send(True)
