@@ -430,7 +430,10 @@ def dispatch(driver: CoreDriver, attempt: Attempt) -> Generator[object, Any, Non
         strict_tool = kind != "model" and driver.state.strict_policy and not w6b_session
         policy_bound = kind != "model" and (
             w6b_session
-            or (getattr(driver, "runtime", None) is not None and driver.runtime.config.policy_document is not None)
+            or (
+                getattr(driver, "runtime", None) is not None
+                and getattr(driver.runtime.config, "policy_document", None) is not None
+            )
         )
         if strict_tool and start._payload.get("policy_digest") != BASELINE_DIGEST:
             raise RecordError("Unsupported tool baseline policy digest")
@@ -456,7 +459,9 @@ def dispatch(driver: CoreDriver, attempt: Attempt) -> Generator[object, Any, Non
             yield ValidateW3CommandProvider(plan)
         needs_preparation = kind != "model" and attempt.prepared is None
         runtime = getattr(driver, "runtime", None)
-        policy_bound = policy_bound or (kind != "model" and runtime is not None and runtime.config.policy_document is not None)
+        policy_bound = policy_bound or (
+            kind != "model" and runtime is not None and getattr(runtime.config, "policy_document", None) is not None
+        )
         has_tool_hooks = needs_preparation and (w3_command or (yield DispatchRead.HAS_HOOKS))
         if needs_preparation and (strict_tool or policy_bound or has_tool_hooks):
             call = ToolCall.from_dict(plan.payload["request"])
