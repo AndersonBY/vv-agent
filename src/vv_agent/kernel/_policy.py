@@ -607,7 +607,7 @@ def _approval_is_valid(
     strict: bool,
 ) -> bool:
     decision = approval.get("decision")
-    if decision not in {"allow_session", "approve", "approve_for_session", "allow"}:
+    if decision not in {"allow_session", "approve", "approve_once", "approve_for_session", "allow"}:
         return False
     if strict:
         required = {
@@ -695,6 +695,7 @@ def _approvals_from_session_log(
         if not isinstance(vote_payload, Mapping) or vote_payload.get("decision") not in {
             "allow_session",
             "approve",
+            "approve_once",
             "approve_for_session",
             "allow",
         }:
