@@ -14,6 +14,91 @@ from vv_agent.session.runtime import Runtime
 from vv_agent.tools import ToolSideEffect
 
 
+def _record(
+    kind: str,
+    *,
+    session_id: str = "session-1",
+    turn_id: str | None = None,
+    operation_id: str | None = None,
+    attempt: int | None = None,
+    payload: dict[str, object] | None = None,
+):
+    from vv_agent.kernel._records import Record
+
+    return Record(
+        f"{kind}:{session_id}:{operation_id or ''}:{attempt or ''}",
+        kind,
+        session_id,
+        turn_id,
+        operation_id,
+        attempt,
+        payload or {},
+    )
+
+
+def _principal(subject_id: str, tenant_id: str = "tenant-a") -> dict[str, object]:
+    return {
+        "tenant_id": tenant_id,
+        "subject_id": subject_id,
+        "subject_kind": "user",
+        "attributes": {"role": "security"},
+    }
+
+
+def _contract45_records(*, disposition: str = "applied", approved_ms: int = 50, tenant_id: str = "tenant-a"):
+    operation_id = "session-1/turn-1/tool/1"
+    request_digest = "a" * 64
+    policy_digest = "b" * 64
+    scope = {
+        "session_id": "session-1",
+        "turn_id": "turn-1",
+        "operation_id": operation_id,
+        "attempt": 1,
+        "request_digest": request_digest,
+        "tool": "read_file",
+        "arguments_digest": "c" * 64,
+        "policy_digest": policy_digest,
+        "rule_id": "security",
+        "expires_ms": 100,
+    }
+    session = _record("session_created", payload={"principal": _principal("requester", tenant_id)})
+    completed = _record(
+        "op_completed",
+        turn_id="turn-1",
+        operation_id=operation_id,
+        attempt=1,
+        payload={
+            "request_digest": request_digest,
+            "policy_decision": {"policy_digest": policy_digest, "rule_id": "security", "effect": "require_approval"},
+        },
+    )
+    def vote(subject_id: str):
+        return _record(
+            "input_applied",
+            payload={
+                "disposition": disposition,
+                "input": {
+                    "kind": "approval_vote",
+                    "actor": _principal(subject_id, tenant_id),
+                    "payload": {
+                        "operation_id": operation_id,
+                        "attempt": 1,
+                        "request_id": "request-1",
+                        "request_digest": request_digest,
+                        "decision": "allow_session",
+                        "scope": scope,
+                        "policy_digest": policy_digest,
+                        "rule_id": "security",
+                        "expires_ms": 100,
+                        "quorum": 2,
+                        "approved_ms": approved_ms,
+                    },
+                },
+            },
+        )
+    return operation_id, session, completed, vote("alice"), vote("bob")
+
+
 def test_policy_document_normalizes_and_freezes_digest() -> None:
     source = {
         "version": "2026-11-01",
@@ -200,6 +285,65 @@ def test_operation_explanation_accepts_a_session_log_sequence() -> None:
     }
     assert "Approved by alice at 0." in explain_operation_policy((completed, vote))
     assert "Approved by alice at 0." in explain_operation_policy({"records": (completed, vote)})
+
+
+def test_operation_explanation_accepts_record_wrappers_and_selects_explicit_attempt() -> None:
+    from vv_agent.kernel._store import StoredRecord
+
+    operation_id, session, completed, alice, bob = _contract45_records()
+    other = _record(
+        "op_completed",
+        turn_id="turn-2",
+        operation_id="session-1/turn-2/tool/1",
+        attempt=1,
+        payload={
+            "request_digest": "d" * 64,
+            "policy_decision": {"policy_digest": "e" * 64, "rule_id": "other", "effect": "deny"},
+        },
+    )
+    rows = tuple(
+        StoredRecord(record, seq, f"commit-{seq}", 1, seq)
+        for seq, record in enumerate((session, completed, other, alice, bob), 1)
+    )
+    text = explain_operation_policy(rows, operation_id=operation_id, attempt=1)
+    assert "Approved by alice at 50, bob at 50." in text
+    assert "Session principal requester (user) belongs to tenant tenant-a." in text
+    assert "other" not in text
+    assert "Approved by alice" in explain_operation_policy(rows[1], session_log=rows)
+
+
+def test_operation_explanation_rejects_unapplied_or_invalid_contract45_votes() -> None:
+    from vv_agent.kernel._store import StoredRecord
+
+    operation_id, session, completed, alice, bob = _contract45_records(disposition="rejected")
+    rows = tuple(
+        StoredRecord(record, seq, f"commit-{seq}", 1, seq)
+        for seq, record in enumerate((session, completed, alice, bob), 1)
+    )
+    assert "Approved by" not in explain_operation_policy(rows, operation_id=operation_id, attempt=1)
+
+    operation_id, session, completed, alice, bob = _contract45_records()
+    del alice.payload["input"]["payload"]["scope"]["turn_id"]
+    rows = tuple(
+        StoredRecord(record, seq, f"commit-{seq}", 1, seq)
+        for seq, record in enumerate((session, completed, alice, bob), 1)
+    )
+    assert "Approved by" not in explain_operation_policy(rows, operation_id=operation_id, attempt=1)
+
+    operation_id, session, completed, alice, bob = _contract45_records(approved_ms=100)
+    rows = tuple(
+        StoredRecord(record, seq, f"commit-{seq}", 1, seq)
+        for seq, record in enumerate((session, completed, alice, bob), 1)
+    )
+    assert "Approved by" not in explain_operation_policy(rows, operation_id=operation_id, attempt=1)
+
+    operation_id, session, completed, alice, bob = _contract45_records()
+    alice.payload["input"]["actor"]["tenant_id"] = "tenant-b"
+    rows = tuple(
+        StoredRecord(record, seq, f"commit-{seq}", 1, seq)
+        for seq, record in enumerate((session, completed, alice, bob), 1)
+    )
+    assert "Approved by" not in explain_operation_policy(rows, operation_id=operation_id, attempt=1)
 
 
 def test_runtime_policy_decision_point_is_called_once_for_a_frozen_decision() -> None:

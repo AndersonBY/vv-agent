@@ -454,12 +454,20 @@ def tool_policy_to_document(policy: ToolPolicy, *, version: str = "tool-policy-v
 def _ledger_record_view(record: Any) -> dict[str, Any] | None:
     """Read the identity and payload fields shared by ledger record wrappers."""
     candidate = getattr(record, "record", record)
+    if isinstance(candidate, Mapping) and "record" in candidate:
+        # A few SQL/export callers wrap the logical record in a mapping.  Do
+        # not treat the wrapper's metadata as the logical envelope.
+        nested = candidate.get("record")
+        if nested is not None and (isinstance(nested, Mapping) or hasattr(nested, "kind")):
+            candidate = nested
     if isinstance(candidate, Mapping):
         payload = candidate.get("payload")
         return {
             "kind": candidate.get("kind"),
             "session_id": candidate.get("session_id"),
+            "turn_id": candidate.get("turn_id"),
             "operation_id": candidate.get("operation_id"),
+            "attempt": candidate.get("attempt"),
             "payload": payload if isinstance(payload, Mapping) else {},
         }
     kind = getattr(candidate, "kind", None)
@@ -469,7 +477,9 @@ def _ledger_record_view(record: Any) -> dict[str, Any] | None:
     return {
         "kind": kind,
         "session_id": getattr(candidate, "session_id", None),
+        "turn_id": getattr(candidate, "turn_id", None),
         "operation_id": getattr(candidate, "operation_id", None),
+        "attempt": getattr(candidate, "attempt", None),
         "payload": payload if isinstance(payload, Mapping) else {},
     }
 
@@ -488,52 +498,237 @@ def _approval_time(approval: Mapping[str, Any]) -> Any:
     return "unknown time"
 
 
-def _approvals_from_session_log(operation: Mapping[str, Any], session_log: Iterable[Any]) -> tuple[Mapping[str, Any], ...]:
-    operation_id = operation.get("operation_id")
-    operation_payload = operation.get("payload") if isinstance(operation.get("payload"), Mapping) else operation
-    request_digest = operation_payload.get("request_digest")
-    decision = operation_payload.get("policy_decision")
-    policy_digest = decision.get("policy_digest") if isinstance(decision, Mapping) else None
-    rule_id = decision.get("rule_id") if isinstance(decision, Mapping) else None
-    session_id = operation.get("session_id")
+def _is_digest(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(character in "0123456789abcdef" for character in value)
+    )
+
+
+def _principal_view(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, Mapping) or set(value) != {"tenant_id", "subject_id", "subject_kind", "attributes"}:
+        return None
+    if any(type(value.get(field)) is not str or not value[field] for field in ("tenant_id", "subject_id", "subject_kind")):
+        return None
+    if value["subject_kind"] not in {"user", "service", "agent"} or not isinstance(value["attributes"], Mapping):
+        return None
+    return dict(value)
+
+
+def _operation_context(operation: Mapping[str, Any]) -> dict[str, Any] | None:
+    payload = operation.get("payload") if isinstance(operation.get("payload"), Mapping) else operation
+    decision = payload.get("policy_decision")
+    if not isinstance(decision, Mapping):
+        return None
+    operation_id = operation.get("operation_id") or payload.get("operation_id")
+    attempt = operation.get("attempt") or payload.get("attempt")
+    session_id = operation.get("session_id") or payload.get("session_id")
+    turn_id = operation.get("turn_id") or payload.get("turn_id")
+    request_digest = payload.get("request_digest")
+    policy_digest = decision.get("policy_digest")
+    rule_id = decision.get("rule_id")
+    if not isinstance(operation_id, str) or not operation_id:
+        return None
+    if type(attempt) is not int or attempt < 1:
+        # Plain pre-Contract-45 fixtures omitted attempt.  Keep those fixtures
+        # explainable while requiring it for real Record/StoredRecord values.
+        attempt = None
+    if not isinstance(session_id, str) or not session_id:
+        session_id = None
+    if not isinstance(turn_id, str) or not turn_id:
+        turn_id = None
+    return {
+        "operation_id": operation_id,
+        "attempt": attempt,
+        "session_id": session_id,
+        "turn_id": turn_id,
+        "request_digest": request_digest,
+        "policy_digest": policy_digest,
+        "rule_id": rule_id,
+        "decision": decision,
+    }
+
+
+def _session_principal(session_id: str | None, records: Sequence[dict[str, Any]]) -> dict[str, Any] | None:
+    for record in records:
+        if record["kind"] != "session_created" or (session_id is not None and record["session_id"] != session_id):
+            continue
+        principal = record["payload"].get("principal")
+        result = _principal_view(principal)
+        if result is not None:
+            return result
+    return None
+
+
+def _scope_matches(scope: Any, context: Mapping[str, Any], vote_payload: Mapping[str, Any], *, strict: bool) -> bool:
+    if not isinstance(scope, Mapping):
+        return not strict
+    required = {
+        "session_id",
+        "turn_id",
+        "operation_id",
+        "attempt",
+        "request_digest",
+        "tool",
+        "arguments_digest",
+        "policy_digest",
+        "rule_id",
+        "expires_ms",
+    }
+    if set(scope) != required:
+        return False
+    if not isinstance(scope.get("session_id"), str) or not scope["session_id"]:
+        return False
+    if context.get("session_id") is not None and scope["session_id"] != context["session_id"]:
+        return False
+    if context.get("turn_id") is not None and scope["turn_id"] != context["turn_id"]:
+        return False
+    if scope.get("operation_id") != context["operation_id"] or scope.get("request_digest") != context.get("request_digest"):
+        return False
+    if context.get("attempt") is not None and scope.get("attempt") != context["attempt"]:
+        return False
+    return (
+        isinstance(scope.get("tool"), str)
+        and bool(scope["tool"])
+        and _is_digest(scope.get("arguments_digest"))
+        and scope.get("policy_digest") == context.get("policy_digest")
+        and scope.get("rule_id") == context.get("rule_id")
+        and type(scope.get("expires_ms")) is int
+        and scope.get("expires_ms") == vote_payload.get("expires_ms")
+    )
+
+
+def _approval_is_valid(
+    approval: Mapping[str, Any],
+    context: Mapping[str, Any],
+    *,
+    principal: Mapping[str, Any] | None,
+    strict: bool,
+) -> bool:
+    decision = approval.get("decision")
+    if decision not in {"allow_session", "approve", "approve_for_session", "allow"}:
+        return False
+    if strict:
+        required = {
+            "operation_id",
+            "attempt",
+            "request_id",
+            "request_digest",
+            "decision",
+            "scope",
+            "policy_digest",
+            "rule_id",
+            "expires_ms",
+            "quorum",
+            "approved_ms",
+        }
+        if set(approval) not in (required, required | {"actor"}):
+            return False
+        if approval.get("operation_id") != context["operation_id"] or approval.get("attempt") != context.get("attempt"):
+            return False
+        if not isinstance(approval.get("request_id"), str) or not approval["request_id"]:
+            return False
+        if (
+            approval.get("request_digest") != context.get("request_digest")
+            or approval.get("policy_digest") != context.get("policy_digest")
+        ):
+            return False
+        if approval.get("rule_id") != context.get("rule_id") or type(approval.get("expires_ms")) is not int:
+            return False
+        if type(approval.get("approved_ms")) is not int or approval["approved_ms"] < 0:
+            return False
+        if approval["approved_ms"] >= approval["expires_ms"]:
+            return False
+        if type(approval.get("quorum")) is not int or approval["quorum"] < 1:
+            return False
+        if not _scope_matches(approval.get("scope"), context, approval, strict=True):
+            return False
+        actor = _principal_view(approval.get("actor"))
+        if (
+            actor is None
+            or principal is None
+            or actor["tenant_id"] != principal["tenant_id"]
+            or actor["subject_id"] == principal["subject_id"]
+        ):
+            return False
+        if actor["subject_kind"] != "user":
+            return False
+    return True
+
+
+def _approvals_from_session_log(
+    operation: Mapping[str, Any], session_log: Iterable[Any], *, strict: bool = False
+) -> tuple[Mapping[str, Any], ...]:
+    context = _operation_context(operation)
+    if context is None:
+        return ()
+    records = tuple(view for raw in session_log if (view := _ledger_record_view(raw)) is not None)
+    principal = _session_principal(context.get("session_id"), records)
+    if strict and (context.get("attempt") is None or context.get("turn_id") is None or principal is None):
+        return ()
     approvals: list[Mapping[str, Any]] = []
     seen_actors: set[str] = set()
     quorum: int | None = None
-    for raw_record in session_log:
-        record = _ledger_record_view(raw_record)
-        if record is None or record["kind"] not in {"approval_vote", "input_applied"}:
+    request_id: str | None = None
+    binding_scope: Mapping[str, Any] | None = None
+    for record in records:
+        if record["kind"] not in {"approval_vote", "input_applied"}:
+            continue
+        if strict and record["kind"] == "approval_vote":
+            # Contract 45 votes become evidence only through the durable
+            # input_applied disposition.  A bare event-shaped mapping is not
+            # an applied ledger record.
             continue
         record_payload = record["payload"]
         if record["kind"] == "approval_vote":
             vote = {"kind": "approval_vote", "payload": record_payload, "actor": record_payload.get("actor")}
         else:
+            if strict and record_payload.get("disposition") != "applied":
+                continue
+            if record_payload.get("disposition") not in {None, "applied"}:
+                continue
             vote = record_payload.get("input")
-        if not isinstance(vote, Mapping) or vote.get("kind") != "approval_vote":
+        if not isinstance(vote, Mapping) or vote.get("kind") not in {"approval_vote", "approval_answer"}:
             continue
         vote_payload = vote.get("payload")
-        if not isinstance(vote_payload, Mapping) or vote_payload.get("decision") != "allow_session":
+        if not isinstance(vote_payload, Mapping) or vote_payload.get("decision") not in {
+            "allow_session",
+            "approve",
+            "approve_for_session",
+            "allow",
+        }:
             continue
         target_operation = vote_payload.get("operation_id") or vote.get("operation_id")
         target_operation = target_operation or record_payload.get("target_operation_id") or record["operation_id"]
-        if operation_id is None or target_operation != operation_id:
+        if target_operation != context["operation_id"]:
             continue
-        if session_id is not None and record["session_id"] not in (None, session_id):
+        if context.get("session_id") is not None and record["session_id"] not in (None, context["session_id"]):
             continue
-        if request_digest is not None and vote_payload.get("request_digest") != request_digest:
+        if context.get("request_digest") is not None and vote_payload.get("request_digest") != context["request_digest"]:
             continue
-        if policy_digest is not None and vote_payload.get("policy_digest") != policy_digest:
+        if context.get("policy_digest") is not None and vote_payload.get("policy_digest") != context["policy_digest"]:
             continue
-        if rule_id is not None and vote_payload.get("rule_id") != rule_id:
+        if context.get("rule_id") is not None and vote_payload.get("rule_id") != context["rule_id"]:
             continue
-        scope = vote_payload.get("scope")
-        if isinstance(scope, Mapping):
-            if session_id is not None and scope.get("session_id") not in (None, session_id):
-                continue
-            if scope.get("operation_id") not in (None, operation_id):
-                continue
         vote_quorum = vote_payload.get("quorum", 1)
         if type(vote_quorum) is not int or vote_quorum < 1:
             continue
+        current_request_id = vote_payload.get("request_id")
+        if strict and (not isinstance(current_request_id, str) or not current_request_id):
+            continue
+        if request_id is None:
+            request_id = current_request_id
+        elif current_request_id != request_id:
+            return ()
+        current_scope = vote_payload.get("scope")
+        if strict:
+            if not isinstance(current_scope, Mapping):
+                continue
+            if binding_scope is None:
+                binding_scope = current_scope
+            elif dict(current_scope) != dict(binding_scope):
+                return ()
         if quorum is None:
             quorum = vote_quorum
         elif quorum != vote_quorum:
@@ -541,6 +736,18 @@ def _approvals_from_session_log(operation: Mapping[str, Any], session_log: Itera
         actor = vote.get("actor") or record_payload.get("actor")
         approval = dict(vote_payload)
         approval["actor"] = actor
+        if not _approval_is_valid(approval, context, principal=principal, strict=strict and vote.get("kind") == "approval_vote"):
+            continue
+        if strict and vote.get("kind") == "approval_answer":
+            answer_actor = _principal_view(actor)
+            if (
+                answer_actor is None
+                or principal is None
+                or answer_actor["tenant_id"] != principal["tenant_id"]
+                or answer_actor["subject_kind"] != "user"
+                or answer_actor["subject_id"] == principal["subject_id"]
+            ):
+                continue
         actor_key = str(_approval_actor(approval))
         if actor_key in seen_actors:
             continue
@@ -552,35 +759,75 @@ def _approvals_from_session_log(operation: Mapping[str, Any], session_log: Itera
 
 
 def explain_operation_policy(
-    operation: Mapping[str, Any] | Sequence[Any],
+    operation: Mapping[str, Any] | Sequence[Any] | Any,
     *,
     approval: Mapping[str, Any] | None = None,
     session_log: Iterable[Any] | None = None,
+    operation_id: str | None = None,
+    attempt: int | None = None,
 ) -> str:
     """Explain a recorded operation using ledger fields only.
 
     No policy is re-evaluated and no plaintext request or result is required.
     """
-    if not isinstance(operation, Mapping):
-        records = tuple(operation)
-        operation_record = next(
-            (view for view in (_ledger_record_view(record) for record in records) if view and view["kind"] == "op_completed"),
-            None,
-        )
-        operation = operation_record or {}
+    direct_view = _ledger_record_view(operation)
+    if direct_view is not None and direct_view["kind"] is not None:
+        if session_log is None:
+            session_log = (operation,)
+        operation = direct_view
+    elif isinstance(operation, Mapping) and session_log is None and isinstance(operation.get("records"), Iterable):
+        session_log = tuple(operation["records"])
+        supplied = dict(operation)
+        supplied.pop("records", None)
+        if "policy_decision" not in supplied and not isinstance(supplied.get("payload"), Mapping):
+            views = tuple(view for raw in session_log if (view := _ledger_record_view(raw)) is not None)
+            candidates = [
+                view
+                for view in views
+                if view["kind"] == "op_completed"
+                and (operation_id is None or view["operation_id"] == operation_id)
+                and (attempt is None or view["attempt"] == attempt)
+            ]
+            operation = candidates[0] if len(candidates) == 1 else supplied
+        else:
+            operation = supplied
+    elif not isinstance(operation, Mapping):
+        records = tuple(operation) if isinstance(operation, Iterable) else ()
         if session_log is None:
             session_log = records
-    elif session_log is None and isinstance(operation.get("records"), Iterable):
-        session_log = operation["records"]
-        if "policy_decision" not in operation and not isinstance(operation.get("payload"), Mapping):
-            records = tuple(session_log)
-            operation_record = next(
-                (view for view in (_ledger_record_view(record) for record in records) if view and view["kind"] == "op_completed"),
-                None,
-            )
-            operation = operation_record or operation
-            session_log = records
+        views = tuple(view for raw in records if (view := _ledger_record_view(raw)) is not None)
+        candidates = [
+            view
+            for view in views
+            if view["kind"] == "op_completed"
+            and (operation_id is None or view["operation_id"] == operation_id)
+            and (attempt is None or view["attempt"] == attempt)
+        ]
+        operation = candidates[0] if len(candidates) == 1 else {}
+    else:
+        operation = dict(operation)
+
+    if isinstance(operation, Mapping) and session_log is not None and _operation_context(operation) is None:
+        raw_log = tuple(session_log)
+        candidates = [
+            view
+            for raw in raw_log
+            if (view := _ledger_record_view(raw)) is not None
+            and view["kind"] == "op_completed"
+            and (operation_id is None or view["operation_id"] == operation_id)
+            and (attempt is None or view["attempt"] == attempt)
+        ]
+        if len(candidates) == 1:
+            operation = candidates[0]
+        session_log = raw_log
+
     payload = operation.get("payload") if isinstance(operation.get("payload"), Mapping) else operation
+    if operation_id is not None and operation.get("operation_id") not in (None, operation_id):
+        operation = {}
+        payload = operation
+    if attempt is not None and operation.get("attempt") not in (None, attempt):
+        operation = {}
+        payload = operation
     decision = payload.get("policy_decision") if isinstance(payload, Mapping) else None
     session_id = operation.get("session_id") or payload.get("session_id") or "unknown"
     if approval is None:
@@ -588,7 +835,12 @@ def explain_operation_policy(
         if isinstance(candidate, Mapping):
             approval = candidate
     if approval is None and session_log is not None and isinstance(operation, Mapping):
-        matched = _approvals_from_session_log(operation, session_log)
+        raw_log = tuple(session_log)
+        strict = any(
+            (view := _ledger_record_view(raw)) is not None and hasattr(getattr(raw, "record", raw), "kind")
+            for raw in raw_log
+        )
+        matched = _approvals_from_session_log(operation, raw_log, strict=strict)
         if matched:
             approval = matched[0] if len(matched) == 1 else {"_approvals": matched}
     if not isinstance(decision, Mapping):
@@ -597,6 +849,16 @@ def explain_operation_policy(
         f"Session {session_id} used policy {decision.get('policy_digest', 'unknown')} and matched rule "
         f"{decision.get('rule_id', 'unknown')}, resulting in {decision.get('effect', 'unknown')}."
     )
+    if session_log is not None:
+        principal = _session_principal(
+            session_id if isinstance(session_id, str) else None,
+            tuple(view for raw in tuple(session_log) if (view := _ledger_record_view(raw)) is not None),
+        )
+        if principal is not None:
+            text += (
+                f" Session principal {principal['subject_id']} ({principal['subject_kind']}) "
+                f"belongs to tenant {principal['tenant_id']}."
+            )
     if approval is not None:
         approvals = approval.get("_approvals")
         if isinstance(approvals, Sequence) and not isinstance(approvals, str | bytes | bytearray):
