@@ -612,22 +612,19 @@ def dispatch(driver: CoreDriver, attempt: Attempt) -> Generator[object, Any, Non
                 denied = readiness == MODEL_ENDPOINT_DENIED
                 error_code = MODEL_ENDPOINT_DENIED if denied else "endpoint_unavailable"
                 result = {"content": "", "tool_calls": [], "error_code": error_code}
-                records = yield from outcomes.completed_steps(
-                    driver,
-                    stored_plan,
-                    Definitive(result, ()),
-                    policy_decision=(
-                        {
+                if w6b_session:
+                    records = yield from outcomes.completed_steps(
+                        driver,
+                        stored_plan,
+                        Definitive(result, ()),
+                        policy_decision={
                             "policy_digest": plan._payload.get("policy_decision", {}).get("policy_digest"),
                             "rule_id": "model_endpoint",
                             "effect": "deny",
-                        }
-                        if w6b_session
-                        else decision("W6A-06", "deny")
-                        if denied
-                        else None
-                    ),
-                )
+                        },
+                    )
+                else:
+                    records = yield from outcomes.completed_steps(driver, stored_plan, Definitive(result, ()))
                 yield CommitDispatch(records, guarded=True)
                 return
         evaluator = yield from outcomes.live_budget_steps(driver)
@@ -805,16 +802,19 @@ def dispatch(driver: CoreDriver, attempt: Attempt) -> Generator[object, Any, Non
                         yield CommitDispatch([unknown])
                         return
             outcome = replace(outcome, shared_state=(yield DispatchRead.DURABLE_CONTEXT))
-            yield CommitDispatch(
-                (
-                    yield from outcomes.completed_steps(
-                        driver,
-                        stored_plan,
-                        outcome,
-                        policy_decision=plan._payload.get("policy_decision") if w6b_session else None,
+            if w6b_session:
+                yield CommitDispatch(
+                    (
+                        yield from outcomes.completed_steps(
+                            driver,
+                            stored_plan,
+                            outcome,
+                            policy_decision=plan._payload.get("policy_decision"),
+                        )
                     )
                 )
-            )
+            else:
+                yield CommitDispatch((yield from outcomes.completed_steps(driver, stored_plan, outcome)))
         elif isinstance(outcome, Accepted):
             yield CommitDispatch([(yield from outcomes.accepted_steps(driver, stored_plan, outcome))])
         elif w3_command and not isinstance(outcome, _CommandNotSubmitted):
