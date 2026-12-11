@@ -540,7 +540,7 @@ class _Host:
             assert self.approval_handle is not None
             request_id = self.approval_handle["request_id"]
             return any(
-                item.item.kind == "approval_answer" and item.item.payload["request_id"] == request_id
+                item.item.kind in {"approval_answer", "approval_vote"} and item.item.payload["request_id"] == request_id
                 for item in driver.store.peek_inbox(driver.sid)
             )
         if request is core.ApprovalRead.TIMEOUT:

@@ -1818,15 +1818,42 @@ class _KernelRunAdapter(RunAdapter):
 
     def _approval_answered(self, store, thread_id: str, request_id: str) -> bool:
         state, _records, _ = store.read_state(thread_id)
-        applied = any(
-            (item := InboxItem(**record._payload["input"])).kind == "approval_answer"
-            and item.payload.get("request_id") == request_id
+        items = [
+            InboxItem(**record._payload["input"])
             for record in state.applied_inputs.values()
-        )
-        return applied or any(
-            entry.item.kind == "approval_answer" and entry.item.payload.get("request_id") == request_id
+            if record._payload.get("disposition") == "applied"
+            if record._payload["input"].get("kind") in {"approval_answer", "approval_vote"}
+            and record._payload["input"].get("payload", {}).get("request_id") == request_id
+        ]
+        items.extend(
+            entry.item
             for entry in store.peek_inbox(thread_id)
+            if entry.item.kind in {"approval_answer", "approval_vote"}
+            and entry.item.payload.get("request_id") == request_id
         )
+        if any(item.kind == "approval_answer" or item.payload.get("decision") != "allow_session" for item in items):
+            return bool(items)
+        votes = [item for item in items if item.kind == "approval_vote"]
+        if not votes:
+            return False
+        quorum = next(
+            (
+                candidate
+                for candidate in (item.payload.get("quorum") for item in votes)
+                if type(candidate) is int and candidate >= 1
+            ),
+            1,
+        )
+        for operation in state.operations.values():
+            for attempt in operation.attempts.values():
+                wait = attempt.wait
+                if wait is not None and wait.get("handle", {}).get("request_id") == request_id:
+                    candidate = wait["handle"].get("quorum", 1)
+                    if type(candidate) is int and candidate >= 1:
+                        quorum = candidate
+                    break
+        subjects = {item.actor.get("subject_id") for item in votes if isinstance(item.actor, dict)}
+        return len(subjects) >= quorum
 
     def _approval_arguments(self, sid: str, store, state, records, event, wait) -> dict[str, Any]:
         operation = state.operations.get(wait.get("operation_id")) if wait is not None else None

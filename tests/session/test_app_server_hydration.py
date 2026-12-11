@@ -1,28 +1,34 @@
 from __future__ import annotations
 
 import time
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from vv_agent import Agent, RunConfig, ScriptedModelProvider
 from vv_agent.app_server import AppServer, ChannelTransport, DefaultAppServerHost
+from vv_agent.events import ApprovalResolvedEvent
 from vv_agent.kernel import _driver_inputs as inputs
 from vv_agent.kernel._content import ContentRef
 from vv_agent.kernel._hydration import MissingContentLink
 from vv_agent.session import _recovery_phase
 from vv_agent.session._driver_scope import _Scope
+from vv_agent.session.app_server import _KernelRunAdapter
 from vv_agent.session.content_runtime import bind_content_key_provider
 from vv_agent.session.content_store import LocalKeyProvider
 from vv_agent.session.kernel import _Driver
-from vv_agent.session.projection import hydrate_record_payload, hydration_for_store
-from vv_agent.session.records import InboxItem
+from vv_agent.session.projection import _project_hydrated_records, hydrate_record_payload, hydration_for_store
+from vv_agent.session.records import InboxItem, digest
 from vv_agent.session.result import project_result
 from vv_agent.session.sqlite import SQLiteStore
+from vv_agent.session.store import StoredRecord
 from vv_agent.session.surfaces import SessionDriver
 
 from .conftest import open_store
+from .helpers import record
 
 MASTER_KEY = b"k" * 32
 THREAD = "thread"
@@ -203,3 +209,98 @@ def test_projection_fails_closed_when_linked_content_is_missing(tmp_path: Path) 
             server.kernel.close()
         finally:
             sessions.close()
+
+
+def _approval_vote(input_id: str, subject_id: str, *, operation_id: str = "o/1") -> InboxItem:
+    request_digest = "a" * 64
+    return InboxItem(
+        input_id,
+        "approval_vote",
+        {
+            "operation_id": operation_id,
+            "attempt": 1,
+            "request_id": "approval",
+            "request_digest": request_digest,
+            "decision": "allow_session",
+            "scope": {"request": "approval"},
+            "quorum": 2,
+            "approved_ms": 1,
+        },
+        actor={"tenant_id": "default", "subject_id": subject_id, "subject_kind": "user", "attributes": {}},
+    )
+
+
+def _approval_vote_record(item: InboxItem) -> Any:
+    source = record("input_applied")
+    return replace(
+        source,
+        payload=source._payload
+        | {
+            "input": item.to_dict(),
+            "input_digest": digest(item.to_dict()),
+            "target_operation_id": item.payload["operation_id"],
+            "target_wait_id": item.payload["request_id"],
+        },
+    )
+
+
+def test_level6_app_server_recovery_waits_for_durable_vote_quorum() -> None:
+    wait = {"handle": {"kind": "approval", "request_id": "approval", "quorum": 2}}
+    state = SimpleNamespace(
+        applied_inputs={},
+        operations={"o/1": SimpleNamespace(attempts={1: SimpleNamespace(wait=wait)})},
+    )
+
+    class Store:
+        def read_state(self, _thread_id):
+            return state, (), 0
+
+        def peek_inbox(self, _thread_id):
+            return ()
+
+    app_server = object.__new__(_KernelRunAdapter)
+    first = _approval_vote("vote-a", "alice")
+    second = _approval_vote("vote-b", "bob")
+    state.applied_inputs[first.input_id] = _approval_vote_record(first)
+    assert app_server._approval_answered(Store(), "thread", "approval") is False
+    state.applied_inputs[second.input_id] = _approval_vote_record(second)
+    assert app_server._approval_answered(Store(), "thread", "approval") is True
+
+
+def test_level6_projection_emits_resolution_only_after_vote_quorum() -> None:
+    operation_id = "o/1"
+    request = {"id": "call-effect", "name": "effect", "arguments": {}, "metadata": {"vv_session": {"cycle_index": 1}}}
+    planned = record("op_planned", oid=operation_id)
+    planned = replace(
+        planned,
+        payload=planned._payload
+        | {"op_kind": "tool", "dependencies": [operation_id], "request": request, "request_digest": digest(request)},
+    )
+    parked = record("op_parked", oid=operation_id)
+    parked = replace(
+        parked,
+        payload=parked._payload
+        | {
+            "phase": "before_dispatch",
+            "handle": {
+                "kind": "approval",
+                "request_id": "approval",
+                "request_digest": digest(request),
+                "scope": {"request": "approval"},
+                "quorum": 2,
+            },
+        },
+    )
+
+    def rows(votes: tuple[InboxItem, ...]) -> list[StoredRecord]:
+        records = [planned, parked, *(_approval_vote_record(vote) for vote in votes)]
+        return [StoredRecord(item, seq, "commit", 1, seq) for seq, item in enumerate(records, 1)]
+
+    first_events = _project_hydrated_records(rows((_approval_vote("vote-a", "alice"),)))
+    assert not [event for event in first_events if isinstance(event, ApprovalResolvedEvent)]
+
+    complete_events = _project_hydrated_records(
+        rows((_approval_vote("vote-a", "alice"), _approval_vote("vote-b", "bob")))
+    )
+    resolved = [event for event in complete_events if isinstance(event, ApprovalResolvedEvent)]
+    assert len(resolved) == 1 and resolved[0].action == "allow_session"

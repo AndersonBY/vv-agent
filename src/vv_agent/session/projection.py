@@ -161,6 +161,7 @@ def _project_hydrated_records(
     """Project records whose retained content links have already been verified and hydrated."""
 
     plans, events, turns = {}, [], {}
+    approval_votes: dict[str, set[str]] = {}
     delegations: dict[tuple[str, int], dict] = {}
     interactions: dict[tuple[str, int], HostInteractionRequest] = {}
     compactions: dict[str, str | None] = {}
@@ -297,9 +298,17 @@ def _project_hydrated_records(
                     state=action,
                     cancel_requested={"from": False, "to": True} if action in {"cancel", "abort", "close"} else None,
                 )
-            elif item["kind"] == "approval_answer":
+            elif item["kind"] in {"approval_answer", "approval_vote"}:
                 answer = item["payload"]
                 plan = plans[(answer["operation_id"], answer["attempt"])]
+                if item["kind"] == "approval_vote" and answer["decision"] == "allow_session":
+                    voters = approval_votes.setdefault(answer["request_id"], set())
+                    actor = item.get("actor", {})
+                    subject_id = actor.get("subject_id") if isinstance(actor, dict) else None
+                    if isinstance(subject_id, str):
+                        voters.add(subject_id)
+                    if len(voters) < answer.get("quorum", 1):
+                        continue
                 approval_common: dict[str, Any] = common | {
                     "metadata": common["metadata"]
                     | {"reason": answer.get("reason", ""), "decision_metadata": answer.get("metadata", {})}

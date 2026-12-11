@@ -171,11 +171,22 @@ def _approval_vote_scope_matches(
     }
     if set(scope) != required:
         return False
+    request = attempt.execution_plan._payload.get("request")
+    if (
+        isinstance(request, dict)
+        and {"name", "arguments"}.issubset(request)
+        and (
+            scope["tool"] != request.get("name")
+            or not isinstance(request.get("arguments"), dict)
+            or scope["arguments_digest"] != digest(request["arguments"])
+        )
+    ):
+        return False
     return (
         isinstance(scope["session_id"], str)
-        and bool(scope["session_id"])
+        and scope["session_id"] == session_id
         and isinstance(scope["turn_id"], str)
-        and bool(scope["turn_id"])
+        and scope["turn_id"] == turn_id
         and isinstance(scope["operation_id"], str)
         and scope["operation_id"] == operation_id
         and scope["attempt"] == attempt_number
@@ -188,7 +199,7 @@ def _approval_vote_scope_matches(
         and scope["policy_digest"] == policy.get("policy_digest")
         and scope["rule_id"] == policy.get("rule_id")
         and isinstance(scope["expires_ms"], int)
-        and scope["expires_ms"] >= 0
+        and scope["expires_ms"] == deadline_ms
     )
 
 
@@ -419,7 +430,14 @@ def _input(state: ExecutionState, record: Record, consumed: dict[str, InboxItem]
         )
         actor = item.actor or {}
         require(actor.get("tenant_id") == state.principal_tenant_id, "approval vote tenant mismatch")
-        require(actor.get("subject_kind") == "user", "approval vote requires an authenticated user")
+        if vote["decision"] == "timeout":
+            require(
+                actor.get("subject_kind") == "user"
+                or (actor.get("subject_kind") == "service" and actor.get("subject_id") == "approval-provider"),
+                "approval timeout vote requires an authenticated user or approval provider",
+            )
+        else:
+            require(actor.get("subject_kind") == "user", "approval vote requires an authenticated user")
         require(actor.get("subject_id") != state.principal_subject_id, "approval vote cannot self-approve")
         require(actor.get("subject_id") not in attempt.approval_votes, "duplicate approval vote")
         require(policy is not None and requires_approval(policy), "approval vote requires a governed operation")

@@ -758,3 +758,66 @@ def test_level6_quorum_uses_durable_approval_votes_before_tool_dispatch(
             ]
             assert len(votes) == 2
             assert all(row.record.payload["disposition"] == "applied" for row in votes)
+
+
+def test_level6_expiry_emits_a_durable_timeout_vote(
+    database: Database, tmp_path: Path
+) -> None:
+    calls: list[str] = []
+
+    @function_tool(tool_metadata=ToolMetadata(side_effect=ToolSideEffect.EXTERNAL, output_source=SourceKind.INTERNAL))
+    def effect() -> str:
+        calls.append("effect")
+        return "completed"
+
+    policy = PolicyDocument.from_dict(
+        {
+            "version": "level6-timeout",
+            "default": "deny",
+            "rules": [
+                {
+                    "id": "security-approval",
+                    "effect": "require_approval",
+                    "match": {"tool": "effect"},
+                    "approvers": {
+                        "attribute": {"name": "role", "value": "security"},
+                        "count": 1,
+                        "distinct_from_requester": True,
+                    },
+                }
+            ],
+        }
+    )
+    agent = Agent("level6-timeout", "Use the effect tool.", tools=[effect])
+    with _local_model(_call("effect"), {"content": "Timed out."}) as (model_url, _requests):
+        config = _config(tmp_path, model_url, policy_document=policy, approval_timeout_seconds=0.1)
+        requester = {"tenant_id": "default", "subject_id": "requester", "subject_kind": "user", "attributes": {}}
+        with _driver(database, tmp_path, agent, config, worker_level=6) as driver:
+            driver.create(_SESSION, str(tmp_path), strict_policy=True, policy_digest=policy.digest, principal=requester)
+            driver.start(_SESSION, agent, config, "Use the effect tool.", input_id="level6-timeout-request")
+            deadline = monotonic() + 30
+            while True:
+                rows = _stored(driver)
+                parks = [row for row in rows if row.record.kind == "op_parked"]
+                if parks:
+                    break
+                assert monotonic() < deadline, "level-6 tool did not reach its durable approval wait"
+                Event().wait(0.02)
+
+            deadline = monotonic() + 30
+            while True:
+                votes = [
+                    row
+                    for row in _stored(driver)
+                    if row.record.kind == "input_applied" and row.record.payload["input"]["kind"] == "approval_vote"
+                ]
+                if votes or monotonic() >= deadline:
+                    break
+                Event().wait(0.02)
+            assert calls == []
+            assert len(votes) == 1
+            vote = votes[0].record.payload["input"]
+            assert vote["actor"]["subject_kind"] == "service"
+            assert vote["actor"]["subject_id"] == "approval-provider"
+            assert vote["payload"]["decision"] == "timeout"
+            assert vote["payload"]["approved_ms"] >= vote["payload"]["expires_ms"]
