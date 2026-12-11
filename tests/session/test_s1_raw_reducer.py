@@ -92,6 +92,57 @@ def _prepared_state(plan: Record) -> ExecutionState:
     return state
 
 
+def test_level6_model_result_cannot_claim_allow_without_dispatch() -> None:
+    policy_digest = "b" * 64
+    allow = {"policy_digest": policy_digest, "rule_id": "model", "effect": "allow"}
+    request = {
+        "model": "scripted",
+        "route": {},
+        "messages": [],
+        "tools": [],
+        "metadata": {"vv_session": {"endpoint_order": ["primary"], "model_binding": "scripted"}},
+        "prompt_bundle": {},
+        "model_settings": {},
+    }
+    plan = record("op_planned")
+    plan = replace(
+        plan,
+        payload=plan._payload
+        | {
+            "op_kind": "model",
+            "purpose": "primary",
+            "request": request,
+            "request_digest": digest(request),
+            "provider_binding": "model",
+            "policy_decision": allow,
+        },
+    )
+    state = ExecutionState(
+        session_id="s",
+        strict_policy=True,
+        policy_feature_level=6,
+        principal_tenant_id="default",
+        principal_subject_id="requester",
+        active_turn_id="t",
+        turns={"t": Turn(record("turn_started", policy_digest=policy_digest))},
+        operations={"o": Operation("t", "model", attempts={1: Attempt(plan)})},
+    )
+    completed = record("op_completed")
+    completed = replace(
+        completed,
+        payload=completed._payload
+        | {
+            "request_digest": digest(request),
+            "provider_binding": "model",
+            "policy_decision": allow,
+            "execution_started": False,
+            "evidence": None,
+        },
+    )
+    with pytest.raises(TransitionError, match="level-6 model result"):
+        _operation(state, completed)
+
+
 def test_raw_prepared_transition_allows_null_tool_and_rejects_mixed_modes() -> None:
     plan = record("op_planned")
     payload = {

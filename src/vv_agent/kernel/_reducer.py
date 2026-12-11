@@ -937,14 +937,15 @@ def _operation(state: ExecutionState, record: Record) -> None:
                 }
                 require(
                     (
-                        planned_policy == completed_policy
-                        or (
-                            not attempt.started
-                            and completed_policy == deny
-                            and _valid_w6b_decision(allow, turn.start._payload.get("policy_digest"))
-                        )
+                        not attempt.started
+                        and completed_policy == deny
+                        and _valid_w6b_decision(allow, turn.start._payload.get("policy_digest"))
                     )
-                    and _valid_w6b_decision(completed_policy, turn.start._payload.get("policy_digest")),
+                    or (
+                        attempt.started
+                        and planned_policy == completed_policy == allow
+                        and _valid_w6b_decision(completed_policy, turn.start._payload.get("policy_digest"))
+                    ),
                     "level-6 model result changed or omitted its retained decision",
                 )
             else:
