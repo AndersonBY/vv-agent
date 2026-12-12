@@ -25,9 +25,13 @@ python -m pip install 'vv-agent[postgres,s3]'
 
 To work from a checkout, run `python -m pip install -e .` or `uv sync --dev`.
 
-vv-agent 0.33.2 requires version 35.0.0 of the language-neutral
-`vv-agent-contract`. See [the release notes](docs/releases/0.33.2.md) and
-[upgrade requirements](docs/upgrading.md#0332--2026-11-06). Python is the maintained
+vv-agent 1.2.0 is the current release. It adopts the language-neutral
+`vv-agent-contract` 45.0.0 contract and includes the W5 gateway, W6b policy
+decisions and W8 durable audit export. The release was verified on Python
+revision `1ddc6715f23a995e01914507aa43724b6d004470` against Contract revision
+`d32c3a83bfc6dc0ce6de35bd04c8b3b501ba50b1` and the central conformance gate.
+See the [1.2.0 release notes](docs/releases/1.2.0.md) and
+[upgrade requirements](docs/upgrading.md). Python is the maintained
 implementation. The Rust port, `vv-agent-rs`, is frozen at contract 23.0.0
 (package series 0.21.x) and only gets maintenance fixes. The Python API keeps
 Python naming; see [the contract workflow](docs/parity-contract.md).

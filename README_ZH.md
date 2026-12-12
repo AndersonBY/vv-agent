@@ -21,7 +21,7 @@ python -m pip install 'vv-agent[postgres,s3]'
 
 从源码开发时，运行 `python -m pip install -e .` 或 `uv sync --dev`。
 
-vv-agent 0.33.2 要求语言无关的 `vv-agent-contract` 35.0.0 版，升级前请读[发布说明](docs/releases/0.33.2.md)和[升级要求](docs/upgrading.md#0332--2026-11-06)。Python 是持续维护的实现。Rust 版 `vv-agent-rs` 冻结在合约 23.0.0（包版本 0.21.x），只做维护修复。Python API 沿用 Python 的命名习惯，详见[合约工作流](docs/parity-contract.md)。
+vv-agent 1.2.0 是当前正式版本，采用语言无关的 `vv-agent-contract` 45.0.0，包含 W5 网关、W6b 策略决策和 W8 持久审计导出。该版本已用 Python revision `1ddc6715f23a995e01914507aa43724b6d004470`、Contract revision `d32c3a83bfc6dc0ce6de35bd04c8b3b501ba50b1` 通过中央 conformance 门禁。详见 [1.2.0 发布说明](docs/releases/1.2.0.md) 和[升级要求](docs/upgrading.md)。Python 是持续维护的实现。Rust 版 `vv-agent-rs` 冻结在合约 23.0.0（包版本 0.21.x），只做维护修复。Python API 沿用 Python 的命名习惯，详见[合约工作流](docs/parity-contract.md)。
 
 如果你从旧版本升级，并且把会话存在 SQLite 文件或 PostgreSQL 里，请先读[宿主升级指南](docs/upgrading.md)。新版本可能读不了已存储的会话，指南里写了升级前要做哪些准备。
 

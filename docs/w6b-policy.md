@@ -32,4 +32,6 @@ Duplicate actors and self-approval are rejected, and a quorum creates one
 durable `allow_session` grant that the start gate consumes.
 
 The Contract 45 snapshot and cross-runtime fixture validation are complete in
-the candidate worktrees. Central adoption and release remain separate gates.
+the released Python 1.2.0 tree. Central adoption and release passed for the
+exact Python/Contract pair; see the [release notes](releases/1.2.0.md) and the
+Contract [support matrix](https://github.com/AndersonBY/vv-agent-contract/blob/main/support-matrix.json).

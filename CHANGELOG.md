@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.2.0 — 2026-12-12
+
+Final W5/P6 release. The Python implementation adopts Contract 45.0.0 and
+ships the W5 WebSocket and HTTP/SSE gateway, W6b declarative policy and
+quorum approvals, and W8 durable audit export with chain verification and
+retry-safe delivery. Python revision
+`1ddc6715f23a995e01914507aa43724b6d004470` passed the central
+[cross-repository conformance run](https://github.com/AndersonBY/vv-agent-contract/actions/runs/48936077390)
+with Contract revision `d32c3a83bfc6dc0ce6de35bd04c8b3b501ba50b1`; the
+[release workflow](https://github.com/AndersonBY/vv-agent/actions/runs/48941403125)
+published the package and verified its artifacts.
+
+Large-scale million-seed campaigns, pure performance optimization, ECI
+provider-specific limits, production OpenTelemetry wiring and `.ai` stability
+remain follow-up work and are not release blockers.
+
+## 0.43.0
+
+W7 content labels and W6a strict policy became the default opt-in policy
+surface. See the [release notes](docs/releases/0.43.0.md).
+
 ## 0.42.0
 
 W3 adds opt-in execution on a host-authorized environment, with

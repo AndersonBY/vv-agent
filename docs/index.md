@@ -43,9 +43,10 @@ place to start if you are new.
 
 ## Releases
 
-The current release is [0.43.0](releases/0.43.0.md).
-The W5 gateway is in development for the [1.1.0 candidate](releases/1.1.0.md).
-The P6 policy release is in development for the [1.2.0 candidate](releases/1.2.0.md).
+The current release is [1.2.0](releases/1.2.0.md). It includes the W5 gateway,
+the P6 W6b policy and W8 audit features, with Contract 45.0.0 centrally
+verified for Python. The [1.1.0 W5 candidate](releases/1.1.0.md) is retained
+as historical context; it was superseded by the 1.2.0 release.
 The [0.42.0 release](releases/0.42.0.md) added remote execution environments.
 [0.41.0](releases/0.41.0.md) introduced the W4 distributed driver.
 The S1 storage release is [0.40.0](releases/0.40.0.md).

@@ -77,10 +77,12 @@ Both measurements use a monotonic clock. The step checks all cases and records
 each timing independently of the correctness result.
 
 On standard dual-core Colab, select the profile matching the source version,
-for example `VV_AGENT_SIM_TIMING=colab-1.2.0` for the 1.2.0 candidate. Keep the full
+for example `VV_AGENT_SIM_TIMING=colab-1.2.0` for the 1.2.0 release. Keep the full
 1,000-seed, 20-worker campaign, all 22 scenarios, I1–I11 and the 19-case
-pytest step. The campaign reports against the reference target of under 60
-seconds. The release runner records complete-step elapsed time separately.
+pytest step. The campaign reports against the historical reference target of
+under 60 seconds, but the release gate records timing independently from
+correctness. The final 1.2.0 Colab evidence measured the complete campaign and
+pytest step separately; see [the release notes](../../docs/releases/1.2.0.md).
 
 Independent seeds use standard-library processes with a guarded, warmed `fork` start
 method on Linux and a `spawn` fallback elsewhere. Each world stays single-threaded.

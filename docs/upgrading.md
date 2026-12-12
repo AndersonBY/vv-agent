@@ -311,7 +311,21 @@ old-version session.
 
 ## Version notes
 
-### W5 gateway development
+### 1.2.0
+
+Python 1.2.0 is the verified W5/P6 release. It keeps the existing S1 storage
+boundary and does not provide an in-place decoder or migration for older
+kernel rows. Drain or route sessions according to the general procedure above,
+then deploy workers and readers from the same release family.
+
+W6b feature-level-6 sessions require the Contract 45 policy and approval
+fixtures, a matching worker profile and the host's policy/key authorities.
+Existing sessions retain their recorded feature level and behavior. W8 audit
+export is a separate named consumer; configure its durable sink and cursor
+before treating audit delivery as complete. See the [1.2.0 release notes](releases/1.2.0.md)
+and [W6b policy guide](w6b-policy.md).
+
+#### W5 gateway
 
 W5 adds an optional network process and a separate broker schema for routing
 SSE connection messages. It uses the existing S1 data and App Server v5
