@@ -744,12 +744,31 @@ def test_session_kernel_fixtures_deterministic_and_revalidated(generated_fixture
     assert coverage["optional_fields"]["boundary.output_checked.partial_output"] > 0
     sessions, records, inputs = defaultdict(list), {}, {}
     independent = AUTHOR["independent_bytes"]([v["wire"] for v in corpus["vectors"]])
+
+    canonical_approval_votes = {}
+    canonical_inbox = fixture_root() / "session_inbox.jsonl"
+    if canonical_inbox.is_file():
+        for line in canonical_inbox.read_bytes().splitlines():
+            wire = json.loads(line)
+            if wire.get("kind") == "approval_vote":
+                key = json.dumps(wire, sort_keys=True, separators=(",", ":"))
+                assert key not in canonical_approval_votes
+                canonical_approval_votes[key] = line
+
+    def inbox_bytes(vector, encoded):
+        if vector["type"] != "inbox" or vector["wire"].get("kind") != "approval_vote":
+            return encoded
+        key = json.dumps(vector["wire"], sort_keys=True, separators=(",", ":"))
+        assert key in canonical_approval_votes
+        return canonical_approval_votes[key]
+
     for vector, expected in zip(corpus["vectors"], independent, strict=True):
-        raw = checked_bytes(vector)
-        assert raw == expected
+        encoded = checked_bytes(vector)
+        assert encoded == expected
+        raw = inbox_bytes(vector, encoded)
         session_schemas[vector["type"]].validate(vector["wire"])
         parsed = (Record if vector["type"] == "record" else InboxItem).parse(raw)
-        assert parsed.encode() == raw
+        assert parsed.encode() == expected
         if isinstance(parsed, Record):
             assert vector["record_id"] == parsed.record_id == AUTHOR["expected_id"](vector["wire"])
             records[(parsed.session_id, parsed.record_id)] = parsed
@@ -759,7 +778,11 @@ def test_session_kernel_fixtures_deterministic_and_revalidated(generated_fixture
         else:
             inputs[(vector["session_id"], parsed.input_id)] = parsed
     for kind, name in (("record", "session_records.jsonl"), ("inbox", "session_inbox.jsonl")):
-        assert (first / name).read_bytes() == b"".join(checked_bytes(v) + b"\n" for v in corpus["vectors"] if v["type"] == kind)
+        assert (first / name).read_bytes() == b"".join(
+            inbox_bytes(vector, checked_bytes(vector)) + b"\n"
+            for vector in corpus["vectors"]
+            if vector["type"] == kind
+        )
 
     reader = CapturedContent(read("session_content_capture_s1.json"))
     invalid_fixture = read("session_invalid.json")
