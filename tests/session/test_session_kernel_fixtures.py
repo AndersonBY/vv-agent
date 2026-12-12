@@ -737,7 +737,7 @@ def test_session_kernel_fixtures_deterministic_and_revalidated(generated_fixture
     corpus = read("session_codec_vectors.json")
     coverage = corpus["coverage"]
     assert len(coverage["record_kinds"]) == 14
-    assert len(coverage["inbox_kinds"]) == 9
+    assert len(coverage["inbox_kinds"]) == 10
     assert len(coverage["boundary_stages"]) == 7
     assert len(coverage["handle_variants"]) == 4
     assert all(coverage["optional_fields"].values())

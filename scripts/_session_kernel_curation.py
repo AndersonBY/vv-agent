@@ -70,6 +70,16 @@ CONTENT_BACKED_OPTIONAL_FIELDS = {
 }
 
 
+def canonical_fixture_root():
+    """Resolve the active Contract fixture directory or the vendored snapshot."""
+    configured = os.environ.get("VV_AGENT_CONTRACT_SOURCE")
+    if configured:
+        source_root = Path(configured)
+        fixtures = source_root / "fixtures"
+        return fixtures if fixtures.is_dir() else source_root
+    return Path(__file__).resolve().parents[1] / "tests/fixtures/parity"
+
+
 def shape_keys(value, path="", *, opaque=False):
     """Field presence/nullability and explicitly listed behavioral variants."""
     if opaque:
@@ -426,7 +436,7 @@ def compact_source(value):
 
 def public_api_source(value):
     # Keep one catalogue field per line without repeating indentation at every nesting level.
-    source_root = Path(os.environ.get("VV_AGENT_CONTRACT_SOURCE", Path(__file__).resolve().parents[1] / "tests/fixtures/parity"))
+    source_root = canonical_fixture_root()
     canonical = source_root / "public_api.json"
     if canonical.is_file():
         source = canonical.read_text()
@@ -593,7 +603,7 @@ def curate(output, streams, semantics, independent, facts, logical_records):
     for group in inventory:
         assert set(inventory[group]) == set(values["session_codec_vectors.json"]["coverage"][group]), group
     report = {}
-    source_root = Path(os.environ.get("VV_AGENT_CONTRACT_SOURCE", Path(__file__).resolve().parents[1] / "tests/fixtures/parity"))
+    source_root = canonical_fixture_root()
     for name, value in values.items():
         after = coverage_keys(name, value)
         assert before[name] == after, (name, before[name] - after)
