@@ -75,8 +75,8 @@
     "parity_assertions": "canonical audit_protocol.json and policy_w6b.json vectors",
     "producer_capture": true,
     "producer_repository": "https://github.com/AndersonBY/vv-agent",
-    "source_revision": "2a5dd0d030731e732d5839f80477aee8ce2112ba",
-    "source_tree": "f17d021003c21f655295c0adfbd58778f09eb990",
+    "source_revision": "ff703936321a8f2a40f9e08dbd3fc96d9c9c6a9a",
+    "source_tree": "8cf833ffd2d5089da8f6482b281dac94b170097e",
     "source_worktree_dirty": false
   },
   "schema_version": "vv-agent.audit-protocol.producer-capture.v1",
