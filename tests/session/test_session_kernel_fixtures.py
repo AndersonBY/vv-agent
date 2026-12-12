@@ -779,9 +779,7 @@ def test_session_kernel_fixtures_deterministic_and_revalidated(generated_fixture
             inputs[(vector["session_id"], parsed.input_id)] = parsed
     for kind, name in (("record", "session_records.jsonl"), ("inbox", "session_inbox.jsonl")):
         assert (first / name).read_bytes() == b"".join(
-            inbox_bytes(vector, checked_bytes(vector)) + b"\n"
-            for vector in corpus["vectors"]
-            if vector["type"] == kind
+            inbox_bytes(vector, checked_bytes(vector)) + b"\n" for vector in corpus["vectors"] if vector["type"] == kind
         )
 
     reader = CapturedContent(read("session_content_capture_s1.json"))
