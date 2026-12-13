@@ -834,10 +834,7 @@ class SessionDriver:
             authorize_stream is not None and not callable(authorize_stream)
         ):
             raise TypeError("stream_bus requires an authorize_stream callback")
-        if (
-            audit_sink is not None
-            and not callable(getattr(audit_sink, "send", None))
-        ):
+        if audit_sink is not None and not callable(getattr(audit_sink, "send", None)):
             raise TypeError("audit_sink must provide send(envelope)")
         if claim_owner is not None:
             try:
