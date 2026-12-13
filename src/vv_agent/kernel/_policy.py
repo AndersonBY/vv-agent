@@ -391,8 +391,13 @@ class PolicyAdmission:
             raise ValueError("feature_level must be a positive integer")
         return {"policy_digest": self.policy.digest} if feature_level >= 6 else {}
 
-    def decide(self, facts: Mapping[str, Any]) -> dict[str, str]:
-        return evaluate_policy(self.policy, facts, decision_point=self.decision_point)
+    def decide(self, facts: Mapping[str, Any], *, can_use_tool: Any = None) -> dict[str, str]:
+        return evaluate_policy(
+            self.policy,
+            facts,
+            decision_point=self.decision_point,
+            can_use_tool=can_use_tool,
+        )
 
     def operation_fields(
         self,
@@ -400,6 +405,7 @@ class PolicyAdmission:
         *,
         feature_level: int,
         persisted: Mapping[str, Any] | None = None,
+        can_use_tool: Any = None,
     ) -> dict[str, Any]:
         """Return a persisted operation decision without widening old levels."""
 
@@ -409,7 +415,7 @@ class PolicyAdmission:
             return {}
         if persisted is not None:
             return {"policy_decision": self.replay_decision(persisted)}
-        return {"policy_decision": self.decide(facts)}
+        return {"policy_decision": self.decide(facts, can_use_tool=can_use_tool)}
 
     def replay_decision(self, persisted: Mapping[str, Any]) -> dict[str, str]:
         """Validate and return the frozen decision without consulting a PDP."""

@@ -15,10 +15,7 @@ from vv_agent.result import RunResult
 from vv_agent.run_config import RunConfig, effective_run_config
 from vv_agent.run_handle import RunHandle
 from vv_agent.session.runtime import static_session_requirements, static_worker_supports
-from vv_agent.types import (
-    AgentStatus,
-    AgentTask,
-)
+from vv_agent.types import AgentStatus
 
 
 def _terminal(result: RunResult) -> bool:
@@ -168,32 +165,6 @@ class Runner:
                 policy_digest=config.policy_document.digest if config.policy_document is not None else None,
             )
             handle = driver.start(sid, agent, config, input, input_id="initial")
-        except BaseException:
-            driver.close()
-            raise
-        handle._owns_driver = True
-        return handle
-
-    @classmethod
-    def _run_compiled_sync(cls, agent: Agent, input: str, *, task: AgentTask, run_config: RunConfig | None = None) -> RunResult:
-        return _finish_run(cls._start_compiled(agent, input, task=task, run_config=run_config))
-
-    @classmethod
-    def _start_compiled(cls, agent: Agent, input: str, *, task: AgentTask, run_config: RunConfig | None = None) -> RunHandle:
-        from vv_agent.session.surfaces import SessionDriver
-
-        config = effective_run_config(agent, run_config or RunConfig())
-        driver = SessionDriver()
-        sid = uuid.uuid4().hex
-        try:
-            _configure_owned_driver(driver, agent, config)
-            driver.create(
-                sid,
-                str(config.workspace or Path.cwd()),
-                strict_policy=config.strict_policy,
-                policy_digest=config.policy_document.digest if config.policy_document is not None else None,
-            )
-            handle = driver.start(sid, agent, config, input, task=task)
         except BaseException:
             driver.close()
             raise

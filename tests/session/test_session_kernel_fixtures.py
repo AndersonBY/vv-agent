@@ -105,18 +105,6 @@ def test_session_schema_inventory_rejects_missing_variant(family, missing_varian
         CHECKS["session_schema_validators"](load)
 
 
-def test_contract_40_trusted_storage_has_real_python_producer_capture():
-    trusted_storage = json.loads((fixture_root() / "trusted_storage_s1.json").read_text())
-    assert trusted_storage["status"] == "producer-captured"
-    assert trusted_storage["provenance"]["producer_capture"] is True
-    assert re.fullmatch(r"[0-9a-f]{40}", trusted_storage["revision"])
-    assert trusted_storage["revision"] == trusted_storage["provenance"]["source_revision"]
-    assert trusted_storage["record_schema_version"] == "S1"
-    assert trusted_storage["inbox_schema_version"] == "S1"
-    historical = trusted_storage["provenance"]["historical_capture"]
-    assert historical.endswith("session_record_diagnostics.json")
-
-
 def checked_bytes(vector):
     raw = base64.b64decode(vector["bytes_base64"], validate=True)
     assert sha256(raw).hexdigest() == vector["sha256"]

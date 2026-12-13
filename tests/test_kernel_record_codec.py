@@ -251,6 +251,7 @@ def test_trusted_storage_producer_capture_cases_are_enforced_by_the_python_codec
     assert len(fixture["revision"]) == 40
     assert fixture["record_schema_version"] == "S1"
     assert fixture["inbox_schema_version"] == "S1"
+    assert fixture["provenance"]["historical_capture"].endswith("session_record_diagnostics.json")
     bases = {case["name"]: case["wire"] for case in fixture["accepted_cases"]}
     for case in fixture["accepted_cases"]:
         body = base64.b64decode(case["bytes_base64"], validate=True)

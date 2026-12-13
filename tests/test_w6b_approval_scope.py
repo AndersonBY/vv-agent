@@ -5,6 +5,7 @@ import pytest
 from vv_agent.approval import (
     ApprovalBinding,
     ApprovalError,
+    ApprovalGrant,
     ApprovalVote,
     ScopedApprovalSession,
     SessionApprovalRegistry,
@@ -55,6 +56,19 @@ def test_expiry_and_policy_change_fail_closed() -> None:
     changed = _binding(policy_digest="policy-2")
     assert registry.grant_for(changed, now_ms=50, policy_digest="policy-2") is None
     assert registry.grant_for(_binding(), now_ms=50, policy_digest="policy-1") is None
+
+
+def test_registry_revoke_policy_removes_only_matching_grants() -> None:
+    registry = SessionApprovalRegistry()
+    first = ApprovalGrant(_binding(policy_digest="policy-1"), ("alice",))
+    second = ApprovalGrant(ApprovalBinding("request-2", "policy-2", "rule-2", 100), ("bob",))
+    registry.add(first)
+    registry.add(second)
+
+    registry.revoke_policy("policy-1")
+
+    assert registry.grant_for(_binding(), now_ms=50, policy_digest="policy-1") is None
+    assert registry.grant_for(second.binding, now_ms=50, policy_digest="policy-2") == second
 
 
 def test_deny_prevents_a_session_grant() -> None:

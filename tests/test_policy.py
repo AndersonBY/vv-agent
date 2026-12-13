@@ -4,6 +4,7 @@ from typing import Any, cast
 import pytest
 
 from vv_agent.policy import (
+    PolicyAdmission,
     PolicyDocument,
     evaluate_policy,
     explain_operation_policy,
@@ -437,7 +438,12 @@ def test_runtime_policy_decision_point_is_called_once_for_a_frozen_decision() ->
 
     point = CountingPoint()
     runtime = Runtime.__new__(Runtime)
-    runtime.config = SimpleNamespace(policy_document=document, policy_decision_point=point, tool_policy=None)
+    runtime.config = SimpleNamespace(
+        policy_document=document,
+        policy_decision_point=point,
+        policy_admission=PolicyAdmission(document, point),
+        tool_policy=None,
+    )
     decision = runtime.evaluate_tool_policy({"name": "read", "arguments": {}}, {})
     assert decision == {"policy_digest": document.digest, "rule_id": "allow-read", "effect": "allow"}
     retained = dict(decision)
@@ -450,10 +456,19 @@ def test_tool_plan_reuses_retained_policy_without_a_second_decision_point_reques
 
     from vv_agent.kernel._driver_planning import EvaluateToolPolicy, ProviderAvailable, plan
 
+    policy = PolicyDocument.from_dict(
+        {
+            "version": "planning-replay",
+            "default": "deny",
+            "rules": [{"id": "read", "effect": "allow", "match": {"tool": "read"}}],
+        }
+    )
+    admission = PolicyAdmission(policy)
     start = SimpleNamespace(_payload={"environment": None})
     state = SimpleNamespace(
         active_turn_id="turn-1",
         strict_policy=False,
+        policy_feature_level=6,
         turns={"turn-1": SimpleNamespace(start=start)},
         operations={},
     )
@@ -462,13 +477,14 @@ def test_tool_plan_reuses_retained_policy_without_a_second_decision_point_reques
         sid="session-1",
         records=(SimpleNamespace(seq=0),),
         policy_enabled=True,
+        runtime=SimpleNamespace(config=SimpleNamespace(policy_admission=admission)),
     )
     request = {"id": "call-1", "name": "read", "arguments": {"path": "/tmp/x"}}
     first = plan(cast(Any, view), "tool-1", request, "tool", capability={"side_effect": "read"})
     assert isinstance(next(first), ProviderAvailable)
     policy_request = first.send(True)
     assert isinstance(policy_request, EvaluateToolPolicy)
-    decision = {"policy_digest": "a" * 64, "rule_id": "read", "effect": "allow"}
+    decision = {"policy_digest": policy.digest, "rule_id": "read", "effect": "allow"}
     try:
         first.send(decision)
     except StopIteration as done:
@@ -486,3 +502,37 @@ def test_tool_plan_reuses_retained_policy_without_a_second_decision_point_reques
         assert done.value._payload["policy_decision"] == decision
     else:
         raise AssertionError("replay unexpectedly requested a policy evaluation")
+
+
+def test_tool_plan_rejects_level6_replay_without_an_admitted_policy() -> None:
+    from vv_agent.kernel._driver_planning import ProviderAvailable, plan
+
+    start = SimpleNamespace(_payload={"environment": None})
+    state = SimpleNamespace(
+        active_turn_id="turn-1",
+        strict_policy=False,
+        policy_feature_level=6,
+        turns={"turn-1": SimpleNamespace(start=start)},
+        operations={
+            "tool-1": SimpleNamespace(
+                attempts={1: SimpleNamespace(plan=SimpleNamespace(_payload={"policy_decision": {"effect": "allow"}}))}
+            )
+        },
+    )
+    view = SimpleNamespace(
+        state=state,
+        sid="session-1",
+        records=(SimpleNamespace(seq=0),),
+        policy_enabled=True,
+        runtime=SimpleNamespace(config=SimpleNamespace(policy_admission=None, policy_document=None)),
+    )
+    generator = plan(
+        cast(Any, view),
+        "tool-1",
+        {"id": "call-1", "name": "read", "arguments": {}},
+        "tool",
+        capability={"side_effect": "read"},
+    )
+    assert isinstance(next(generator), ProviderAvailable)
+    with pytest.raises(ValueError, match="admitted policy"):
+        generator.send(True)

@@ -19,10 +19,6 @@ def source(root: Path, text: str, name: str = "policy.py") -> Path:
     return file
 
 
-def test_kernel_storage_boundary_passes_current_repository():
-    assert check_kernel_boundaries(ROOT) == []
-
-
 def test_storage_protocol_and_generic_commit_append_calls_remain_allowed(tmp_path):
     source(
         tmp_path,

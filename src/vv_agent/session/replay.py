@@ -19,16 +19,21 @@ def list_events(store: SessionStore, sid: str, *, limit: int, after=None, throug
     hydration = hydration_for_session_store(store, sid)
     if "app_server" not in hydrate_record_payload(first.records[0], hydration)["attributes"]:
         raise KeyError(sid)
-    cache = {}
+
+    # Capture the current prefix once for this request. The projection context
+    # validates the complete ledger prefix even when it receives one record, so
+    # rebuilding it for every row makes a 256-record page repeatedly verify and
+    # hydrate the same history. The page remains bounded by the head captured
+    # above, while projection still derives only from committed records.
+    captured = store.read(sid, through_seq=first.head_seq, limit=max(first.head_seq, 1)).records
+    context = store.projection_context(sid, captured)
+    projected_by_seq: dict[int, list[Any]] = {}
+    for event in project_records(context, hydration=hydration):
+        sequence = event.metadata["session_seq"]
+        projected_by_seq.setdefault(sequence, []).append(event)
 
     def projected(row):
-        if row.seq not in cache:
-            cache[row.seq] = [
-                e
-                for e in project_records(store.projection_context(sid, (row,)), hydration=hydration)
-                if e.metadata["session_seq"] == row.seq
-            ]
-        return cache[row.seq]
+        return projected_by_seq.get(row.seq, [])
 
     def cursor(row, offset):
         # This binds the cursor to committed reference-form record bytes. It is a

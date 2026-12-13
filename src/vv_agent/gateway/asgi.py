@@ -435,6 +435,7 @@ class GatewayApp:
         self._quota = DeliveryQuota(self.limits)
         self._owner = uuid4().hex
         self._owned: dict[str, tuple[ConnectionIdentity, _Transport]] = {}
+        self._route_pending: dict[str, deque[tuple[str, bytes]]] = {}
         self._pump: asyncio.Task[None] | None = None
 
     async def __call__(self, scope: Wire, receive: Receive, send: Send) -> None:
@@ -514,7 +515,31 @@ class GatewayApp:
     async def _route(self) -> None:
         while self._owned:
             owned = self._owned.copy()
-            limits = {cid: self.limits.pending_frames - item.input.qsize() for cid, (_, item) in owned.items()}
+            for cid, pending in tuple(self._route_pending.items()):
+                found = owned.get(cid)
+                if found is None:
+                    self._route_pending.pop(cid, None)
+                    continue
+                identity, transport = found
+                if not transport.is_open():
+                    pending.clear()
+                    self._route_pending.pop(cid, None)
+                    continue
+                while pending and not transport.input.full() and transport.is_open():
+                    fingerprint, body = pending[0]
+                    if identity.fingerprint != fingerprint:
+                        transport.close()
+                        pending.clear()
+                        break
+                    transport.input.put_nowait(body)
+                    pending.popleft()
+                if not pending:
+                    self._route_pending.pop(cid, None)
+
+            limits = {
+                cid: max(self.limits.pending_frames - item.input.qsize() - len(self._route_pending.get(cid, ())), 0)
+                for cid, (_, item) in owned.items()
+            }
             try:
                 live, frames = await asyncio.to_thread(self.router.poll, self._owner, limits)
             except Exception:
@@ -522,14 +547,29 @@ class GatewayApp:
             for cid, (_, transport) in owned.items():
                 if cid not in live:
                     transport.close()
+                    self._route_pending.pop(cid, None)
             for entry in frames:
                 found = self._owned.get(entry.connection_id)
                 if found is not None:
                     identity, transport = found
                     if identity.fingerprint != entry.fingerprint or len(entry.body) > self.limits.frame_bytes:
                         transport.close()
+                        self._route_pending.pop(entry.connection_id, None)
                     else:
-                        transport.input.put_nowait(entry.body)
+                        pending = self._route_pending.get(entry.connection_id)
+                        if pending is not None:
+                            if len(pending) >= self.limits.pending_frames:
+                                transport.close()
+                                pending.clear()
+                                self._route_pending.pop(entry.connection_id, None)
+                            else:
+                                pending.append((entry.fingerprint, entry.body))
+                            continue
+                        try:
+                            transport.input.put_nowait(entry.body)
+                        except asyncio.QueueFull:
+                            pending = self._route_pending.setdefault(entry.connection_id, deque())
+                            pending.append((entry.fingerprint, entry.body))
             await asyncio.sleep(0.15)
 
     async def _serve(
@@ -585,6 +625,9 @@ class GatewayApp:
             finally:
                 transport.close()
                 self._owned.pop(connection_id, None)
+                pending = self._route_pending.pop(connection_id, None)
+                if pending is not None:
+                    pending.clear()
                 await self._remove(connection_id)
                 # A synchronous host callback may already own an admitted inbox transaction.
                 for task in (tasks[0], tasks[2], tasks[3]):

@@ -1149,14 +1149,6 @@ class InteractiveAgentClient:
         return _handler
 
     @staticmethod
-    def _to_positive_int(value: Any, *, default: int) -> int:
-        try:
-            parsed = int(value)
-        except (TypeError, ValueError):
-            parsed = default
-        return max(parsed, 1)
-
-    @staticmethod
     def _to_non_negative_int(value: Any, *, default: int) -> int:
         try:
             parsed = int(value)

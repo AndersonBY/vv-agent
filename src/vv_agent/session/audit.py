@@ -44,17 +44,16 @@ class AuditSink(Protocol):
     """A sink confirms one envelope by returning true from ``send``.
 
     Returning false or raising leaves the consumer cursor unchanged, so the
-    next delivery retries the complete batch. Implementations may retain the
-    legacy ``deliver`` spelling.
+    next delivery retries the complete batch.
     """
 
     def send(self, envelope: Mapping[str, Any]) -> bool: ...
 
 
 def _deliver_to_sink(sink: AuditSink, envelope: Mapping[str, Any]) -> bool:
-    send = getattr(sink, "send", None) or getattr(sink, "deliver", None)
+    send = getattr(sink, "send", None)
     if not callable(send):
-        raise TypeError("audit sink must provide send(envelope) or deliver(envelope)")
+        raise TypeError("audit sink must provide send(envelope)")
     return bool(send(envelope))
 
 
@@ -267,7 +266,7 @@ class JsonlAuditSink:
                     self._seen[key] = encoded
         self._file = self.path.open("ab")
 
-    def deliver(self, envelope: Mapping[str, Any]) -> bool:
+    def send(self, envelope: Mapping[str, Any]) -> bool:
         key = (envelope["session_id"], envelope["seq"])
         body = encode_audit_envelope(envelope)
         previous = self._seen.get(key)
@@ -280,8 +279,6 @@ class JsonlAuditSink:
         os.fsync(self._file.fileno())
         self._seen[key] = body
         return True
-
-    send = deliver
 
     def close(self) -> None:
         self._file.close()
@@ -304,7 +301,7 @@ class HttpAuditSink:
         }
         self.headers = {**supplied, "Content-Type": "application/json"}
 
-    def deliver(self, envelope: Mapping[str, Any]) -> bool:
+    def send(self, envelope: Mapping[str, Any]) -> bool:
         headers = dict(self.headers)
         headers["Idempotency-Key"] = f"audit/{envelope['session_id']}/{envelope['seq']}"
         request = Request(self.url, data=encode_audit_envelope(envelope), headers=headers, method="POST")
@@ -313,8 +310,6 @@ class HttpAuditSink:
                 return 200 <= response.status < 300
         except (HTTPError, URLError, TimeoutError, OSError):
             return False
-
-    send = deliver
 
 
 def deliver_audit(

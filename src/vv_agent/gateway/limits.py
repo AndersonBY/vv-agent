@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import isfinite
 from threading import Lock
 
 
@@ -27,7 +28,9 @@ class GatewayLimits:
             self.output_frames,
             self.output_bytes,
         )
-        if any(type(value) is not int or value <= 0 for value in counts) or not 0 < self.send_timeout < float("inf"):
+        if any(type(value) is not int or value <= 0 for value in counts):
+            raise ValueError("gateway limits must be positive and finite")
+        if type(self.send_timeout) not in (int, float) or not isfinite(self.send_timeout) or self.send_timeout <= 0:
             raise ValueError("gateway limits must be positive and finite")
 
 

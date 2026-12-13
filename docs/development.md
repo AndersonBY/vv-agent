@@ -331,6 +331,9 @@ mean to change into the contract checkout.
 | Session model selection | `tests/session/test_model_selection.py`, `tests/test_app_server_model_selection.py` |
 | Workspace backends | `tests/test_workspace_backends.py` |
 | Live provider behavior | `tests/test_live_*.py` |
+| W6b policy decisions and durable approvals | `tests/test_policy.py`, `tests/test_w6b_level6.py`, `tests/session/test_content_trust_acceptance.py` |
+| W8 audit export and producer evidence | `tests/session/test_audit.py`, `tests/test_w8_producer_capture.py`, `scripts/capture_w8_producer.py` |
+| Optional OpenTelemetry adapters | `tests/test_otel_metrics.py`, `tests/test_tracing.py` |
 
 [session-kernel-capability-matrix.md](session-kernel-capability-matrix.md)
 maps each session kernel capability to its owner module and tests.

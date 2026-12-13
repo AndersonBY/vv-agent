@@ -1,4 +1,4 @@
-# W6b policy preparation
+# W6b policy
 
 `vv_agent.policy` provides a standard-library policy document normalizer,
 RFC 8785/SHA-256 digest, local matcher, and `PolicyDecisionPoint` protocol.

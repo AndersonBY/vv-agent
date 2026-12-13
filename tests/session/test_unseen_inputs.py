@@ -2,7 +2,6 @@
 
 import json
 import multiprocessing
-import runpy
 from contextlib import contextmanager
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -520,14 +519,6 @@ def test_0333_producer_is_rejected_by_current_codec():
     fixture = json.loads((Path(__file__).parent / "fixtures" / "legacy-unseen-0333.json").read_text())
     with pytest.raises(RecordError):
         Record.parse(fixture["records"][0].encode())
-
-
-@pytest.mark.skip(reason="historical unseen-input fixture is locked by contract v41.0.4")
-def test_unseen_fixture_matches_local_contract():
-    from support.contract import fixture_root
-
-    produce = runpy.run_path(str(Path(__file__).resolve().parents[2] / "scripts" / "unseen_input_fixtures.py"))["generate"]
-    assert produce() == json.loads((fixture_root() / "unseen_input_protection.json").read_text())
 
 
 @pytest.mark.parametrize("policy", ["unseen_input_protection", "response_rejection"])

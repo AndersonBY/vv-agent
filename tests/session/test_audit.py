@@ -293,23 +293,6 @@ def test_http_sink_overrides_caller_idempotency_key_and_accepts_only_2xx(monkeyp
     assert not sink.send(row)
 
 
-def test_legacy_deliver_sink_remains_supported() -> None:
-    from vv_agent.session.audit import _deliver_to_sink
-
-    class LegacySink:
-        def __init__(self) -> None:
-            self.envelopes = []
-
-        def deliver(self, envelope):
-            self.envelopes.append(envelope)
-            return True
-
-    sink = LegacySink()
-    row = make_audit_envelope("tenant", _stored(1, "a" * 64), "c" * 64)
-    assert _deliver_to_sink(cast(Any, sink), row)
-    assert sink.envelopes == [row]
-
-
 class _ConcurrentAuditStore:
     tenant_id = "tenant"
 
@@ -362,7 +345,7 @@ def test_delivery_ack_race_accepts_prefix_or_full_batch_without_overack() -> Non
             self.store = store
             self.sent = []
 
-        def deliver(self, envelope):
+        def send(self, envelope):
             self.sent.append(envelope["seq"])
             if len(self.sent) == 1:
                 # Another worker acknowledged C1 after this worker read C1+C2.
@@ -376,7 +359,7 @@ def test_delivery_ack_race_accepts_prefix_or_full_batch_without_overack() -> Non
     store = _ConcurrentAuditStore()
 
     class FullSink:
-        def deliver(self, envelope):
+        def send(self, envelope):
             if envelope["seq"] == 1:
                 # Another worker acknowledged the complete original batch.
                 store.cursor = 4
@@ -388,7 +371,7 @@ def test_delivery_ack_race_accepts_prefix_or_full_batch_without_overack() -> Non
     store = _ConcurrentAuditStore()
 
     class StopBeforeSecondCommit:
-        def deliver(self, envelope):
+        def send(self, envelope):
             return envelope["seq"] < 3
 
     assert deliver_audit(cast(Any, store), "session", cast(Any, StopBeforeSecondCommit()), limit=2) == 2

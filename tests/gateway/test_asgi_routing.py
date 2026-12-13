@@ -15,12 +15,12 @@ from test_host import make_factory
 
 from vv_agent import ScriptedModelProvider
 from vv_agent.gateway import replay as gateway_replay
-from vv_agent.gateway.asgi import GatewayApp
+from vv_agent.gateway.asgi import GatewayApp, _Transport
 from vv_agent.gateway.bus import InProcessStreamBus, StreamKey
 from vv_agent.gateway.host import GatewayHostFactory
 from vv_agent.gateway.limits import GatewayLimits
 from vv_agent.gateway.replay import ReplaySubscription
-from vv_agent.gateway.routing import ConnectionIdentity, InProcessConnectionRouter, PostgresConnectionRouter
+from vv_agent.gateway.routing import ConnectionIdentity, InProcessConnectionRouter, PostgresConnectionRouter, RoutedFrame
 from vv_agent.session.content_store import KeyUnavailable, LocalKeyProvider
 from vv_agent.session.replay import list_events
 from vv_agent.types import LLMResponse
@@ -79,6 +79,12 @@ class _HostFactory:
 
 def _app(router=None, limits=None, *, allowed_origins=()):
     return GatewayApp(cast(GatewayHostFactory, _HostFactory()), router=router, limits=limits, allowed_origins=allowed_origins)
+
+
+@pytest.mark.parametrize("send_timeout", [True, False, "10", None, float("inf"), float("nan"), 0, -1])
+def test_gateway_limits_reject_invalid_send_timeout(send_timeout):
+    with pytest.raises(ValueError, match="gateway limits"):
+        GatewayLimits(send_timeout=send_timeout)
 
 
 class _Exchange:
@@ -279,6 +285,50 @@ def test_replay_page_can_send_event_and_checkpoint_with_one_delivery_slot(monkey
             await stream.close()
 
     asyncio.run(run())
+
+
+def test_route_defers_a_frame_when_input_queue_fills_during_poll():
+    async def run():
+        polled = asyncio.Event()
+        identity = ConnectionIdentity.from_principal(
+            {"tenant_id": "team", "subject_kind": "user", "subject_id": "person", "attributes": {}}
+        )
+        app = _app(limits=GatewayLimits(pending_frames=1))
+        transport = _Transport("a" * 32, identity.tenant_id, app._quota)
+        loop = asyncio.get_running_loop()
+
+        class Router(InProcessConnectionRouter):
+            def __init__(self):
+                super().__init__()
+                self.calls = 0
+
+            def poll(self, owner, connections):
+                self.calls += 1
+                if self.calls == 1:
+                    transport.input.put_nowait(b"local")
+                    loop.call_soon_threadsafe(polled.set)
+                    return {transport.connection_id}, [RoutedFrame(transport.connection_id, identity.fingerprint, b"remote")]
+                return {transport.connection_id}, []
+
+        app.router = Router()
+        app._owned[transport.connection_id] = (identity, transport)
+        task = asyncio.create_task(app._route())
+        try:
+            await asyncio.wait_for(polled.wait(), 1)
+            await asyncio.sleep(0)
+            assert not task.done()
+            assert app._route_pending[transport.connection_id] == [(identity.fingerprint, b"remote")]
+            assert transport.input.get_nowait() == b"local"
+            for _ in range(20):
+                if transport.connection_id not in app._route_pending:
+                    break
+                await asyncio.sleep(0.02)
+            assert transport.connection_id not in app._route_pending
+            assert transport.input.get_nowait() == b"remote"
+        finally:
+            transport.close()
+            app._owned.pop(transport.connection_id, None)
+            await asyncio.wait_for(task, 1)
 
 
 def test_subscription_faults_preserve_other_replay_on_the_same_connection(tmp_path, monkeypatch):

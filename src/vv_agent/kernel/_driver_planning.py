@@ -20,6 +20,7 @@ from ._execution_values import AgentTask, execution_id_for_values
 from ._hydration import DefinitionContent, KeyUnavailable
 from ._message_values import Message
 from ._model_settings import ModelSettings, RetrySettings
+from ._policy import PolicyAdmission
 from ._record_codec import RecordError
 from ._records import Record, _RetainedMessages, copy_json, digest, record_identity
 from ._reducer import Fold
@@ -296,7 +297,18 @@ def plan(
                     None,
                 )
             if retained_policy is not None:
-                policy_fields["policy_decision"] = copy_json(retained_policy)
+                configured = getattr(getattr(view, "runtime", None), "config", None)
+                admission = getattr(configured, "policy_admission", None)
+                if getattr(view.state, "policy_feature_level", None) == 6:
+                    if admission is None:
+                        document = getattr(configured, "policy_document", None)
+                        if document is not None:
+                            admission = PolicyAdmission(document, getattr(configured, "policy_decision_point", None))
+                    if admission is None:
+                        raise RecordError("level-6 policy replay requires an admitted policy")
+                    policy_fields["policy_decision"] = admission.replay_decision(retained_policy)
+                else:
+                    policy_fields["policy_decision"] = copy_json(retained_policy)
             else:
                 tid = view.state.active_turn_id
                 environment = None

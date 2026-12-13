@@ -229,7 +229,7 @@ class ScopedApprovalSession:
 
 
 class SessionApprovalRegistry:
-    """In-memory grant index for callers that do not yet have Contract 45 slots."""
+    """In-memory grant index for host integrations using Contract 45 approvals."""
 
     def __init__(self) -> None:
         self._grants: dict[str, ApprovalGrant] = {}
@@ -239,10 +239,8 @@ class SessionApprovalRegistry:
 
     def revoke_policy(self, policy_digest: str) -> None:
         for request_digest, grant in list(self._grants.items()):
-            if grant.binding.policy_digest != policy_digest:
+            if grant.binding.policy_digest == policy_digest:
                 del self._grants[request_digest]
-
-    invalidate_policy = revoke_policy
 
     def grant_for(
         self,

@@ -1,8 +1,8 @@
 """Contract 45 approval-vote shape and deterministic replay boundary.
 
 The active S1 wire contract has one ``approval_answer`` input.  Contract 45
-adds this isolated vote payload until its canonical repository snapshot is
-adopted by the shared session schema.
+also defines this isolated vote payload in the shared session schema.  This
+module provides the durable vote shape and replay helpers used by hosts.
 """
 
 from __future__ import annotations

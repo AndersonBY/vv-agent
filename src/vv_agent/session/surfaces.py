@@ -836,10 +836,9 @@ class SessionDriver:
             raise TypeError("stream_bus requires an authorize_stream callback")
         if (
             audit_sink is not None
-            and not callable(getattr(audit_sink, "deliver", None))
             and not callable(getattr(audit_sink, "send", None))
         ):
-            raise TypeError("audit_sink must provide deliver(envelope) or send(envelope)")
+            raise TypeError("audit_sink must provide send(envelope)")
         if claim_owner is not None:
             try:
                 valid_owner = isinstance(claim_owner, str) and bool(claim_owner) and "\x00" not in claim_owner
@@ -3098,14 +3097,6 @@ class SessionDriver:
                 held_children=held_children,
             )
             return state, records, inbox_seq, tid, quiescent, error
-
-    def _handle_turn_id(self, sid: str, requested_turn_id: str) -> str:
-        state, _, _ = self._read_observed_state(self.store, sid)
-        if state is None:
-            return requested_turn_id
-        if requested_turn_id in state.turns:
-            return requested_turn_id
-        return state.active_turn_id or next(reversed(state.turns), requested_turn_id)
 
     def _handle_steer_generation(self, sid: str, turn_id: str) -> int | None:
         state, _, _ = self._read_observed_state(self.store, sid)

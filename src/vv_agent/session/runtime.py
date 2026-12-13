@@ -534,7 +534,7 @@ class Runtime:
         document = self.config.policy_document
         if document is None:
             return None
-        from vv_agent.policy import evaluate_policy
+        from vv_agent.policy import PolicyAdmission
 
         if getattr(self.config, "strict_policy", False) and not capability:
             return {
@@ -557,12 +557,10 @@ class Runtime:
             facts["context"] = copy_json(context_labels.to_dict() if hasattr(context_labels, "to_dict") else context_labels)
         policy = self.config.tool_policy
         can_use_tool = getattr(policy, "can_use_tool", None) if policy is not None else None
-        return evaluate_policy(
-            document,
-            facts,
-            decision_point=self.config.policy_decision_point,
-            can_use_tool=can_use_tool,
-        )
+        admission = getattr(self.config, "policy_admission", None)
+        if admission is None:
+            admission = PolicyAdmission(document, self.config.policy_decision_point)
+        return admission.operation_fields(facts, feature_level=6, can_use_tool=can_use_tool)["policy_decision"]
 
     def turn_environment_binding(self, *, measure: bool = False) -> TrustedEnvironmentBinding | None:
         """Snapshot the host-owned level-3 binding before turn publication."""

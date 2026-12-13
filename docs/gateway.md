@@ -1,10 +1,9 @@
 # Network gateway
 
-W5 is in development against the Contract 44.2.0 draft. The released SDK is
-0.43.0. To try the gateway from the development checkout, run
-`uv sync --extra gateway --extra postgres`. The gateway carries App Server
-v5 JSON-RPC over WebSocket or HTTP with SSE. Sessions use the existing S1
-store and worker lease rules.
+The network gateway is included in the Python 1.2.0 release against Contract
+45.0.0. To run it from this checkout, use `uv sync --extra gateway --extra
+postgres`. The gateway carries App Server v5 JSON-RPC over WebSocket or HTTP
+with SSE. Sessions use the existing S1 store and worker lease rules.
 
 ## Run a gateway and worker
 
@@ -177,7 +176,7 @@ delivery to the connection owner. The actual JSON-RPC result arrives on SSE.
 ## TypeScript reconnect and replay
 
 Build the client from this checkout using Node.js 22 or later. The generator
-reads the Contract 44.2.0 schema from the SDK's vendored snapshot.
+reads the Contract 45.0.0 schema from the SDK's vendored snapshot.
 
 ```sh
 uv run python scripts/generate_gateway_client.py
