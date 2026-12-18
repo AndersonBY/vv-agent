@@ -43,7 +43,7 @@ place to start if you are new.
 
 ## Releases
 
-The current release is [1.3.0](releases/1.3.0.md). It includes the W5 gateway,
+The current release is [1.3.1](releases/1.3.1.md). It includes the W5 gateway,
 the P6 W6b policy and W8 audit features, with Contract 45.1.0 centrally
 verified for Python. The [1.1.0 W5 candidate](releases/1.1.0.md) is retained
 as historical context; it was superseded by the 1.3.0 release.

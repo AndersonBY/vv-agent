@@ -1,6 +1,8 @@
 """Build and test each supported wheel extra in an isolated, disposable venv."""
 
 import argparse
+import gzip
+import io
 import json
 import os
 import subprocess
@@ -231,10 +233,17 @@ def command(args, *, cwd, env):
 
 
 def check_artifacts(sdist, wheel):
-    with tarfile.open(sdist) as archive:
+    with gzip.open(sdist, "rb") as compressed:
+        tar_bytes = compressed.read()
+    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as archive:
         members = archive.getnames()
         forbidden = {"tests", "fixtures", "tmp", ".venv", "__pycache__", ".pytest_cache", ".git", "local_settings.py"}
         assert not [name for name in members if forbidden.intersection(Path(name).parts)], "sdist contains development junk"
+        # PyPI accepts POSIX pax archives and will reject GNU headers in new
+        # source distributions. Inspect every member header because
+        # tarfile.PAX_FORMAT describes the writer default, not the bytes read.
+        headers = {tar_bytes[member.offset + 257 : member.offset + 265] for member in archive.getmembers()}
+        assert headers == {b"ustar\x0000"}, f"sdist is not pax format: {sorted(headers)!r}"
     with zipfile.ZipFile(wheel) as archive:
         files = [p for p in (ROOT / "src/vv_agent").rglob("*") if p.is_file() and "__pycache__" not in p.parts]
         for path in files:

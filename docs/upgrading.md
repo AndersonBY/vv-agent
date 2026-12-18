@@ -311,6 +311,13 @@ old-version session.
 
 ## Version notes
 
+### 1.3.1
+
+Python 1.3.1 only changes release tooling. Source distributions are generated
+with PAX tar headers as required by the PyPI source-distribution specification.
+There is no session, API, or persisted-event format change. Existing 1.3.0
+installations and artifacts do not need migration or replacement.
+
 ### 1.3.0
 
 Python 1.3.0 adopts Contract 45.1.0 and adds an opt-in App Server reasoning

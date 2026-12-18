@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.1 — 2026-12-18
+
+Fix source distribution archive format for the upcoming PyPI requirement. The
+`uv_build` backend now emits PAX tar headers, and CI and release builds pin a
+compatible `uv` frontend. The install matrix rejects GNU-style sdist headers.
+Existing 1.3.0 artifacts remain valid and unchanged.
+
 ## 1.3.0 — 2026-12-18
 
 Add the opt-in App Server reasoning Item stream from Contract 45.1.0. Desktop

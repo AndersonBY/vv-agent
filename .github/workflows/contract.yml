@@ -43,6 +43,8 @@ jobs:
         with:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@v8.2.0
+        with:
+          version: "0.14.0"
       - name: Verify built distributions and every extra
         run: uv run --no-project python scripts/install_matrix.py
 
@@ -63,6 +65,8 @@ jobs:
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v8.2.0
+        with:
+          version: "0.14.0"
 
       - name: Install dependencies
         run: uv sync --dev --extra s3
