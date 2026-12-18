@@ -14,9 +14,10 @@ class ThreadItem:
     payload: dict[str, Any] = field(default_factory=dict)
     created_at: float = 0
     updated_at: float = 0
+    sequence: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload = {
             "itemId": self.item_id,
             "threadId": self.thread_id,
             "turnId": self.turn_id,
@@ -26,3 +27,6 @@ class ThreadItem:
             "createdAt": self.created_at,
             "updatedAt": self.updated_at,
         }
+        if self.sequence is not None:
+            payload["sequence"] = self.sequence
+        return payload

@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.0 — 2026-12-18
+
+Add the opt-in App Server reasoning Item stream from Contract 45.1.0. Desktop
+clients can negotiate `capabilities.reasoning` and consume
+`item/reasoning/delta` notifications with ordered cycle lifecycle events, while
+unauthorized clients continue to receive no private reasoning content. Contract
+45.1.0 is pinned by the updated snapshot lock.
+
 ## 1.2.0 — 2026-12-12
 
 Final W5/P6 release. The Python implementation adopts Contract 45.0.0 and

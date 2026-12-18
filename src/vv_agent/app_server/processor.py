@@ -81,6 +81,7 @@ SERVER_NOTIFICATION_METHODS: tuple[str, ...] = (
     "turn/started",
     "item/started",
     "item/agentMessage/delta",
+    "item/reasoning/delta",
     "item/toolCall/delta",
     "item/completed",
     "approval/requested",
@@ -113,6 +114,7 @@ class ConnectionState:
     client_title: str | None = None
     client_version: str | None = None
     experimental_api: bool = False
+    reasoning: bool = False
     opt_out_notification_methods: set[str] = field(default_factory=set)
 
 
@@ -496,6 +498,14 @@ class MessageProcessor:
                 AppServerError.invalid_params("experimentalApi must be a boolean"),
             )
             return
+        reasoning = capabilities.get("reasoning", False)
+        if not isinstance(reasoning, bool):
+            self._router.send_error(
+                connection_id,
+                request.id,
+                AppServerError.invalid_params("reasoning must be a boolean"),
+            )
+            return
         raw_opt_out = capabilities.get("optOutNotificationMethods", [])
         if not isinstance(raw_opt_out, list):
             self._router.send_error(
@@ -519,12 +529,17 @@ class MessageProcessor:
         state.client_title = client_info.get("title")
         state.client_version = client_info.get("version")
         state.experimental_api = experimental_api
+        state.reasoning = reasoning
         state.opt_out_notification_methods = set(opt_out_methods)
         state.ready_for_notifications = True
+        self._run_adapter.set_reasoning_capability(connection_id, reasoning)
+        response_capabilities = dict(SERVER_CAPABILITIES)
+        if reasoning:
+            response_capabilities["reasoning"] = True
         response = InitializeResponse(
             user_agent="vv-agent-app-server",
             protocol_version="v5",
-            capabilities=SERVER_CAPABILITIES,
+            capabilities=response_capabilities,
         )
         self._router.send_response(connection_id, request.id, response.to_dict())
 
@@ -549,6 +564,7 @@ class MessageProcessor:
 
     def _handle_disconnect(self, connection_id: str) -> None:
         self._connections.pop(connection_id, None)
+        self._run_adapter.set_reasoning_capability(connection_id, False)
         self._run_adapter.unsubscribe_connection(connection_id)
 
     def _handle_model_list(self, connection_id: str, request: JsonRpcRequest) -> None:
@@ -1252,7 +1268,11 @@ class MessageProcessor:
                 }
                 for turn in snapshot.turns
             ],
-            "items": [item.to_dict() for item in snapshot.items],
+            "items": [
+                item.to_dict()
+                for item in snapshot.items
+                if item.item_type != "reasoning" or self._run_adapter.can_read_reasoning(connection_id, thread_id, item.turn_id)
+            ],
             "state": snapshot.state,
         }
         return result, status
@@ -1291,6 +1311,19 @@ class MessageProcessor:
         except (KeyError, Conflict):
             self._router.send_error(connection_id, request.id, AppServerError.thread_not_found())
             return
+        if not self._run_adapter.can_read_reasoning(connection_id, sid):
+            result = {
+                **result,
+                "events": [
+                    entry
+                    for entry in result["events"]
+                    if not (
+                        isinstance(entry, dict)
+                        and isinstance(entry.get("event"), dict)
+                        and entry["event"].get("type") == "reasoning_delta"
+                    )
+                ],
+            }
         self._router.send_response(connection_id, request.id, result)
 
     def _handle_tool_result_read(self, connection_id, request):

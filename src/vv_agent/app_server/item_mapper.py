@@ -18,6 +18,7 @@ from vv_agent.events import (
     ModelCallFailedEvent,
     ModelCallStartedEvent,
     ModelToolCallProgressEvent,
+    ReasoningDeltaEvent,
     RunCompletedEvent,
     RunEvent,
     RunFailedEvent,
@@ -35,6 +36,7 @@ class ItemProjection:
     notification_method: str | None = None
     notification_params: dict[str, Any] = field(default_factory=dict)
     additional_notifications: tuple[tuple[str, dict[str, Any]], ...] = ()
+    leading_notifications: tuple[tuple[str, dict[str, Any]], ...] = ()
     terminal_turn: dict[str, Any] | None = None
 
 
@@ -43,7 +45,12 @@ def item_id_for_event(event: RunEvent) -> str:
 
 
 def map_run_event(
-    event: RunEvent, *, thread_id: str, turn_id: str, approval_arguments: dict[str, Any] | None = None
+    event: RunEvent,
+    *,
+    thread_id: str,
+    turn_id: str,
+    approval_arguments: dict[str, Any] | None = None,
+    sequence: int | None = None,
 ) -> ItemProjection:
     if isinstance(event, (MemoryCompactStarted, MemoryCompactCompleted)):
         requests = [key for key in event.metadata.get("requested_by", []) if re.fullmatch(r"compaction/[0-9a-f]{64}", key)]
@@ -114,6 +121,31 @@ def map_run_event(
             payload={"delta": event.delta},
         )
         return _projection(item, "item/agentMessage/delta", {"delta": event.delta})
+    if isinstance(event, ReasoningDeltaEvent):
+        cycle_index = event.cycle_index if event.cycle_index is not None else 1
+        item = _item(
+            event,
+            thread_id=thread_id,
+            turn_id=turn_id,
+            item_type="reasoning",
+            status="inProgress",
+            payload={
+                "cycleIndex": cycle_index,
+                **({"reasoningChars": event.reasoning_chars} if event.reasoning_chars is not None else {}),
+            },
+            item_id=_reasoning_item_id(event, cycle_index),
+            sequence=sequence,
+        )
+        params = item.to_dict()
+        params.update({"delta": event.delta, "cycleIndex": cycle_index})
+        if event.reasoning_chars is not None:
+            params["reasoningChars"] = event.reasoning_chars
+        return ItemProjection(
+            item=item,
+            notification_method="item/reasoning/delta",
+            notification_params=params,
+            leading_notifications=(("item/started", _reasoning_lifecycle_item(item, status="started")),),
+        )
     if isinstance(event, ModelToolCallProgressEvent):
         delta = {
             "toolCallId": event.tool_call_id,
@@ -381,9 +413,11 @@ def _item(
     item_type: str,
     status: str,
     payload: dict[str, Any],
+    item_id: str | None = None,
+    sequence: int | None = None,
 ) -> ThreadItem:
     return ThreadItem(
-        item_id=item_id_for_event(event),
+        item_id=item_id or item_id_for_event(event),
         thread_id=thread_id,
         turn_id=turn_id,
         item_type=item_type,
@@ -391,6 +425,7 @@ def _item(
         payload=payload,
         created_at=event.created_at,
         updated_at=event.created_at,
+        sequence=sequence,
     )
 
 
@@ -410,3 +445,27 @@ def _projection(
         notification_params=params,
         additional_notifications=additional_notifications,
     )
+
+
+def _reasoning_item_id(event: RunEvent, cycle_index: int) -> str:
+    """Stable identity for one model cycle's reasoning item across deltas."""
+
+    return f"item_{event.run_id}/reasoning/{cycle_index}"
+
+
+def _reasoning_lifecycle_item(item: ThreadItem, *, status: str, sequence: int | None = None) -> dict[str, Any]:
+    payload = {"cycleIndex": item.payload.get("cycleIndex")}
+    if item.payload.get("reasoningChars") is not None:
+        payload["reasoningChars"] = item.payload["reasoningChars"]
+    lifecycle = ThreadItem(
+        item_id=item.item_id,
+        thread_id=item.thread_id,
+        turn_id=item.turn_id,
+        item_type="reasoning",
+        status=status,
+        payload=payload,
+        created_at=item.created_at,
+        updated_at=item.updated_at,
+        sequence=sequence,
+    )
+    return lifecycle.to_dict()

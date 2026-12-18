@@ -240,7 +240,7 @@ def test_tool_call_progress_maps_to_tool_call_delta_notification() -> None:
     }
 
 
-def test_reasoning_delta_is_not_projected_as_visible_assistant_output() -> None:
+def test_reasoning_delta_maps_to_private_reasoning_item_and_delta() -> None:
     event = ReasoningDeltaEvent(
         run_id="run_1",
         trace_id="trace_1",
@@ -251,9 +251,46 @@ def test_reasoning_delta_is_not_projected_as_visible_assistant_output() -> None:
 
     projection = map_run_event(event, thread_id="thread_1", turn_id="turn_1")
 
-    assert projection.item is None
-    assert projection.notification_method is None
-    assert projection.notification_params == {}
+    assert projection.item is not None
+    assert projection.item.item_id == "item_run_1/reasoning/1"
+    assert projection.item.item_type == "reasoning"
+    assert projection.item.status == "inProgress"
+    assert projection.notification_method == "item/reasoning/delta"
+    assert projection.notification_params["itemId"] == projection.item.item_id
+    assert projection.notification_params["threadId"] == "thread_1"
+    assert projection.notification_params["turnId"] == "turn_1"
+    assert projection.notification_params["delta"] == "private plan"
+    assert projection.notification_params["cycleIndex"] == 1
+    assert projection.leading_notifications[0][0] == "item/started"
+
+
+def test_reasoning_delta_preserves_cycle_and_cumulative_chars_for_live_schema() -> None:
+    event = ReasoningDeltaEvent(
+        run_id="run_1",
+        trace_id="trace_1",
+        delta="next",
+        reasoning_chars=42,
+        cycle_index=3,
+        event_id="evt_reasoning_2",
+        created_at=4,
+    )
+
+    projection = map_run_event(event, thread_id="thread_1", turn_id="turn_1", sequence=9)
+
+    assert projection.notification_params == {
+        "itemId": "item_run_1/reasoning/3",
+        "threadId": "thread_1",
+        "turnId": "turn_1",
+        "type": "reasoning",
+        "status": "inProgress",
+        "payload": {"cycleIndex": 3, "reasoningChars": 42},
+        "createdAt": 4,
+        "updatedAt": 4,
+        "sequence": 9,
+        "delta": "next",
+        "cycleIndex": 3,
+        "reasoningChars": 42,
+    }
 
 
 def test_host_interaction_and_suspended_state_map_to_status_notifications_without_prompt() -> None:

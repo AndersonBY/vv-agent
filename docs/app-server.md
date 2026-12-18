@@ -170,8 +170,9 @@ cross-thread, stale and malformed cursors return `-32026 invalid_cursor`.
 
 Persist the last cursor and deduplicate by event_id after reconnect. Live deltas
 are volatile and have no durable cursor. Reconcile their text or arguments with
-the final durable event/item using callId or toolCallId. Item IDs identify events,
-not a mutable UI entity: `item_{event_id}`.
+the final durable event/item using callId or toolCallId. Ordinary item IDs identify
+events as `item_{event_id}`. Reasoning deltas use one stable item ID per model
+cycle so a client can update one display row.
 
 ## Execution status
 
@@ -309,7 +310,23 @@ subscriber does not change the deadline or remove the wait.
 Render userMessage, agentMessage, modelCall, toolCall, approval and error items
 from item/started and item/completed. Deltas append volatile progress. Planning a
 tool call alone emits no item. Tool completion carries executionStarted,
-directive, errorCode and durationMs. Reasoning is private telemetry.
+directive, errorCode and durationMs.
+
+Reasoning is private by default. A client opts in during initialize with
+`capabilities.reasoning: true`. The host must also authorize the
+`item/reasoning` read scope. An opted-in connection receives a stable reasoning
+item lifecycle. The first delta for a model cycle is preceded by
+`item/started`, each delta uses `item/reasoning/delta`, and the item is closed by
+`item/completed` before the next cycle, non-reasoning event or terminal outcome. Delta
+params include itemId, threadId, turnId, delta, cycleIndex, createdAt and a
+strictly increasing per-thread reasoning sequence, with reasoningChars when available.
+The sequence belongs to volatile delivery and is not added to persisted
+RunEvent bytes.
+
+Reasoning deltas are volatile and may be lost during disconnect. After
+reconnect, use `thread/events/list` with its durable cursor to recover the
+canonical `reasoning_delta` RunEvents under the same capability and host
+authorization. Repeated `thread/resume` calls remain idempotent subscriptions.
 
 Notification opt-out accepts exact method names in initialize's
 capabilities.optOutNotificationMethods. It affects only that connection.

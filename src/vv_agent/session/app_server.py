@@ -10,13 +10,13 @@ from enum import StrEnum
 from typing import Any, cast
 
 from vv_agent.app_server.host import AgentResolutionRequest, RunConfigResolutionRequest
-from vv_agent.app_server.item_mapper import map_run_event
+from vv_agent.app_server.item_mapper import _reasoning_lifecycle_item, map_run_event
 from vv_agent.app_server.protocol import ApprovalRequestParams, RequestId
 from vv_agent.app_server.run_adapter import TurnResumeError
 from vv_agent.app_server.run_adapter import _RunAdapterFormatting as RunAdapter
 from vv_agent.app_server.thread_store import ThreadRecord, ThreadSnapshot, TurnRecord
 from vv_agent.app_server.usage_projection import task_token_usage_to_wire
-from vv_agent.events import ApprovalRequestedEvent
+from vv_agent.events import ApprovalRequestedEvent, ReasoningDeltaEvent
 from vv_agent.interaction import derive_controller_command_id
 from vv_agent.kernel._canonical_json import canonical_json_bytes
 from vv_agent.kernel._content import INPUT_ACTOR_ATTRIBUTES, SESSION_PRINCIPAL_ATTRIBUTES
@@ -645,12 +645,124 @@ class _KernelRunAdapter(RunAdapter):
         self._scheduled_host_wakes: set[str] = set()
         self._gateway_approval_eligible: Callable[[str, dict[str, Any]], bool] | None = None
         self._turn_connections: dict[tuple[str, str], str | None] = {}
+        self._reasoning_capabilities: dict[str, bool] = {}
+        self._reasoning_active: dict[tuple[str, str, int], Any] = {}
+        self._reasoning_sequences: dict[str, int] = {}
         self._observe_with_driver, self._detach_observer = self.kernel._install_client_observer(
             self._observe_client,
             on_local_turn_bound=self._prepare_local_turn_connection,
             recover_due_session=self._bind_gateway_recovery if recover_gateway_work else None,
         )
         self.kernel._on_close(self.close)
+
+    def set_reasoning_capability(self, connection_id: str, enabled: bool) -> None:
+        """Record the negotiated opt-in for private reasoning notifications."""
+
+        capabilities = getattr(self, "_reasoning_capabilities", None)
+        if capabilities is None:
+            capabilities = self._reasoning_capabilities = {}
+        capabilities[connection_id] = enabled
+
+    def _reasoning_allowed(self, connection_id: str, thread_id: str, turn_id: str | None = None) -> bool:
+        if not getattr(self, "_reasoning_capabilities", {}).get(connection_id, False):
+            return False
+        params: dict[str, Any] = {"threadId": thread_id}
+        if turn_id is not None:
+            params["turnId"] = turn_id
+        try:
+            return bool(self._host.authorize(connection_id, "item/reasoning", params))
+        except Exception:
+            return False
+
+    def can_read_reasoning(self, connection_id: str, thread_id: str, turn_id: str | None = None) -> bool:
+        return self._reasoning_allowed(connection_id, thread_id, turn_id)
+
+    def _next_reasoning_sequence(self, thread_id: str, *, floor: int | None = None) -> int:
+        sequences = getattr(self, "_reasoning_sequences", None)
+        if sequences is None:
+            sequences = self._reasoning_sequences = {}
+        current = sequences.get(thread_id, 0)
+        if floor is not None:
+            current = max(current, floor)
+        current += 1
+        sequences[thread_id] = current
+        return current
+
+    @staticmethod
+    def _with_notification_sequence(params: dict[str, Any], sequence: int) -> dict[str, Any]:
+        return {**params, "sequence": sequence}
+
+    def _close_reasoning_items(
+        self,
+        thread_id: str,
+        turn_id: str,
+        *,
+        created_at: float | None = None,
+        notifications: list[tuple[int, str, dict[str, Any] | _ThreadStatusProjection]] | None = None,
+        notification_seq: int | None = None,
+    ) -> None:
+        active_items = getattr(self, "_reasoning_active", None)
+        if active_items is None:
+            active_items = self._reasoning_active = {}
+        active = [key for key in active_items if key[:2] == (thread_id, turn_id)]
+        for key in active:
+            item = active_items.pop(key)
+            sequence = self._next_reasoning_sequence(thread_id, floor=notification_seq)
+            completed = _reasoning_lifecycle_item(
+                item,
+                status="completed",
+                sequence=sequence,
+            )
+            if created_at is not None:
+                completed["createdAt"] = created_at
+                completed["updatedAt"] = created_at
+            if notifications is None:
+                self._notify_subscribers(thread_id, "item/completed", completed)
+            else:
+                notifications.append((notification_seq or sequence, "item/completed", completed))
+
+    def _publish_stream_projection(self, thread_id: str, event, *, turn_id: str) -> None:
+        active_items = getattr(self, "_reasoning_active", None)
+        if active_items is None:
+            active_items = self._reasoning_active = {}
+        if isinstance(event, ReasoningDeltaEvent):
+            cycle_index = event.cycle_index if event.cycle_index is not None else 1
+            key = (thread_id, turn_id, cycle_index)
+            sequence_floor = event.metadata.get("session_seq") if isinstance(event.metadata, dict) else None
+            floor = sequence_floor if type(sequence_floor) is int and sequence_floor > 0 else None
+            if key not in active_items:
+                # A new model cycle closes the previous reasoning item before
+                # its first delta. Tool and terminal events also close items
+                # through the non-reasoning path below.
+                self._close_reasoning_items(thread_id, turn_id, created_at=event.created_at)
+                projection = map_run_event(
+                    event,
+                    thread_id=thread_id,
+                    turn_id=turn_id,
+                )
+                if projection.item is not None:
+                    active_items[key] = projection.item
+                    for method, params in projection.leading_notifications:
+                        self._notify_subscribers(
+                            thread_id,
+                            method,
+                            self._with_notification_sequence(params, self._next_reasoning_sequence(thread_id, floor=floor)),
+                        )
+            sequence = self._next_reasoning_sequence(thread_id, floor=floor)
+            projection = map_run_event(event, thread_id=thread_id, turn_id=turn_id, sequence=sequence)
+            if projection.item is not None:
+                active_items[key] = projection.item
+            if projection.notification_method:
+                self._notify_subscribers(thread_id, projection.notification_method, projection.notification_params)
+            return
+
+        self._close_reasoning_items(thread_id, turn_id, created_at=getattr(event, "created_at", None))
+        projection = map_run_event(event, thread_id=thread_id, turn_id=turn_id)
+        if projection.notification_method and (projection.item is None or projection.notification_method.endswith("/delta")):
+            self._notify_subscribers(thread_id, projection.notification_method, projection.notification_params)
+        for method, params in projection.additional_notifications:
+            if method.endswith("/delta"):
+                self._notify_subscribers(thread_id, method, params)
 
     def _hydration(self, thread_id: str, store=None) -> SessionHydration:
         return hydration_for_store(
@@ -852,12 +964,7 @@ class _KernelRunAdapter(RunAdapter):
         def stream(event):
             if host_stream:
                 host_stream(event)
-            projection = map_run_event(event, thread_id=thread_id, turn_id=event.run_id)
-            if projection.item is None and projection.notification_method and projection.notification_method.endswith("/delta"):
-                self._notify_subscribers(thread_id, projection.notification_method, projection.notification_params)
-            for method, params in projection.additional_notifications:
-                if method.endswith("/delta"):
-                    self._notify_subscribers(thread_id, method, params)
+            self._publish_stream_projection(thread_id, event, turn_id=event.run_id)
             self.kernel._signal_client_input(thread_id)
 
         return replace(run_config, stream=stream)
@@ -1356,14 +1463,58 @@ class _KernelRunAdapter(RunAdapter):
                 )
         sequences = {row.seq for row in rows}
         approval_arguments: dict[str, dict[str, Any]] = {}
+        active_items = getattr(self, "_reasoning_active", None)
+        if active_items is None:
+            active_items = self._reasoning_active = {}
         for event in project_records(
             store.projection_context(sid, rows), hydration=self._hydration(sid, store), approval_arguments=approval_arguments
         ):
             if event.metadata["session_seq"] not in sequences:
                 continue
+            if not isinstance(event, ReasoningDeltaEvent):
+                self._close_reasoning_items(
+                    sid,
+                    event.run_id,
+                    created_at=event.created_at,
+                    notifications=notifications,
+                    notification_seq=event.metadata["session_seq"],
+                )
             projection = map_run_event(
                 event, thread_id=sid, turn_id=event.run_id, approval_arguments=approval_arguments.get(event.event_id)
             )
+            if isinstance(event, ReasoningDeltaEvent):
+                cycle_index = event.cycle_index if event.cycle_index is not None else 1
+                key = (sid, event.run_id, cycle_index)
+                event_seq = event.metadata["session_seq"]
+                if key not in active_items and projection.item is not None:
+                    self._close_reasoning_items(
+                        sid,
+                        event.run_id,
+                        created_at=event.created_at,
+                        notifications=notifications,
+                        notification_seq=event_seq,
+                    )
+                    active_items[key] = projection.item
+                    for method, params in projection.leading_notifications:
+                        notifications.append(
+                            (
+                                event_seq,
+                                method,
+                                self._with_notification_sequence(
+                                    params,
+                                    self._next_reasoning_sequence(sid, floor=event_seq),
+                                ),
+                            )
+                        )
+                projection = map_run_event(
+                    event,
+                    thread_id=sid,
+                    turn_id=event.run_id,
+                    approval_arguments=approval_arguments.get(event.event_id),
+                    sequence=self._next_reasoning_sequence(sid, floor=event_seq),
+                )
+                if projection.item is not None:
+                    active_items[key] = projection.item
             if projection.notification_method == "error/warning" or (
                 not position.implicit_child and projection.item is not None and projection.notification_method is not None
             ):
@@ -1705,6 +1856,13 @@ class _KernelRunAdapter(RunAdapter):
         *,
         subscription: object | None = None,
     ) -> None:
+        if method.startswith("item/reasoning") or (
+            method in {"item/started", "item/completed"} and isinstance(params, dict) and params.get("type") == "reasoning"
+        ):
+            thread_id = params.get("threadId") if isinstance(params, dict) else None
+            turn_id = params.get("turnId") if isinstance(params, dict) else None
+            if not isinstance(thread_id, str) or not self._reasoning_allowed(connection_id, thread_id, turn_id):
+                return
         if isinstance(params, _ThreadStatusProjection):
             params = self._visible_thread_status(connection_id, params)
             if subscription is not None and not self._state_manager.is_subscribed(
@@ -1717,7 +1875,10 @@ class _KernelRunAdapter(RunAdapter):
         self, thread_id: str, method: str, params: dict[str, Any] | _ThreadStatusProjection, *, exclude: set[str] | None = None
     ) -> None:
         if not isinstance(params, _ThreadStatusProjection):
-            super()._notify_subscribers(thread_id, method, params, exclude=exclude)
+            excluded = exclude or set()
+            for subscriber in self._state_manager.subscribers(thread_id, publishing=not method.endswith("/delta")):
+                if subscriber not in excluded:
+                    self._send_thread_notification(subscriber, method, params)
             return
         subscribers = self._state_manager.reserve_notification_batch(thread_id, lambda: True) or {}
         for subscriber, subscription in subscribers.items():

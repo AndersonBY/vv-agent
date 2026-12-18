@@ -311,6 +311,15 @@ old-version session.
 
 ## Version notes
 
+### 1.3.0
+
+Python 1.3.0 adopts Contract 45.1.0 and adds an opt-in App Server reasoning
+stream. Existing sessions and persisted RunEvent/session record bytes remain
+valid. Clients that negotiate `capabilities.reasoning` must also pass the host
+authorization check for `item/reasoning`. Live deltas can be lost on disconnect.
+Use `thread/events/list` with the durable cursor to recover canonical
+`reasoning_delta` events.
+
 ### 1.2.0
 
 Python 1.2.0 is the verified W5/P6 release. It keeps the existing S1 storage

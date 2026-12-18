@@ -22,12 +22,16 @@ class ClientInfo:
 class ClientCapabilities:
     experimental_api: bool = False
     opt_out_notification_methods: list[str] = field(default_factory=list)
+    reasoning: bool = False
 
     def to_dict(self) -> dict[str, bool | list[str]]:
-        return {
+        payload: dict[str, bool | list[str]] = {
             "experimentalApi": self.experimental_api,
             "optOutNotificationMethods": list(self.opt_out_notification_methods),
         }
+        if self.reasoning:
+            payload["reasoning"] = True
+        return payload
 
 
 @dataclass(frozen=True, slots=True)

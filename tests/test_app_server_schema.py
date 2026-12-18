@@ -47,6 +47,7 @@ def test_generate_json_schema_writes_expected_files(tmp_path) -> None:
         "approval/requested",
         "approval/resolved",
         "item/toolCall/delta",
+        "item/reasoning/delta",
         "error/warning",
     ]:
         assert method in methods
@@ -84,6 +85,8 @@ def test_client_request_schema_uses_typed_params_and_bundle_has_typed_results() 
         "schemaExport",
         "approvalResolve",
     ]
+    reasoning = client_request["$defs"]["ReasoningDeltaParams"]
+    assert set(reasoning["required"]) >= {"itemId", "threadId", "turnId", "delta", "cycleIndex", "createdAt", "sequence"}
 
 
 def test_typescript_generation_is_self_contained(tmp_path) -> None:

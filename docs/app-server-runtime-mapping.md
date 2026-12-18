@@ -16,7 +16,7 @@ providers.
 | Manual compaction | Existing content extension, summary model operations and memory boundaries; an idle request admits a compaction-only turn |
 | Business tool provider | `build_run_config().tool_providers` copied by `SessionDriver.runtime`; children inherit the bindings |
 | Model selection | A session-scoped `model_selection` inbox input |
-| Live delta | A volatile `RunEvent` observation routed to subscribed transports |
+| Live delta | A volatile `RunEvent` observation routed to subscribed transports. Assistant and reasoning deltas share the same delivery path |
 | Read and resume | Retained records and bounded (seq, event offset, recordDigest) cursors; resume drives the retained turn |
 
 `SessionRunEventStore` supplies durable event history. `JsonlRunEventStore` is

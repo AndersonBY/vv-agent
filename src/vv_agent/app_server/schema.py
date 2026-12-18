@@ -84,6 +84,7 @@ def _definitions() -> dict[str, dict[str, Any]]:
             "payload": JSON_OBJECT,
             "createdAt": {"type": "number"},
             "updatedAt": {"type": "number"},
+            "sequence": {"type": "integer", "minimum": 1},
         },
         required=["itemId", "threadId", "turnId", "type", "status", "payload", "createdAt", "updatedAt"],
     )
@@ -147,6 +148,7 @@ def _definitions() -> dict[str, dict[str, Any]]:
             {
                 "experimentalApi": {"type": "boolean"},
                 "optOutNotificationMethods": _array({"type": "string"}),
+                "reasoning": {"type": "boolean"},
             }
         ),
         "ServerCapabilities": _object(
@@ -157,6 +159,7 @@ def _definitions() -> dict[str, dict[str, Any]]:
                 "schemaExport": {"type": "boolean"},
                 "approvalResolve": {"type": "boolean"},
                 "controllerAdmission": {"type": "boolean"},
+                "reasoning": {"type": "boolean"},
             },
             required=["modelList", "threadLifecycle", "notificationOptOut", "schemaExport", "approvalResolve"],
         ),
@@ -334,6 +337,17 @@ def _definitions() -> dict[str, dict[str, Any]]:
             **deepcopy(thread_item),
             "properties": {**thread_item["properties"], "delta": {"type": "string"}},
             "required": [*thread_item["required"], "delta"],
+        },
+        "ReasoningDeltaParams": {
+            **deepcopy(thread_item),
+            "properties": {
+                **thread_item["properties"],
+                "delta": {"type": "string"},
+                "cycleIndex": {"type": "integer", "minimum": 1},
+                "reasoningChars": {"type": "integer", "minimum": 0},
+                "sequence": {"type": "integer", "minimum": 1},
+            },
+            "required": [*thread_item["required"], "delta", "cycleIndex", "sequence"],
         },
         "ToolCallDeltaParams": {
             **deepcopy(thread_item),
@@ -892,6 +906,7 @@ SERVER_NOTIFICATION_SPECS: dict[str, str] = {
     "turn/started": "TurnStartedParams",
     "item/started": "AppItem",
     "item/agentMessage/delta": "AgentMessageDeltaParams",
+    "item/reasoning/delta": "ReasoningDeltaParams",
     "item/toolCall/delta": "ToolCallDeltaParams",
     "item/completed": "AppItem",
     "approval/requested": "ApprovalRequestParams",
@@ -1113,10 +1128,11 @@ def _typescript_protocol_source() -> str:
         'export type AppItemStatus = "started" | "inProgress" | "completed" | "failed";\n'
         "\n"
         "export interface ClientInfo { name: string; title?: string; version?: string; }\n"
-        "export interface ClientCapabilities { experimentalApi?: boolean; optOutNotificationMethods?: string[]; }\n"
+        "export interface ClientCapabilities { experimentalApi?: boolean; "
+        "optOutNotificationMethods?: string[]; reasoning?: boolean; }\n"
         "export interface ServerCapabilities {\n"
         "  modelList: boolean; threadLifecycle: boolean; notificationOptOut: boolean;\n"
-        "  schemaExport: boolean; approvalResolve: boolean;\n"
+        "  schemaExport: boolean; approvalResolve: boolean; reasoning?: boolean;\n"
         "}\n"
         "export interface InitializeParams { clientInfo: ClientInfo; capabilities?: ClientCapabilities; }\n"
         "export interface ModelListParams { agentKey?: string; provider?: string; }\n"
@@ -1189,7 +1205,7 @@ def _typescript_protocol_source() -> str:
         "\n"
         "export interface AppItem {\n"
         "  itemId: string; threadId: string; turnId: string; type: string; status: AppItemStatus;\n"
-        "  payload: JsonObject; createdAt: number; updatedAt: number;\n"
+        "  payload: JsonObject; createdAt: number; updatedAt: number; sequence?: number;\n"
         "}\n"
         "export interface AppThread {\n"
         "  threadId: string; agentKey: string; cwd: string | null; createdAt: number; updatedAt: number;\n"
@@ -1200,6 +1216,8 @@ def _typescript_protocol_source() -> str:
         "  startedAt: number; completedAt: number | null; input: InputItem[]; result: JsonObject;\n"
         "}\n"
         "export interface ToolCallDeltaParams extends AppItem { delta: JsonValue; }\n"
+        "export interface ReasoningDeltaParams extends AppItem { delta: string; cycleIndex: number; "
+        "sequence: number; reasoningChars?: number; }\n"
         "export interface WarningParams { message: string; code?: string; }\n"
         'export interface InitializeResponse { userAgent: string; protocolVersion: "v5"; '
         "capabilities: ServerCapabilities; }\n"
@@ -1290,6 +1308,7 @@ def _typescript_protocol_source() -> str:
         '  | { jsonrpc: "2.0"; method: "turn/completed"; params: TurnCompletedParams }\n'
         '  | { jsonrpc: "2.0"; method: "item/started" | "item/completed"; params: AppItem }\n'
         '  | { jsonrpc: "2.0"; method: "item/agentMessage/delta"; params: AppItem & { delta: string } }\n'
+        '  | { jsonrpc: "2.0"; method: "item/reasoning/delta"; params: ReasoningDeltaParams }\n'
         '  | { jsonrpc: "2.0"; method: "item/toolCall/delta"; params: ToolCallDeltaParams }\n'
         '  | { jsonrpc: "2.0"; method: "approval/requested"; params: ApprovalRequestParams }\n'
         '  | { jsonrpc: "2.0"; method: "approval/resolved"; params: ApprovalResolveParams }\n'

@@ -1,5 +1,5 @@
 {
-  "contract_version": "45.0.0",
+  "contract_version": "45.1.0",
   "observed": {
     "chain_verification": true,
     "content_free_envelopes": true,
@@ -69,9 +69,9 @@
     "adoption_evidence": false,
     "canonical_contract_fixture": "tests/fixtures/parity/audit_protocol.json",
     "capture_method": "pytest JUnit producer output",
-    "contract_fixture_manifest_sha256": "1872e3b31347b0915aa74eabff0d39ce033380d2dc1f3a565b0eea556ebc441d",
-    "contract_revision": "d32c3a83bfc6dc0ce6de35bd04c8b3b501ba50b1",
-    "contract_version": "45.0.0",
+    "contract_fixture_manifest_sha256": "4a72fa4b9d5679876d29437949013fb4e1445beda5aa0d0e0d166dbf0e2b0c8d",
+    "contract_revision": "ed58a750b21e78c62bd0537404c897a38e1e233c",
+    "contract_version": "45.1.0",
     "parity_assertions": "canonical audit_protocol.json and policy_w6b.json vectors",
     "producer_capture": true,
     "producer_repository": "https://github.com/AndersonBY/vv-agent",

@@ -89,6 +89,7 @@ def test_initialize_records_client_info_and_capabilities() -> None:
                 "clientInfo": {"name": "v-claw", "title": "VClaw", "version": "1.2.3"},
                 "capabilities": {
                     "experimentalApi": True,
+                    "reasoning": True,
                     "optOutNotificationMethods": ["item/agentMessage/delta", "thread/status/changed"],
                 },
             },
@@ -103,7 +104,26 @@ def test_initialize_records_client_info_and_capabilities() -> None:
     assert state.client_title == "VClaw"
     assert state.client_version == "1.2.3"
     assert state.experimental_api is True
+    assert state.reasoning is True
     assert state.opt_out_notification_methods == {"item/agentMessage/delta", "thread/status/changed"}
+
+
+def test_initialize_reasoning_capability_is_reflected_in_server_capabilities() -> None:
+    processor, transport = _processor_with_transport()
+
+    processor.process_message(
+        "conn_1",
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"clientInfo": {"name": "desktop"}, "capabilities": {"reasoning": True}},
+        },
+    )
+
+    response = transport.receive_outbound(timeout=1)
+    assert response["result"]["capabilities"]["reasoning"] is True
+    assert processor.connection_state("conn_1").reasoning is True
 
 
 def test_initialize_enables_notifications_and_initialized_notification_is_idempotent() -> None:
