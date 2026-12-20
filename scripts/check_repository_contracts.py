@@ -303,6 +303,12 @@ def check_kernel_boundaries(root: Path) -> list[str]:
     }
     storage_owners = {
         "src/vv_agent/kernel/_sql.py",
+        "src/vv_agent/kernel/_sql_base.py",
+        "src/vv_agent/kernel/_sql_ledger.py",
+        "src/vv_agent/kernel/_sql_routing.py",
+        "src/vv_agent/kernel/_sql_queries.py",
+        "src/vv_agent/kernel/_sql_store.py",
+        "src/vv_agent/kernel/_sql_tx.py",
         "src/vv_agent/kernel/_sqlite.py",
         "src/vv_agent/kernel/_postgres.py",
     }
