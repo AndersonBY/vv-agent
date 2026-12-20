@@ -1,115 +1,42 @@
 # AGENTS.md
 
-This file is a map, not the full manual. Keep it short and use `docs/` as the
-versioned source of truth for architecture, workflows, and model configuration.
+This file is a routing map; `docs/` is the versioned source of truth. (`CLAUDE.md` symlinks here.)
 
-## Start Here
+## Documentation Index
 
-- Read `docs/index.md` first when the task touches more than one file.
-- Use `docs/architecture.md` for runtime, SDK, tools, memory, backend, and
-  workspace boundaries.
-- Read `contract.lock.json` and `docs/parity-contract.md` before changing any
-  public, model-visible, runtime, persistence, or wire behavior governed by
-  `vv-agent-contract`.
-- Use `docs/development.md` for setup, commands, test selection, linting, and
-  release hygiene.
-- Use `docs/model-settings.md` before changing model defaults, settings
-  parsing, live tests, or examples that mention provider model ids.
-- Read `docs/upgrading.md` before changing anything stored in a session
-  store (record, inbox or SQL schema).
+- `docs/index.md` — master documentation map; read first for multi-file changes.
+- `docs/architecture.md` — runtime, SDK, tools, memory, backend, and workspace boundaries.
+- `contract.lock.json`, `docs/parity-contract.md`, `docs/cross-language-parity-rules.md` — canonical `vv-agent-contract` (`v45.1.0`) parity, snapshot sync, and forward-only store rules.
+- `docs/development.md` — setup, test selection, linting, and release hygiene.
+- `docs/model-settings.md` — model defaults, `LLM_SETTINGS` resolution, and live-test configuration.
+- `docs/upgrading.md` — session store (record, inbox, SQL schema) breaking-change boundaries.
 
 ## Repository Rules
 
-- Work from the repository root.
-- Use `uv run ...` for Python commands so the repo-managed environment is used.
-- Do not edit or commit `local_settings.py`; it may contain real keys. Use
-  `local_settings.example.py` for checked-in templates.
-- Do not add model aliases for independent provider models. If a model key is
-  requested, resolve that exact key from `LLM_SETTINGS`.
-- Keep user-facing defaults aligned across CLI, README, examples, tests, and
-  `local_settings.example.py`.
-- After significant behavior changes, update the relevant docs under `docs/`
-  and then keep this file as a pointer only.
-
-## Cross-Language Parity
-
-- Canonical shared behavior lives in sibling `../vv-agent-contract/` and its
-  versioned GitHub releases. Python is the required implementation;
-  `vv-agent-rs` is frozen at contract 23.0.0 / package series 0.21.x for
-  maintenance only. Implementations are not independent contract sources.
-- `contract.lock.json` pins the exact version, Git revision, release artifact,
-  and fixture digest. Read it before parity work.
-- `tests/fixtures/parity/` is a generated vendored snapshot. Never edit it
-  directly; update `vv-agent-contract/` first and run
-  `scripts/contract_snapshot.py sync`.
-- Follow `vv-agent-contract/docs/change-workflow.md` for classification,
-  required implementation adoption, status transitions, and central CI gates.
-  Support-matrix schema 2 lists required implementations explicitly and pins
-  each implementation's own contract version; schema 1 is rejected.
-- Model-visible prompts and built-in tools, public defaults, errors, side
-  effects, cancellation, persistence, events, App Server protocol, and wire
-  fixtures require canonical changes and real producer behavior tests in each
-  required implementation.
-- Language-idiomatic API spelling must preserve canonical inputs, outputs, and
-  safety boundaries; record the shared rule centrally and the Python mapping
-  in `docs/parity-contract.md`.
-- Do not mark a version `verified` until required implementations select the
-  contract, their real producer suites and full gates pass, and central CI
-  records their revisions. Frozen Rust does not block Python adoption; preserve
-  its pinned version and verified baseline.
-- Record incomplete required adoption as an explicit open gap. Reactivating Rust
-  needs a new maintainer decision and full adoption of the then-current contract.
-- Keep `HEAD` forward-only. Maintain one current public and wire shape, and
-  delete superseded readers, aliases, shims, migrations, fixtures, tests, and
-  documentation in the same change across required implementations. Git tags
-  provide old runtimes.
-- Within one storage major, add optional fields, enum values or record kinds
-  only behind a higher feature level. Missing additions must preserve the old
-  behavior, unknown fields and kinds must remain rejected, and changing the
-  meaning or removing an existing field still requires a new store major.
-- Do not keep old behavior alive in code for compatibility. Prefer a breaking
-  replacement when it improves the design, and update active callers in the
-  same change.
-- Schema and protocol versions are strict rejection boundaries, not decoder
-  selectors. Reject missing, stale, unknown, and malformed versions, and reject
-  unknown fields unless the central contract defines a typed extension map.
-- Breaking is cheap for us and expensive for hosts. A record or inbox schema
-  bump makes every stored session unreadable, finished ones included. Mark such
-  a change as a store boundary in the release notes and keep
-  `docs/upgrading.md` accurate about how hosts get across it.
+- Work from the repository root and run Python tooling via `uv run ...`.
+- Never read, edit, or commit `local_settings.py` (contains real keys); use `local_settings.example.py` for templates.
+- Never add model aliases for independent provider models; resolve exact keys from `LLM_SETTINGS`.
+- Never edit `tests/fixtures/parity/` directly; update `../vv-agent-contract/` and run `scripts/contract_snapshot.py sync`.
+- Keep `HEAD` strictly forward-only (`vv-agent-rs` is frozen at `23.0.0` / `0.21.x` and does not block Python adoption). Reject stale/unknown schema versions and unknown fields.
+- Keep defaults aligned across CLI, README, examples, tests, and `local_settings.example.py`, and update `docs/` when behavior changes.
 
 ## Common Commands
 
 ```bash
 uv sync --dev
-python3 scripts/contract_snapshot.py check
+uv run python scripts/contract_snapshot.py check
 uv run ruff format --check .
 uv run ruff check
 uv run pytest
-```
-
-Targeted checks are preferred while iterating:
-
-```bash
-uv run pytest tests/test_config.py
-uv run pytest tests/test_sdk_client.py
-uv run pytest tests/test_runtime.py
-```
-
-Live tests are opt-in and require real provider credentials:
-
-```bash
+# Targeted iteration:
+uv run pytest tests/test_config.py tests/test_sdk_client.py tests/test_runtime.py
+# Opt-in live tests:
 VV_AGENT_RUN_LIVE_TESTS=1 uv run pytest -m live
 ```
 
 ## Change Boundaries
 
-- Config parsing lives in `src/vv_agent/config.py`.
-- CLI defaults live in `src/vv_agent/cli.py`.
-- Runtime orchestration lives under `src/vv_agent/runtime/`.
-- Tool schemas and handlers live under `src/vv_agent/tools/`.
-- SDK entry points live under `src/vv_agent/sdk/`.
-- Workspace storage backends live under `src/vv_agent/workspace/`.
-
-When a change crosses these boundaries, add or update tests in the matching
-`tests/test_*.py` module before reporting completion.
+- Config & CLI: `src/vv_agent/config.py`, `src/vv_agent/cli.py`
+- Runtime & SDK: `src/vv_agent/runtime/`, `src/vv_agent/sdk/`
+- Tools & Workspace backends: `src/vv_agent/tools/`, `src/vv_agent/workspace/`
+- Update matching `tests/test_*.py` modules whenever changes cross these boundaries.
