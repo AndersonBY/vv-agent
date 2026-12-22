@@ -167,9 +167,14 @@ def test_microcompact_uses_actual_replacement_tokens_to_reach_target() -> None:
 def test_microcompact_skips_candidate_when_marker_would_not_reduce_tokens() -> None:
     backend = MemoryWorkspaceBackend()
     manager = _manager(backend)
+    # Allow this short result through the character filter so only the
+    # size comparison can disqualify the artifact marker.
+    manager.microcompaction_policy = MicrocompactionPolicy(
+        trigger_ratio=0.75, target_ratio=0.60, keep_recent_cycles=1, min_result_chars=1
+    )
     messages = [
         Message(role="system", content="sys"),
-        *_tool_turn("call", "custom_search", " " * 501),
+        *_tool_turn("call", "custom_search", "small result"),
         Message(role="assistant", content="recent"),
     ]
 

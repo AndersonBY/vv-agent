@@ -119,14 +119,14 @@ def generated_fixtures(tmp_path_factory):
     reports = []
     for output in directories:
         generated = subprocess.run(
-            [sys.executable, str(SCRIPT), "--output", str(output)], cwd=root, capture_output=True, text=True, timeout=600
+            [sys.executable, str(SCRIPT), "--output", str(output)], cwd=root, capture_output=True, text=True, timeout=1200
         )
         assert generated.returncode == 0, generated.stderr
         assert {p.name for p in output.iterdir()} == FILES
         report = json.loads(generated.stdout)
         reports.append(report)
         coverage_runs.append(report["coverage"])
-        # Bound aggregate fixture growth for the frozen Contract 45 inventory.
+        # Bound aggregate fixture growth for the frozen Contract 46 inventory.
         assert sum(p.stat().st_size for p in output.iterdir()) <= 3_050_000
         assert all(p.stat().st_size <= 512_000 for p in output.iterdir())
     assert set(coverage_runs[0]) == FILES

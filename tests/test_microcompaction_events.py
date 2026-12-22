@@ -74,7 +74,7 @@ def test_microcompact_events_include_candidate_and_archive_statistics() -> None:
 
     runner(
         task=_task(),
-        messages=_messages(6_400),
+        messages=_messages(2_200),
         memory_manager=_manager(),
         ctx=model_call_context(
             event_handler=emitted.append,
@@ -137,7 +137,7 @@ def test_microcompact_does_not_archive_when_read_file_is_not_model_visible(confi
         tool_registry=build_default_registry(),
     )
     manager = _manager()
-    messages = _messages(6_400)
+    messages = _messages(2_200)
 
     result = runner(
         task=task,

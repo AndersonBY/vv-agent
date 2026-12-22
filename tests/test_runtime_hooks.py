@@ -90,7 +90,7 @@ def test_before_llm_hook_cannot_remove_recovery_tool_from_compacted_request() ->
                 }
             ],
         ),
-        Message(role="tool", content="a " * 900, tool_call_id="old"),
+        Message(role="tool", content="a " * 1_100, tool_call_id="old"),
         Message(role="assistant", content="recent"),
     ]
     manager = MemoryManager(

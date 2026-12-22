@@ -55,7 +55,7 @@ state = drain(CoreBudgetEvaluator.create_steps(RunBudgetLimits(max_total_tokens=
 assert trace == ['clock_ns']
 assert state.enabled and drain(state.run_start_steps()) is None
 assert drain(state.cycle_start_steps()) is None and state.snapshot().cycles == 1
-usage = SimpleNamespace(total_tokens=3, cache_usage=SimpleNamespace(uncached_input_tokens=0))
+usage = SimpleNamespace(usage_source="provider_reported", total_tokens=3, cache_usage=SimpleNamespace(uncached_input_tokens=0))
 assert drain(state.model_call_complete_steps(usage)) is None
 assert drain(state.model_call_start_steps()).reason is BudgetExhaustionReason.LIMIT_REACHED
 assert state.snapshot().cycles == 1
@@ -116,7 +116,11 @@ def test_outer_reads_are_ordered_and_core_is_suspended():
     assert evaluator.run_start() is None
     assert evaluator.cycle_start() is None
     assert (
-        evaluator.model_call_complete(SimpleNamespace(total_tokens=2, cache_usage=SimpleNamespace(uncached_input_tokens=0)))
+        evaluator.model_call_complete(
+            SimpleNamespace(
+                usage_source="provider_reported", total_tokens=2, cache_usage=SimpleNamespace(uncached_input_tokens=0)
+            )
+        )
         is None
     )
     assert evaluator.preflight_tools(["a"]) is None

@@ -112,7 +112,7 @@ def test_closed_receipt_projection_matches_full_recovery_on_one_signed_prefix(da
         elif dependency == "micro":
             runtime.config = replace(runtime.config, workspace_backend=MemoryWorkspaceBackend())
             runtime.memory_manager = MemoryManager(
-                compact_threshold=1000,
+                compact_threshold=4000,
                 keep_recent_messages=1,
                 microcompaction_policy=MicrocompactionPolicy(keep_recent_cycles=1),
             )
