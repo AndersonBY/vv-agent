@@ -152,10 +152,10 @@ def _process_start_method(backend):
 
 @cache
 def _warm_fork_worker_runtime():
-    """Load the tokenizer and provider imports once for workers that inherit them."""
-    from vv_agent._token_counting import count_messages_tokens
+    """Initialize the context sizing path before the final fork safety check."""
+    from vv_agent._token_counting import estimate_message_pressure
 
-    count_messages_tokens([{"role": "user", "content": "fork worker warmup"}], model="scripted")
+    estimate_message_pressure([{"role": "user", "content": "fork worker warmup"}], model="scripted")
 
 
 def _worker_process_context(backend, workers):

@@ -175,7 +175,7 @@ def test_fenced_receipt_cold_reopen(store, database, signed_workspace, monkeypat
     expected = hydrate_and_fold_records(rows, Fold, hydration)
     expected_projection = project_context(expected.fold.history, expected.state)
 
-    monkeypatch.setattr(counting, "_replayable_deepseek_tokenizer", lambda: None)
+    monkeypatch.setattr(counting, "_CAPACITY_POLICY", {"implementation_id": "unavailable"})
     with open_store(database, allow_unsigned=False) as cold:
         cold.configure_input_admission(signer)
         thin = wrap_fixture_store(cold)
@@ -501,7 +501,7 @@ def test_active_cut_requires_the_tokenizer_and_lower_next_turn_hands_off(store, 
             tx.append("s", lease=lease, expected_seq=cut.head_seq, commit_id="forged", records=(forged,))
         cold.release(lease)
         with monkeypatch.context() as unavailable:
-            unavailable.setattr(counting, "_replayable_deepseek_tokenizer", lambda: None)
+            unavailable.setattr(counting, "_CAPACITY_POLICY", {"implementation_id": "unavailable"})
             with pytest.raises(ValueError, match="cannot reproduce the frozen tokenizer binding"):
                 drive(thin, "s", runtime=resume(cold, LLMResponse("first")), _one_turn=True, failure_backoff_ms=1)
             assert thin.read("s").head_seq == cut.head_seq
@@ -515,7 +515,7 @@ def test_active_cut_requires_the_tokenizer_and_lower_next_turn_hands_off(store, 
             ),
         )
 
-    monkeypatch.setattr(counting, "_replayable_deepseek_tokenizer", lambda: None)
+    monkeypatch.setattr(counting, "_CAPACITY_POLICY", {"implementation_id": "unavailable"})
     with open_store(database, allow_unsigned=False) as cold:
         cold.configure_input_admission(signer)
         cold.configure_worker(level=2, capabilities=plain)
@@ -667,7 +667,7 @@ def test_cold_historical_result_replays_protected_compaction(store, database, si
     rt.llm.steps[:] = [LLMResponse("third")]
     assert drive(wrapped, "s", runtime=rt, _one_turn=True)
 
-    monkeypatch.setattr(counting, "_replayable_deepseek_tokenizer", lambda: None)
+    monkeypatch.setattr(counting, "_CAPACITY_POLICY", {"implementation_id": "unavailable"})
     with open_store(database, allow_unsigned=False) as cold:
         cold.configure_input_admission(signer)
         cold.configure_reader(level=4)
@@ -717,7 +717,7 @@ def _resume_compaction_worker(database, workspace, mode, key_bytes, capabilities
 
         return respond_on_dispatch
 
-    tokenizer = nullcontext() if active else patch.object(counting, "_replayable_deepseek_tokenizer", return_value=None)
+    tokenizer = nullcontext() if active else patch.object(counting, "_CAPACITY_POLICY", {"implementation_id": "unavailable"})
     try:
         with open_store(database, allow_unsigned=False) as store, tokenizer:
             store.configure_input_admission(Ed25519LedgerSigner("a17-storage", Ed25519PrivateKey.from_private_bytes(key_bytes)))

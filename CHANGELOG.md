@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.0.0 candidate
+
+Use vv-llm 0.11.x and Contract 46.0.0. Remove tokenizer dependencies,
+vocabulary caches and local usage synthesis. Use provider measurements for
+budgets, size new context independently and bind retained planning evidence
+to a deterministic UTF-8 policy. Validate Anthropic output limits and support
+the two Qwen4 models in the example catalog.
+
 ## 1.3.1 — 2026-12-18
 
 Fix source distribution archive format for the upcoming PyPI requirement. The

@@ -694,12 +694,11 @@ definition. The kernel never calls the legacy summary callback or the Session
 Memory extraction loop. It reuses `MemoryManager.plan_summary`,
 `accept_summary(plan, text, notify=False)` and `compaction_evidence`.
 
-Compaction estimates context size on the worker. It uses the local methods
-described in [token counting](token-counting.md), independent of provider
-endpoints and vv-llm's global token server. These estimates determine future
-compaction checks. Saved compaction receipts still determine replay.
-`tests/test_incremental_tokens.py` and `tests/session/test_step_cost.py`
-pin the local counts, work bounds, decisions and record equality.
+The kernel combines the last valid primary input observation with a local
+estimate of new context. See [context capacity](token-counting.md) for
+invalidation and replay checks. The worker requires no tokenizer service.
+The sizing and record checks are covered in `tests/test_token_counting_host.py`
+and `tests/session/test_step_cost.py`.
 
 Before a primary request the driver makes at most one archive-backed prune pass
 and commits mode `micro` only after MemoryManager confirms the archive. A

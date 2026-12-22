@@ -311,6 +311,24 @@ old-version session.
 
 ## Version notes
 
+### 2.0.0
+
+The candidate pins Contract 46.0.0 and requires vv-llm 0.11.x. Remove
+`incremental_token_counting_status`, the local counter helpers and
+`SessionMemoryConfig.token_model` and `local_token_counting` from host
+integrations. No tokenizer package, token server or vocabulary warmup is
+needed. Check [model settings](model-settings.md) for Anthropic output caps
+and Qwen4 keys. Set the unavailable metric policy deliberately when enforcing
+token budgets on providers that sometimes omit usage.
+
+Drain active turns and pending admissions on their original worker before
+switching. Completed level-4 replacements retain authenticated evidence.
+The new binding is distinct. Old workers cannot write a new binding and new
+workers cannot substitute it during an active exact-count turn. Test cold
+reads of durable session samples before switching pools. Keep sessions that
+rely on unbound legacy sizing with their original release. There is no SQL
+migration. See [context capacity](token-counting.md).
+
 ### 1.3.1
 
 Python 1.3.1 only changes release tooling. Source distributions are generated
@@ -916,33 +934,6 @@ rejects any leading whitespace, and o200k rejects leading `/`.
 In 0.30.2, other dependency versions, token servers, Qwen and families that can count
 remotely keep the original whole-conversation path. The local JSON
 estimate also reuses character counts and rounds only the final total.
-
-Hosts can check their environment during startup or in their own tests:
-
-```python
-from vv_agent.memory import incremental_token_counting_status
-
-enabled, reason = incremental_token_counting_status("deepseek-flash")
-assert enabled, reason
-# The same check works for "gpt-4o" and "gpt-3.5-turbo".
-```
-
-This reports whether the installed dependencies and configuration allow the
-incremental path. An individual conversation with unsafe text boundaries still
-uses the original exact count. In 0.30.2 a configured global token server also
-disables the local path; 0.30.3 removes that restriction.
-An unverified version produces one WARNING per model family
-per process when counting falls back.
-
-After upgrading vv-llm or a tokenizer, rerun
-`uv run pytest tests/test_incremental_tokens.py tests/session/test_step_cost.py`
-with real PostgreSQL, review the formatter, model routing and tokenizer
-boundaries, then add the exact version pair to the verified set. Versions are
-listed individually; a newer version is not assumed safe. The gates are
-`_VERIFIED_DEEPSEEK_VERSIONS` and `_VERIFIED_TIKTOKEN_VERSIONS` in
-`src/vv_agent/_token_counting.py`. The repository lock
-uses vv-llm 0.8.5, deepseek-tokenizer 0.3.0, tiktoken 0.14.0 and
-qwen-tokenizer 0.3.0.
 
 Model request encoding reuses private canonical message fragments. Internal
 policy reads avoid detached task copies; host callbacks still receive copies.

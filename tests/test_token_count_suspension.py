@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import inspect
-import json
 import subprocess
 import sys
 from collections.abc import Callable, Generator
@@ -121,7 +120,7 @@ def test_cold_core_driver_core_fold_replay_keeps_generators_suspended(produced_s
     def count(messages, *, model):
         observed.append(assert_core_suspended())
         calls.append((model, messages))
-        return token_utils.count_messages_tokens(messages, model=model)
+        return token_utils.estimate_message_pressure(messages, model=model)
 
     def fold_factory():
         fold = CoreFold(
@@ -132,7 +131,7 @@ def test_cold_core_driver_core_fold_replay_keeps_generators_suspended(produced_s
         return fold
 
     store.fold_factory = content_store.fold_factory = fold_factory
-    monkeypatch.setattr(compaction, "count_messages_tokens", count)
+    monkeypatch.setattr(compaction, "estimate_message_pressure", count)
     lease = content_store.acquire("cold", owner="cold-core-driver", ttl_ms=15_000)
     assert lease is not None
     scope = _Scope(lease, runtime, now_ms=store._now())
@@ -251,9 +250,9 @@ def test_default_fold_and_cold_sql_count_once_at_each_original_point(produced_se
     def count(messages, *, model):
         chains.update(assert_core_suspended())
         calls.append((model, messages))
-        return token_utils.count_messages_tokens(messages, model=model)
+        return token_utils.estimate_message_pressure(messages, model=model)
 
-    monkeypatch.setattr(reducer, "count_messages_tokens", count)
+    monkeypatch.setattr(reducer, "estimate_message_pressure", count)
 
     def once(values, visits):
         for value in values:
@@ -422,7 +421,7 @@ def test_fold_ports_keep_the_actual_exception_object(produced_session, kind, poi
     observed = []
     callback = raising_callback(kind, observed, suspended=point == "count")
     normalize = reducer._normalize_memory_settings if point == "count" else callback
-    count = callback if point == "count" else token_utils.count_messages_tokens
+    count = callback if point == "count" else token_utils.estimate_message_pressure
     fold_type = CoreFold if point == "core-normalize" else reducer.Fold
 
     def fold_factory():
@@ -452,7 +451,7 @@ def test_short_body_iterator_preserves_stop_iteration(fold_type):
     assert caught.value.__cause__ is None and not fold.history
 
 
-@pytest.mark.parametrize("scenario", ["cold", "first-failure", "custom", "qwen-new", "qwen-old"])
+@pytest.mark.parametrize("scenario", ["gpt-4o", "deepseek-chat", "qwen4-max"])
 def test_real_counter_first_use_in_a_fresh_process(tmp_path, scenario):
     root = Path(__file__).resolve().parents[1]
     script = """
@@ -484,72 +483,25 @@ runpy.run_path(sys.argv[2])["exercise_cold_counter"](sys.argv[3])
 def exercise_cold_counter(scenario):
     from vv_llm.chat_clients import utils
 
-    calls, attempts, loads = [], [], []
-    original_count, original_get = token_utils.count_messages_tokens, utils.get_gpt_4o_encoding
-    assert utils.gpt_4o_encoding is None and not utils._qwen_tokenizer_cache
+    calls = []
 
     def count(messages, *, model):
         assert "accept_summary" in assert_core_suspended()
-        value = original_count(messages, model=model)
-        calls.append((messages, value))
-        return value
+        calls.append(model)
+        return token_utils.estimate_message_pressure(messages, model=model)
 
-    def getter():
-        assert_core_suspended()
-        attempts.append("encoding")
-        if scenario == "first-failure" and len(attempts) == 1:
-            raise OSError("first initialization unavailable")
-        return original_get()
+    def forbidden(*args, **kwargs):
+        pytest.fail("compaction used vv-llm token counting")
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(manager_module, "count_messages_tokens", count)
-        patch.setattr(utils, "get_gpt_4o_encoding", getter)
-        if scenario == "custom":
-
-            def custom(**kwargs):
-                assert_core_suspended()
-                attempts.append("custom")
-                if len(attempts) == 1:
-                    raise OSError("custom unavailable")
-                return 123
-
-            patch.setattr(utils, "get_message_token_counts", custom)
-        models = ["gpt-4o", "gpt-4o"]
-        if scenario.startswith("qwen"):
-            import qwen_tokenizer
-
-            original_qwen = qwen_tokenizer.get_tokenizer
-
-            def load(model):
-                assert_core_suspended()
-                loads.append(model)
-                return original_qwen(model)
-
-            patch.setattr(qwen_tokenizer, "get_tokenizer", load)
-            models = ["qwen3.6-27b", "qwen-plus"]
-            if scenario == "qwen-old":
-                models.reverse()
+        patch.setattr(manager_module, "estimate_message_pressure", count)
+        patch.setattr(utils, "get_token_counts", forbidden)
+        patch.setattr(utils, "get_message_token_counts", forbidden)
         messages = [Message("user", "request"), Message("assistant", "facts " * 400), Message("user", "tail")]
-        selected = None
-        for model in models:
-            manager = MemoryManager(model=model, keep_recent_messages=1)
-            plan = manager.plan_summary(messages)
-            assert plan is not None
-            before = (len(calls), len(attempts), len(loads))
-            assert not manager.accept_summary(plan, "{}")[1]
-            assert (len(calls), len(attempts), len(loads)) == before
-            assert manager.accept_summary(plan, SUMMARY, require_reduction=False)[1]
-            if scenario.startswith("qwen"):
-                current = utils._qwen_tokenizer_cache["qwen"]
-                assert selected is None or current is selected
-                selected = current
-        assert len(calls) == 2 and calls[0][0] == calls[1][0]
-        if scenario in {"first-failure", "custom"}:
-            assert calls[0][1] == token_utils._estimate_tokens(json.dumps(calls[0][0], ensure_ascii=False))
-            assert calls[1][1] != calls[0][1]
-        if scenario == "custom":
-            assert attempts == ["custom", "custom"] and calls[1][1] == 123
-        elif scenario.startswith("qwen"):
-            assert loads == [models[0]] and list(utils._qwen_tokenizer_cache) == ["qwen"]
-        else:
-            assert len(attempts) >= 2
+        manager = MemoryManager(model=scenario, keep_recent_messages=1)
+        plan = manager.plan_summary(messages)
+        assert plan is not None
+        assert not manager.accept_summary(plan, "{}")[1]
+        assert not calls
+        assert manager.accept_summary(plan, SUMMARY, require_reduction=False)[1]
+        assert calls == [scenario]

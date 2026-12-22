@@ -18,10 +18,12 @@ from vv_agent.kernel._driver_requests import CommitRecords, CreateBoundary, Plan
 from vv_agent.kernel._message_values import Message
 from vv_agent.kernel._microcompaction import MicrocompactPlan, estimate_tool_artifact_path, plan_memory_microcompact
 from vv_agent.kernel._microcompaction_apply import apply_microcompaction
+from vv_agent.kernel._microcompaction_policy import MicrocompactionPolicy
 from vv_agent.kernel._records import Record, digest
-from vv_agent.kernel._state import ExecutionState
+from vv_agent.kernel._state import ExecutionState, Operation
 from vv_agent.kernel._store import StoredRecord
 from vv_agent.kernel._summary_compaction import SummaryPlan
+from vv_agent.kernel._usage import model_usage
 
 
 class CompactionView(Protocol):
@@ -254,6 +256,46 @@ def finish_summary(driver: CompactionView) -> Generator[object, Any, bool]:
     return False
 
 
+def _measured_prefix(
+    driver: CompactionView, source: list[Message], model: str, primary: Sequence[Operation]
+) -> tuple[int, int] | None:
+    """Reuse only a proven primary input prefix. Output and tools are in the suffix."""
+    if not primary or driver.state.strict_policy:
+        return None
+    op = primary[-1]
+    if op.selected_attempt is None:
+        return None
+    attempt = op.attempts[op.selected_attempt]
+    receipt = attempt.result
+    if receipt is None or attempt.context != "normal":
+        return None
+    for row in reversed(driver.records):
+        record = row.record
+        if record.record_id == attempt.plan.record_id:
+            break
+        if record.kind == "context_compacted" or (
+            record.kind == "input_applied" and record._payload["input"]["kind"] == "model_selection"
+        ):
+            return None
+    else:
+        return None
+    raw_usage = receipt._payload["usage"]
+    if hasattr(driver, "hydrate_record_field"):
+        raw_usage = cast(Any, driver).hydrate_record_field(receipt, "usage", raw_usage)
+    usage = model_usage(raw_usage)
+    if usage.input_tokens is None or usage.input_tokens <= 0:
+        return None
+    if _hydrated_completed_result(driver, receipt).get("error_code"):
+        return None
+    request = _hydrated_plan(driver, attempt.plan)._payload["request"]
+    prefix = request["messages"]
+    if request["model"] != model or not prefix or len(prefix) > len(source):
+        return None
+    if any(source[index].to_dict() != message for index, message in enumerate(prefix)):
+        return None
+    return len(prefix), usage.input_tokens
+
+
 def compact_context(
     driver: CompactionView, *, max_ptl_retries: int, requested_by: list[str] | None = None
 ) -> Generator[object, Any, bool]:
@@ -341,13 +383,23 @@ def compact_context(
     except (TypeError, ValueError):
         return False
     if not failures:
-        current_tokens = yield CountContext(source, manager.settings["model"], include_session_memory=True)
+        model = manager.settings["model"]
+        measured = _measured_prefix(driver, source, model, primary)
+        offset, baseline = measured or (0, 0)
+        current_tokens = baseline + (yield CountContext(source[offset:], model, include_session_memory=True))
         if not requested_by and (yield from extract_memory(driver, source, current_tokens, cycle)):
             return True
+        # Replay validates the exact micro candidates from the source alone.
+        # A provider observation can trigger planning but cannot authorize a replacement.
+        planning_pressure = current_tokens
+        if measured is not None:
+            policy = MicrocompactionPolicy.from_dict(manager.settings["microcompaction_policy"])
+            if current_tokens > int(manager.autocompact_threshold * policy.trigger_ratio):
+                planning_pressure = yield CountContext(source, model, include_session_memory=True)
         prune = yield from plan_memory_microcompact(
             source,
             cycle_index=cycle,
-            current_tokens=current_tokens,
+            current_tokens=planning_pressure,
             settings=manager.settings,
             protected_start=manager.protected_start,
             recovery_tool_available=manager.recovery_tool_available,

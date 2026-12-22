@@ -702,9 +702,7 @@ def test_authenticated_provider_result_is_immediate_before_poll_due(transport, c
 def test_local_accepted_returns_parked_until_due_drive(
     transport, clock, provider_wait, monkeypatch, surface, continuation, record_property
 ):
-    from vv_llm.chat_clients.utils import get_gpt_4o_encoding
 
-    get_gpt_4o_encoding()
     rt = transport.runtimes["s"]
     rt.poll_ms = 60_000
     provider = ScriptedModelProvider(

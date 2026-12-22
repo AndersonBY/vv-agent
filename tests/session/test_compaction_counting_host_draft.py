@@ -14,7 +14,7 @@ from test_s1_postgres_rls import disposable_pg as disposable_pg
 from test_s1_postgres_rls import rls_database as rls_database
 from test_s1_postgres_rls_matrix import _provision_with_settings_lock
 
-from vv_agent import Agent, RunConfig, _token_counting
+from vv_agent import Agent, RunConfig
 from vv_agent.app_server import ChannelTransport, DefaultAppServerHost
 from vv_agent.app_server.outgoing import OutgoingRouter
 from vv_agent.app_server.thread_state import ThreadStateManager
@@ -62,6 +62,10 @@ def managed_store(store_backend, request, tmp_path):
             store._rows("UPDATE sk_settings SET write_level=4 WHERE singleton=1")
 
     return partial(open_store, path, allow_unsigned=False), DEFAULT_TENANT_ID
+
+
+def unavailable_binding(_model):
+    raise ValueError("capacity policy unavailable")
 
 
 def _managed_counting_config(workspace, complete):
@@ -183,7 +187,7 @@ def test_host_cold_resume_of_active_signed_counting_turn(managed_store, tmp_path
             head = cold.store.verify_ledger("s")
             assert capability not in store.worker_supports.capabilities
             with monkeypatch.context() as missing_tokenizer:
-                missing_tokenizer.setattr(_token_counting, "_replayable_deepseek_tokenizer", lambda: None)
+                missing_tokenizer.setattr(surfaces, "_draft_message_counting_binding", unavailable_binding)
                 with pytest.raises(UnsupportedWorkerCapabilities, match="tokenizer:"):
                     cold.start("s", agent, config, None)
             assert not factories and not calls
@@ -259,7 +263,7 @@ def test_cold_host_resumes_verified_inbox_and_follow_up(managed_store, tmp_path,
     input_id = "initial"
     if cut == "active-follow-up":
         input_id = "follow-up"
-        monkeypatch.setattr(_token_counting, "_replayable_deepseek_tokenizer", lambda: None)
+        monkeypatch.setattr(surfaces, "_draft_message_counting_binding", unavailable_binding)
         with (
             open_host() as store,
             closing(LocalKeyProvider(key, state_path=key_state)) as provider,
@@ -305,7 +309,7 @@ def test_cold_host_resumes_verified_inbox_and_follow_up(managed_store, tmp_path,
             with pytest.raises(UnsupportedWorkerCapabilities, match="model:"):
                 cold.start("s", wrong_agent, wrong_config, None)
             if cut != "active-follow-up":
-                incompatible.setattr(_token_counting, "_replayable_deepseek_tokenizer", lambda: None)
+                incompatible.setattr(surfaces, "_draft_message_counting_binding", unavailable_binding)
                 with pytest.raises(UnsupportedWorkerCapabilities, match="tokenizer:"):
                     cold.start("s", agent, config, None)
         assert not factories and not calls
@@ -390,7 +394,7 @@ def test_app_server_cold_subscription_requires_current_counting_binding(managed_
         assert capability in cold._worker.support.capabilities
 
         with monkeypatch.context() as unavailable:
-            unavailable.setattr(_token_counting, "_replayable_deepseek_tokenizer", lambda: None)
+            unavailable.setattr(surfaces, "_draft_message_counting_binding", unavailable_binding)
             with pytest.raises(UnsupportedWorkerCapabilities, match="tokenizer:"):
                 adapter.resume_turn(connection_id="test", thread_id="s", turn_id=tid)
         assert cold.store.lease_status("s") == before
@@ -451,7 +455,7 @@ def test_host_summary_publishes_and_cold_worker_replays(managed_store, tmp_path,
             assert initial is not None and initial.item.requirements is not None
             assert normalize_requirements(initial.item.requirements).level == 4
             [first] = [row for row in rows if row.record.kind == "turn_started"]
-            assert first.record.payload["tokenizer_binding"]["implementation_id"].startswith("deepseek-tokenizer/0.3.0/")
+            assert first.record.payload["tokenizer_binding"]["implementation_id"].startswith("vv-agent/utf8-estimate-v1")
             [row] = [row for row in rows if row.record.kind == "context_compacted"]
             assert row.record.feature_level == 4 and row.record.payload["mode"] == "summary"
             ref = row.record.payload[COUNTING_EVIDENCE]
@@ -460,7 +464,7 @@ def test_host_summary_publishes_and_cold_worker_replays(managed_store, tmp_path,
             context = writer.messages("s")
             assert any(message.name == "memory_summary" for message in context)
 
-    monkeypatch.setattr(_token_counting, "_replayable_deepseek_tokenizer", lambda: None)
+    monkeypatch.setattr(surfaces, "_draft_message_counting_binding", unavailable_binding)
     cold_config = RunConfig(
         workspace=workspace,
         model_provider=ScriptedModelProvider.new("deepseek", "deepseek-chat", [LLMResponse("second")]),
@@ -561,7 +565,7 @@ def test_host_keeps_legacy_admission_without_all_prerequisites(
     with store.atomic():
         store._rows("UPDATE sk_settings SET write_level=%s WHERE singleton=1", (write_level,))
     if not tokenizer_available:
-        monkeypatch.setattr(_token_counting, "_replayable_deepseek_tokenizer", lambda: None)
+        monkeypatch.setattr(surfaces, "_draft_message_counting_binding", unavailable_binding)
     agent = Agent("host", "Be precise.", model="deepseek-chat")
     config = RunConfig(
         workspace=tmp_path,

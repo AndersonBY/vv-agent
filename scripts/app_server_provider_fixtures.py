@@ -455,7 +455,6 @@ if __name__ == "__main__":
     parser.add_argument("--supported", type=int, default=1)
     args = parser.parse_args()
     if args.worker_store:
-        from vv_agent.memory.token_utils import count_messages_tokens
         from vv_agent.session.postgres import PostgresStore
 
         business = BusinessDB(args.business)
@@ -471,8 +470,6 @@ if __name__ == "__main__":
                     return replace(runtime, ttl_ms=CRASH_LEASE_TTL_MS)
 
                 kernel.runtime_factory = crash_runtime
-            # Initialize the fixture model's tokenizer before arming the short lease.
-            count_messages_tokens([{"role": "user", "content": "provider worker warmup"}], model="m")
             business.setting("worker_ready", True)
             assert sys.stdin.readline() == "start\n"
             assert server.start(wait=False)["turnId"] == TURN

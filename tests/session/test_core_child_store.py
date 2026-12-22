@@ -159,9 +159,9 @@ def test_cold_compacted_child_read_keeps_pure_count_steps_suspended(tmp_path, mo
         def raw_count(messages, *, model):
             assert_core_suspended()
             raw_calls.append((model, messages))
-            return token_utils.count_messages_tokens(messages, model=model)
+            return token_utils.estimate_message_pressure(messages, model=model)
 
-        monkeypatch.setattr(reducer, "count_messages_tokens", raw_count)
+        monkeypatch.setattr(reducer, "estimate_message_pressure", raw_count)
         store._fold_cache = store._previous_prefix = None
         store.read_state("child")
         assert raw_calls == [], "raw SQL folding must not invoke logical token counting"
@@ -169,9 +169,9 @@ def test_cold_compacted_child_read_keeps_pure_count_steps_suspended(tmp_path, mo
         def count(messages, *, model):
             chains.update(assert_core_suspended())
             logical_calls.append((model, messages))
-            return token_utils.count_messages_tokens(messages, model=model)
+            return token_utils.estimate_message_pressure(messages, model=model)
 
-        monkeypatch.setattr(reducer, "count_messages_tokens", count)
+        monkeypatch.setattr(reducer, "estimate_message_pressure", count)
         hydration = hydration_for_session_store(store, "child")
         source_rows = snapshot[1]
         hydrated_rows = hydrate_records(source_rows, hydration)

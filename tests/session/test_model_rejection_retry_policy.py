@@ -1,6 +1,7 @@
 """Recovered provider imports and transparent, bounded HTTP rejection observation."""
 
 from contextlib import ExitStack, contextmanager
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import import_module
 from threading import Thread
@@ -9,10 +10,12 @@ from unittest.mock import patch
 
 import httpx2
 import pytest
+from vv_llm.utilities.retry_executor import execute_with_retry
 
 from vv_agent.llm import errors
 from vv_agent.llm.base import LlmRequest
 from vv_agent.llm.vv_llm_client import EndpointTarget, VvLlmClient
+from vv_agent.model_settings import ModelSettings
 from vv_agent.session.kernel import drive
 from vv_agent.session.sqlite import SQLiteStore
 from vv_agent.types import Message
@@ -89,8 +92,17 @@ def retry_transport(provider, case="complete", status=429, headers=None, observe
 
     with ExitStack() as stack:
         stack.enter_context(patch.object(httpx2.Client, "__init__", init))
-        stack.enter_context(patch.object(native._base_client.SyncAPIClient, "_sleep_for_retry", sleep))
-        stack.enter_context(patch.object(native._base_client, "random", lambda: 0.5))
+        if provider == "anthropic":
+            stack.enter_context(
+                patch(
+                    "vv_llm.chat_clients._anthropic_http.execute_with_retry",
+                    partial(execute_with_retry, sleep=lambda delay: sleeps.append((status, delay))),
+                )
+            )
+            stack.enter_context(patch("vv_llm.utilities.retry_executor.random.random", return_value=0.5))
+        else:
+            stack.enter_context(patch.object(native._base_client.SyncAPIClient, "_sleep_for_retry", sleep))
+            stack.enter_context(patch.object(native._base_client, "random", lambda: 0.5))
         stack.enter_context(patch("vv_agent.kernel._driver_outcomes.MODEL_REJECTION_BACKOFF_SECONDS", 0))
         stack.enter_context(patch.object(VvLlmClient, "_sleep_backoff", lambda *args: None))
         if not observed:
@@ -107,7 +119,11 @@ def invoke(provider, evidence, timeout=90.0):
         timeout_seconds=timeout,
     )
     try:
-        client.complete(LlmRequest(model="test", messages=[Message(role="user", content="Synthetic")], tools=[]))
+        client.complete(
+            LlmRequest(
+                model="test", messages=[Message(role="user", content="Synthetic")], model_settings=ModelSettings(max_tokens=4096)
+            )
+        )
     except Exception as error:
         evidence[-1].extend(type(item).__name__ for item in errors._exception_graph(error))
         return error
@@ -161,6 +177,8 @@ def test_retry_observation_real_kernel(provider, case, status, headers, tmp_path
         store.install_schema()
         start(store)
         rt = runtime(database, [])
+        if provider == "anthropic":
+            rt.config.model_settings = ModelSettings(max_tokens=4096)
         rt.llm = VvLlmClient([EndpointTarget("a", "synthetic-unused", "https://provider.invalid")], backend=provider)
         drive(store, "s", runtime=rt)
         terminal = records_of(store, "turn_ended")[-1].payload
@@ -175,7 +193,7 @@ def test_retry_observation_real_kernel(provider, case, status, headers, tmp_path
             if status in {400, 409, 429}:
                 assert terminal["reason"] == "model_request_rejected"
             if status == 409:
-                assert len(evidence[0]) == 3
+                assert len(evidence[0]) == (1 if provider == "anthropic" else 3)
             if status == 413:
                 assert all(r.payload["result"]["error_code"] == "prompt_too_long" for r in records_of(store, "op_completed"))
 
@@ -242,10 +260,13 @@ WIRE_CASES = [
 @pytest.mark.parametrize("case,status,headers", WIRE_CASES)
 def test_loopback_native_policy_and_real_kernel(provider, case, status, headers, tmp_path):
     results = []
+    # Only trickle and timeout responses test short read deadlines. Allow
+    # the complete and oversized bodies to arrive under parallel CI load.
+    timeout = 0.06 if case in {"timeout", "trickle"} else 5.0
     with wire_server(case, status, headers) as url:
         for observed in (False, True):
             with retry_transport(provider, observed=observed, wire_url=url) as evidence:
-                error = invoke(provider, evidence, timeout=0.06)
+                error = invoke(provider, evidence, timeout=timeout)
                 responses, _, sleeps, _, exceptions = evidence
                 results.append((len(responses), sleeps, type(error), sorted(exceptions)))
                 if observed:
@@ -257,8 +278,10 @@ def test_loopback_native_policy_and_real_kernel(provider, case, status, headers,
             store.install_schema()
             start(store)
             rt = runtime(database, [])
+            if provider == "anthropic":
+                rt.config.model_settings = ModelSettings(max_tokens=4096)
             rt.llm = VvLlmClient(
-                [EndpointTarget("a", "synthetic-unused", "https://provider.invalid")], backend=provider, timeout_seconds=0.06
+                [EndpointTarget("a", "synthetic-unused", "https://provider.invalid")], backend=provider, timeout_seconds=timeout
             )
             drive(store, "s", runtime=rt)
             terminal = records_of(store, "turn_ended")[-1].payload

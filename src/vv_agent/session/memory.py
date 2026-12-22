@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     from .kernel import _Driver
 
 
-def session_memory(task, workspace=None, *, local_token_counting: bool = False) -> SessionMemory:
+def session_memory(task, workspace=None) -> SessionMemory:
     """Build record-backed memory without a plaintext workspace projection."""
 
     del workspace
@@ -44,8 +44,6 @@ def session_memory(task, workspace=None, *, local_token_counting: bool = False) 
             extraction_callback=lambda *_: None,
             extraction_backend=meta.get("session_memory_extraction_backend") or meta.get("memory_summary_backend"),
             extraction_model=meta.get("session_memory_extraction_model") or meta.get("memory_summary_model") or task.model,
-            token_model=task.model,
-            local_token_counting=local_token_counting,
         ),
         workspace=None,
         storage_scope=meta.get("session_id") or task.task_id,
@@ -66,7 +64,7 @@ def _latest_memory_boundary(driver: _Driver, *, excluding_turn: str | None = Non
 
 
 def _memory_from_boundary(driver: _Driver, task: AgentTask, record: Record) -> SessionMemory:
-    memory = session_memory(task, local_token_counting=driver.state.strict_policy)
+    memory = session_memory(task)
     memory.state = SessionMemoryState.from_dict(copy_json(hydrate_boundary_data(driver, record)["state"]))
     return memory
 
@@ -78,7 +76,7 @@ def freeze_retained_memory(driver: _Driver, task: AgentTask) -> None:
         retained = _memory_from_boundary(driver, task, record)
         task.prompt_bundle = inject_session_memory_section(task.prompt_bundle, retained.render_as_system_context())
     elif driver.state.strict_policy:
-        memory = session_memory(task, local_token_counting=True)
+        memory = session_memory(task)
         for turn in reversed(driver.state.turns.values()):
             previous = driver.hydrated_definition(turn.start).task
             initial = previous.metadata.get("vv_session", {}).get("memory_initial_state")
@@ -137,7 +135,7 @@ def restore_memory(driver: _Driver) -> SessionMemory:
     task = driver.task()
     if (record := _latest_memory_boundary(driver)) is not None:
         return _memory_from_boundary(driver, task, record)
-    return session_memory(task, local_token_counting=driver.state.strict_policy)
+    return session_memory(task)
 
 
 def save_projection(driver: _Driver) -> None:

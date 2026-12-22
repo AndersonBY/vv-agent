@@ -10,7 +10,6 @@ from test_app_server_distributed import node, request, submission
 
 from vv_agent import Agent, RunConfig, ScriptedModelProvider, function_tool
 from vv_agent.interaction import InteractionAnswer, derive_controller_command_id
-from vv_agent.memory.token_utils import count_messages_tokens
 from vv_agent.model import resolve_model_selection
 from vv_agent.session.children import ChildSession, ChildTool
 from vv_agent.session.interactions import reply_content
@@ -22,7 +21,6 @@ from vv_agent.types import LLMResponse, ToolCall
 
 @pytest.mark.parametrize("ingress", ["trusted-wake", "controller-replay"])
 def test_armed_root_recovers_distinct_background_siblings(tmp_path, monkeypatch, ingress):
-    count_messages_tokens([{"role": "user", "content": "tokenizer warmup"}], model="a")
     sid, path = "thread", tmp_path / "store"
     children = {f"{sid}/{model}": model for model in ("b", "c", "d")}
 

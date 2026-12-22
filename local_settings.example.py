@@ -6,6 +6,27 @@ Copy this file to `local_settings.py` and fill in your real API keys.
 LLM_SETTINGS = {
     "VERSION": "2",
     "backends": {
+        "qwen": {
+            "default_endpoint": "dashscope",
+            "models": {
+                "qwen4-max": {
+                    "id": "qwen4-max",
+                    "endpoints": ["dashscope"],
+                    "context_length": 1000000,
+                    "max_output_tokens": 131072,
+                    "native_multimodal": True,
+                    "function_call_available": True,
+                },
+                "qwen4-35b-a3b": {
+                    "id": "qwen4-35b-a3b",
+                    "endpoints": ["dashscope"],
+                    "context_length": 1000000,
+                    "max_output_tokens": 131072,
+                    "native_multimodal": True,
+                    "function_call_available": True,
+                },
+            },
+        },
         "moonshot": {
             "default_endpoint": "moonshot-official",
             "models": {
@@ -36,6 +57,12 @@ LLM_SETTINGS = {
         },
     },
     "endpoints": [
+        {
+            "id": "dashscope",
+            "api_key": "REPLACE_WITH_DASHSCOPE_API_KEY",
+            "api_base": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "endpoint_type": "openai",
+        },
         {
             "id": "moonshot-official",
             "api_key": "REPLACE_WITH_MOONSHOT_API_KEY",

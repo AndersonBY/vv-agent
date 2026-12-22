@@ -593,12 +593,12 @@ def test_report_identity_carries_canonical_scenario_inventory():
     )
 
 
-def test_context_compaction_calls_real_normalizer_and_token_counter(sim_database, monkeypatch):
+def test_context_compaction_calls_real_normalizer_and_capacity_estimator(sim_database, monkeypatch):
     from . import assembly
 
     normalized, counted = [], []
     actual_normalize = assembly.normalize_memory_settings
-    actual_count = assembly.count_messages_tokens
+    actual_count = assembly.estimate_message_pressure
 
     def normalize(settings, protected_start):
         result = actual_normalize(settings, protected_start)
@@ -611,7 +611,7 @@ def test_context_compaction_calls_real_normalizer_and_token_counter(sim_database
         return result
 
     monkeypatch.setattr(assembly, "normalize_memory_settings", normalize)
-    monkeypatch.setattr(assembly, "count_messages_tokens", count)
+    monkeypatch.setattr(assembly, "estimate_message_pressure", count)
     with SimWorld(sim_database, seed=17) as world:
         run_scenario(world, "context_compacted")
     assert normalized and all(value["compact_threshold"] == 1 for value in normalized)

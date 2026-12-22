@@ -50,7 +50,7 @@ def _verify_counting_bound(start: Record, bound: SessionRequirements) -> Session
     if start.feature_level != 1 or bound.level != 4 or actual.level != 4:
         raise TransitionError("compaction counting requires level 4 in both the selected bound and actual requirements")
     binding = payload["tokenizer_binding"]
-    if binding is None or binding["counting_method"] != "tokenizer":
+    if binding is None or binding["counting_method"] not in {"tokenizer", "utf8_estimate"}:
         raise TransitionError("compaction counting requires a frozen tokenizer binding")
     capability = _tokenizer_capability(binding)
     if capability not in bound.capabilities or capability not in actual.capabilities:
@@ -184,7 +184,7 @@ def _counting_checks(
         raise TransitionError("compaction counting requires a hydrated turn definition")
     if (
         binding is None
-        or binding["counting_method"] != "tokenizer"
+        or binding["counting_method"] not in {"tokenizer", "utf8_estimate"}
         or binding["model_identity"] != model_capability_tag(model_binding)
     ):
         raise TransitionError("compaction counting requires the owning turn's frozen tokenizer binding")

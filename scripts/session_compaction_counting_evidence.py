@@ -36,7 +36,9 @@ MODES = ("summary", "emergency", "micro")
 SLOT = "counting_evidence"
 SCHEMA = "vv-agent.session-compaction-counting-producer-capture.v1"
 # These releases retain the same level-4 A17 vectors and receipt semantics.
-CAPTURE_CONTRACT_VERSIONS = frozenset({"42.0.0", "43.0.0", "43.0.1", "43.0.2", "44.0.0", "44.1.0", "44.2.0", "45.0.0", "45.1.0"})
+CAPTURE_CONTRACT_VERSIONS = frozenset(
+    {"42.0.0", "43.0.0", "43.0.1", "43.0.2", "44.0.0", "44.1.0", "44.2.0", "45.0.0", "45.1.0", "46.0.0"}
+)
 KEY_ID = "vv-agent-a17-capture-fixture-ed25519-v1"
 PUBLIC_KEY = "TXinInq+fAvZvAI2Mc0jtcJsCNTjeQ2GAJ39k7VgC8E="
 FIXTURE_BLOCKS_PER_MODE = 1024
@@ -298,7 +300,7 @@ def generate(contract: Path, source_revision: str) -> dict[str, Any]:
             "store": "SQLite file",
             "fixture_content_randomness": "S1 public fixture sequence with a distinct per-mode offset",
             "vv_llm_version": version("vv-llm"),
-            "deepseek_tokenizer_version": version("deepseek-tokenizer"),
+            "capacity_method": "utf8_estimate",
         },
         "signer": {"key_id": KEY_ID, "public_key": base64.b64encode(key.public_key().public_bytes_raw()).decode()},
         "modes": modes,

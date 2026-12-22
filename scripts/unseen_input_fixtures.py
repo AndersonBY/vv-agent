@@ -22,7 +22,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 
 from scripts.s1_fixture_values import fixture_key_provider, wrap_fixture_store
 from tests.session import test_unseen_inputs as cases
-from vv_agent._token_counting import count_messages_tokens
+from vv_agent._token_counting import estimate_message_pressure
 from vv_agent.kernel._boundary_hydration import hydrate_and_fold_records
 from vv_agent.kernel._canonical_json import canonical_json_bytes
 from vv_agent.kernel._content import APPROVAL_SCOPE, ContentRef
@@ -68,7 +68,7 @@ def _capture_append_groups() -> Iterator[list[AppendGroup]]:
     append = SQLSessionTx.append
     commit = CoreDriver.commit
 
-    def observed_commit(self, records, consumed=(), *, guarded=False, prepare=None, _logical_base=None):
+    def observed_commit(self, records, consumed=(), *, guarded=False, prepare=None, _logical_base=None, child_admission=False):
         nonlocal pending_usage
         usage = None
         if self.state.active_turn_id is not None:
@@ -88,6 +88,7 @@ def _capture_append_groups() -> Iterator[list[AppendGroup]]:
                 guarded=guarded,
                 prepare=prepare,
                 _logical_base=_logical_base,
+                child_admission=child_admission,
             )
         finally:
             pending_usage = ("", None)
@@ -263,7 +264,7 @@ def _finish_payload_digests(records: list[dict[str, Any]]) -> None:
 
 
 def _count_historical_tokens(messages: list[dict[str, Any]]) -> int:
-    return count_messages_tokens([message for message in messages if not message.get("tool_calls") or message.get("content")])
+    return estimate_message_pressure([message for message in messages if not message.get("tool_calls") or message.get("content")])
 
 
 def _source_messages(store, session_id: str, records, boundary_index: int, terminals) -> list[dict[str, Any]]:

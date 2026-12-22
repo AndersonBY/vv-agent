@@ -305,7 +305,7 @@ class CoreBudgetEvaluator:
         usage_source = getattr(usage, "usage_source", None)
         source_value = getattr(usage_source, "value", usage_source)
         total = getattr(usage, "total_tokens", None)
-        if source_value == "accounting_missing" or isinstance(total, bool) or not isinstance(total, int) or total < 0:
+        if source_value != "provider_reported" or isinstance(total, bool) or not isinstance(total, int) or total < 0:
             self._total_tokens = None
             self._latch_unavailable(
                 BudgetDimension.TOTAL_TOKENS,
@@ -322,7 +322,7 @@ class CoreBudgetEvaluator:
 
         cache_usage = getattr(usage, "cache_usage", None)
         uncached = getattr(cache_usage, "uncached_input_tokens", None)
-        if isinstance(uncached, bool) or not isinstance(uncached, int) or uncached < 0:
+        if source_value == "estimated" or isinstance(uncached, bool) or not isinstance(uncached, int) or uncached < 0:
             self._uncached_input_tokens = None
             self._latch_unavailable(
                 BudgetDimension.UNCACHED_INPUT_TOKENS,

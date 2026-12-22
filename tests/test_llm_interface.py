@@ -9,9 +9,9 @@ from typing import Any, ClassVar, cast
 import httpx2
 import pytest
 from openai.types.chat import ChatCompletionMessageParam
-from openai.types.completion_usage import PromptTokensDetails
 from vv_llm.types import APIConnectionError, APIStatusError
 from vv_llm.types.llm_parameters import Usage
+from vv_llm.types.response import PromptTokensDetails
 
 from vv_agent import constants as constants_module
 from vv_agent.llm.anthropic_prompt_cache import apply_claude_prompt_cache
@@ -1322,7 +1322,7 @@ def test_moonshot_request_preserves_reasoning_for_all_assistant_turns(monkeypatc
     assert response.content == "done"
 
 
-def test_llm_estimates_usage_when_backend_missing_usage(monkeypatch) -> None:
+def test_llm_missing_usage_remains_unavailable(monkeypatch) -> None:
     response_without_usage = SimpleNamespace(content="done", tool_calls=[], reasoning_content=None, usage=None)
 
     _FakeChatClient.behavior_by_endpoint = {"usage-missing": [response_without_usage]}
@@ -1330,7 +1330,6 @@ def test_llm_estimates_usage_when_backend_missing_usage(monkeypatch) -> None:
 
     monkeypatch.setattr("vv_agent.llm.vv_llm_client.create_chat_client", _fake_create_chat_client)
     monkeypatch.setattr("vv_agent.llm.vv_llm_client.format_messages", _passthrough_format_messages)
-    monkeypatch.setattr("vv_agent.llm.vv_llm_client.get_token_counts", lambda text, model, use_token_server_first=False: 10)
 
     llm = VvLlmClient(
         endpoint_targets=[EndpointTarget(endpoint_id="usage-missing", api_key="k", api_base="https://u.example/v1")],
@@ -1342,10 +1341,8 @@ def test_llm_estimates_usage_when_backend_missing_usage(monkeypatch) -> None:
     )
 
     result = _complete(llm, model="gpt-4o-mini", messages=[Message(role="user", content="hello")], tools=[])
-    assert result.raw["usage"]["prompt_tokens"] == 10
-    assert result.raw["usage"]["completion_tokens"] == 10
-    assert result.raw["usage"]["total_tokens"] == 20
-    assert result.raw["usage_source"] == "estimated"
+    assert result.raw["usage"] == {}
+    assert result.raw["usage_source"] == "accounting_missing"
 
 
 def test_llm_stream_collects_raw_content_blocks(monkeypatch) -> None:
@@ -1501,6 +1498,7 @@ def test_claude_direct_request_adds_explicit_breakpoints(monkeypatch) -> None:
     result = _complete(
         llm,
         model="claude-sonnet-4-5-20250929",
+        model_settings=ModelSettings(max_tokens=4096),
         messages=messages,
         tools=tools,
         prompt_bundle=prompt_bundle,
@@ -1516,6 +1514,7 @@ def test_claude_direct_request_adds_explicit_breakpoints(monkeypatch) -> None:
     _complete(
         llm,
         model="claude-sonnet-4-5-20250929",
+        model_settings=ModelSettings(max_tokens=4096),
         messages=messages,
         tools=tools,
         metadata={"anthropic_prompt_cache_enabled": False},
@@ -1580,3 +1579,82 @@ def test_apply_claude_prompt_cache_uses_sonnet_4_6_threshold() -> None:
     assert planned_tools == []
     assert planned_messages[0]["content"][-1]["cache_control"] == {"type": "ephemeral"}
     assert planned_messages[1]["content"][-1]["cache_control"] == {"type": "ephemeral"}
+
+
+@pytest.mark.parametrize("model", ["qwen4-max", "qwen4-35b-a3b"])
+@pytest.mark.parametrize("stream", [False, True])
+def test_qwen4_exact_model_and_thinking(model, stream):
+    from vv_agent.memory.token_utils import resolve_model_token_limits
+
+    assert resolve_model_token_limits(model) == (1_000_000, 131_072)
+    client = VvLlmClient([], backend="qwen")
+    options = client._resolve_request_options(
+        model, stream=stream, endpoint_type="openai", model_settings=ModelSettings(reasoning={"effort": "high"})
+    )
+    assert options.model == model and options.reasoning_effort == "high"
+    assert options.extra_body == {"enable_thinking": True}
+    assert options.max_tokens is None
+    with pytest.raises(ValueError, match="enable_thinking"):
+        client._resolve_request_options(
+            model,
+            stream=stream,
+            endpoint_type="openai",
+            model_settings=ModelSettings(reasoning={"effort": "high"}, extra_body={"enable_thinking": False}),
+        )
+    disabled = client._resolve_request_options(
+        model, stream=stream, endpoint_type="openai", model_settings=ModelSettings(extra_body={"enable_thinking": False})
+    )
+    assert disabled.extra_body == {"enable_thinking": False}
+
+
+def test_anthropic_requires_limit_before_dispatch_and_respects_config(monkeypatch):
+    client = VvLlmClient([EndpointTarget("custom", "unused", "https://example.invalid")], backend="anthropic")
+    _FakeChatClient.behavior_by_endpoint = {"custom": [[SimpleNamespace(content="ok", tool_calls=[], usage=None)]]}
+    _FakeChatClient.seen_calls = []
+    monkeypatch.setattr("vv_agent.llm.vv_llm_client.create_chat_client", _fake_create_chat_client)
+    request = LlmRequest("test", [Message("user", "synthetic")])
+    with pytest.raises(ValueError, match="max_tokens"):
+        client.complete(request)
+    assert not _FakeChatClient.seen_calls
+    from vv_llm.types import BackendType
+
+    client._ensure_settings("test").get_backend(BackendType.Anthropic).get_model_setting("test").max_output_tokens = 1234
+    assert client.complete(request).raw["usage_source"] == "accounting_missing"
+    assert _FakeChatClient.seen_calls[-1]["max_tokens"] == 1234
+
+
+@pytest.mark.parametrize("model", ["qwen4-max", "qwen4-35b-a3b"])
+@pytest.mark.parametrize("limit", [None, 512])
+def test_qwen4_wire_and_usage_only_final_chunk(monkeypatch, model, limit):
+    import json
+
+    sent = []
+    original = httpx2.Client.__init__
+
+    def handle(request):
+        sent.append(json.loads(request.content))
+        header = {"id": "test", "object": "chat.completion.chunk", "created": 1, "model": model}
+        response = [
+            {"choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": None}]},
+            {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+            {"choices": [], "usage": {"prompt_tokens": 11, "completion_tokens": 2, "total_tokens": 13}},
+        ]
+        body = "".join(f"data: {json.dumps(header | chunk)}\n\n" for chunk in response) + "data: [DONE]\n\n"
+        return httpx2.Response(200, headers={"content-type": "text/event-stream"}, text=body)
+
+    def init(self, **kwargs):
+        original(self, transport=httpx2.MockTransport(handle), **kwargs)
+
+    monkeypatch.setattr(httpx2.Client, "__init__", init)
+    client = VvLlmClient([EndpointTarget("test", "unused", "https://provider.invalid/v1")], backend="qwen")
+    response = client.complete(LlmRequest(model, [Message("user", "test")], model_settings=ModelSettings(max_tokens=limit)))
+    assert len(sent) == 1
+    wire = sent[0]
+    assert wire["model"] == model and wire["enable_thinking"] is True
+    assert wire["stream_options"]["include_usage"] is True
+    if limit is None:
+        assert "max_tokens" not in wire and "max_completion_tokens" not in wire
+    else:
+        assert wire["max_tokens"] == limit
+    assert response.content == "ok" and response.raw["usage_source"] == "provider_reported"
+    assert response.raw["usage"]["total_tokens"] == 13

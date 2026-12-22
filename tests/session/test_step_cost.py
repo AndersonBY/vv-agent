@@ -3,12 +3,10 @@
 import json
 from copy import deepcopy
 from dataclasses import replace
-from functools import wraps
 from pathlib import Path
 
 import httpx2
 import pytest
-from support.token_counting import PROVIDER_MODELS, legacy_count, provider_counting_settings
 
 from vv_agent.kernel._canonical_json import canonical_json_bytes
 from vv_agent.kernel._content import ContentRef
@@ -29,6 +27,18 @@ from .test_compaction import SUMMARY, tool_history
 from .test_endpoint_routing import transport as transport
 from .test_recovery_matrix import runtime, start
 
+PROVIDER_MODELS = (
+    "MiniMax-M2.5",
+    "abab",
+    "moonshot-v1",
+    "kimi-k3",
+    "gemini-3-pro",
+    "claude-sonnet-4",
+    "stepfun",
+    "glm-4-flash",
+    "qwen4-max",
+    "qwen4-35b-a3b",
+)
 RELEASE_HISTORIES = json.loads(Path(__file__).with_name("fixtures").joinpath("step_cost_release_histories.json").read_text())
 
 
@@ -74,16 +84,15 @@ def test_replayed_decisions_boundaries_and_all_record_bytes_match_uncached(
 
     from vv_agent.kernel import _compaction_phase as phase
     from vv_agent.memory import manager as memory_manager
-    from vv_agent.memory import session_memory
 
     monkeypatch.setattr(utils.settings, "token_server", None)
-    backend, model_setting, endpoint = provider_counting_settings(counting_model)
-    monkeypatch.setattr(type(utils.settings), "get_backend", lambda self, _: backend)
-    monkeypatch.setattr(type(utils.settings), "get_endpoint", lambda self, _: endpoint)
-    # Session Memory's separate text-budget counter is outside the compaction-count policy.
-    monkeypatch.setattr(
-        session_memory, "count_tokens", lambda text, **_: utils.get_token_counts(text, "gpt-4o", use_token_server_first=False)
-    )
+
+    def reference(messages, **kwargs):
+        if not messages:
+            return 0
+        raw = json.dumps(messages, ensure_ascii=False, separators=(",", ":")).encode()
+        return (len(raw) + 2) // 3
+
     # Freeze observations, not the decisions being compared; both stores use the same clock.
     monkeypatch.setattr(PostgresStore, "clock_sql", "100000")
     monkeypatch.setattr(SQLiteStore, "clock_sql", "100000")
@@ -172,17 +181,15 @@ def test_replayed_decisions_boundaries_and_all_record_bytes_match_uncached(
     with SQLiteStore.standalone(str(tmp_path / "legacy-steps.sqlite")) as old, monkeypatch.context() as patch:
         old.install_schema()
         for module in (token_utils, memory_manager, compaction, reducer):
-            patch.setattr(module, "count_messages_tokens", legacy_count)
+            patch.setattr(module, "estimate_message_pressure", reference)
         patch.setattr(_MessageCache, "retain_array", lambda self, values: values)
         expected_bodies, expected_commits = execute(old, tmp_path / "legacy-steps.sqlite")
     expected_decisions = deepcopy(decisions)
     decisions.clear()
     for file in tmp_path.rglob("session_memory.json"):
         file.unlink()
-    token_utils._TOKEN_CACHE.clear()
     server = Server(host="token-server.invalid", port=8188, url="https://token-server.invalid") if global_server else None
     monkeypatch.setattr(utils.settings, "token_server", server)
-    model_setting.endpoints = ["fake-enabled"]
 
     def unexpected_http(request):
         pytest.fail(f"Compaction attempted HTTP: {request.method} {request.url}")
@@ -287,35 +294,23 @@ def test_tool_completion_does_not_copy_frozen_history_for_a_read_only_policy(sto
     assert copied == []
 
 
-def test_recorded_steps_tokenize_only_the_new_model_and_tool_messages(store, database, monkeypatch, tmp_path):
-    from deepseek_tokenizer import deepseek_tokenizer
+def test_recorded_steps_never_tokenize(store, database, monkeypatch, tmp_path):
     from vv_llm.chat_clients import utils
-    from vv_llm.types.enums import BackendType
 
-    tokenized = 0
     calls = 0
-    encode = deepseek_tokenizer.encode
 
-    @wraps(encode)
-    def counted(text, *args, **kwargs):
-        nonlocal tokenized
-        tokenized += len(text)
-        return encode(text, *args, **kwargs)
+    def forbidden(*args, **kwargs):
+        pytest.fail("agent used a tokenizer")
 
-    monkeypatch.setattr(deepseek_tokenizer, "encode", counted)
+    monkeypatch.setattr(utils, "get_token_counts", forbidden)
+    monkeypatch.setattr(utils, "get_message_token_counts", forbidden)
 
     @function_tool
     def more(step: int) -> str:
         return f"new information {step} 中文 " * 100
 
     def model(request):
-        nonlocal tokenized, calls
-        if calls:
-            formatted = utils.format_messages(
-                [m.to_openai_message() for m in request.messages[-2:]], backend=BackendType.OpenAI, native_multimodal=True
-            )
-            assert 0 < tokenized <= 2 * sum(len(m["content"]) for m in formatted) + 2
-        tokenized = 0
+        nonlocal calls
         calls += 1
         return (
             LLMResponse(f"step {calls}", [ToolCall(f"a{calls}", "more", {"step": calls})]) if calls <= 3 else LLMResponse("done")

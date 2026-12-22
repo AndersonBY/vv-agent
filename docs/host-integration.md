@@ -162,10 +162,10 @@ needed by configured sub-agents. Persisted bootstrap and input requirements are
 checks against that declaration; they never add capabilities to a worker's
 support set.
 
-For Contract 42.0.0 with inline SQL content, opt in with
+For inline SQL content, opt in with
 `SessionDriver(..., worker_level=4)`. A managed worker derives the exact
-tokenizer capability from the trusted agent configuration and verified local
-tokenizer. The database owner enables level-4 writes separately through the S1
+capability tag from the trusted model configuration and UTF-8 policy.
+The database owner enables level-4 writes separately through the S1
 write ceiling. When both are enabled, ordinary root turn submissions with a
 stable model configuration receive a level-4 counting bound. Existing or
 queued model selections keep a new submission on the prior counting path. A
@@ -178,7 +178,7 @@ An ordinary input from a gateway without a trusted counting registration keeps
 its own lower bound, even while another turn has a level-4 route.
 Workers configured at level 4 can replay a completed receipt without its
 tokenizer and run a later turn that has lower requirements. The active route
-still requires its original tokenizer. Level 4 does not enable W3 execution.
+still requires its frozen policy and model. Level 4 does not enable W3 execution.
 
 An explicitly authorized level-3 Sandbox Host integration can install
 `SandboxHostCommandProvider` from `vv_agent.runtime.remote_environment` under
@@ -211,7 +211,7 @@ After a managed worker restarts, `driver.start(sid, agent, config, None)`
 reattaches to the active turn or the next ready or already-applied input. It
 matches the verified route's handler and capabilities against the trusted host
 configuration before projecting retained content. A level-4 counting route also
-requires the matching local tokenizer, while a lower-level follow-up can use
+requires the matching policy binding, while a lower-level follow-up can use
 retained level-4 history without one. The regular lease claim uses the original
 input and turn identity.
 

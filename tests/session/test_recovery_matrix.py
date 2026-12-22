@@ -203,11 +203,7 @@ def _worker_runtime(
 
 def _drive_worker(database, pipe, make_runtime, **kwargs):
     try:
-        from vv_agent.memory.token_utils import count_messages_tokens
-
         rt = make_runtime(database, pipe, **kwargs)
-        # Keep cold tokenizer and store setup outside the leased fault window.
-        count_messages_tokens([{"role": "user", "content": "recovery worker warmup"}], model=rt.resolved.model_id)
         with open_store(database) as raw_store:
             store = wrap_fixture_store(raw_store)
             pipe.send(("ready", None))

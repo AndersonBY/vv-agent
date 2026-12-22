@@ -11,7 +11,7 @@ place to start if you are new.
 | --- | --- |
 | [architecture.md](architecture.md) | Understand the runtime layout, module boundaries and invariants. |
 | [model-settings.md](model-settings.md) | Configure `LLM_SETTINGS`, key files, model defaults and exact model resolution. |
-| [token-counting.md](token-counting.md) | Understand local compaction estimates, incremental counting and their limits. |
+| [token-counting.md](token-counting.md) | Understand provider usage, capacity planning and retained evidence. |
 | [runtime-control.md](runtime-control.md) | Wait for and resume replies, approvals, background work, cancellation and events. |
 | [run-budgets.md](run-budgets.md) | Limit tokens, tool calls, wall time or host cost for a run. |
 | [output-validation.md](output-validation.md) | Validate a typed final output and allow one tools-free repair. |
@@ -42,6 +42,8 @@ place to start if you are new.
 | [session-kernel-baseline.md](session-kernel-baseline.md) | Check or reproduce the kernel performance measurements. |
 
 ## Releases
+
+The 2.0.0 candidate targets Contract 46.0.0. See [upgrade notes](upgrading.md#200).
 
 The current release is [1.3.1](releases/1.3.1.md). It includes the W5 gateway,
 the P6 W6b policy and W8 audit features, with Contract 45.1.0 centrally

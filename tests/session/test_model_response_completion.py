@@ -3,13 +3,16 @@
 import gzip
 import json
 from contextlib import contextmanager
+from functools import partial
 from unittest.mock import patch
 
 import httpx2
 import pytest
 from httpx2._decoders import GZipDecoder
+from vv_llm.utilities.retry_executor import execute_with_retry
 
 from vv_agent.llm.vv_llm_client import EndpointTarget, VvLlmClient
+from vv_agent.model_settings import ModelSettings
 from vv_agent.session.kernel import drive
 from vv_agent.session.sqlite import SQLiteStore
 
@@ -92,7 +95,7 @@ def local_response_transport(case, status=413):
     with (
         patch.object(httpx2.Client, "__init__", local_client),
         patch("openai._base_client.SyncAPIClient._sleep_for_retry", lambda *a, **k: None),
-        patch("anthropic._base_client.SyncAPIClient._sleep_for_retry", lambda *a, **k: None),
+        patch("vv_llm.chat_clients._anthropic_http.execute_with_retry", partial(execute_with_retry, sleep=lambda _: None)),
         patch("vv_agent.kernel._driver_outcomes.MODEL_REJECTION_BACKOFF_SECONDS", 0),
     ):
         if case == "flush":
@@ -113,6 +116,8 @@ def test_incomplete_vendor_413_stays_unknown(provider, case, tmp_path):
         store.install_schema()
         start(store)
         rt = runtime(database, [])
+        if provider == "anthropic":
+            rt.config.model_settings = ModelSettings(max_tokens=4096)
         rt.llm = VvLlmClient([EndpointTarget("a", "unused", "https://provider.invalid")], backend=provider)
         drive(store, "s", runtime=rt)
         assert len(responses) == 2
@@ -140,6 +145,8 @@ def test_complete_streamed_vendor_errors_still_settle(provider, status, tmp_path
         store.install_schema()
         start(store)
         rt = runtime(database, [])
+        if provider == "anthropic":
+            rt.config.model_settings = ModelSettings(max_tokens=4096)
         rt.llm = VvLlmClient([EndpointTarget("a", "unused", "https://provider.invalid")], backend=provider)
         drive(store, "s", runtime=rt)
         assert len(responses) == (6 if status == 429 else 1)
@@ -161,6 +168,8 @@ def test_successful_vendor_stream_still_completes(provider, tmp_path):
         store.install_schema()
         start(store)
         rt = runtime(database, [])
+        if provider == "anthropic":
+            rt.config.model_settings = ModelSettings(max_tokens=4096)
         rt.llm = VvLlmClient([EndpointTarget("a", "unused", "https://provider.invalid")], backend=provider)
         drive(store, "s", runtime=rt)
         assert len(responses) == 1

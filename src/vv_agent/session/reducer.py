@@ -18,7 +18,7 @@ from vv_agent.kernel._state import Operation as Operation
 from vv_agent.kernel._state import Turn as Turn
 from vv_agent.kernel._token_count import TokenCount
 from vv_agent.memory._counting import _drain_counts
-from vv_agent.memory.token_utils import count_messages_tokens
+from vv_agent.memory.token_utils import estimate_message_pressure
 
 
 class Fold(CoreFold):
@@ -34,7 +34,7 @@ class Fold(CoreFold):
             normalize_memory_settings=_normalize_memory_settings
             if normalize_memory_settings is None
             else normalize_memory_settings,
-            count_messages=count_messages_tokens if count_messages is None else count_messages,
+            count_messages=estimate_message_pressure if count_messages is None else count_messages,
         )
 
     def extend(

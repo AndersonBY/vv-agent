@@ -149,7 +149,6 @@ def test_memory_compaction_persists_session_memory_without_rewriting_current_pro
             min_tokens_before_extraction=50,
             min_text_messages=2,
             extraction_callback=_fake_session_memory_extract,
-            token_model="gpt-5.4",
         )
     )
     manager = _build_manager(
@@ -182,7 +181,7 @@ def test_memory_compaction_persists_session_memory_without_rewriting_current_pro
 
 
 def test_session_memory_extraction_does_not_mutate_current_prompt() -> None:
-    session_memory = SessionMemory(SessionMemoryConfig(token_model="gpt-5.4"))
+    session_memory = SessionMemory(SessionMemoryConfig())
     session_memory.state.entries = [
         SessionMemoryEntry(
             "decision",

@@ -217,7 +217,7 @@ def test_core_phase_replays_current_producer_cuts(produced_session, tmp_path, si
             ]
         )
     counts = {
-        canonical_json_bytes([m.to_openai_message() for m in values]).decode(): token_utils.count_messages_tokens(
+        canonical_json_bytes([m.to_openai_message() for m in values]).decode(): token_utils.estimate_message_pressure(
             [m.to_openai_message() for m in values], model=manager.model
         )
         for values in samples
@@ -257,7 +257,7 @@ def test_default_phase_host_observations_run_while_core_is_suspended(monkeypatch
     from vv_agent.workspace import MemoryWorkspaceBackend
 
     seen = []
-    original = manager_module.count_messages_tokens
+    original = manager_module.estimate_message_pressure
     archive = MemoryManager._archive_tool_message
 
     def count(messages, *, model=""):
@@ -274,8 +274,8 @@ def test_default_phase_host_observations_run_while_core_is_suspended(monkeypatch
         seen.append(("excerpt", assert_core_suspended()))
         return compaction_excerpt(message)
 
-    monkeypatch.setattr(compaction, "count_messages_tokens", count)
-    monkeypatch.setattr(manager_module, "count_messages_tokens", count)
+    monkeypatch.setattr(compaction, "estimate_message_pressure", count)
+    monkeypatch.setattr(manager_module, "estimate_message_pressure", count)
     monkeypatch.setattr(MemoryManager, "_archive_tool_message", archived)
     monkeypatch.setattr(MemoryManager, "_compaction_excerpt", staticmethod(excerpt))
     for mode in ("summary", "micro"):
@@ -427,7 +427,7 @@ def _threshold_probe(history, case, monkeypatch, property_owners):
 
             monkeypatch.setattr(owner, name, property(observed))
     monkeypatch.setattr(compaction, "manager_for", memory)
-    monkeypatch.setattr(compaction, "count_messages_tokens", count)
+    monkeypatch.setattr(compaction, "estimate_message_pressure", count)
     monkeypatch.setattr(MemoryManager, "_calculate_message_length", count)
     result = None
     error: dict[str, Any] | None = None

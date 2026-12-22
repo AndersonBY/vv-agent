@@ -563,7 +563,7 @@ def test_preserve_retention_blocks_micro_but_allows_summary(store, database, tmp
 
 
 def test_invalid_blocks_below_summary_threshold_do_not_prune_or_abort_turn(store, database, tmp_path):
-    from vv_agent.memory.token_utils import count_messages_tokens
+    from vv_agent.memory.token_utils import estimate_message_pressure
 
     store.connection.execute("CREATE TABLE artifact_writes (n integer)")
     seen = []
@@ -577,9 +577,77 @@ def test_invalid_blocks_below_summary_threshold_do_not_prune_or_abort_turn(store
     messages.insert(4, Message("tool", messages[3].content, tool_call_id="old"))
     start(store, messages=messages)
     source = [compiled_system(), *messages[1:], Message("user", "go")]
-    rt.memory_manager.compact_threshold = count_messages_tokens([m.to_openai_message() for m in source]) + 1
+    rt.memory_manager.compact_threshold = estimate_message_pressure([m.to_openai_message() for m in source]) + 1
     drive(store, "s", runtime=rt)
     assert seen == source
     assert not records_of(store, "context_compacted")
     assert store.connection.execute("SELECT count(*) FROM artifact_writes").fetchone()[0] == 0
     assert records_of(store, "turn_ended")[-1].payload["status"] == "completed"
+
+
+@pytest.mark.parametrize("provider_input", [None, 25, 5000])
+def test_capacity_uses_only_a_matching_primary_prefix(store, database, monkeypatch, provider_input):
+    from vv_agent.session import compaction
+
+    observed = []
+    original = compaction.estimate_message_pressure
+
+    def observe(messages, *, model):
+        observed.append([message["role"] for message in messages])
+        return original(messages, model=model)
+
+    monkeypatch.setattr(compaction, "estimate_message_pressure", observe)
+    usage = {} if provider_input is None else {"prompt_tokens": provider_input, "completion_tokens": 12}
+    requests = []
+
+    def respond(request):
+        requests.append(request.metadata["purpose"])
+        if request.metadata["purpose"] == "compaction":
+            return LLMResponse(SUMMARY)
+        return LLMResponse("response", raw={"usage": usage})
+
+    start(store, messages=[Message("system", "Frozen system"), Message("user", "task"), Message("assistant", "facts " * 300)])
+    rt = runtime(database, [respond] * 5)
+    rt.config = replace(
+        rt.config,
+        no_tool_policy="continue",
+        max_cycles=2,
+        initial_messages=[Message("user", "task"), Message("assistant", "facts " * 300)],
+    )
+    rt.memory_manager = MemoryManager(model="scripted", compact_threshold=1500, keep_recent_messages=1)
+    assert drive(wrap_fixture_store(store), "s", runtime=rt)
+    assert requests.count("primary") == 2
+    assert ("compaction" in requests) is (provider_input == 5000)
+    assert (["assistant", "user"] in observed) is (provider_input is not None), observed
+
+
+@pytest.mark.parametrize("change", ["same", "edited", "model", "selection", "replacement", "strict", "failed", "missing"])
+def test_primary_capacity_invalidates_untrusted_prefix(change):
+    from types import SimpleNamespace
+    from typing import Any
+
+    from vv_agent.kernel._compaction_phase import _measured_prefix
+    from vv_agent.kernel._state import Attempt, Operation
+
+    original = Message("user", "keep this prefix")
+    request = {"model": "qwen4-max", "messages": [original.to_dict()]}
+    plan: Any = SimpleNamespace(record_id="plan", _payload={"request": request})
+    usage = {} if change == "missing" else {"prompt_tokens": 87, "completion_tokens": 11}
+    receipt: Any = SimpleNamespace(_payload={"usage": usage, "result": {"error_code": "failed"} if change == "failed" else {}})
+    attempt = Attempt(plan=plan, result=receipt, state="completed", context="normal")
+    primary = Operation("turn", "model", selected_attempt=1, attempts={1: attempt})
+    rows = [SimpleNamespace(record=plan)]
+    if change in {"selection", "replacement"}:
+        rows.append(
+            SimpleNamespace(
+                record=SimpleNamespace(
+                    record_id="later",
+                    kind="input_applied" if change == "selection" else "context_compacted",
+                    _payload={"input": {"kind": "model_selection"}},
+                )
+            )
+        )
+    driver = SimpleNamespace(state=SimpleNamespace(strict_policy=change == "strict"), records=rows)
+    source = [Message("user", "changed") if change == "edited" else original, Message("tool", "大" * 4000)]
+    model = "qwen4-35b-a3b" if change == "model" else "qwen4-max"
+    assert _measured_prefix(driver, source, model, [primary]) == ((1, 87) if change == "same" else None)

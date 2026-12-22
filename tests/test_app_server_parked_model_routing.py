@@ -16,7 +16,6 @@ from vv_agent.app_server import DefaultAppServerHost
 from vv_agent.interaction import derive_controller_command_id
 from vv_agent.kernel._requirements import normalize_requirements
 from vv_agent.kernel._sql import SQLStore
-from vv_agent.memory.token_utils import count_messages_tokens
 from vv_agent.model import ModelError
 from vv_agent.run_handle import RunHandle
 from vv_agent.session import surfaces as session_surfaces
@@ -152,7 +151,6 @@ def _timeout_state(server, sid, turn_id, reply_id):
 
 
 def _recover_parked_root(tmp_path, monkeypatch, unavailable_model, record_property, *, short_page):
-    count_messages_tokens([{"role": "user", "content": "tokenizer warmup"}], model="a")
     sid, path = "thread", tmp_path / "store"
     clock = SystemClock()
     now_ms = clock.now_ms()

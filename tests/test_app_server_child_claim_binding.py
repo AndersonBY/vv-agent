@@ -11,7 +11,6 @@ from test_app_server_distributed import eventually, node, request, submission
 from vv_agent import Agent, ChildTool, RunConfig, ScriptedModelProvider, function_tool
 from vv_agent.app_server import DefaultAppServerHost
 from vv_agent.app_server.host import AgentResolutionRequest
-from vv_agent.memory.token_utils import count_messages_tokens
 from vv_agent.session.children import ChildSession
 from vv_agent.session.projection import hydrate_record_payload, hydration_for_session_store
 from vv_agent.session.result import project_result
@@ -89,7 +88,6 @@ def _assert_claimed_child(store, handle, epoch):
 
 @pytest.mark.parametrize("custom", [False, True], ids=["native", "custom"])
 def test_warm_peer_claims_new_foreground_child_with_owning_turn_binding(tmp_path, monkeypatch, custom):
-    count_messages_tokens([{"role": "user", "content": "tokenizer warmup"}], model="m")
     admitted, release_b, claims_enabled = Event(), Event(), Event()
     delegate = LLMResponse("", [ToolCall("delegate-call", "delegate", {"task_description": "do the work"})])
     provider = ScriptedModelProvider.new(
@@ -196,7 +194,6 @@ def test_warm_peer_claims_new_foreground_child_with_owning_turn_binding(tmp_path
 
 
 def test_warm_peer_claims_old_background_child_with_owning_turn_binding(tmp_path, monkeypatch):
-    count_messages_tokens([{"role": "user", "content": "tokenizer warmup"}], model="m")
     child_started, release_a = Event(), Event()
     clock = SystemClock()
     now_ms = clock.now_ms()

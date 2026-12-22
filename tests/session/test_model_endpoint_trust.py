@@ -97,7 +97,7 @@ def test_governed_adapter_blocks_redirect_and_uses_local_usage_estimate(monkeypa
         pytest.fail("governed usage estimate attempted remote tokenization")
 
     monkeypatch.setattr(httpx2.Client, "__init__", init)
-    monkeypatch.setattr("vv_agent.llm.vv_llm_client.get_token_counts", remote_count)
+    monkeypatch.setattr("vv_llm.chat_clients.utils.get_token_counts", remote_count)
     request = LlmRequest(model="test", messages=[Message(role="user", content="private context")], tools=[])
     with pytest.raises(RuntimeError):
         client.complete(request)
@@ -105,5 +105,5 @@ def test_governed_adapter_blocks_redirect_and_uses_local_usage_estimate(monkeypa
     redirect = False
     response = client.complete(request)
     assert response.content == "done"
-    assert response.raw["usage_source"] == "estimated"
+    assert response.raw["usage_source"] == "accounting_missing"
     assert sent == ["https://approved.invalid/v1/chat/completions"] * 2

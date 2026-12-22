@@ -36,6 +36,7 @@ from tests.session.test_recovery_matrix import runtime
 from vv_agent.kernel._canonical_json import canonical_json_bytes
 from vv_agent.llm.errors import ModelRequestRejected, ModelStreamInterrupted
 from vv_agent.llm.vv_llm_client import EndpointTarget, VvLlmClient
+from vv_agent.model_settings import ModelSettings
 from vv_agent.output_validation import OutputValidationResult
 from vv_agent.session.kernel import drive, read_state
 from vv_agent.session.projection import fold_hydrated_records, hydrate_records, hydration_for_session_store, project_records
@@ -224,6 +225,8 @@ def produce() -> dict:
                     transport = local_response_transport(completion_case, status)
                 rt = runtime(database, [])
                 rt.content_reader = fixture_content_reader(store, "s")
+                if provider == "anthropic":
+                    rt.config.model_settings = ModelSettings(max_tokens=4096)
                 rt.llm = VvLlmClient([EndpointTarget("a", "synthetic-unused", "https://provider.invalid")], backend=provider)
                 with transport as evidence:
                     requests, clients = (evidence[0], evidence[3] if name in retry_cases else evidence[-1])

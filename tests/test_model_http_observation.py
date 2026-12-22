@@ -8,7 +8,7 @@ from typing import Any, cast
 
 import httpx2
 import pytest
-from vv_llm.types import APIStatusError
+from vv_llm.types import APIStatusError, VvLlmError
 
 from vv_agent.llm.base import LlmRequest
 from vv_agent.llm.errors import ModelRequestRejected, is_prompt_too_long_error, model_request_rejection
@@ -158,7 +158,7 @@ def test_managed_client_preserves_vendor_network_defaults(monkeypatch, provider)
 
     monkeypatch.setattr("vv_agent.llm.vv_llm_client.create_chat_client", create)
     client = VvLlmClient([EndpointTarget("a", "unused", "https://provider.invalid")], backend=provider)
-    client.complete(LlmRequest("test", [Message("user", "synthetic")]))
+    client.complete(LlmRequest("test", [Message("user", "synthetic")], model_settings=ModelSettings(max_tokens=4096)))
     with import_module(provider).DefaultHttpxClient() as default:
         expected = default._transport._pool
         actual = captured[0]._transport._pool
@@ -215,6 +215,11 @@ def test_vendor_per_request_timeout_overrides_client_default(monkeypatch, provid
     client = VvLlmClient(
         [EndpointTarget("a", "unused", "https://provider.invalid")], backend=provider, max_retries_per_endpoint=1
     )
-    with pytest.raises(APIStatusError):
-        client.complete(LlmRequest("test", [Message("user", "synthetic")], model_settings=ModelSettings(timeout_seconds=timeout)))
+    with pytest.raises(VvLlmError if provider == "anthropic" else APIStatusError) as error:
+        client.complete(
+            LlmRequest(
+                "test", [Message("user", "synthetic")], model_settings=ModelSettings(timeout_seconds=timeout, max_tokens=4096)
+            )
+        )
+    assert error.value.status_code == 400
     assert timeouts == [dict.fromkeys(("connect", "read", "write", "pool"), timeout or 90.0)]

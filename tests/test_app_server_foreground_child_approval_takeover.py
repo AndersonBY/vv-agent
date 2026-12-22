@@ -11,13 +11,11 @@ from test_app_server_review_regressions import record_output
 
 from vv_agent import Agent, RunConfig, ScriptedModelProvider, function_tool
 from vv_agent.app_server import DefaultAppServerHost, RequestId
-from vv_agent.memory.token_utils import count_messages_tokens
 from vv_agent.session.timing import SystemClock
 from vv_agent.types import LLMResponse, ToolCall
 
 
 def test_takeover_routes_replyable_foreground_child_approval(tmp_path, monkeypatch):
-    count_messages_tokens([{"role": "user", "content": "tokenizer warmup"}], model="m")
     root_started, release_a = Event(), Event()
     child_continued, release_child = Event(), Event()
     effects = []

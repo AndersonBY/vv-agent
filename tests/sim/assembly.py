@@ -18,7 +18,7 @@ from typing import Any, Protocol, cast
 
 from vv_agent._jsonschema import schema_issues
 from vv_agent._memory_settings import normalize_memory_settings
-from vv_agent._token_counting import count_messages_tokens
+from vv_agent._token_counting import estimate_message_pressure
 from vv_agent.kernel import _after_cycle as cycle
 from vv_agent.kernel import _child_store, _driver_dispatch, _driver_recovery
 from vv_agent.kernel import _child_summary as child_summary
@@ -318,7 +318,7 @@ class CallContext:
 
 
 def fold_factory() -> Fold:
-    return Fold(normalize_memory_settings=normalize_memory_settings, count_messages=count_messages_tokens)
+    return Fold(normalize_memory_settings=normalize_memory_settings, count_messages=estimate_message_pressure)
 
 
 def extend_hydrated_fold(
@@ -558,7 +558,7 @@ class SimContentReader:
 
 def _count(request: TokenCount) -> int:
     messages = [request.messages] if isinstance(request.messages, Message) else request.messages
-    return count_messages_tokens([message.to_openai_message() for message in messages], model=request.model)
+    return estimate_message_pressure([message.to_openai_message() for message in messages], model=request.model)
 
 
 class CoreRuntimeAssembly:
@@ -1133,7 +1133,7 @@ class SimDriver(CoreDriver):
             return "scripted"
         if isinstance(request, compaction.CountContext | child_summary.CountSummaryPrompt):
             messages = request.messages
-            return count_messages_tokens(
+            return estimate_message_pressure(
                 [message.to_openai_message() for message in messages], model=self.runtime.memory_settings.get("model", "")
             )
         if isinstance(request, child_summary.CountPrefix):

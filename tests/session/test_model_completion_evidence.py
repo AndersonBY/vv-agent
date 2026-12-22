@@ -13,6 +13,7 @@ import pytest
 
 from vv_agent.kernel._content import ContentRef
 from vv_agent.llm.vv_llm_client import EndpointTarget, VvLlmClient
+from vv_agent.model_settings import ModelSettings
 from vv_agent.session.content_runtime import SessionContentWriter
 from vv_agent.session.context import protected_start
 from vv_agent.session.kernel import drive
@@ -191,6 +192,8 @@ def run_completion_case(store, database, case, declared):
     with local_completion(case) as (server, calls):
         rt = runtime(database, [], content_reader=content_reader)
         rt.config = replace(rt.config, stream=deltas.append)
+        if case.startswith("anthropic"):
+            rt.config.model_settings = ModelSettings(max_tokens=4096)
         rt.llm = VvLlmClient(
             [EndpointTarget(name, "synthetic-unused", f"http://127.0.0.1:{server.server_port}/{name}") for name in ("a", "b")],
             backend="anthropic" if case.startswith("anthropic") else "openai",

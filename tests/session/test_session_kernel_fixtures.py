@@ -26,7 +26,7 @@ from vv_agent import Agent, InteractionAnswer, RunConfig, Runner
 from vv_agent.approval import ApprovalBroker
 from vv_agent.events import ApprovalRequestedEvent, event_from_dict
 from vv_agent.kernel import _driver_inputs as inputs
-from vv_agent.kernel import _sql as sql_module
+from vv_agent.kernel import _sql_ledger as sql_module
 from vv_agent.kernel._boundary_hydration import SessionHydration, _retain_record_payload, hydrate_and_fold_records
 from vv_agent.kernel._content import ContentIntegrityError, ContentLinkConflict, ContentRef, ContentUnavailable
 from vv_agent.kernel._content_publication import make_record_before_publication
@@ -1645,9 +1645,9 @@ def test_projection_280_pages_share_one_verified_snapshot_frame():
     kernel = SessionDriver()
     try:
         with (
-            patch("vv_agent.memory.manager.count_messages_tokens", count_messages),
-            patch("vv_agent.session.compaction.count_messages_tokens", count_messages),
-            patch("vv_agent.session.reducer.count_messages_tokens", count_messages),
+            patch("vv_agent.memory.manager.estimate_message_pressure", count_messages),
+            patch("vv_agent.session.compaction.estimate_message_pressure", count_messages),
+            patch("vv_agent.session.reducer.estimate_message_pressure", count_messages),
         ):
             handle = start_runner(
                 kernel,

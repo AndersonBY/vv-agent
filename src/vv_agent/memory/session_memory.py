@@ -5,11 +5,10 @@ import logging
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from functools import partial
 from pathlib import Path
 from typing import Any
 
-from vv_agent.memory.token_utils import _estimate_tokens, count_tokens
+from vv_agent.memory.token_utils import estimate_text_pressure
 from vv_agent.types import Message
 
 DEFAULT_MIN_TOKENS = 10_000
@@ -41,8 +40,6 @@ class SessionMemoryConfig:
     extraction_callback: ExtractionCallback | None = None
     extraction_backend: str | None = None
     extraction_model: str | None = None
-    token_model: str = ""
-    local_token_counting: bool = False
 
 
 @dataclass(slots=True)
@@ -380,15 +377,14 @@ class SessionMemory:
         if self.config.max_tokens <= 0 or not self.state.entries:
             return
 
-        count = _estimate_tokens if self.config.local_token_counting else partial(count_tokens, model=self.config.token_model)
-        current_tokens = count(self.render_as_system_context())
+        current_tokens = estimate_text_pressure(self.render_as_system_context())
         while current_tokens > self.config.max_tokens and self.state.entries:
             drop_index, _ = min(
                 enumerate(self.state.entries),
                 key=lambda item: (item[1].importance, item[1].source_cycle, item[0]),
             )
             self.state.entries.pop(drop_index)
-            current_tokens = count(self.render_as_system_context())
+            current_tokens = estimate_text_pressure(self.render_as_system_context())
 
 
 def load_session_memory_context(

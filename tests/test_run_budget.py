@@ -742,3 +742,13 @@ def test_full_compaction_rechecks_model_admission(tmp_path: Path, dimension: str
         assert result.budget_exhaustion is not None
         assert result.budget_exhaustion.reason.value == ("limit_reached" if summary_usage == 10 else "limit_exceeded")
         assert result.budget_exhaustion.observed == summary_usage
+
+
+def test_estimated_usage_cannot_spend_a_provider_budget():
+    evaluator = BudgetEvaluator(RunBudgetLimits(max_total_tokens=100, max_uncached_input_tokens=100))
+    usage = _usage(11, 7)
+    usage.usage_source = UsageSource.ESTIMATED
+    evaluator.observe_model_usage(usage)
+    snapshot = evaluator.snapshot()
+    assert snapshot.total_tokens is None
+    assert snapshot.uncached_input_tokens is None

@@ -240,7 +240,7 @@ def test_two_requests_and_threshold_share_operation(store, database):
     start(store)
     rt = configured(store, database, [requested, summary, LLMResponse("done")])
     # Initial history is below threshold; this long output makes it exceed the threshold.
-    rt.memory_manager.compact_threshold = 12000
+    rt.memory_manager.compact_threshold = 20000
     rt.llm.steps[0] = LLMResponse("facts " * 14000, [ToolCall("a", "compact", {}), ToolCall("b", "compact", {})])
     drive_session(store, rt)
     assert len(summary_plans(store)) == 1

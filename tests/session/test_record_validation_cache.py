@@ -19,7 +19,7 @@ from support.s1_fixture_values import (
 
 from vv_agent.budget import RunBudgetLimits
 from vv_agent.kernel import _records as core_records
-from vv_agent.kernel import _sql as sql_ledger
+from vv_agent.kernel import _sql_ledger as sql_ledger
 from vv_agent.kernel._canonical_json import canonical_json_bytes
 from vv_agent.kernel._content_publication import make_record_before_publication
 from vv_agent.kernel._record_schema import _CHECKS, _SCHEMAS, HANDLE

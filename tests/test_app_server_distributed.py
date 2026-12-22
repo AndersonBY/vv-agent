@@ -24,7 +24,6 @@ from vv_agent.kernel._hydration import HydrationError
 from vv_agent.kernel._requirements import SessionRequirements
 from vv_agent.kernel._sql import LedgerIntegrityError, SQLStore, UnsupportedFeatureLevel
 from vv_agent.llm.base import LlmRequest
-from vv_agent.memory.token_utils import count_messages_tokens
 from vv_agent.model import ModelError, ModelRef
 from vv_agent.session.content_store import LocalKeyProvider
 from vv_agent.session.projection import hydration_for_session_store, project_records
@@ -272,7 +271,6 @@ def test_two_processors_concurrent_create_submit_lost_ack_and_reconnect(tmp_path
 
 
 def test_steer_and_followup_receipts_survive_turn_completion(tmp_path):
-    count_messages_tokens([{"role": "user", "content": "tokenizer warmup"}], model="m")
     entered, release = Event(), Event()
     calls = []
 
@@ -421,7 +419,6 @@ def test_seeded_join_waits_for_a_scheduled_local_drive(tmp_path, monkeypatch):
 
 
 def _scheduled_wake_join(tmp_path, monkeypatch, replay: AppServerReplay | None = None):
-    count_messages_tokens([{"role": "user", "content": "tokenizer warmup"}], model="m")
     clock = SystemClock()
     now_ms = clock.now_ms()
     due = now_ms + 60_000
@@ -1019,7 +1016,6 @@ def test_level_two_approval_turn_start_replays_after_process_restart(tmp_path):
 
 
 def test_warm_peer_restores_second_turn_binding_after_cross_node_approval(tmp_path):
-    count_messages_tokens([{"role": "user", "content": "tokenizer warmup"}], model="m")
     effects = []
 
     @function_tool(needs_approval=True)
@@ -1077,7 +1073,6 @@ def test_warm_peer_restores_second_turn_binding_after_cross_node_approval(tmp_pa
 
 
 def test_seeded_warm_peer_rebinds_second_turn_before_claim(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    count_messages_tokens([{"role": "user", "content": "tokenizer warmup"}], model="m")
     effects = []
 
     @function_tool(needs_approval=True)
@@ -1180,7 +1175,6 @@ def test_seeded_warm_peer_rebinds_second_turn_before_claim(tmp_path: Path, monke
 def test_queued_app_server_turn_binding_handoff_waits_for_actual_admission(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, held_steer: bool
 ) -> None:
-    count_messages_tokens([{"role": "user", "content": "tokenizer warmup"}], model="m")
     entered, release = Event(), Event()
     first_agent = Agent("first", "Answer the first request.")
     second_agent = Agent("second", "Answer the urgent request.")

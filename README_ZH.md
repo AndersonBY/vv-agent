@@ -21,6 +21,8 @@ python -m pip install 'vv-agent[postgres,s3]'
 
 从源码开发时，运行 `python -m pip install -e .` 或 `uv sync --dev`。
 
+2.0.0 候选版本采用 Contract 46.0.0 和 vv-llm 0.11.x，运行时无需分词器。切换工作进程前请阅读[上下文容量说明](docs/token-counting.md)和[升级说明](docs/upgrading.md#200)。
+
 vv-agent 1.3.1 是当前正式版本，采用语言无关的 `vv-agent-contract` 45.1.0，包含 W5 网关、W6b 策略决策和 W8 持久审计导出。完整的 Python、Contract revision、artifact digest 和中央 conformance 证据会在 adoption 完成后写入 1.3.1 发布说明。详见 [1.3.1 发布说明](docs/releases/1.3.1.md) 和[升级要求](docs/upgrading.md)。Python 是持续维护的实现。Rust 版 `vv-agent-rs` 冻结在合约 23.0.0（包版本 0.21.x），只做维护修复。Python API 沿用 Python 的命名习惯，详见[合约工作流](docs/parity-contract.md)。
 
 如果你从旧版本升级，并且把会话存在 SQLite 文件或 PostgreSQL 里，请先读[宿主升级指南](docs/upgrading.md)。新版本可能读不了已存储的会话，指南里写了升级前要做哪些准备。
@@ -404,7 +406,7 @@ result = Runner.run_sync(
 - 用 `RunConfig(microcompaction_policy=MicrocompactionPolicy(...))` 调整 microcompaction。默认在阈值的 `0.75` 处开始，目标降到 `0.60`，保留最近 3 轮，只处理超过 500 个字符的结果。
 - 归档时，完整结果先写入工作区的 `.vv-agent/artifacts/`，之后模型看到的是一个 `<Tool Result Compact>` 标记，里面有 artifact 路径、`read_file` 读取提示和一小段摘录。模型无法调用 `read_file` 时不做归档，因为它读不回原结果。声明了 `result_retention=ToolResultRetention.PRESERVE` 的工具不会被归档。artifact 的字节数和 SHA-256 只保存在宿主可见的 `ToolArtifactRef` 里。
 - 摘要使用 metadata 里的 `memory_summary_model`（可选配 `memory_summary_backend`），没有设置时使用本次运行的模型。摘要保留 artifact 和文件的路径及读取提示，但不会自己去读这些文件。
-- 上下文大小按上一轮报告的 prompt token 数加上新的工具消息来算。没有用量数据时，用 `vv-llm` 计算 token，再不行就用本地估算，估算会考虑中日韩文字。
+- 消息前缀一致时，上下文规划沿用上次报告的输入用量，只估算新增内容。没有可靠用量时，按 UTF-8 大小估算全部上下文。容量估算不参与用量记账。
 - 每次压缩都会发出 `memory_compact_started` 和 `memory_compact_completed` 事件。完成事件写明实际执行的最强一步：`none`、`micro`、`structural`、`summary` 或 `emergency`。
 
 Session Memory 把同一会话里上一次运行的笔记带到下一次运行。它默认关闭，用 `RunConfig(session_memory_enabled=True)` 开启。笔记存在 `workspace/.memory/session/<session-or-task-scope>/session_memory.json`，有 `metadata.session_id` 时按会话隔离，否则按任务 ID 隔离。运行在编译时读取一次笔记，写进第一条系统消息；运行中提取的新笔记从下一次运行开始可见，恢复的轮次沿用已经固定下来的那份。提取笔记默认使用摘要模型，可以用 `session_memory_extraction_model` 另行指定。完整压缩不会清掉已存的笔记。子任务默认关闭 Session Memory，避免父子任务共用一个文件。

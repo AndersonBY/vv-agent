@@ -161,7 +161,7 @@ def test_session_memory_render_groups_entries_by_category() -> None:
 
 
 def test_session_memory_prunes_low_importance_entries_first() -> None:
-    memory = SessionMemory(SessionMemoryConfig(max_tokens=80, token_model="gpt-5.4"))
+    memory = SessionMemory(SessionMemoryConfig(max_tokens=80))
     memory.state.entries = [
         SessionMemoryEntry(category="key_fact", content="a" * 180, source_cycle=1, importance=9),
         SessionMemoryEntry(category="key_fact", content="b" * 180, source_cycle=2, importance=2),

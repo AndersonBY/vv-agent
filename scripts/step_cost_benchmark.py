@@ -18,7 +18,6 @@ from contextlib import contextmanager
 from dataclasses import replace
 from itertools import pairwise
 from pathlib import Path
-from unittest.mock import patch
 from uuid import uuid4
 
 import psycopg
@@ -79,31 +78,16 @@ def live_history() -> list[Message]:
 
 
 def run_case(store, dsn: str, profiler: cProfile.Profile | None = None) -> dict:
-    from deepseek_tokenizer import deepseek_tokenizer
-
     instants = []
-    tokenized = []
-    pending_chars = 0
-    tokenizer_calls = 0
     resolve_calls = 0
-    original_encode = deepseek_tokenizer.encode
     outputs = [text_payload((30 + step % 3 * 30) * 1024, step + 100) for step in range(10)]
-
-    def encode(text, *args, **kwargs):
-        nonlocal pending_chars, tokenizer_calls
-        pending_chars += len(text)
-        tokenizer_calls += 1
-        return original_encode(text, *args, **kwargs)
 
     @function_tool
     def payload(step: int) -> str:
         return outputs[step]
 
     def model(request):
-        nonlocal pending_chars
         instants.append(time.perf_counter())
-        tokenized.append(pending_chars)
-        pending_chars = 0
         index = len(instants) - 1
         if index < 10:
             return LLMResponse(f"Read step {index}.", [ToolCall(f"new-{index}", "payload", {"step": index})])
@@ -136,16 +120,15 @@ def run_case(store, dsn: str, profiler: cProfile.Profile | None = None) -> dict:
             consumers=("events",),
         )
         tx.push("s", InboxItem("initial", "user", {"content": "continue"}))
-    with patch.object(deepseek_tokenizer, "encode", encode):
-        begin = time.perf_counter()
+    begin = time.perf_counter()
+    if profiler is not None:
+        profiler.enable()
+    try:
+        drive(store, "s", runtime=rt)
+    finally:
         if profiler is not None:
-            profiler.enable()
-        try:
-            drive(store, "s", runtime=rt)
-        finally:
-            if profiler is not None:
-                profiler.disable()
-        total = time.perf_counter() - begin
+            profiler.disable()
+    total = time.perf_counter() - begin
     state, rows, _ = read_state(store, "s")
     assert state.active_turn_id is None and len(instants) == 11, (len(instants), rows[-1].record._payload)
     assert rows[-1].record._payload["status"] == "completed"
@@ -157,8 +140,6 @@ def run_case(store, dsn: str, profiler: cProfile.Profile | None = None) -> dict:
         "mean_step_ms": statistics.mean(values),
         "first_model_ms": (instants[0] - begin) * 1000,
         "drive_ms": total * 1000,
-        "tokenized_chars_before_each_model": tokenized,
-        "tokenizer_calls": tokenizer_calls,
         "resolver_calls": resolve_calls,
         "records": len(rows),
         "record_bytes": sum(len(row.record.encode()) for row in rows),

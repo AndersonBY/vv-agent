@@ -40,7 +40,7 @@ from vv_agent.kernel._token_count import TokenCount
 from vv_agent.kernel._tool_values import ToolExecutionResult as ToolExecutionResult
 from vv_agent.memory._counting import _drain_counts
 from vv_agent.memory.session_memory import SessionMemory
-from vv_agent.memory.token_utils import count_messages_tokens
+from vv_agent.memory.token_utils import estimate_message_pressure
 from vv_agent.microcompaction import MicrocompactionPolicy as MicrocompactionPolicy
 from vv_agent.tools.metadata import ToolResultRetention
 from vv_agent.workspace.artifacts import persist_text_artifact
@@ -369,7 +369,7 @@ class MemoryManager(MemoryManagerSettings):
         if not messages:
             return 0
         payload = [message.to_openai_message() for message in messages]
-        return count_messages_tokens(payload, model=self.model)
+        return estimate_message_pressure(payload, model=self.model)
 
     def _estimate_tool_message_length(self, messages: list[Message], recent_tool_call_ids: set[str] | None) -> int:
         if not recent_tool_call_ids:
@@ -381,7 +381,7 @@ class MemoryManager(MemoryManagerSettings):
         ]
         if not tool_messages:
             return 0
-        return count_messages_tokens(tool_messages, model=self.model)
+        return estimate_message_pressure(tool_messages, model=self.model)
 
     def effective_tokens(
         self,
@@ -500,7 +500,7 @@ class MemoryManager(MemoryManagerSettings):
             steps.close()
 
     def _estimate_message_tokens(self, message: Message) -> int:
-        return count_messages_tokens([message.to_openai_message()], model=self.model)
+        return estimate_message_pressure([message.to_openai_message()], model=self.model)
 
     def _render_system_prompt(self) -> str:
         session_context = self.session_memory.render_as_system_context() if self.session_memory is not None else ""
@@ -708,7 +708,6 @@ def build_memory_manager(
                 extraction_callback=None,
                 extraction_backend=session_memory_extraction_backend,
                 extraction_model=session_memory_extraction_model,
-                token_model=task.model or "",
             ),
             workspace=workspace_path if task.use_workspace else None,
             storage_scope=session_memory_scope,

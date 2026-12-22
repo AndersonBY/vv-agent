@@ -6,7 +6,6 @@ import json
 from typing import Any
 
 from vv_agent.memory.manager import MemoryManager
-from vv_agent.memory.token_utils import _estimate_tokens
 from vv_agent.types import Message
 
 from .compaction import memory_settings
@@ -117,7 +116,12 @@ def project_view(
     history = [m for m in messages if m.role != "system" and m.name != "memory_summary"]
 
     def estimate(value):
-        return _estimate_tokens(json.dumps(value, ensure_ascii=False, separators=(",", ":"))) if value else 0
+        # The App Server schema names this display-only heuristic explicitly.
+        if not value:
+            return 0
+        text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        cjk = sum(1 for c in text if "\u4e00" <= c <= "\u9fff" or "\u3000" <= c <= "\u303f" or "\uff00" <= c <= "\uffef")
+        return max(1, (len(text) + 5 * cjk) // 4)
 
     def message_tokens(part):
         return estimate([m.to_openai_message() for m in part])

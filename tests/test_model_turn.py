@@ -313,7 +313,6 @@ def test_model_turn_keeps_the_frozen_prompt_after_session_memory_extraction() ->
                 min_tokens_before_extraction=50,
                 min_text_messages=2,
                 extraction_callback=_fake_session_memory_extract,
-                token_model="gpt-5.4",
             )
         ),
     )

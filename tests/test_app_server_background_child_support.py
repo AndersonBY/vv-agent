@@ -10,7 +10,6 @@ from test_app_server_distributed import node, request, submission
 
 from vv_agent import Agent, RunConfig, ScriptedModelProvider, function_tool
 from vv_agent.interaction import InteractionAnswer, derive_controller_command_id
-from vv_agent.memory.token_utils import count_messages_tokens
 from vv_agent.model import resolve_model_selection
 from vv_agent.session.children import ChildSession, ChildTool
 from vv_agent.session.interactions import reply_content
@@ -22,7 +21,6 @@ from vv_agent.types import LLMResponse, ToolCall
 
 @pytest.mark.parametrize("ingress", ["trusted-wake", "controller-replay", "unsupported-child-model"])
 def test_cold_custom_background_child_recovery_proves_worker_support(tmp_path, ingress):
-    count_messages_tokens([{"role": "user", "content": "tokenizer warmup"}], model="a")
     sid, child_id, path = "thread", "thread/custom-child", tmp_path / "store"
     child_model = "b"
     child_workspace = tmp_path / "child"

@@ -14,7 +14,6 @@ from vv_agent.kernel._compaction_text import build_compacted_tool_content
 from vv_agent.kernel._microcompaction import estimate_tool_artifact_path
 from vv_agent.kernel._records import digest
 from vv_agent.kernel._reducer import TransitionError
-from vv_agent.kernel._requirements import model_capability_tag
 from vv_agent.llm.scripted import ScriptStep
 from vv_agent.microcompaction import MicrocompactionPolicy
 from vv_agent.session import _compaction_counting as draft
@@ -84,9 +83,7 @@ def compaction(request, tmp_path):
     turn = fold.state.turns[tid]
     assert turn.start.payload["tokenizer_binding"] is None
     model_binding = turn.start.payload["definition"]["model_binding"]
-    tokenizer = counting._replayable_deepseek_tokenizer()
-    assert tokenizer is not None
-    binding = tokenizer.binding(model_capability_tag(model_binding))
+    binding = counting._draft_message_counting_binding(model_binding)
     # The released writer is used above. Only the disposable prefix below receives a synthetic binding.
     synthetic_start = replace(turn.start, payload=turn.start.payload | {"tokenizer_binding": binding})
     object.__setattr__(synthetic_start, "_task_value", turn.start._task())
@@ -154,7 +151,7 @@ def test_capture_and_replay_authoritative_counts(compaction, monkeypatch):
     }
 
     monkeypatch.setattr(draft, "_bound_message_counter", counting._bound_message_counter)
-    monkeypatch.setattr(counting, "_replayable_deepseek_tokenizer", lambda: None)
+    monkeypatch.setattr(counting, "_CAPACITY_POLICY", {"implementation_id": "unavailable"})
     with pytest.raises(ValueError, match="cannot reproduce the frozen tokenizer binding"):
         draft._capture_counts(fold, record)
     assert draft._replay_counts(fold, record, body) == expected_replacement

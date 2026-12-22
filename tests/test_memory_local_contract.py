@@ -11,7 +11,7 @@ from support.compaction import messages as current_messages
 from vv_agent.kernel import _summary_compaction
 from vv_agent.memory import MemoryManager, SessionMemory, SessionMemoryConfig
 from vv_agent.memory.microcompact import COMPACT_MARKER_OPENING
-from vv_agent.memory.token_utils import count_messages_tokens, count_tokens
+from vv_agent.memory.token_utils import estimate_message_pressure, estimate_text_pressure
 from vv_agent.microcompaction import MicrocompactionPolicy
 from vv_agent.tools.metadata import ToolResultRetention
 from vv_agent.types import Message, ToolArtifactRef
@@ -89,12 +89,12 @@ def test_memory_local_token_counts_match_fixture() -> None:
         if not isinstance(text, str):
             text = str(case["text_unit"]) * int(case["repeat"])
         actual_case = {key: value for key, value in case.items() if key != "tokens"}
-        actual_case["tokens"] = count_tokens(text, model=str(case["model"]))
+        actual_case["tokens"] = estimate_text_pressure(text)
         actual_cases.append(actual_case)
 
     message_case = _CONTRACT["message_tokens"]
     actual_message_case = {key: value for key, value in message_case.items() if key != "tokens"}
-    actual_message_case["tokens"] = count_messages_tokens(
+    actual_message_case["tokens"] = estimate_message_pressure(
         message_case["messages"],
         model=str(message_case["model"]),
     )

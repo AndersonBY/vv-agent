@@ -1039,7 +1039,7 @@ def run_scenario(world: SimWorld, scenario=None, *, memory_settings=None):
         configured = {
             "compact_threshold": 1,
             "keep_recent_messages": 1,
-            "model_context_window": 2048,
+            "model_context_window": 8192,
             "reserved_output_tokens": 8,
             "autocompact_buffer_tokens": 0,
             "microcompaction_policy": {

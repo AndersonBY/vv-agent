@@ -149,10 +149,24 @@ lowers the threshold to `99000`, leaving only the `13000` buffer. If context
 size was derived because no real limit was known, that computed margin does
 not prove the provider has that capacity.
 
-These counts are local estimates. Different tokenizers, message overhead,
+Context planning uses prior reported input usage and estimates new content. Different tokenizers, message overhead,
 tools and a large new tool result can consume the margin. Hosts that need
 more room can lower `memory_compact_threshold` or increase task metadata
-`autocompact_buffer_tokens`. See [token counting](token-counting.md).
+`autocompact_buffer_tokens`. See [context capacity](token-counting.md).
+
+### Provider request limits and thinking
+
+OpenAI-compatible endpoints receive an output limit only when one is set.
+Anthropic needs a positive `ModelSettings.max_tokens` or configured
+`max_output_tokens`. Set an explicit cap on custom models. The SDK checks
+this before opening a connection. The output reserve used for compaction
+does not set a request limit.
+
+Use the exact `qwen4-max` and `qwen4-35b-a3b` entries shown in
+`local_settings.example.py`. Both have a 1,000,000 context window and
+131,072 output limit in the pinned catalog. Thinking is enabled by default.
+When setting `extra_body={"enable_thinking": False}`, omit reasoning effort
+or select `none`.
 
 In multi-turn and tool-call requests, every assistant message keeps its full
 `reasoning_content`. Streamed reasoning deltas are collected until the

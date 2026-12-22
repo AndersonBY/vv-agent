@@ -20,6 +20,7 @@ from session.test_recovery_matrix import records_of, runtime, start
 from vv_agent.llm import http_observation as h
 from vv_agent.llm.base import LlmRequest
 from vv_agent.llm.vv_llm_client import EndpointTarget, VvLlmClient
+from vv_agent.model_settings import ModelSettings
 from vv_agent.session.content_store import LocalKeyProvider
 from vv_agent.session.kernel import drive
 from vv_agent.session.sqlite import SQLiteStore
@@ -155,6 +156,8 @@ def test_quota_rejection_through_real_http_kernel(
         rt = configured(Path(store.path), [])
         rt.heartbeat_store = store.heartbeat_store_factory()
         rt.memory_manager.compact_threshold = 999999
+        if provider == "anthropic":
+            rt.config.model_settings = ModelSettings(max_tokens=4096)
         rt.llm = VvLlmClient([EndpointTarget("a", "synthetic-unused", loopback.url)], backend=provider)
         drive(store, "s", runtime=rt)
         plans = records_of(store, "op_planned")
@@ -249,6 +252,8 @@ def test_real_vv_llm_stalled_intermediate_429_releases_resources(loopback, monke
         start(wrap_fixture_store(store, content_keys))
         rt = runtime(Path(store.path), [])
         rt.heartbeat_store = store.heartbeat_store_factory()
+        if provider == "anthropic":
+            rt.config.model_settings = ModelSettings(max_tokens=4096)
         rt.llm = VvLlmClient(
             [EndpointTarget("a", "synthetic-unused", loopback.url)],
             backend=provider,
@@ -265,6 +270,12 @@ def test_real_vv_llm_stalled_intermediate_429_releases_resources(loopback, monke
             assert loopback.requests == 6
         else:
             with pytest.raises(RuntimeError):
-                rt.llm.complete(LlmRequest(model="test", messages=[Message(role="user", content="synthetic")], tools=[]))
+                rt.llm.complete(
+                    LlmRequest(
+                        model="test",
+                        messages=[Message(role="user", content="synthetic")],
+                        model_settings=ModelSettings(max_tokens=4096),
+                    )
+                )
             assert loopback.requests == 3
         assert all(client.is_closed for client in clients)

@@ -226,12 +226,10 @@ Compaction capacity and integer coercion are owned by
 provides Runtime with the current settings projection. `_memory_settings.py`
 owns the shared settings fields, defaults and policy normalization;
 `MemoryManager` inherits them and supplies its SDK-specific field types.
-`_token_counting.py` owns the actual host counter and token-request drain;
-`memory/token_utils.py` and `memory/_counting.py` export the same objects. This
-host leaf can load its real tokenizer dependencies without importing the SDK
-memory package. It stays outside the standard-library-only kernel.
-The ordinary token counter retains its production model dispatch, incremental
-cache, formatting and per-call fallback behavior. CoreFold's synchronous
+`_token_counting.py` owns model limits, the frozen UTF-8 policy and the
+host-side sizing function. The kernel checks retained primary usage before
+requesting an estimate for the appended suffix. Sizing never calls a provider
+or loads a vocabulary. CoreFold's synchronous
 convenience entry requires a CPU-only counter; the default SDK drives
 `extend_steps` outside core. Model execution and other SDK effects remain on
 the host side. Local public surfaces enter the kernel through `SessionDriver`

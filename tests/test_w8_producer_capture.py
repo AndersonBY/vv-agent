@@ -46,7 +46,7 @@ def test_w8_audit_capture_is_schema_valid_and_covers_both_sql_backends() -> None
     assert len(fixture["provenance"]["source_revision"]) == 40
     assert len(fixture["provenance"]["source_tree"]) == 40
     assert fixture["provenance"]["source_worktree_dirty"] is False
-    assert fixture["provenance"]["contract_version"] == "45.1.0"
+    assert fixture["provenance"]["contract_version"] == "46.0.0"
     assert len(fixture["provenance"]["contract_revision"]) == 40
     assert len(fixture["provenance"]["contract_fixture_manifest_sha256"]) == 64
     assert fixture["provenance"]["adoption_evidence"] is False
@@ -145,7 +145,7 @@ def test_w8_capture_is_derived_from_junit_nodes_and_level6_properties(tmp_path, 
         capture_w8_producer,
         "contract_identity",
         lambda _repo: {
-            "contract_version": "45.1.0",
+            "contract_version": "46.0.0",
             "contract_revision": "c" * 40,
             "contract_fixture_manifest_sha256": "d" * 64,
         },
@@ -174,7 +174,7 @@ def test_w8_capture_rejects_skipped_or_missing_producer_nodes(tmp_path, monkeypa
         capture_w8_producer,
         "contract_identity",
         lambda _repo: {
-            "contract_version": "45.1.0",
+            "contract_version": "46.0.0",
             "contract_revision": "c" * 40,
             "contract_fixture_manifest_sha256": "d" * 64,
         },

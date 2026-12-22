@@ -25,6 +25,10 @@ python -m pip install 'vv-agent[postgres,s3]'
 
 To work from a checkout, run `python -m pip install -e .` or `uv sync --dev`.
 
+The 2.0.0 candidate targets Contract 46.0.0 and vv-llm 0.11.x. It runs
+without tokenizers. Review [context capacity](docs/token-counting.md) and
+[upgrade notes](docs/upgrading.md#200) before switching workers.
+
 vv-agent 1.3.1 is the current release. It adopts the language-neutral
 `vv-agent-contract` 45.1.0 contract and includes the W5 gateway, W6b policy
 decisions and W8 durable audit export. The release was verified on Python
@@ -554,9 +558,9 @@ unchanged.
 - The summary uses `memory_summary_model` (and optional
   `memory_summary_backend`) from metadata, else the run's own model. It keeps
   artifact and file paths with read hints and never reads those files itself.
-- Size comes from the previous cycle's reported prompt tokens plus the new tool
-  messages. Without usage data, vv-agent counts tokens with `vv-llm`, then falls
-  back to a local estimate that handles CJK text.
+- For a matching message prefix, planning combines the last reported input
+  usage with a UTF-8 estimate of appended content. Otherwise it estimates
+  the whole context. These estimates never enter provider usage or budgets.
 - `memory_compact_started` and `memory_compact_completed` events report each
   attempt. The completed event names the strongest step taken: `none`, `micro`,
   `structural`, `summary` or `emergency`.

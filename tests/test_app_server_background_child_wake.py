@@ -10,7 +10,6 @@ from test_app_server_distributed import node, request, submission
 
 from vv_agent import Agent, ScriptedModelProvider
 from vv_agent.interaction import InteractionAnswer, derive_controller_command_id
-from vv_agent.memory.token_utils import count_messages_tokens
 from vv_agent.session.interactions import reply_content
 from vv_agent.session.records import InboxItem
 from vv_agent.session.result import project_result
@@ -32,7 +31,6 @@ def test_cold_app_server_recovers_background_child(tmp_path, monkeypatch, ingres
 
 
 def _recover_background_child(tmp_path, monkeypatch, ingress, *, replay=None):
-    count_messages_tokens([{"role": "user", "content": "tokenizer warmup"}], model="m")
     sid, path = "thread", tmp_path / "store"
     child = Agent("child", "Complete the delegated request.")
     agent = Agent("parent", "Delegate.", tools=[child.as_background_task(name="delegate")])

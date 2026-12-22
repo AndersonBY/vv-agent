@@ -598,7 +598,8 @@
               "type": "string",
               "enum": [
                 "provider_reported",
-                "tokenizer"
+                "tokenizer",
+                "utf8_estimate"
               ]
             },
             "implementation_id": {

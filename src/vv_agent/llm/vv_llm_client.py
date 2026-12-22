@@ -15,13 +15,14 @@ from typing import Any, cast
 from urllib.parse import urlsplit
 
 from openai.types.chat import ChatCompletionMessageParam
-from vv_llm.chat_clients import create_chat_client, format_messages, get_token_counts
+from vv_llm.chat_clients import create_chat_client, format_messages
 from vv_llm.chat_clients.reasoning import normalize_gemini_body
 from vv_llm.settings import Settings
-from vv_llm.types import APIConnectionError, APIStatusError, BackendType
+from vv_llm.types import APIConnectionError, APIStatusError, BackendType, VvLlmError
 
 from vv_agent.kernel._canonical_json import canonical_json_sha256
 from vv_agent.kernel._label_values import Classification
+from vv_agent.kernel._usage import normalize_token_usage
 from vv_agent.llm.anthropic_prompt_cache import apply_claude_prompt_cache
 from vv_agent.llm.base import LLMClient, LlmRequest
 from vv_agent.llm.errors import ModelEndpointDenied, ModelStreamInterrupted
@@ -335,6 +336,14 @@ class VvLlmClient(LLMClient):
                 endpoint_type=target.endpoint_type,
                 model_settings=model_settings,
             )
+            if backend_type == BackendType.Anthropic:
+                configured = settings.get_backend(backend_type).get_model_setting(model_name)
+                limit = request_options.max_tokens
+                if limit is None:
+                    limit = (request_options.extra_body or {}).get("max_tokens", configured.max_output_tokens)
+                if type(limit) is not int or limit <= 0:
+                    raise ValueError(f"Anthropic model {model_name!r} requires max_tokens or configured max_output_tokens")
+                request_options.max_tokens = limit
             request_tool_payload = self._prepare_tool_payload_for_endpoint(
                 tool_payload,
                 endpoint_type=target.endpoint_type,
@@ -446,12 +455,14 @@ class VvLlmClient(LLMClient):
                         self._sleep_backoff(attempt, request_options.backoff_seconds)
                         continue
                     break
-                except APIStatusError as exc:
+                except (APIStatusError, VvLlmError) as exc:
                     last_error = exc
                     status = exc.status_code
-                    detail = getattr(exc, "message", "") or str(getattr(exc, "body", ""))
-                    errors.append(f"{target.endpoint_id}: status {status} - {detail} (attempt {attempt})")
-                    if status in {429, 500, 502, 503, 504, 408} and attempt < request_options.max_attempts:
+                    if isinstance(exc, VvLlmError) and status is None and not exc.retryable:
+                        raise
+                    errors.append(f"{target.endpoint_id}: status {status} (attempt {attempt})")
+                    retryable = exc.retryable if isinstance(exc, VvLlmError) else status in {429, 500, 502, 503, 504, 408}
+                    if retryable and attempt < request_options.max_attempts:
                         self._sleep_backoff(attempt, request_options.backoff_seconds)
                         continue
                     if status in {400, 413, 422}:
@@ -841,6 +852,11 @@ class VvLlmClient(LLMClient):
                 max_attempts = max(1, int(model_settings.retry.max_attempts))
                 backoff_seconds = max(0.0, float(model_settings.retry.backoff_seconds))
 
+        if normalized_model in {"qwen4-max", "qwen4-35b-a3b"}:
+            extra_body = {"enable_thinking": True, **(extra_body or {})}
+            if extra_body["enable_thinking"] is False and reasoning_effort not in (None, "none"):
+                raise ValueError("Qwen4 reasoning effort requires enable_thinking")
+
         if is_gemini_3_model:
             temperature = None
             top_p = None
@@ -995,13 +1011,9 @@ class VvLlmClient(LLMClient):
 
         content = self._extract_content(self._read_field(response, "content"))
         usage_dump = self._usage_to_dict(self._read_field(response, "usage"))
-        usage_source = "provider_reported" if usage_dump else "estimated"
-        if not usage_dump:
-            usage_dump = self._estimate_usage(messages=messages, content=content, model=options.model)
-
         raw_payload: dict[str, Any] = {
             "usage": usage_dump,
-            "usage_source": usage_source,
+            "usage_source": normalize_token_usage(usage_dump).usage_source.value,
             "stream_collected": False,
         }
         if reasoning_content:
@@ -1123,15 +1135,9 @@ class VvLlmClient(LLMClient):
                 tool_call_extra_content[tool_id] = slot["extra_content"]
 
         normalized = self._normalize_tool_calls(parsed_tool_calls)
-        usage_source = "provider_reported" if usage_dump is not None else "estimated"
-        final_usage = usage_dump or self._estimate_usage(
-            messages=messages,
-            content="".join(content_parts),
-            model=options.model,
-        )
         raw_payload: dict[str, Any] = {
-            "usage": final_usage,
-            "usage_source": usage_source,
+            "usage": usage_dump or {},
+            "usage_source": normalize_token_usage(usage_dump).usage_source.value,
             "stream_collected": True,
         }
         if reasoning_parts:
@@ -1582,36 +1588,6 @@ class VvLlmClient(LLMClient):
             if isinstance(dumped, dict):
                 return dumped
         return {}
-
-    def _estimate_usage(self, *, messages: list[dict[str, Any]], content: str, model: str) -> dict[str, Any]:
-        prompt_payload = json.dumps(messages, ensure_ascii=False, default=str)
-        if self._frozen_endpoint_authority is not None:
-            # Some model tokenizers in vv-llm use a separate remote endpoint.
-            from vv_agent._token_counting import _estimate_tokens
-
-            prompt_tokens, completion_tokens = _estimate_tokens(prompt_payload), _estimate_tokens(content)
-        else:
-            prompt_tokens = self._estimate_token_count(prompt_payload, model)
-            completion_tokens = self._estimate_token_count(content, model)
-        return {
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "total_tokens": prompt_tokens + completion_tokens,
-        }
-
-    @staticmethod
-    def _estimate_token_count(text: str, model: str) -> int:
-        if not text:
-            return 0
-        try:
-            count = get_token_counts(text, model=model, use_token_server_first=False)
-            if isinstance(count, int) and count >= 0:
-                return count
-        except Exception:
-            pass
-
-        # Heuristic fallback when tokenizer is unavailable for this model.
-        return max(len(text) // 4, 1)
 
     @staticmethod
     def _sleep_backoff(attempt: int, backoff_seconds: float) -> None:

@@ -9,7 +9,7 @@ from vv_agent.kernel._boundary_hydration import definition_payload, hydrate_reco
 from vv_agent.kernel._compaction_phase import memory_settings as memory_settings
 from vv_agent.llm.errors import MAX_PTL_RETRIES
 from vv_agent.memory.manager import MemoryManager, SummaryPlan
-from vv_agent.memory.token_utils import count_messages_tokens
+from vv_agent.memory.token_utils import estimate_message_pressure
 from vv_agent.types import Message
 from vv_agent.workspace.artifacts import _session_artifact_scope
 
@@ -48,7 +48,7 @@ def manager_for(driver: _Driver) -> MemoryManager:
 
 
 def tokens(manager: MemoryManager, messages: list[Message]) -> int:
-    return count_messages_tokens([m.to_openai_message() for m in messages], model=manager.model)
+    return estimate_message_pressure([m.to_openai_message() for m in messages], model=manager.model)
 
 
 def _settings(manager: MemoryManager) -> phase.CompactionMemory:

@@ -2,15 +2,18 @@
 
 import json
 from contextlib import closing, contextmanager
+from functools import partial
 from unittest.mock import patch
 
 import httpx2
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from vv_llm.utilities.retry_executor import execute_with_retry
 
 from vv_agent import Agent, RunConfig, ScriptedModelProvider
 from vv_agent.llm.base import LlmRequest
 from vv_agent.llm.vv_llm_client import EndpointTarget, VvLlmClient
+from vv_agent.model_settings import ModelSettings
 from vv_agent.session.content_store import LocalKeyProvider
 from vv_agent.session.kernel import drive
 from vv_agent.session.ledger import Ed25519LedgerSigner
@@ -42,6 +45,8 @@ def test_vendor_retries_are_observed(store, database, provider, case):
         )
         push_fixture_input(content_store, "s", InboxItem("initial", "user", {"content": "go"}))
         rt = runtime(database, [], content_reader=fixture_content_reader(content_store, "s"))
+        if provider == "anthropic":
+            rt.config.model_settings = ModelSettings(max_tokens=4096)
         rt.llm = VvLlmClient([EndpointTarget("a", "synthetic-unused", "https://provider.invalid")], backend=provider)
         drive(content_store, "s", runtime=rt)
     unknown = case in {"timeout_then_400", "500_then_400"}
@@ -132,7 +137,7 @@ def local_vendor_transport(case, *, rejection=None):
     with (
         patch.object(httpx2.Client, "__init__", local_client),
         patch("openai._base_client.SyncAPIClient._sleep_for_retry", lambda *a, **k: None),
-        patch("anthropic._base_client.SyncAPIClient._sleep_for_retry", lambda *a, **k: None),
+        patch("vv_llm.chat_clients._anthropic_http.execute_with_retry", partial(execute_with_retry, sleep=lambda _: None)),
         patch("vv_agent.kernel._driver_outcomes.MODEL_REJECTION_BACKOFF_SECONDS", 0),
     ):
         yield requests, clients

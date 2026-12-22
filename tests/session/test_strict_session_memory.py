@@ -111,7 +111,7 @@ def test_compaction_counts_provider_context_with_frozen_memory(case, monkeypatch
         counts.append((model, messages))
         return 123
 
-    monkeypatch.setattr(compaction, "count_messages_tokens", count)
+    monkeypatch.setattr(compaction, "estimate_message_pressure", count)
     user = Message("user", "Summarize these records.")
     user._content_labels = USER_LABELS
     host = Message("system", _INSTRUCTIONS)

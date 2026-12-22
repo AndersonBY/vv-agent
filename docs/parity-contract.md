@@ -103,8 +103,8 @@ Contract 42.0.0 allocates a level-4 compaction record. Use the
 write ceiling to enable it with inline SQL content. The worker writes the
 counting evidence as encrypted SQL content in the same fenced transaction as
 the record and its owner link. Replay requires a level-4 reader and the
-original owner link. The exact DeepSeek tokenizer remains required for an
-active level-4 turn. W3 execution stays outside the draft worker's scope.
+original owner link. New turns use the UTF-8 capacity policy. Drain active turns with
+their original binding on the original worker before upgrading. W3 execution stays outside the draft worker's scope.
 A ready explicit lower-level input can replace an idle level-4 bootstrap
 before any level-4 turn has been admitted. The lower-level worker hands off
 after its turn if the idle route returns to level 4. A signed child result

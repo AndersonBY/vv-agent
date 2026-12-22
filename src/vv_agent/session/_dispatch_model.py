@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from vv_agent.events import AssistantDeltaEvent, _project_provider_stream_payload
 from vv_agent.gateway.bus import StreamKey
@@ -163,9 +163,9 @@ def invoke_model(
                         "tool_calls": [],
                         "error_code": "repair_provider_error",
                     },
-                    usage=repaired.raw.get("usage") or {},
+                    usage=_reported_usage(repaired.raw),
                 )
-            return Definitive({"content": repaired.content, "tool_calls": []}, usage=repaired.raw.get("usage") or {})
+            return Definitive({"content": repaired.content, "tool_calls": []}, usage=_reported_usage(repaired.raw))
         return Definitive({"content": serializable_output(repaired), "tool_calls": []})
     if "shared_state" in request.metadata.get("vv_session", {}):
         context.shared_state.clear()
@@ -259,9 +259,9 @@ def invoke_model(
                     "tool_calls": [],
                     "rejection": rejection,
                 },
-                usage=copy_json(response.raw.get("usage") or {}),
+                usage=copy_json(_reported_usage(response.raw)),
             )
-    observed_usage = copy_json(response.raw.get("usage") or {})
+    observed_usage = copy_json(_reported_usage(response.raw))
     if plan._payload["purpose"] == "primary":
         response = self.runtime.hooks.apply_after_llm(
             task=task,
@@ -280,3 +280,11 @@ def invoke_model(
         },
         usage=observed_usage,
     )
+
+
+def _reported_usage(raw: dict[str, Any]) -> dict[str, Any]:
+    """Keep estimates from custom adapters out of durable usage receipts."""
+    if raw.get("usage_source") in ("estimated", "accounting_missing"):
+        return {}
+    usage = raw.get("usage")
+    return usage if isinstance(usage, dict) else {}

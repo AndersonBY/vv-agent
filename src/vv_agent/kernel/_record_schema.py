@@ -76,7 +76,7 @@ POLICY_DECISION = nullable(closed(policy_digest=HASH, rule_id=TEXT, effect=enum(
 TOKENIZER_BINDING = nullable(
     closed(
         model_identity=TEXT,
-        counting_method=enum("provider_reported", "tokenizer"),
+        counting_method=enum("provider_reported", "tokenizer", "utf8_estimate"),
         implementation_id=TEXT,
         asset_identity=TEXT,
         normalization_id=TEXT,
