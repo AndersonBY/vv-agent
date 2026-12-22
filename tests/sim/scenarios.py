@@ -95,7 +95,7 @@ class Provider:
             "query_ref": "sim_effect",
             "cancel_ref": None,
         }
-        content = "effect done " * 500 if w.scenario == "context_compacted" else "effect done"
+        content = "effect done " * 200 if w.scenario == "context_compacted" else "effect done"
         result = ToolExecutionResult(tool_call_id=plan.payload["request"]["id"], content=content).to_dict()
         with self.store.atomic():
             self.store._rows(
@@ -1039,7 +1039,7 @@ def run_scenario(world: SimWorld, scenario=None, *, memory_settings=None):
         configured = {
             "compact_threshold": 1,
             "keep_recent_messages": 1,
-            "model_context_window": 8192,
+            "model_context_window": 2048,
             "reserved_output_tokens": 8,
             "autocompact_buffer_tokens": 0,
             "microcompaction_policy": {

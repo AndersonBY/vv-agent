@@ -8,6 +8,7 @@ import pytest
 
 from vv_agent.llm.base import LlmRequest
 from vv_agent.llm.vv_llm_client import EndpointTarget, VvLlmClient
+from vv_agent.model_settings import ModelSettings
 from vv_agent.types import Message
 
 
@@ -82,7 +83,10 @@ def test_callback_error_closes_loopback_streams(monkeypatch, provider):
                     [EndpointTarget("a", "unused", f"http://127.0.0.1:{server.server_port}/v1")], backend=provider
                 )
                 with pytest.raises(RuntimeError) as error:
-                    client.complete_with_stream(LlmRequest("test", [Message("user", "synthetic")]), callback)
+                    client.complete_with_stream(
+                        LlmRequest("test", [Message("user", "synthetic")], model_settings=ModelSettings(max_tokens=4096)),
+                        callback,
+                    )
                 retained.append(error.value)
             assert len(retained) == len(streams) == 3
             assert all(c.is_closed for c in clients)

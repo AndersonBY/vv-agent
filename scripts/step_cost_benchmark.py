@@ -25,17 +25,19 @@ from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(1, str(Path(__file__).resolve().parents[1] / "tests"))
 
+from tests.session.helpers import create_fixture_session, push_fixture_input, wrap_fixture_store
 from tests.session.test_recovery_matrix import runtime
 from vv_agent.memory import MemoryManager
 from vv_agent.microcompaction import MicrocompactionPolicy
 from vv_agent.session.kernel import drive, read_state
 from vv_agent.session.postgres import PostgresStore
-from vv_agent.session.records import InboxItem, SessionSpec
+from vv_agent.session.records import InboxItem
 from vv_agent.tools.function import function_tool
 from vv_agent.types import LLMResponse, Message, ToolCall
 
-HEAVY_LOCK = Path("/home/makerbi/vectorvein/tmp/codex-runs/perf/heavy.lock")
+HEAVY_LOCK = Path(__file__).resolve().parents[2] / "tmp/codex-runs/perf/heavy.lock"
 
 
 class ObservationHook:
@@ -46,6 +48,7 @@ class ObservationHook:
 @contextmanager
 def heavy_lock():
     """All measured work shares the host's exclusive heavy-work lock."""
+    HEAVY_LOCK.parent.mkdir(parents=True, exist_ok=True)
     with HEAVY_LOCK.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         while subprocess.run(["pgrep", "-f", "[b]2-m0-harness/run.py"], capture_output=True).returncode == 0:
@@ -112,14 +115,14 @@ def run_case(store, dsn: str, profiler: cProfile.Profile | None = None) -> dict:
     rt.model_resolver = resolver
     seed = live_history()
     seed_bytes = sum(len(m.content.encode()) for m in seed)
-    with store.atomic() as tx:
-        tx.create(
-            SessionSpec(
-                "s", "benchmark", "/tmp", attributes={"seed": {"messages": [m.to_dict() for m in seed], "shared_state": {}}}
-            ),
-            consumers=("events",),
-        )
-        tx.push("s", InboxItem("initial", "user", {"content": "continue"}))
+    store = wrap_fixture_store(store)
+    create_fixture_session(
+        store,
+        "s",
+        subject_id="benchmark",
+        attributes={"seed": {"messages": [m.to_dict() for m in seed], "shared_state": {}}},
+    )
+    push_fixture_input(store, "s", InboxItem("initial", "user", {"content": "continue"}))
     begin = time.perf_counter()
     if profiler is not None:
         profiler.enable()
