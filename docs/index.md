@@ -43,7 +43,7 @@ place to start if you are new.
 
 ## Releases
 
-[2.0.0](releases/2.0.0.md) uses Contract 46.0.0 and vv-llm 0.11.x. See [upgrade notes](upgrading.md#200).
+[2.0.0](releases/2.0.0.md) uses Contract 46.0.1 and vv-llm 0.11.x. See [upgrade notes](upgrading.md#200).
 
 [1.3.1](releases/1.3.1.md) includes the W5 gateway,
 the P6 W6b policy and W8 audit features, with Contract 45.1.0 centrally

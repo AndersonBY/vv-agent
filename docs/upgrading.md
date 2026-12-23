@@ -313,7 +313,7 @@ old-version session.
 
 ### 2.0.0
 
-Python 2.0.0 pins Contract 46.0.0 and requires vv-llm 0.11.x. Remove
+Python 2.0.0 pins Contract 46.0.1 and requires vv-llm 0.11.x. Remove
 `incremental_token_counting_status`, the local counter helpers and
 `SessionMemoryConfig.token_model` and `local_token_counting` from host
 integrations. No tokenizer package, token server or vocabulary warmup is

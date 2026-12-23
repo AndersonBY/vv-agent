@@ -1,7 +1,7 @@
 # Cross-Language Parity & Forward-Only Rules
 
 Canonical shared behavior lives in sibling `../vv-agent-contract/` and its versioned GitHub releases.
-Python (`vv-agent`) is the required implementation (`v46.0.0+`); `vv-agent-rs` is frozen at contract `23.0.0` / package series `0.21.x` for maintenance only. Implementations are not independent contract sources.
+Python (`vv-agent`) is the required implementation (`v46.0.1+`); `vv-agent-rs` is frozen at contract `23.0.0` / package series `0.21.x` for maintenance only. Implementations are not independent contract sources.
 
 ## Snapshot & Verification Workflow
 

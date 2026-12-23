@@ -20,7 +20,7 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA_VERSION = "vv-agent.audit-protocol.producer-capture.v1"
-CONTRACT_VERSION = "46.0.0"
+CONTRACT_VERSION = "46.0.1"
 LEVEL6_PROPERTY = "vv_agent_w8_level6_audit"
 EXPECTED_CORRELATION = "operation_id persisted in vote payload and op_completed envelope"
 
@@ -46,7 +46,7 @@ def require(condition: Any, message: str) -> None:
 def contract_identity(repo: Path) -> dict[str, str]:
     """Read the locked vendored Contract identity without mutating it."""
     lock = json.loads((repo / "contract.lock.json").read_text(encoding="utf-8"))
-    require(lock.get("contract_version") == CONTRACT_VERSION, "W8 capture requires Contract 46.0.0")
+    require(lock.get("contract_version") == CONTRACT_VERSION, "W8 capture requires Contract 46.0.1")
     manifest = repo / lock["snapshot_path"] / "SHA256SUMS"
     require(manifest.is_file(), f"missing vendored Contract fixture manifest: {manifest}")
     digest = hashlib.sha256(manifest.read_bytes()).hexdigest()

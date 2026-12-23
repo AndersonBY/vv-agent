@@ -5,7 +5,7 @@
   "additionalProperties": false,
   "properties": {
     "schema_version": {"const": "vv-agent.audit-protocol.producer-capture.v1"},
-    "contract_version": {"const": "46.0.0"},
+    "contract_version": {"const": "46.0.1"},
     "status": {"const": "producer-captured"},
     "provenance": {
       "type": "object",
@@ -20,7 +20,7 @@
         "capture_method": {"const": "pytest JUnit producer output"},
         "canonical_contract_fixture": {"const": "tests/fixtures/parity/audit_protocol.json"},
         "parity_assertions": {"const": "canonical audit_protocol.json and policy_w6b.json vectors"},
-        "contract_version": {"const": "46.0.0"},
+        "contract_version": {"const": "46.0.1"},
         "contract_revision": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
         "contract_fixture_manifest_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
         "recapture_pending": {"type": "boolean"},

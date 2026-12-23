@@ -25,7 +25,7 @@ python -m pip install 'vv-agent[postgres,s3]'
 
 To work from a checkout, run `python -m pip install -e .` or `uv sync --dev`.
 
-vv-agent 2.0.0 uses Contract 46.0.0 and vv-llm 0.11.x. The SDK runs
+vv-agent 2.0.0 uses Contract 46.0.1 and vv-llm 0.11.x. The SDK runs
 without a tokenizer. Token budgets use provider-reported usage. Review the
 [release notes](docs/releases/2.0.0.md) and
 [upgrade requirements](docs/upgrading.md#200) before switching workers.

@@ -6,7 +6,7 @@ This file is a routing map; `docs/` is the versioned source of truth. (`CLAUDE.m
 
 - `docs/index.md` — master documentation map; read first for multi-file changes.
 - `docs/architecture.md` — runtime, SDK, tools, memory, backend, and workspace boundaries.
-- `contract.lock.json`, `docs/parity-contract.md`, `docs/cross-language-parity-rules.md` — canonical `vv-agent-contract` (`v46.0.0`) parity, snapshot sync, and forward-only store rules.
+- `contract.lock.json`, `docs/parity-contract.md`, `docs/cross-language-parity-rules.md` — canonical `vv-agent-contract` (`v46.0.1`) parity, snapshot sync, and forward-only store rules.
 - `docs/development.md` — setup, test selection, linting, and release hygiene.
 - `docs/model-settings.md` — model defaults, `LLM_SETTINGS` resolution, and live-test configuration.
 - `docs/upgrading.md` — session store (record, inbox, SQL schema) breaking-change boundaries.

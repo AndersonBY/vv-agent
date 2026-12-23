@@ -21,7 +21,7 @@ python -m pip install 'vv-agent[postgres,s3]'
 
 从源码开发时，运行 `python -m pip install -e .` 或 `uv sync --dev`。
 
-vv-agent 2.0.0 采用 Contract 46.0.0 和 vv-llm 0.11.x。运行时无需分词器，Token 预算只使用模型服务商返回的用量。切换工作进程前请阅读[发布说明](docs/releases/2.0.0.md)和[升级要求](docs/upgrading.md#200)。
+vv-agent 2.0.0 采用 Contract 46.0.1 和 vv-llm 0.11.x。运行时无需分词器，Token 预算只使用模型服务商返回的用量。切换工作进程前请阅读[发布说明](docs/releases/2.0.0.md)和[升级要求](docs/upgrading.md#200)。
 
 Python 是持续维护的实现。Rust 版 `vv-agent-rs` 冻结在合约 23.0.0（包版本 0.21.x），只做维护修复。Python API 沿用 Python 的命名习惯，详见[合约工作流](docs/parity-contract.md)。
 
