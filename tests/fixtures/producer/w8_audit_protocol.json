@@ -1,5 +1,5 @@
 {
-  "contract_version": "46.0.0",
+  "contract_version": "46.0.1",
   "observed": {
     "chain_verification": true,
     "content_free_envelopes": true,
@@ -70,13 +70,13 @@
     "canonical_contract_fixture": "tests/fixtures/parity/audit_protocol.json",
     "capture_method": "pytest JUnit producer output",
     "contract_fixture_manifest_sha256": "7ea2d111bd94af072e1ee5039e4709fd16208630442047fac44ff28a49db6239",
-    "contract_revision": "1c1c37f23be84dff513fe403105d4e775c41128b",
-    "contract_version": "46.0.0",
+    "contract_revision": "a533fbaf51db84ecd1ea3230b6d7f2c0252fb712",
+    "contract_version": "46.0.1",
     "parity_assertions": "canonical audit_protocol.json and policy_w6b.json vectors",
     "producer_capture": true,
     "producer_repository": "https://github.com/AndersonBY/vv-agent",
-    "source_revision": "621ac7ff1232609489028e79e7b55758b576b005",
-    "source_tree": "eb1a2cb4de653b0770b1cdae27f9defab098a428",
+    "source_revision": "5550d7be0a8d77c5cdd73026c0edb4c7a74ab07e",
+    "source_tree": "e4155f856130802413c3d5bc400c3aa7abece265",
     "source_worktree_dirty": false
   },
   "schema_version": "vv-agent.audit-protocol.producer-capture.v1",
