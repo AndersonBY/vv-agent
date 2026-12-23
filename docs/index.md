@@ -43,9 +43,9 @@ place to start if you are new.
 
 ## Releases
 
-The 2.0.0 candidate targets Contract 46.0.0. See [upgrade notes](upgrading.md#200).
+[2.0.0](releases/2.0.0.md) uses Contract 46.0.0 and vv-llm 0.11.x. See [upgrade notes](upgrading.md#200).
 
-The current release is [1.3.1](releases/1.3.1.md). It includes the W5 gateway,
+[1.3.1](releases/1.3.1.md) includes the W5 gateway,
 the P6 W6b policy and W8 audit features, with Contract 45.1.0 centrally
 verified for Python. The [1.1.0 W5 candidate](releases/1.1.0.md) is retained
 as historical context; it was superseded by the 1.3.0 release.
