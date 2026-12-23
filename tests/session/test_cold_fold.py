@@ -107,6 +107,7 @@ def test_cold_snapshot_matches_030_field_by_field(store, steps):
     for turn in state.turns.values():
         payload = turn.start.payload
         assert "policy_digest" not in payload
+        assert "tokenizer_binding" not in payload
         assert "policy_authority" not in payload["definition"]
     for operation in state.operations.values():
         for attempt in operation.attempts.values():

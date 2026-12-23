@@ -1446,7 +1446,7 @@ class Fold:
                         incoming["target_turn_id"] in {None, tid} and incoming["generation"] in {None, p["generation"]},
                         "turn input target mismatch",
                     )
-                binding = p["tokenizer_binding"]
+                binding = p.get("tokenizer_binding")
                 if binding is not None and binding["counting_method"] == "utf8_estimate":
                     require(p["requirements"]["level"] == 4, "UTF-8 capacity evidence requires a level-4 turn")
                 if state._draft_counting_possible or p["requirements"]["level"] == 4:
